@@ -6,6 +6,7 @@ import tracemalloc
 import weakref
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from types import FrameType
 from typing import Any
 
 import pytest
@@ -47,6 +48,11 @@ class _OwnedString(str):
     pass
 
 
+def _is_fastsim_package_frame(frame: FrameType) -> bool:
+    module_name = frame.f_globals.get("__name__")
+    return type(module_name) is str and (module_name == "fastsim" or module_name.startswith("fastsim."))
+
+
 def _assert_parse_error_is_detached(
     error: ConfigCompileError,
     *,
@@ -58,7 +64,7 @@ def _assert_parse_error_is_detached(
     traceback = error.__traceback__
     while traceback is not None:
         frame = traceback.tb_frame
-        if "/fastsim/" in frame.f_code.co_filename:
+        if _is_fastsim_package_frame(frame):
             for name, value in frame.f_locals.items():
                 assert all(value is not item for item in forbidden), (frame.f_code.co_name, name)
                 if type(value) is str:
@@ -218,7 +224,7 @@ def test_raw_document_entries_reject_nul_without_exception_chaining(
     assert captured.__cause__ is None and captured.__context__ is None
     traceback = captured.__traceback__
     while traceback is not None:
-        if "/fastsim/" in traceback.tb_frame.f_code.co_filename:
+        if _is_fastsim_package_frame(traceback.tb_frame):
             assert all(value is not argument for value in traceback.tb_frame.f_locals.values())
         traceback = traceback.tb_next
 
