@@ -380,13 +380,21 @@ def test_plan_derived_capabilities_and_dependencies_are_fail_closed(plan_factory
     projection = project_execution_plan(plan_factory())
     capability = PlanControlCapabilities(projection).resolve(_arm())
     assert capability.resource == _arm()
-    assert capability.command_spaces == frozenset({CommandSpaceId("joint.position@1")})
+    assert capability.command_spaces == frozenset(
+        {
+            CommandSpaceId("joint.position@1"),
+            CommandSpaceId("joint.trajectory_point@1"),
+        }
+    )
     assert capability.controllers == frozenset({ControllerId("joint.passthrough@1")})
     assert capability.max_command_rate_hz == pytest.approx(240.0)
     position_space = CommandSpaceId("joint.position@1")
+    trajectory_space = CommandSpaceId("joint.trajectory_point@1")
     expected_axes = tuple(f"panda_joint{index}" for index in range(1, 8))
     assert capability.ordered_axes[position_space] == expected_axes
+    assert capability.ordered_axes[trajectory_space] == expected_axes
     assert dict(capability.axis_units[position_space]) == {axis: frozenset({"rad"}) for axis in expected_axes}
+    assert dict(capability.axis_units[trajectory_space]) == {axis: frozenset({"rad"}) for axis in expected_axes}
 
     with pytest.raises(UnsupportedControlError, match="not represented"):
         PlanControlCapabilities(projection).resolve(
@@ -453,7 +461,7 @@ def test_composition_drives_public_control_path_and_keeps_backend_private(plan_f
                     track_id="arm",
                     resource=_arm(),
                     controller=ControllerId("joint.passthrough@1"),
-                    command_space=CommandSpaceId("joint.position@1"),
+                    command_space=CommandSpaceId("joint.trajectory_point@1"),
                     frames=(ControlFrame(0.0, axes, target, ("rad",) * 7),),
                 ),
             ),
@@ -468,6 +476,9 @@ def test_composition_drives_public_control_path_and_keeps_backend_private(plan_f
         assert result.applied_frames == 1
         assert bundle.runtime.snapshot.state is RuntimeState.PAUSED
         assert bundle.diagnostics["adapter"]["native_commands"] == 1
+        assert bundle.diagnostics["adapter"]["applied_control_trace"][-1]["command_space"] == (
+            "joint.trajectory_point@1"
+        )
         assert bundle.diagnostics["adapter"]["selected_entry_point"]["group"] == PROVIDER_ENTRY_POINT_GROUP
         assert bundle.diagnostics["projection"]["articulations"][0]["joints"] == axes
         assert tuple(bundle.runtime.observations.latest_snapshot().values["robot.joint_position"].value) == target

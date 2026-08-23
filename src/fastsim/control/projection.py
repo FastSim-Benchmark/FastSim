@@ -504,7 +504,7 @@ class VirtualJointProjection:
             for point in trajectory.points
         )
         base = ControlTrack(
-            track_id="projected-base",
+            track_id=_projected_track_id(self._binding.base_resource),
             resource=self._binding.base_resource,
             controller=base_controller,
             command_space=base_space,
@@ -513,7 +513,7 @@ class VirtualJointProjection:
             semantics=base_semantics,
         )
         arm = ControlTrack(
-            track_id="projected-arm",
+            track_id=_projected_track_id(self._binding.arm_resource),
             resource=self._binding.arm_resource,
             controller=self._binding.arm_controller,
             command_space=CommandSpaceId("joint.trajectory_point@1"),
@@ -565,6 +565,14 @@ class VirtualJointProjection:
                     maximum = math.tan(self._options.max_steering_angle_rad) / self._options.wheelbase_m
                     if curvature > maximum + tolerance:
                         raise ControlValidationError("Ackermann path exceeds configured steering curvature")
+
+
+def _projected_track_id(resource: ActuatorResource) -> str:
+    """Return an injective, deterministic ID for one projected resource."""
+
+    entity = resource.entity_id.value
+    group = resource.group.value
+    return f"projected:{len(entity)}:{entity}:{len(group)}:{group}"
 
 
 def _unwrap(values: tuple[float, ...]) -> tuple[float, ...]:

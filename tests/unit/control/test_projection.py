@@ -73,6 +73,37 @@ def test_holonomic_projection_preserves_nonuniform_time_and_unwraps_yaw() -> Non
     assert not set(VIRTUAL.names) & set(result.arm_track.frames[0].axes)
 
 
+def test_multiple_projections_use_deterministic_resource_unique_track_ids() -> None:
+    first_binding = binding()
+    second_binding = replace(
+        first_binding,
+        base_resource=ActuatorResource(EntityId("robots.mobile-b"), ResourceGroupId("base")),
+        arm_resource=ActuatorResource(EntityId("robots.mobile-b"), ResourceGroupId("arm")),
+    )
+    source = trajectory(((0.0, 0.0, 0.0, 0.0, 0.1, 0.02),))
+    first = VirtualJointProjection(first_binding).project(source)
+    repeated = VirtualJointProjection(first_binding).project(source)
+    second = VirtualJointProjection(second_binding).project(source)
+
+    assert (first.base_track.track_id, first.arm_track.track_id) == (
+        repeated.base_track.track_id,
+        repeated.arm_track.track_id,
+    )
+    assert (
+        len(
+            {
+                first.base_track.track_id,
+                first.arm_track.track_id,
+                second.base_track.track_id,
+                second.arm_track.track_id,
+            }
+        )
+        == 4
+    )
+    assert first.base_track.track_id == "projected:13:robots.mobile:4:base"
+    assert first.arm_track.track_id == "projected:13:robots.mobile:3:arm"
+
+
 def test_strict_joint_name_binding_rejects_missing_unknown_and_shape_mismatch() -> None:
     projection = VirtualJointProjection(binding())
     bad_names = (*VIRTUAL.names, "revolute_joint", "unknown_joint")

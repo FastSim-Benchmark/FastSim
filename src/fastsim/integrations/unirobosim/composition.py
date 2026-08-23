@@ -247,7 +247,12 @@ def _controller_registry() -> ControllerRegistry:
     controller = PassthroughController(
         ControllerDescriptor(
             controller_id=ControllerId("joint.passthrough@1"),
-            command_spaces=frozenset({CommandSpaceId("joint.position@1")}),
+            command_spaces=frozenset(
+                {
+                    CommandSpaceId("joint.position@1"),
+                    CommandSpaceId("joint.trajectory_point@1"),
+                }
+            ),
             terminal_policies=frozenset({TerminalPolicy.HOLD, TerminalPolicy.ZERO}),
             supports_convergence=False,
         )

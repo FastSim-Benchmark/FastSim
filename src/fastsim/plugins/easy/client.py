@@ -7,7 +7,7 @@ import math
 import threading
 import time
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from itertools import pairwise
 from types import TracebackType
@@ -23,7 +23,12 @@ from fastsim.api.planning import (
     PlanningGeometryResourceRef,
     PlanningRevalidationLease,
 )
-from fastsim.api.services import ScopedControlService, ScopedControlSession, ScopedControlTargetService
+from fastsim.api.services import (
+    ControlTargetDescriptor,
+    ScopedControlService,
+    ScopedControlSession,
+    ScopedControlTargetService,
+)
 from fastsim.control import (
     ActuatorResource,
     ChunkAdmission,
@@ -39,9 +44,11 @@ from fastsim.control import (
     ControlTicketTimeoutError,
     ControlTrack,
     InterpolationMode,
+    ResourceGroupId,
 )
 from fastsim.plugins.errors import PluginServiceRevokedError
 from fastsim.plugins.spi import PluginRuntimeContext
+from fastsim.runtime import EntityId
 
 from .values import (
     CaptureTarget,
@@ -194,7 +201,7 @@ class _PluginCapture:
 
 
 class PluginControlClient:
-    """Joint-path facade; planners and task semantics remain in the plugin."""
+    """Physical-control facade; planners and task semantics remain in the plugin."""
 
     __slots__ = ("_client",)
 
@@ -250,12 +257,79 @@ class PluginControlClient:
         expected = _expected_motion(expected_motion_entities)
         # All pure local checks complete before the one-shot source is consumed.
         _validate_paths(canonical_paths, source.view)
+        result_targets = {
+            ActuatorResource(EntityId(target.entity_id), ResourceGroupId(target.group)): (
+                target.actor,
+                target.group,
+            )
+            for path in canonical_paths
+            for target in (source.view.target(path.actor, path.group),)
+        }
+        return await self._execute(
+            source,
+            expected=expected,
+            deadline=deadline,
+            encode=lambda revalidation: self._client._encode_joint_chunk(
+                canonical_paths,
+                source.view,
+                revalidation,
+            ),
+            result_targets=result_targets,
+        )
+
+    async def physical_tracks(
+        self,
+        tracks: Sequence[ControlTrack],
+        *,
+        source: PluginCapture,
+        expected_motion_entities: Sequence[str] = (),
+        timeout: float | None = None,
+    ) -> ControlResult:
+        """Submit validated physical tracks while FastSim owns the Chunk envelope."""
+
+        normalized_timeout = _timeout(timeout)
+        deadline = _deadline(normalized_timeout)
+        if not isinstance(source, _PluginCapture):
+            raise PluginClientError(
+                "FOREIGN_CAPTURE_SOURCE",
+                "capture source is not owned by this client session",
+            ) from None
+        canonical_tracks = _normalize_physical_tracks(tracks)
+        expected = _expected_motion(expected_motion_entities)
+        # Authorization and every bounded pure validation happen before the
+        # capture enters its one-shot IN_USE state.
+        result_targets = _validate_physical_tracks(canonical_tracks, source.view)
+        return await self._execute(
+            source,
+            expected=expected,
+            deadline=deadline,
+            encode=lambda revalidation: self._client._encode_physical_chunk(
+                canonical_tracks,
+                source.view,
+                revalidation,
+            ),
+            result_targets=result_targets,
+        )
+
+    async def _execute(
+        self,
+        source: _PluginCapture,
+        *,
+        expected: tuple[str, ...],
+        deadline: float | None,
+        encode: Callable[[PlanningRevalidationLease], ControlChunk],
+        result_targets: Mapping[ActuatorResource, tuple[str, str]],
+    ) -> ControlResult:
+        """Run the shared revalidate/submit/wait/reconcile transaction."""
+
         lease = source._begin_control(self._client)
         revalidation: PlanningRevalidationLease | None = None
         session: ScopedControlSession | None = None
         submission: ControlSubmission | None = None
         admission: ChunkAdmission | None = None
+        terminal: ChunkResult | None = None
         chunk: ControlChunk | None = None
+        cleanup_delegated = False
         try:
             try:
                 revalidation = await lease.revalidate(
@@ -264,10 +338,16 @@ class PluginControlClient:
                 )
             except PlanningCaptureError as error:
                 if error.code == "CAPTURE_TIMEOUT":
-                    await source._finish_control()
                     return _control_timeout(None, None)
-                return await self._planning_failure(error, source)
-            chunk = self._client._encode_chunk(canonical_paths, source.view, revalidation)
+                return self._planning_failure(error)
+            try:
+                chunk = encode(revalidation)
+            except Exception:
+                return _empty_result(
+                    PluginControlStatus.CONTROL_REJECTED,
+                    "control chunk construction was rejected",
+                    None,
+                )
             try:
                 session, submission = await self._client._session_submit(
                     chunk,
@@ -288,12 +368,13 @@ class PluginControlClient:
                             admission=admission,
                         )
                     )
-                else:
-                    await revalidation.close()
-                    await source._finish_control()
+                    cleanup_delegated = True
                 return _control_timeout(chunk, admission)
-            except asyncio.CancelledError:
-                if submission is not None:
+            except PluginServiceRevokedError:
+                return _empty_result(PluginControlStatus.SERVICE_REVOKED, "control service was revoked", chunk)
+            except Exception:
+                terminal = await _terminal_if_ready(submission)
+                if submission is not None and terminal is None:
                     assert session is not None
                     self._client._retain_cleanup(
                         self._reconcile(
@@ -304,50 +385,51 @@ class PluginControlClient:
                             admission=admission,
                         )
                     )
-                else:
-                    await revalidation.close()
-                    await source._finish_control()
-                raise
-            except PluginServiceRevokedError:
-                await revalidation.close()
-                await source._finish_control()
-                return _empty_result(PluginControlStatus.SERVICE_REVOKED, "control service was revoked", chunk)
-            except Exception:
-                terminal = await _terminal_if_ready(submission)
-                await revalidation.close()
-                await source._finish_control()
+                    cleanup_delegated = True
                 return _result_from_terminal(
                     chunk,
-                    source.view,
+                    result_targets,
                     admission,
                     terminal,
                     fallback=PluginControlStatus.CONTROL_REJECTED,
                     message="control submission was rejected",
                 )
-            await revalidation.close()
-            await source._finish_control()
             return _result_from_terminal(
                 chunk,
-                source.view,
+                result_targets,
                 admission,
                 terminal,
                 fallback=PluginControlStatus.CONTROL_FAILED,
                 message="control execution finished",
             )
         except asyncio.CancelledError:
+            if submission is not None:
+                assert session is not None and revalidation is not None
+                self._client._retain_cleanup(
+                    self._reconcile(
+                        session,
+                        submission,
+                        source,
+                        revalidation,
+                        admission=admission,
+                    )
+                )
+                cleanup_delegated = True
             raise
-        except PluginClientError:
-            # Local errors before _begin_control preserve the source.  Errors
-            # after it are contained above and returned as ControlResult.
-            raise
+        finally:
+            if not cleanup_delegated:
+                try:
+                    if revalidation is not None:
+                        await revalidation.close()
+                finally:
+                    await source._finish_control()
 
-    async def _planning_failure(self, error: PlanningCaptureError, source: _PluginCapture) -> ControlResult:
+    def _planning_failure(self, error: PlanningCaptureError) -> ControlResult:
         status = {
             "CAPTURE_STALE": PluginControlStatus.CAPTURE_STALE,
             "CAPTURE_RESET": PluginControlStatus.RESET_DURING_PLAN,
             "CAPTURE_REVOKED": PluginControlStatus.SERVICE_REVOKED,
         }.get(error.code, PluginControlStatus.CONTROL_REJECTED)
-        await source._finish_control()
         return _empty_result(status, error.message, None)
 
     async def _reconcile(
@@ -564,7 +646,7 @@ class PluginClient:
             self._counter += 1
             return self._counter
 
-    def _encode_chunk(
+    def _encode_joint_chunk(
         self,
         paths: tuple[JointPath, ...],
         source: PluginCaptureView,
@@ -591,7 +673,7 @@ class PluginClient:
             tracks.append(
                 ControlTrack(
                     track_id=f"easy-track-{counter:08d}-{ordinal:02d}",
-                    resource=ActuatorResource(target.entity_id, target.group),
+                    resource=ActuatorResource(EntityId(target.entity_id), ResourceGroupId(target.group)),
                     controller=ControllerId(target.controller_id),
                     command_space=CommandSpaceId(target.command_space_id),
                     frames=frames,
@@ -602,6 +684,48 @@ class PluginClient:
                     },
                 )
             )
+        return self._encode_tracks_chunk(
+            tuple(tracks),
+            source,
+            revalidation,
+            counter=counter,
+            schema_version="fastsim-plugin-joint-path/1",
+        )
+
+    def _encode_physical_chunk(
+        self,
+        tracks: tuple[ControlTrack, ...],
+        source: PluginCaptureView,
+        revalidation: PlanningRevalidationLease,
+    ) -> ControlChunk:
+        counter = self._next_counter()
+        return self._encode_tracks_chunk(
+            tracks,
+            source,
+            revalidation,
+            counter=counter,
+            schema_version="fastsim-plugin-physical-tracks/1",
+        )
+
+    # Retained for internal tamper tests that exercise the planning-submission
+    # seal directly. Public plugins never receive this chunk encoder.
+    def _encode_chunk(
+        self,
+        paths: tuple[JointPath, ...],
+        source: PluginCaptureView,
+        revalidation: PlanningRevalidationLease,
+    ) -> ControlChunk:
+        return self._encode_joint_chunk(paths, source, revalidation)
+
+    def _encode_tracks_chunk(
+        self,
+        tracks: tuple[ControlTrack, ...],
+        source: PluginCaptureView,
+        revalidation: PlanningRevalidationLease,
+        *,
+        counter: int,
+        schema_version: str,
+    ) -> ControlChunk:
         return ControlChunk(
             run_id=source.planning.run_id,
             chunk_id=f"easy-chunk-{counter:08d}",
@@ -609,13 +733,16 @@ class PluginClient:
             generation=source.planning.generation,
             dependency=revalidation.result.dependency,
             observation=revalidation.result.validated_observation_ref,
-            tracks=tuple(tracks),
+            tracks=tracks,
             execution=ChunkExecutionPolicy(),
             provenance=ControlProvenance(
                 producer=self._context.binding.plugin_id,
                 producer_version=self._context.binding.plugin_version,
                 trace_id=f"easy-trace-{counter:08d}",
-                details={"fastsim.planning_dependency": revalidation.provenance_details},
+                details={
+                    "fastsim.easy_schema": schema_version,
+                    "fastsim.planning_dependency": revalidation.provenance_details,
+                },
             ),
         )
 
@@ -696,9 +823,12 @@ class PluginClient:
 
 
 def _number(value: object, label: str) -> float:
-    if type(value) not in (int, float) or not math.isfinite(float(value)):
+    if type(value) not in (int, float):
         raise PluginClientError("NONFINITE_WAYPOINT", f"{label} must contain finite numbers") from None
-    return float(value)
+    number = float(cast(int | float, value))
+    if not math.isfinite(number):
+        raise PluginClientError("NONFINITE_WAYPOINT", f"{label} must contain finite numbers") from None
+    return number
 
 
 def _exception_type_name(error: BaseException) -> str:
@@ -938,6 +1068,120 @@ def _validate_paths(paths: tuple[JointPath, ...], source: PluginCaptureView) -> 
                     raise PluginClientError("LIMIT_EXCEEDED", "waypoint exceeds a physical joint limit") from None
 
 
+def _normalize_physical_tracks(tracks: Sequence[ControlTrack]) -> tuple[ControlTrack, ...]:
+    values = _snapshot_sequence(tracks, "physical tracks")
+    if not values:
+        raise PluginClientError("EMPTY_TRACKS", "physical tracks must not be empty") from None
+    if len(values) > _MAX_TARGETS:
+        raise PluginClientError("TOO_MANY_TRACKS", "physical tracks exceed the limit of 16") from None
+    if any(type(item) is not ControlTrack for item in values):
+        raise PluginClientError("INVALID_INPUT", "physical tracks must be exact ControlTrack values") from None
+    return cast(tuple[ControlTrack, ...], values)
+
+
+def _validate_physical_tracks(
+    tracks: tuple[ControlTrack, ...],
+    source: PluginCaptureView,
+) -> Mapping[ActuatorResource, tuple[str, str]]:
+    track_ids = tuple(track.track_id for track in tracks)
+    if len(set(track_ids)) != len(track_ids):
+        raise PluginClientError("DUPLICATE_TRACK_ID", "physical track IDs must be unique") from None
+    resources = tuple(track.resource for track in tracks)
+    if len(set(resources)) != len(resources):
+        raise PluginClientError("RESOURCE_OVERLAP", "physical tracks overlap one actuator resource") from None
+    total_frames = sum(len(track.frames) for track in tracks)
+    if total_frames > _MAX_TOTAL_FRAMES or any(len(track.frames) > _MAX_FRAMES_PER_TRACK for track in tracks):
+        raise PluginClientError("TOO_MANY_TRACKS", "physical tracks exceed the frame limit") from None
+    if any(track.duration_s > _MAX_DURATION_S for track in tracks):
+        raise PluginClientError("TIMELINE_MISMATCH", "physical track duration exceeds 300 seconds") from None
+
+    result_targets: dict[ActuatorResource, tuple[str, str]] = {}
+    for track in tracks:
+        descriptors = tuple(
+            descriptor
+            for descriptor in source.planning.targets
+            if (descriptor.entity_id, descriptor.resource_group)
+            == (track.resource.entity_id.value, track.resource.group.value)
+        )
+        if not descriptors:
+            raise PluginClientError(
+                "TARGET_NOT_IN_SOURCE",
+                "physical track resource is not authorized by the capture",
+            ) from None
+        if len(descriptors) != 1:
+            raise PluginClientError(
+                "AMBIGUOUS_RESOURCE_TARGET",
+                "physical track resource maps to more than one authorized target",
+            ) from None
+        descriptor = descriptors[0]
+        _validate_physical_track_descriptor(track, descriptor)
+        result_targets[track.resource] = (descriptor.binding_role, descriptor.resource_group)
+    return result_targets
+
+
+def _validate_physical_track_descriptor(track: ControlTrack, descriptor: ControlTargetDescriptor) -> None:
+    controller_id = track.controller.value
+    command_space_id = track.command_space.value
+    executions = tuple(item for item in descriptor.controller_executions if item.controller_id == controller_id)
+    if len(executions) != 1 or "hold" not in executions[0].terminal_policies:
+        raise PluginClientError(
+            "CONTROLLER_NOT_AUTHORIZED",
+            "physical track controller is not authorized for hold execution",
+        ) from None
+    spaces = tuple(item for item in descriptor.command_spaces if item.command_space_id == command_space_id)
+    if len(spaces) != 1:
+        raise PluginClientError(
+            "COMMAND_SPACE_NOT_AUTHORIZED",
+            "physical track command space is not authorized",
+        ) from None
+    space = spaces[0]
+    if controller_id not in space.controller_ids:
+        raise PluginClientError(
+            "CONTROLLER_NOT_AUTHORIZED",
+            "physical track controller is incompatible with its command space",
+        ) from None
+
+    sample = track.frames[0]
+    advertised_axes = tuple(axis.name for axis in space.axes)
+    if sample.axes != advertised_axes:
+        raise PluginClientError(
+            "AXIS_MISMATCH",
+            "physical track axes differ from the authorized physical axes",
+        ) from None
+    if any(unit not in axis.units for unit, axis in zip(sample.units, space.axes, strict=True)):
+        raise PluginClientError(
+            "UNIT_MISMATCH",
+            "physical track units differ from the authorized physical units",
+        ) from None
+    if space.unit_rule == "uniform" and len(set(sample.units)) != 1:
+        raise PluginClientError(
+            "UNIT_MISMATCH",
+            "physical track command space requires one uniform unit",
+        ) from None
+
+    frame = sample.frame
+    if space.frame_requirement == "required" and frame is None:
+        raise PluginClientError("FRAME_MISMATCH", "physical track requires an explicit frame") from None
+    if space.frame_requirement == "forbidden" and frame is not None:
+        raise PluginClientError("FRAME_MISMATCH", "physical track forbids a coordinate frame") from None
+    if frame is not None and (space.allowed_frames is None or frame not in space.allowed_frames):
+        raise PluginClientError(
+            "FRAME_MISMATCH",
+            "physical track frame is outside the authorized frame set",
+        ) from None
+    if track.interpolation is InterpolationMode.LINEAR and not space.supports_linear:
+        raise PluginClientError(
+            "INTERPOLATION_UNSUPPORTED",
+            "physical track interpolation is not authorized",
+        ) from None
+    for key, choices in space.required_semantics.items():
+        if track.semantics.get(key) not in choices:
+            raise PluginClientError(
+                "SEMANTICS_MISMATCH",
+                f"physical track semantics.{key} is not authorized",
+            ) from None
+
+
 def _control_timeout(chunk: ControlChunk | None, admission: ChunkAdmission | None) -> ControlResult:
     return ControlResult(
         ok=False,
@@ -974,7 +1218,7 @@ async def _terminal_if_ready(submission: ControlSubmission | None) -> ChunkResul
 
 def _result_from_terminal(
     chunk: ControlChunk,
-    source: PluginCaptureView,
+    result_targets: Mapping[ActuatorResource, tuple[str, str]],
     admission: ChunkAdmission | None,
     terminal: ChunkResult | None,
     *,
@@ -995,19 +1239,18 @@ def _result_from_terminal(
             ChunkStatus.WORLD_CHANGED: PluginControlStatus.CAPTURE_STALE,
         }[terminal.status]
     )
-    target_by_resource = {ActuatorResource(target.entity_id, target.group): target for target in source.targets}
-    target_by_track = {track.track_id: target_by_resource[track.resource] for track in chunk.tracks}
+    target_by_track = {track.track_id: result_targets[track.resource] for track in chunk.tracks}
     track_results: tuple[TrackResult, ...] = ()
     if terminal is not None:
         by_id = {item.track_id: item for item in terminal.track_results}
         projected: list[TrackResult] = []
         for track in chunk.tracks:
             raw = by_id[track.track_id]
-            target = target_by_track[track.track_id]
+            actor, group = target_by_track[track.track_id]
             projected.append(
                 TrackResult(
-                    actor=target.actor,
-                    group=target.group,
+                    actor=actor,
+                    group=group,
                     track_id=track.track_id,
                     planned_frames=raw.planned_frames,
                     applied_frames=raw.applied_frames,

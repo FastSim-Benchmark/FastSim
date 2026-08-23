@@ -53,6 +53,8 @@ from .projection import ProjectedArticulation, ProjectedCamera, ProjectedParticl
 
 _POSITION_CONTROLLER = "joint.passthrough@1"
 _POSITION_SPACE = "joint.position@1"
+_TRAJECTORY_POINT_SPACE = "joint.trajectory_point@1"
+_PHYSICAL_POSITION_SPACES = frozenset({_POSITION_SPACE, _TRAJECTORY_POINT_SPACE})
 _LIFECYCLE_TRACE_CAPACITY = 256
 _APPLIED_CONTROL_TRACE_CAPACITY = 1024
 _AUTHORITY_REJECTION_CAPACITY = 64
@@ -1661,7 +1663,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         live, group_axes = self._resource_binding(resource)
         if getattr(getattr(command, "controller", None), "value", None) != _POSITION_CONTROLLER:
             raise _control_error(self._projection.backend.alias, "controller is unsupported")
-        if getattr(getattr(command, "command_space", None), "value", None) != _POSITION_SPACE:
+        if getattr(getattr(command, "command_space", None), "value", None) not in _PHYSICAL_POSITION_SPACES:
             raise _control_error(self._projection.backend.alias, "command space is unsupported")
         axes = getattr(command, "axes", ())
         values = getattr(command, "values", ())

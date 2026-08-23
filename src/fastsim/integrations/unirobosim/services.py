@@ -20,6 +20,7 @@ from fastsim.runtime import EntityId
 from .projection import UniRoboSimProjection
 
 _POSITION_SPACE = CommandSpaceId("joint.position@1")
+_TRAJECTORY_POINT_SPACE = CommandSpaceId("joint.trajectory_point@1")
 _POSITION_CONTROLLER = ControllerId("joint.passthrough@1")
 
 
@@ -35,13 +36,17 @@ class PlanControlCapabilities:
                 resource = ActuatorResource(EntityId(articulation.entity_id), ResourceGroupId(group_name))
                 capabilities[resource] = ResourceCapability(
                     resource=resource,
-                    command_spaces=frozenset({_POSITION_SPACE}),
+                    command_spaces=frozenset({_POSITION_SPACE, _TRAJECTORY_POINT_SPACE}),
                     controllers=frozenset({_POSITION_CONTROLLER}),
                     max_command_rate_hz=projection.control_hz,
                     axis_units={
                         _POSITION_SPACE: {axis: frozenset({articulation.joint_units[axis]}) for axis in axes},
+                        _TRAJECTORY_POINT_SPACE: {axis: frozenset({articulation.joint_units[axis]}) for axis in axes},
                     },
-                    ordered_axes={_POSITION_SPACE: axes},
+                    ordered_axes={
+                        _POSITION_SPACE: axes,
+                        _TRAJECTORY_POINT_SPACE: axes,
+                    },
                 )
         self._capabilities: Mapping[ActuatorResource, ResourceCapability] = MappingProxyType(capabilities)
 

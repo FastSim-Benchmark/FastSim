@@ -859,7 +859,7 @@ def test_mixed_axis_virtual_base_closes_planning_state_observation_and_control_u
             track_id="whole",
             resource=resource,
             controller=ControllerId("joint.passthrough@1"),
-            command_space=CommandSpaceId("joint.position@1"),
+            command_space=CommandSpaceId("joint.trajectory_point@1"),
             axes=_MIXED_JOINT_NAMES,
             values=values,
             units=_MIXED_JOINT_UNITS,
