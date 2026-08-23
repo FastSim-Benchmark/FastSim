@@ -1,0 +1,1818 @@
+"""Instance-scoped FastSim lifecycle and simulation-authority runtime."""
+
+from __future__ import annotations
+
+import queue
+import threading
+import time
+import uuid
+from collections import deque
+from collections.abc import Callable, Iterable, Mapping
+from contextlib import suppress
+from dataclasses import dataclass, field
+from typing import Any, Generic, TypeVar
+
+from ._authority_reads import (
+    _AuthorityReadOutcome,
+    _AuthorityReadRequest,
+    _canonical_authority_read_operation,
+    _ExpectedAuthorityReadFailure,
+)
+from ._validation import bounded_exception_text, bounded_type_name, canonical_string, normalize_timeout
+from .contracts import (
+    AuthorityCommand,
+    AuthorityGuard,
+    BackendTick,
+    CallbackFailurePolicy,
+    CancellationToken,
+    CooperativeAuthorityCommand,
+    CooperativeExecutionContext,
+    MailboxOverflowPolicy,
+    RuntimeBackend,
+    RuntimeEvent,
+    RuntimeEventKind,
+    RuntimeOptions,
+    RuntimeSnapshot,
+    RuntimeState,
+    SeedHook,
+    default_seed_hook,
+    derive_generation_seed,
+    monotonic_wall_time,
+    normalize_backend_tick,
+)
+from .errors import (
+    AuthorityParticipantExecutionError,
+    AuthorityParticipantRegistrationError,
+    CallbackExecutionError,
+    CancellationRequestedError,
+    InvalidRuntimeStateError,
+    MailboxFullError,
+    MailboxSubmitTimeoutError,
+    RequiredObservationError,
+    RuntimeFailedError,
+    RuntimeGenerationChangedError,
+    RuntimeInvariantError,
+    TerminalOperationSupersededError,
+    ThreadAffinityError,
+)
+from .observations import ObservationHub, ObservationSnapshot, ProviderFailurePolicy
+from .participants import (
+    AuthorityCloseReason,
+    AuthorityGenerationEnding,
+    AuthorityGenerationEndReason,
+    AuthorityGenerationStarted,
+    AuthorityGenerationStartReason,
+    AuthorityParticipantClose,
+    AuthorityParticipantSpec,
+    AuthorityPostCommitDirective,
+    AuthorityPrepareContext,
+    AuthorityStepMode,
+    AuthorityTickCommit,
+    AuthorityTickStart,
+)
+from .tickets import RuntimeTicket
+from .world_state import WorldStateFieldSchema, WorldStateHub, WorldStateSnapshot, WorldStateValue
+
+T = TypeVar("T")
+
+
+def _bounded_exception_text(error: BaseException) -> str:
+    """Render an exception for portable diagnostics without trusting ``__str__``."""
+
+    return bounded_exception_text(error)
+
+
+@dataclass(slots=True)
+class _Envelope(Generic[T]):
+    operation: str
+    execute: Callable[[], T]
+    ticket: RuntimeTicket[T]
+    mutation: bool = False
+    accepted_generation: int | None = None
+    execute_deadline_monotonic: float | None = None
+    accepted: threading.Event = field(default_factory=threading.Event)
+
+
+@dataclass(frozen=True, slots=True)
+class _RegisteredCallback:
+    event_kind: RuntimeEventKind | None
+    priority: int
+    sequence: int
+    name: str
+    callback: Callable[[RuntimeEvent], None]
+    failure_policy: CallbackFailurePolicy
+
+
+class RuntimeEventSubscription:
+    """Bounded ordered runtime-event stream for interfaces and diagnostics."""
+
+    def __init__(self, capacity: int):
+        if not isinstance(capacity, int) or isinstance(capacity, bool) or capacity <= 0:
+            raise ValueError("event subscription capacity must be a positive integer")
+        self._capacity = capacity
+        self._items: deque[RuntimeEvent] = deque()
+        self._dropped = 0
+        self._closed = False
+        self._condition = threading.Condition()
+
+    @property
+    def dropped(self) -> int:
+        with self._condition:
+            return self._dropped
+
+    @property
+    def closed(self) -> bool:
+        with self._condition:
+            return self._closed
+
+    def _publish(self, event: RuntimeEvent) -> None:
+        with self._condition:
+            if self._closed:
+                return
+            if len(self._items) >= self._capacity:
+                self._items.popleft()
+                self._dropped += 1
+            self._items.append(event)
+            self._condition.notify()
+
+    def get(self, timeout: float | None = None) -> RuntimeEvent:
+        timeout = normalize_timeout(timeout, "runtime event subscription timeout")
+        with self._condition:
+            available = self._condition.wait_for(lambda: bool(self._items) or self._closed, timeout)
+            if not available:
+                raise TimeoutError("runtime event subscription timed out")
+            if not self._items:
+                raise RuntimeError("runtime event subscription is closed")
+            return self._items.popleft()
+
+    def close(self) -> None:
+        with self._condition:
+            self._closed = True
+            self._condition.notify_all()
+
+    def __enter__(self) -> RuntimeEventSubscription:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+
+class RuntimeKernel:
+    """Own one backend on one authority thread with a bounded request boundary.
+
+    The kernel is intentionally independent from the legacy ``FastSim`` singleton.
+    It consumes only an immutable plan-like object and an injected backend adapter.
+    Scene construction, control semantics, and plugin business logic live outside
+    this class.
+    """
+
+    def __init__(
+        self,
+        plan: object,
+        backend: RuntimeBackend,
+        *,
+        options: RuntimeOptions | None = None,
+        seed: int | None = None,
+        seed_hook: SeedHook = default_seed_hook,
+        thread_name: str | None = None,
+        run_id: str | None = None,
+        authority_participants: Iterable[AuthorityParticipantSpec] = (),
+    ):
+        if not isinstance(backend, RuntimeBackend):
+            raise TypeError("backend does not implement RuntimeBackend")
+        self._plan = plan
+        self._backend = backend
+        self._options = options or RuntimeOptions()
+        self._base_seed = self._plan_seed(plan) if seed is None else seed
+        if not isinstance(self._base_seed, int) or isinstance(self._base_seed, bool):
+            raise TypeError("runtime seed must be an integer")
+        if not callable(seed_hook):
+            raise TypeError("seed_hook must be callable")
+        self._seed_hook = seed_hook
+        self._physics_dt = self._plan_physics_dt(plan)
+        self._thread_name = thread_name or f"fastsim-authority-{id(self):x}"
+        try:
+            self._run_id = canonical_string(uuid.uuid4().hex if run_id is None else run_id, "runtime run_id")
+        except (TypeError, ValueError) as error:
+            raise ValueError("runtime run_id must be non-empty") from error
+        self._authority_participants = self._seal_authority_participants(authority_participants)
+        self._prepared_participants: list[AuthorityParticipantSpec] = []
+        self._generation_participants: list[AuthorityParticipantSpec] = []
+        self._closed_participant_ids: set[str] = set()
+
+        self._state = RuntimeState.NEW
+        self._tick = 0
+        self._sim_time = 0.0
+        self._generation = 0
+        self._failure: BaseException | None = None
+        self._failure_operation: str | None = None
+        self._backend_prepared = False
+        self._backend_stopped = False
+        self._backend_closed = False
+        self._cleanup_complete = False
+        self._cleanup_terminal_failure: BaseException | None = None
+        self._authority_guard = AuthorityGuard()
+
+        self._mailbox: queue.Queue[_Envelope[Any]] = queue.Queue(self._options.mailbox_capacity)
+        self._pending_mutations: deque[_Envelope[Any]] = deque()
+        self._wake = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._thread_started = threading.Event()
+        self._thread_exited = threading.Event()
+        self._terminal_lock = threading.Lock()
+        self._terminal: _Envelope[RuntimeSnapshot] | None = None
+        self._close_lock = threading.Lock()
+        self._cleanup_retry_ready = threading.Event()
+        self._cleanup_sequence = 0
+        self._exit_requested = False
+
+        self._state_lock = threading.RLock()
+        self._event_lock = threading.RLock()
+        self._event_sequence = 0
+        self._submission_lock = threading.Lock()
+        self._ticket_sequence = 0
+        self._submission_sequence = 0
+        self._execution_sequence = 0
+        self._events: deque[RuntimeEvent] = deque(maxlen=self._options.event_history_capacity)
+        self._event_subscriptions: set[RuntimeEventSubscription] = set()
+        self._event_stream_closed = False
+        self._callbacks: list[_RegisteredCallback] = []
+        self._callback_sequence = 0
+
+        self.observations = ObservationHub(
+            self._options.observation_history_capacity,
+            run_id=self._run_id,
+        )
+        self.world_state = WorldStateHub(
+            self._options.observation_history_capacity,
+            run_id=self._run_id,
+        )
+        self.world_states = self.world_state
+
+    @staticmethod
+    def _runtime_mapping(plan: object) -> Mapping[str, Any]:
+        value = getattr(plan, "runtime", None)
+        if value is None and isinstance(plan, Mapping):
+            value = plan.get("runtime", {})
+        if value is None:
+            return {}
+        if not isinstance(value, Mapping):
+            raise TypeError("plan.runtime must be a mapping")
+        return value
+
+    @classmethod
+    def _plan_seed(cls, plan: object) -> int:
+        return cls._runtime_mapping(plan).get("seed", 0)
+
+    @classmethod
+    def _plan_physics_dt(cls, plan: object) -> float:
+        value = cls._runtime_mapping(plan).get("physics_hz", 60.0)
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or value <= 0:
+            raise ValueError("plan runtime physics_hz must be positive")
+        return 1.0 / float(value)
+
+    @staticmethod
+    def _seal_authority_participants(
+        participants: Iterable[AuthorityParticipantSpec],
+    ) -> tuple[AuthorityParticipantSpec, ...]:
+        try:
+            sealed = tuple(participants)
+        except TypeError as error:
+            raise AuthorityParticipantRegistrationError(
+                "authority participants must be an iterable of AuthorityParticipantSpec"
+            ) from error
+        for spec in sealed:
+            if not isinstance(spec, AuthorityParticipantSpec):
+                raise AuthorityParticipantRegistrationError(
+                    "authority participants must contain only AuthorityParticipantSpec values"
+                )
+        ids = [spec.participant_id for spec in sealed]
+        orders = [spec.order for spec in sealed]
+        duplicate_ids = sorted({participant_id for participant_id in ids if ids.count(participant_id) > 1})
+        duplicate_orders = sorted({order for order in orders if orders.count(order) > 1})
+        if duplicate_ids:
+            raise AuthorityParticipantRegistrationError(
+                f"duplicate authority participant IDs: {', '.join(duplicate_ids)}"
+            )
+        if duplicate_orders:
+            values = ", ".join(str(order) for order in duplicate_orders)
+            raise AuthorityParticipantRegistrationError(f"duplicate authority participant orders: {values}")
+        return tuple(sorted(sealed, key=lambda spec: (spec.order, spec.participant_id)))
+
+    @property
+    def state(self) -> RuntimeState:
+        with self._state_lock:
+            return self._state
+
+    @property
+    def failure(self) -> BaseException | None:
+        with self._state_lock:
+            return self._failure
+
+    @property
+    def failure_operation(self) -> str | None:
+        with self._state_lock:
+            return self._failure_operation
+
+    @property
+    def authority_thread_id(self) -> int | None:
+        return self._authority_guard.owner_thread_id
+
+    @property
+    def authority_thread_alive(self) -> bool:
+        thread = self._thread
+        return bool(thread and thread.is_alive())
+
+    @property
+    def authority_participant_ids(self) -> tuple[str, ...]:
+        """Return the sealed participant identities without exposing instances."""
+
+        return tuple(spec.participant_id for spec in self._authority_participants)
+
+    @property
+    def mailbox_size(self) -> int:
+        return self._mailbox.qsize()
+
+    @property
+    def terminal_operation(self) -> str | None:
+        """Return the terminal operation that won linearization, if any."""
+
+        with self._terminal_lock:
+            return None if self._terminal is None else self._terminal.operation
+
+    @property
+    def snapshot(self) -> RuntimeSnapshot:
+        with self._state_lock:
+            return RuntimeSnapshot(
+                run_id=self._run_id,
+                state=self._state,
+                tick=self._tick,
+                sim_time_seconds=self._sim_time,
+                wall_time_seconds=monotonic_wall_time(),
+                generation=self._generation,
+            )
+
+    @property
+    def event_history(self) -> tuple[RuntimeEvent, ...]:
+        with self._event_lock:
+            return tuple(self._events)
+
+    def subscribe_events(self, capacity: int = 64) -> RuntimeEventSubscription:
+        subscription = RuntimeEventSubscription(capacity)
+        with self._event_lock:
+            if self._event_stream_closed or self.state in {
+                RuntimeState.FAILED,
+                RuntimeState.STOPPED,
+                RuntimeState.CLOSED,
+            }:
+                raise RuntimeError("runtime event stream is closed")
+            self._event_subscriptions = {item for item in self._event_subscriptions if not item.closed}
+            self._event_subscriptions.add(subscription)
+        return subscription
+
+    def add_callback(
+        self,
+        event_kind: RuntimeEventKind | None,
+        callback: Callable[[RuntimeEvent], None],
+        *,
+        priority: int = 0,
+        failure_policy: CallbackFailurePolicy = CallbackFailurePolicy.FAIL_RUNTIME,
+        name: str | None = None,
+    ) -> int:
+        if event_kind is not None and not isinstance(event_kind, RuntimeEventKind):
+            raise TypeError("event_kind must be RuntimeEventKind or None")
+        if not callable(callback):
+            raise TypeError("callback must be callable")
+        if not isinstance(priority, int) or isinstance(priority, bool):
+            raise TypeError("callback priority must be an integer")
+        with self._event_lock:
+            self._callback_sequence += 1
+            self._callbacks.append(
+                _RegisteredCallback(
+                    event_kind=event_kind,
+                    priority=priority,
+                    sequence=self._callback_sequence,
+                    name=name or getattr(callback, "__name__", bounded_type_name(callback)),
+                    callback=callback,
+                    failure_policy=failure_policy,
+                )
+            )
+            self._callbacks.sort(key=lambda item: (item.priority, item.sequence))
+            return self._callback_sequence
+
+    def remove_callback(self, token: int) -> bool:
+        """Remove a callback; an in-progress dispatch retains its stable snapshot."""
+
+        if not isinstance(token, int) or isinstance(token, bool):
+            raise TypeError("callback token must be an integer")
+        with self._event_lock:
+            before = len(self._callbacks)
+            self._callbacks = [callback for callback in self._callbacks if callback.sequence != token]
+            return len(self._callbacks) != before
+
+    def assert_authority_thread(self) -> None:
+        self._authority_guard.assert_current()
+
+    def prepare(self, timeout: float | None = None) -> RuntimeSnapshot:
+        timeout = normalize_timeout(timeout, "runtime prepare timeout")
+        if self.state is not RuntimeState.NEW:
+            raise InvalidRuntimeStateError(
+                operation="prepare",
+                current_state=self.state.value,
+                allowed_states=(RuntimeState.NEW.value,),
+            )
+        self.observations.seal()
+        self._ensure_thread()
+        return self._wait(self._submit("prepare", self._do_prepare), timeout)
+
+    def start(self, timeout: float | None = None) -> RuntimeSnapshot:
+        timeout = normalize_timeout(timeout, "runtime start timeout")
+        return self._wait(self.request_start(), timeout)
+
+    def pause(self, timeout: float | None = None) -> RuntimeSnapshot:
+        timeout = normalize_timeout(timeout, "runtime pause timeout")
+        return self._wait(self.request_pause(), timeout)
+
+    def resume(self, timeout: float | None = None) -> RuntimeSnapshot:
+        timeout = normalize_timeout(timeout, "runtime resume timeout")
+        return self._wait(self.request_resume(), timeout)
+
+    def single_step(self, timeout: float | None = None) -> RuntimeSnapshot:
+        timeout = normalize_timeout(timeout, "runtime single-step timeout")
+        return self._wait(self.request_single_step(), timeout)
+
+    def reset(self, timeout: float | None = None) -> RuntimeSnapshot:
+        timeout = normalize_timeout(timeout, "runtime reset timeout")
+        return self._wait(self.request_reset(), timeout)
+
+    def synchronize(self, timeout: float | None = None) -> RuntimeSnapshot:
+        timeout = normalize_timeout(timeout, "runtime synchronize timeout")
+        return self._wait(self.request_synchronize(), timeout)
+
+    def request_start(self) -> RuntimeTicket[RuntimeSnapshot]:
+        return self._request_lifecycle("start", self._do_start, RuntimeState.READY)
+
+    def request_pause(self) -> RuntimeTicket[RuntimeSnapshot]:
+        return self._request_lifecycle("pause", self._do_pause, RuntimeState.RUNNING)
+
+    def request_resume(self) -> RuntimeTicket[RuntimeSnapshot]:
+        return self._request_lifecycle("resume", self._do_resume, RuntimeState.PAUSED)
+
+    def request_single_step(self) -> RuntimeTicket[RuntimeSnapshot]:
+        return self._request_lifecycle(
+            "single_step",
+            self._do_single_step,
+            RuntimeState.PAUSED,
+        )
+
+    def request_reset(self) -> RuntimeTicket[RuntimeSnapshot]:
+        return self._request_lifecycle(
+            "reset",
+            self._do_reset,
+            RuntimeState.READY,
+            RuntimeState.RUNNING,
+            RuntimeState.PAUSED,
+        )
+
+    def request_synchronize(self) -> RuntimeTicket[RuntimeSnapshot]:
+        return self._request_lifecycle(
+            "synchronize",
+            lambda: self.snapshot,
+            RuntimeState.READY,
+            RuntimeState.RUNNING,
+            RuntimeState.PAUSED,
+            mutation=True,
+        )
+
+    def _request_lifecycle(
+        self,
+        operation: str,
+        execute: Callable[[], RuntimeSnapshot],
+        *allowed: RuntimeState,
+        mutation: bool = False,
+    ) -> RuntimeTicket[RuntimeSnapshot]:
+        state = self.state
+        if state not in allowed:
+            raise InvalidRuntimeStateError(
+                operation=operation,
+                current_state=state.value,
+                allowed_states=tuple(item.value for item in allowed),
+            )
+        return self._submit(operation, execute, mutation=mutation)
+
+    def submit_authority(
+        self,
+        command: AuthorityCommand | CooperativeAuthorityCommand,
+        *,
+        submit_timeout: float | None = None,
+        execute_deadline_seconds: float | None = None,
+    ) -> RuntimeTicket[object]:
+        """Submit one trusted core command without exposing the backend elsewhere."""
+
+        cooperative = isinstance(command, CooperativeAuthorityCommand)
+        if not cooperative and not isinstance(command, AuthorityCommand):
+            raise TypeError("command does not implement AuthorityCommand or CooperativeAuthorityCommand")
+        if not isinstance(command.operation, str) or not command.operation.strip():
+            raise ValueError("authority command operation must be non-empty")
+        submit_timeout = normalize_timeout(submit_timeout, "authority submit timeout")
+        execute_deadline_seconds = normalize_timeout(
+            execute_deadline_seconds,
+            "authority execute deadline",
+            positive=True,
+        )
+
+        cancellation_token = CancellationToken() if cooperative else None
+
+        def execute() -> object:
+            self._require_state(
+                command.operation,
+                RuntimeState.READY,
+                RuntimeState.RUNNING,
+                RuntimeState.PAUSED,
+            )
+            self.assert_authority_thread()
+            if cooperative:
+                assert cancellation_token is not None
+                return command.execute_cooperatively(
+                    self._backend,
+                    CooperativeExecutionContext(self.snapshot, cancellation_token),
+                )
+            return command.execute(self._backend, self.snapshot)
+
+        deadline = None if execute_deadline_seconds is None else time.monotonic() + execute_deadline_seconds
+        return self._submit(
+            command.operation,
+            execute,
+            mutation=True,
+            submit_timeout=submit_timeout,
+            execute_deadline_monotonic=deadline,
+            cancellation_token=cancellation_token,
+        )
+
+    def submit_authority_read(
+        self,
+        request: _AuthorityReadRequest[T],
+        *,
+        submit_timeout: float | None = None,
+        execute_deadline_seconds: float | None = None,
+    ) -> RuntimeTicket[_AuthorityReadOutcome[T]]:
+        """Submit one private, generation-pinned read on the authority thread.
+
+        Unlike authority mutations, reads execute directly from the shared
+        mailbox while RUNNING and never enter the tick mutation barrier.  The
+        returned outcome still requires generation validation before its payload
+        can be released by a private provider.
+        """
+
+        # Capture the private request shape exactly once.  In particular, avoid a
+        # runtime-checkable Protocol probe followed by a second property read:
+        # descriptors must not be able to swap operation/execute between checks.
+        operation = _canonical_authority_read_operation(request.operation)
+        execute_request = request.execute
+        if not callable(execute_request):
+            raise TypeError("authority-read execute must be callable")
+        submit_timeout = normalize_timeout(submit_timeout, "authority-read submit timeout")
+        execute_deadline_seconds = normalize_timeout(
+            execute_deadline_seconds,
+            "authority-read execute deadline",
+            positive=True,
+        )
+
+        def execute() -> _AuthorityReadOutcome[T]:
+            self._require_state(operation, RuntimeState.READY, RuntimeState.RUNNING, RuntimeState.PAUSED)
+            self.assert_authority_thread()
+            context = self.snapshot
+            try:
+                value = execute_request(self._backend, context)
+            except _ExpectedAuthorityReadFailure as error:
+                failure = error.failure
+                error.__traceback__ = None
+                error.__cause__ = None
+                error.__context__ = None
+                return _AuthorityReadOutcome.failed(context, failure)
+            return _AuthorityReadOutcome.success(context, value)
+
+        deadline = None if execute_deadline_seconds is None else time.monotonic() + execute_deadline_seconds
+        return self._submit(
+            operation,
+            execute,
+            mutation=False,
+            pin_generation=True,
+            submit_timeout=submit_timeout,
+            execute_deadline_monotonic=deadline,
+        )
+
+    def stop(self, timeout: float | None = None) -> RuntimeSnapshot:
+        timeout = normalize_timeout(timeout, "runtime stop timeout")
+        state = self.state
+        allowed = (RuntimeState.READY, RuntimeState.RUNNING, RuntimeState.PAUSED)
+        if state not in allowed:
+            raise InvalidRuntimeStateError(
+                operation="stop",
+                current_state=state.value,
+                allowed_states=tuple(item.value for item in allowed),
+            )
+        ticket = self._request_terminal("stop", lambda: self._do_stop(close=False))
+        if ticket.operation != "stop":
+            raise TerminalOperationSupersededError("stop", ticket.operation)
+        result = self._wait(ticket, timeout)
+        self._join_authority(timeout)
+        return result
+
+    def close(self, timeout: float | None = None) -> RuntimeSnapshot:
+        timeout = normalize_timeout(timeout, "runtime close timeout")
+        deadline = None if timeout is None else time.monotonic() + timeout
+        remaining = self._remaining_deadline(deadline)
+        acquired = self._close_lock.acquire() if remaining is None else self._close_lock.acquire(timeout=remaining)
+        if not acquired:
+            raise TimeoutError("runtime close did not acquire the terminal owner before caller deadline")
+        try:
+            return self._close_serialized(deadline)
+        finally:
+            self._close_lock.release()
+
+    def _close_serialized(self, deadline: float | None) -> RuntimeSnapshot:
+        state = self.state
+        if state is RuntimeState.CLOSED:
+            return self.snapshot
+        if state is RuntimeState.FAILED:
+            self._await_cleanup_retry_ready_or_exit(deadline)
+            if not self._thread_exited.is_set():
+                ticket = self._request_cleanup_retry()
+                try:
+                    self._wait(ticket, self._remaining_deadline(deadline))
+                except BaseException:
+                    if self._backend_closed:
+                        self._await_authority_exit(self._remaining_deadline(deadline))
+                    raise
+                self._await_authority_exit(self._remaining_deadline(deadline))
+            self._require_cleanup_complete_before_close()
+            self._close_after_terminal()
+            return self.snapshot
+        if state is RuntimeState.STOPPED:
+            self._require_cleanup_complete_before_close()
+            self._close_after_terminal()
+            return self.snapshot
+        if state is RuntimeState.NEW and not self.authority_thread_alive:
+            self._cleanup_complete = True
+            with self._state_lock:
+                self._state = RuntimeState.CLOSED
+            self._record_event(RuntimeEventKind.STATE_CHANGED, {"previous": "new", "current": "closed"})
+            self._record_event(RuntimeEventKind.CLOSED, {})
+            self.observations.close()
+            self.world_state.close()
+            self._close_event_subscriptions()
+            return self.snapshot
+        try:
+            ticket = self._request_terminal("close", lambda: self._do_stop(close=True))
+        except RuntimeFailedError:
+            return self._close_serialized(deadline)
+        try:
+            result = self._wait(ticket, self._remaining_deadline(deadline))
+        except BaseException:
+            if self._backend_closed:
+                self._await_authority_exit(self._remaining_deadline(deadline))
+            raise
+        self._await_authority_exit(self._remaining_deadline(deadline))
+        if self.state is RuntimeState.STOPPED:
+            self._require_cleanup_complete_before_close()
+            self._close_after_terminal()
+            return self.snapshot
+        if self.state is RuntimeState.FAILED:
+            self._require_cleanup_complete_before_close()
+            self._close_after_terminal()
+            return self.snapshot
+        return result
+
+    def wait_until_terminated(self, timeout: float | None = None) -> RuntimeSnapshot:
+        """Wait until the simulation-authority thread has completely exited.
+
+        This is an observation barrier only.  It neither requests shutdown nor
+        changes lifecycle state, so callers can first inspect ``FAILED`` and then
+        explicitly call :meth:`close`.
+        """
+
+        timeout = normalize_timeout(timeout, "runtime termination wait timeout")
+        thread = self._thread
+        if thread is None:
+            return self.snapshot
+        self._await_authority_exit(timeout)
+        return self.snapshot
+
+    def wait_for_tick(self, minimum_tick: int, timeout: float = 2.0) -> RuntimeSnapshot:
+        if not isinstance(minimum_tick, int) or isinstance(minimum_tick, bool) or minimum_tick < 0:
+            raise ValueError("minimum_tick must be a non-negative integer")
+        timeout = normalize_timeout(timeout, "runtime tick wait timeout", allow_none=False)
+        assert timeout is not None
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            snapshot = self.snapshot
+            if snapshot.tick >= minimum_tick:
+                return snapshot
+            if snapshot.state in {RuntimeState.FAILED, RuntimeState.STOPPED, RuntimeState.CLOSED}:
+                raise RuntimeFailedError(f"runtime reached {snapshot.state.value} before requested tick")
+            time.sleep(min(0.001, self._options.idle_wait_seconds))
+        raise TimeoutError(f"runtime did not reach tick {minimum_tick}")
+
+    def _ensure_thread(self) -> None:
+        with self._state_lock:
+            if self._thread is not None:
+                return
+            self._thread = threading.Thread(target=self._run, name=self._thread_name, daemon=False)
+            self._thread.start()
+        if not self._thread_started.wait(2.0):
+            raise RuntimeError("simulation authority thread did not start")
+
+    def _submit(
+        self,
+        operation: str,
+        execute: Callable[[], T],
+        *,
+        mutation: bool = False,
+        pin_generation: bool = False,
+        submit_timeout: float | None = None,
+        execute_deadline_monotonic: float | None = None,
+        cancellation_token: CancellationToken | None = None,
+    ) -> RuntimeTicket[T]:
+        state = self.state
+        if state is RuntimeState.NEW and operation != "prepare":
+            raise InvalidRuntimeStateError(
+                operation=operation,
+                current_state=state.value,
+                allowed_states=(),
+            )
+        if state is RuntimeState.FAILED:
+            raise RuntimeFailedError("runtime is failed") from self.failure
+        if state in {RuntimeState.STOPPED, RuntimeState.CLOSED, RuntimeState.STOPPING}:
+            raise InvalidRuntimeStateError(
+                operation=operation,
+                current_state=state.value,
+                allowed_states=(),
+            )
+        accepted_generation = self.snapshot.generation
+        with self._submission_lock:
+            self._ticket_sequence += 1
+            ticket: RuntimeTicket[T] = RuntimeTicket(
+                operation,
+                ticket_id=self._ticket_sequence,
+                submission_sequence=0,
+                generation=accepted_generation,
+                cancellation_token=cancellation_token,
+                on_terminal=self._on_ticket_terminal,
+            )
+            envelope = _Envelope(
+                operation=operation,
+                execute=execute,
+                ticket=ticket,
+                mutation=mutation,
+                accepted_generation=accepted_generation if mutation or pin_generation else None,
+                execute_deadline_monotonic=execute_deadline_monotonic,
+            )
+            try:
+                if self._options.mailbox_overflow_policy is MailboxOverflowPolicy.REJECT_NEW:
+                    self._mailbox.put_nowait(envelope)
+                else:
+                    wait = self._options.mailbox_submit_timeout_seconds if submit_timeout is None else submit_timeout
+                    wait = normalize_timeout(wait, "authority submit timeout", allow_none=False)
+                    assert wait is not None
+                    self._mailbox.put(envelope, timeout=wait)
+            except queue.Full as error:
+                self._record_event(RuntimeEventKind.MAILBOX_REJECTED, {"operation": operation})
+                if self._options.mailbox_overflow_policy is MailboxOverflowPolicy.BLOCK_WITH_TIMEOUT:
+                    raise MailboxSubmitTimeoutError(
+                        f"runtime mailbox remained full for the submit timeout ({wait}s)"
+                    ) from error
+                raise MailboxFullError(
+                    f"runtime mailbox is full ({self._options.mailbox_capacity} requests)"
+                ) from error
+            self._submission_sequence += 1
+            ticket._accept(self._submission_sequence)
+            self._record_command_event(RuntimeEventKind.COMMAND_ACCEPTED, ticket)
+            envelope.accepted.set()
+        self._wake.set()
+        return ticket
+
+    def _request_terminal(
+        self,
+        operation: str,
+        execute: Callable[[], RuntimeSnapshot],
+    ) -> RuntimeTicket[RuntimeSnapshot]:
+        if self.state is RuntimeState.NEW:
+            self._ensure_thread()
+        with self._terminal_lock:
+            if self._terminal is not None:
+                return self._terminal.ticket
+            if self.state is RuntimeState.FAILED:
+                raise RuntimeFailedError("runtime failed before the terminal request linearized") from self.failure
+            with self._submission_lock:
+                self._ticket_sequence += 1
+                self._submission_sequence += 1
+                ticket: RuntimeTicket[RuntimeSnapshot] = RuntimeTicket(
+                    operation,
+                    ticket_id=self._ticket_sequence,
+                    submission_sequence=self._submission_sequence,
+                    generation=self.snapshot.generation,
+                    on_terminal=self._on_ticket_terminal,
+                )
+                envelope = _Envelope(operation=operation, execute=execute, ticket=ticket)
+                self._record_command_event(RuntimeEventKind.COMMAND_ACCEPTED, ticket)
+                envelope.accepted.set()
+                self._terminal = envelope
+        self._wake.set()
+        return ticket
+
+    def _request_cleanup_retry(self) -> RuntimeTicket[RuntimeSnapshot]:
+        """Queue one cleanup-only terminal request for the parked authority."""
+
+        if self.state is not RuntimeState.FAILED or self._backend_closed:
+            raise RuntimeInvariantError("cleanup retry requires a failed runtime with an owned backend")
+
+        def retry() -> RuntimeSnapshot:
+            self.assert_authority_thread()
+            self._cleanup_retry_ready.clear()
+            self._close_resources_once(
+                generation_reason=AuthorityGenerationEndReason.FAILURE,
+                close_reason=AuthorityCloseReason.FAILURE,
+                cause=self.failure,
+            )
+            return self.snapshot
+
+        with self._terminal_lock:
+            if self._terminal is not None and not self._terminal.ticket.done:
+                return self._terminal.ticket
+            with self._submission_lock:
+                self._ticket_sequence += 1
+                self._submission_sequence += 1
+                ticket: RuntimeTicket[RuntimeSnapshot] = RuntimeTicket(
+                    "close.cleanup_retry",
+                    ticket_id=self._ticket_sequence,
+                    submission_sequence=self._submission_sequence,
+                    generation=self.snapshot.generation,
+                    on_terminal=self._on_ticket_terminal,
+                )
+                envelope = _Envelope(operation="close.cleanup_retry", execute=retry, ticket=ticket)
+                self._record_command_event(RuntimeEventKind.COMMAND_ACCEPTED, ticket)
+                envelope.accepted.set()
+                self._terminal = envelope
+        self._wake.set()
+        return ticket
+
+    def _wait(self, ticket: RuntimeTicket[T], timeout: float | None) -> T:
+        if threading.get_ident() == self.authority_thread_id:
+            raise ThreadAffinityError("authority callbacks cannot synchronously wait on runtime requests")
+        timeout = normalize_timeout(timeout, "runtime ticket wait timeout")
+        return ticket.result(timeout)
+
+    def _join_authority(self, timeout: float | None) -> None:
+        thread = self._thread
+        if thread is None or thread is threading.current_thread():
+            return
+        thread.join(timeout)
+        if thread.is_alive():
+            raise TimeoutError("simulation authority did not terminate before caller deadline")
+
+    def _await_authority_exit(self, timeout: float | None) -> None:
+        """Wait for the exit signal and join within one caller deadline."""
+
+        thread = self._thread
+        if thread is None or thread is threading.current_thread():
+            return
+        started = time.monotonic()
+        if not self._thread_exited.wait(timeout):
+            raise TimeoutError("simulation authority did not terminate before caller deadline")
+        remaining = None if timeout is None else max(0.0, timeout - (time.monotonic() - started))
+        self._join_authority(remaining)
+
+    @staticmethod
+    def _remaining_deadline(deadline: float | None) -> float | None:
+        if deadline is None:
+            return None
+        return max(0.0, deadline - time.monotonic())
+
+    def _await_cleanup_retry_ready_or_exit(self, deadline: float | None) -> None:
+        """Wait until initial failure cleanup finishes without racing its owner."""
+
+        while not self._thread_exited.is_set():
+            with self._terminal_lock:
+                terminal_settled = self._terminal is None or self._terminal.ticket.done
+            if self._cleanup_retry_ready.is_set() and terminal_settled:
+                return
+            remaining = self._remaining_deadline(deadline)
+            if remaining is not None and remaining <= 0.0:
+                raise TimeoutError("runtime cleanup did not reach a retry boundary before caller deadline")
+            self._cleanup_retry_ready.wait(None if remaining is None else min(remaining, 0.01))
+
+    def _require_cleanup_complete_before_close(self) -> None:
+        if self._backend_prepared and not self._backend_closed:
+            raise RuntimeInvariantError("simulation authority exited while the backend was still owned")
+        if not self._cleanup_complete:
+            error = RuntimeFailedError("runtime cleanup is incomplete and cannot be reported as closed")
+            if self._cleanup_terminal_failure is not None:
+                raise error from self._cleanup_terminal_failure
+            raise error
+
+    def _run(self) -> None:
+        self._authority_guard.bind()
+        self._thread_started.set()
+        try:
+            while not self._exit_requested:
+                terminal = self._take_terminal()
+                if terminal is not None:
+                    self._execute_envelope(terminal, terminal=True)
+                    continue
+
+                processed = 0
+                while processed < self._options.mailbox_batch_limit:
+                    try:
+                        envelope = self._mailbox.get_nowait()
+                    except queue.Empty:
+                        break
+                    envelope.accepted.wait()
+                    if envelope.mutation and self.state is RuntimeState.RUNNING:
+                        self._pending_mutations.append(envelope)
+                    else:
+                        self._execute_envelope(envelope, terminal=False)
+                    processed += 1
+                    if self._exit_requested or self.state is RuntimeState.FAILED:
+                        break
+
+                if self._exit_requested:
+                    continue
+                if self.state is RuntimeState.FAILED:
+                    self._wake.wait(self._options.idle_wait_seconds)
+                    self._wake.clear()
+                    continue
+                if self.state is RuntimeState.RUNNING:
+                    started = time.monotonic()
+                    try:
+                        self._do_step()
+                    except BaseException as error:
+                        self._fail(error, "step")
+                    pacing = self._options.step_pacing_seconds
+                    if pacing is not None:
+                        remaining = pacing - (time.monotonic() - started)
+                        if remaining > 0:
+                            self._wake.wait(remaining)
+                            self._wake.clear()
+                elif processed == 0:
+                    self._wake.wait(self._options.idle_wait_seconds)
+                    self._wake.clear()
+        except BaseException as error:
+            self._fail(error, "authority_loop")
+            self._run_cleanup_only()
+        finally:
+            self._fail_pending()
+            self._thread_exited.set()
+
+    def _run_cleanup_only(self) -> None:
+        """Keep the original authority alive until its backend ownership is released."""
+
+        while not self._exit_requested:
+            terminal = self._take_terminal()
+            if terminal is not None:
+                self._execute_envelope(terminal, terminal=True)
+                continue
+            self._wake.wait(self._options.idle_wait_seconds)
+            self._wake.clear()
+
+    def _take_terminal(self) -> _Envelope[RuntimeSnapshot] | None:
+        with self._terminal_lock:
+            if self._terminal is None or self._terminal.ticket.done:
+                return None
+            return self._terminal
+
+    def _settle_pending_terminal_after_failure(self) -> None:
+        """Resolve an accepted terminal that a winning runtime failure bypassed."""
+
+        with self._terminal_lock:
+            envelope = self._terminal
+            if envelope is None or envelope.ticket.done:
+                return
+            execution_sequence = self._execution_sequence + 1
+            if not envelope.ticket._begin(execution_sequence):
+                return
+            self._execution_sequence = execution_sequence
+            self._record_command_event(RuntimeEventKind.COMMAND_STARTED, envelope.ticket)
+            if envelope.operation == "close" and self._cleanup_complete:
+                envelope.ticket._succeed(self.snapshot)
+            else:
+                envelope.ticket._fail(
+                    RuntimeFailedError(f"terminal operation {envelope.operation!r} was superseded by runtime failure")
+                )
+
+    def _execute_envelope(self, envelope: _Envelope[Any], *, terminal: bool) -> None:
+        envelope.accepted.wait()
+        if envelope.execute_deadline_monotonic is not None and time.monotonic() >= envelope.execute_deadline_monotonic:
+            envelope.ticket._expire_if_pending()
+            return
+        if envelope.accepted_generation is not None and envelope.accepted_generation != self._generation:
+            request_kind = "mutation" if envelope.mutation else "authority read"
+            envelope.ticket._fail(
+                RuntimeGenerationChangedError(
+                    f"{request_kind} {envelope.operation!r} was accepted in generation "
+                    f"{envelope.accepted_generation} but current generation is {self._generation}"
+                )
+            )
+            return
+        execution_sequence = self._execution_sequence + 1
+        if not envelope.ticket._begin(execution_sequence):
+            return
+        self._execution_sequence = execution_sequence
+        self._record_command_event(RuntimeEventKind.COMMAND_STARTED, envelope.ticket)
+        cleanup_sequence = self._cleanup_sequence
+        try:
+            result = envelope.execute()
+        except CancellationRequestedError:
+            envelope.ticket._cancel_running()
+        except InvalidRuntimeStateError as error:
+            envelope.ticket._fail(error)
+        except BaseException as error:
+            # Commit the runtime failure and release backend resources before
+            # waking the ticket waiter.  The terminal ticket event is then the
+            # last observable command event before live event streams close.
+            self._fail(
+                error,
+                envelope.operation,
+                close_event_subscriptions=False,
+                cleanup_already_attempted=self._cleanup_sequence != cleanup_sequence,
+            )
+            envelope.ticket._fail(error)
+            self._close_event_subscriptions()
+        else:
+            if (
+                not envelope.mutation
+                and envelope.accepted_generation is not None
+                and envelope.accepted_generation != self._generation
+            ):
+                envelope.ticket._fail(
+                    RuntimeGenerationChangedError(
+                        f"request {envelope.operation!r} produced a result for generation "
+                        f"{envelope.accepted_generation} but current generation is {self._generation}"
+                    )
+                )
+            else:
+                envelope.ticket._succeed(result)
+        if terminal:
+            self._exit_requested = self._backend_closed
+            # Publish the terminal command event before ending the public event
+            # stream.  This keeps stop/close auditable to live subscribers as
+            # well as through the retained event history.
+            self._close_event_subscriptions()
+
+    def _invoke_participant(
+        self,
+        spec: AuthorityParticipantSpec,
+        phase: str,
+        invoke: Callable[[], T],
+    ) -> T:
+        self.assert_authority_thread()
+        try:
+            return invoke()
+        except BaseException as error:
+            wrapped = AuthorityParticipantExecutionError(spec.participant_id, phase, error)
+            self._record_event(
+                RuntimeEventKind.PARTICIPANT_FAILED,
+                {
+                    "participant_id": spec.participant_id,
+                    "order": spec.order,
+                    "phase": phase,
+                    "error_type": bounded_type_name(error, fallback="UnknownError"),
+                    "message": _bounded_exception_text(error),
+                },
+            )
+            raise wrapped from error
+
+    def _prepare_authority_participants(self) -> None:
+        context = AuthorityPrepareContext(
+            run_id=self._run_id,
+            base_seed=self._base_seed,
+            physics_dt_seconds=self._physics_dt,
+        )
+        for spec in self._authority_participants:
+            # Once prepare has been entered the participant may own partial
+            # resources, so failure cleanup must close it as well.
+            self._prepared_participants.append(spec)
+            self._invoke_participant(
+                spec,
+                "prepare",
+                lambda spec=spec: spec.participant.prepare(context),
+            )
+            self._record_event(
+                RuntimeEventKind.PARTICIPANT_PREPARED,
+                {"participant_id": spec.participant_id, "order": spec.order},
+            )
+
+    def _start_participant_generation(
+        self,
+        *,
+        seed: int,
+        reason: AuthorityGenerationStartReason,
+        world_state: WorldStateSnapshot,
+        observation: ObservationSnapshot,
+    ) -> None:
+        if self._generation_participants:
+            raise RuntimeInvariantError("authority participant generation is already active")
+        context = AuthorityGenerationStarted(
+            runtime=self.snapshot,
+            seed=seed,
+            reason=reason,
+            world_state=world_state,
+            observation=observation,
+        )
+        for spec in self._prepared_participants:
+            # As with prepare, an entered generation hook participates in reverse
+            # cleanup even when it fails partway through acquisition.
+            self._generation_participants.append(spec)
+            self._invoke_participant(
+                spec,
+                "generation_started",
+                lambda spec=spec: spec.participant.generation_started(context),
+            )
+            self._record_event(
+                RuntimeEventKind.PARTICIPANT_GENERATION_STARTED,
+                {
+                    "participant_id": spec.participant_id,
+                    "order": spec.order,
+                    "reason": reason.value,
+                },
+            )
+
+    def _end_participant_generation(
+        self,
+        reason: AuthorityGenerationEndReason,
+        *,
+        cause: BaseException | None = None,
+    ) -> None:
+        if not self._generation_participants:
+            return
+        world_state, observation = self._latest_committed_snapshots()
+        context = AuthorityGenerationEnding(
+            runtime=self.snapshot,
+            reason=reason,
+            world_state=world_state,
+            observation=observation,
+            cause=cause,
+        )
+        participants = tuple(reversed(self._generation_participants))
+        self._generation_participants.clear()
+        errors: list[BaseException] = []
+        for spec in participants:
+            try:
+                self._invoke_participant(
+                    spec,
+                    "generation_ending",
+                    lambda spec=spec: spec.participant.generation_ending(context),
+                )
+            except BaseException as error:
+                errors.append(error)
+            else:
+                self._record_event(
+                    RuntimeEventKind.PARTICIPANT_GENERATION_ENDED,
+                    {
+                        "participant_id": spec.participant_id,
+                        "order": spec.order,
+                        "reason": reason.value,
+                    },
+                )
+        if errors:
+            raise errors[0]
+
+    def _close_authority_participants(
+        self,
+        reason: AuthorityCloseReason,
+        *,
+        cause: BaseException | None = None,
+    ) -> None:
+        context = AuthorityParticipantClose(runtime=self.snapshot, reason=reason, cause=cause)
+        errors: list[BaseException] = []
+        for spec in reversed(self._prepared_participants):
+            if spec.participant_id in self._closed_participant_ids:
+                continue
+            # Mark before entry so a failing closer is never called twice by the
+            # secondary runtime-failure cleanup path.
+            self._closed_participant_ids.add(spec.participant_id)
+            try:
+                self._invoke_participant(
+                    spec,
+                    "close",
+                    lambda spec=spec: spec.participant.close(context),
+                )
+            except BaseException as error:
+                errors.append(error)
+            else:
+                self._record_event(
+                    RuntimeEventKind.PARTICIPANT_CLOSED,
+                    {
+                        "participant_id": spec.participant_id,
+                        "order": spec.order,
+                        "reason": reason.value,
+                    },
+                )
+        if errors:
+            raise errors[0]
+
+    def _before_physics_participants(self, context: AuthorityTickStart) -> None:
+        for spec in self._generation_participants:
+            self._invoke_participant(
+                spec,
+                "before_physics",
+                lambda spec=spec: spec.participant.before_physics(context),
+            )
+
+    def _after_commit_participants(self, context: AuthorityTickCommit) -> tuple[str, ...]:
+        pause_requests: list[str] = []
+        for spec in self._generation_participants:
+
+            def invoke(spec: AuthorityParticipantSpec = spec) -> AuthorityPostCommitDirective | None:
+                directive = spec.participant.after_commit(context)
+                if directive is not None and not isinstance(directive, AuthorityPostCommitDirective):
+                    raise RuntimeInvariantError(
+                        f"authority participant {spec.participant_id!r} returned an invalid post-commit directive"
+                    )
+                return directive
+
+            directive = self._invoke_participant(spec, "after_commit", invoke)
+            if directive is AuthorityPostCommitDirective.PAUSE:
+                pause_requests.append(spec.participant_id)
+        return tuple(pause_requests)
+
+    def _latest_committed_snapshots(self) -> tuple[WorldStateSnapshot, ObservationSnapshot]:
+        return self.world_state.latest_snapshot(), self.observations.latest_snapshot()
+
+    def _do_prepare(self) -> RuntimeSnapshot:
+        self._require_state("prepare", RuntimeState.NEW)
+        self._set_state(RuntimeState.PREPARING)
+        generation = 1
+        generation_seed = derive_generation_seed(self._base_seed, generation)
+        self._seed_hook(self._base_seed, generation)
+        self._backend_prepared = True
+        tick = normalize_backend_tick(
+            self._backend.prepare(self._plan, seed=generation_seed),
+            BackendTick(0, 0.0),
+        )
+        if tick.step_index != 0:
+            raise RuntimeInvariantError("backend prepare must not advance physics tick")
+        self.observations.prepare(generation=generation, seed=generation_seed)
+        self._prepare_authority_participants()
+        with self._state_lock:
+            self._generation = generation
+        self._set_clock(tick)
+        self.world_state.begin_generation(generation)
+        self.observations.begin_generation(generation)
+        world_state, observation = self._commit_snapshots()
+        self._start_participant_generation(
+            seed=generation_seed,
+            reason=AuthorityGenerationStartReason.INITIAL,
+            world_state=world_state,
+            observation=observation,
+        )
+        self._set_state(RuntimeState.READY)
+        self._emit(RuntimeEventKind.PREPARED, {"seed": generation_seed})
+        return self.snapshot
+
+    def _do_start(self) -> RuntimeSnapshot:
+        self._require_state("start", RuntimeState.READY)
+        self._set_state(RuntimeState.STARTING)
+        start = getattr(self._backend, "start", None)
+        if start is not None:
+            start()
+        self._set_state(RuntimeState.RUNNING)
+        self._emit(RuntimeEventKind.STARTED, {})
+        return self.snapshot
+
+    def _do_pause(self) -> RuntimeSnapshot:
+        self._require_state("pause", RuntimeState.RUNNING)
+        self._apply_pending_mutations()
+        if self.state is RuntimeState.FAILED:
+            raise RuntimeFailedError("runtime failed while applying pause-barrier mutations")
+        self._set_state(RuntimeState.PAUSING)
+        self._set_state(RuntimeState.PAUSED)
+        self._emit(RuntimeEventKind.PAUSED, {})
+        return self.snapshot
+
+    def _do_resume(self) -> RuntimeSnapshot:
+        self._require_state("resume", RuntimeState.PAUSED)
+        self._set_state(RuntimeState.RESUMING)
+        self._set_state(RuntimeState.RUNNING)
+        self._emit(RuntimeEventKind.RESUMED, {})
+        return self.snapshot
+
+    def _do_single_step(self) -> RuntimeSnapshot:
+        self._require_state("single_step", RuntimeState.PAUSED)
+        self._set_state(RuntimeState.SINGLE_STEPPING)
+        self._do_step()
+        self._set_state(RuntimeState.PAUSED)
+        return self.snapshot
+
+    def _do_reset(self) -> RuntimeSnapshot:
+        self._require_state("reset", RuntimeState.READY, RuntimeState.RUNNING, RuntimeState.PAUSED)
+        previous = self.state
+        self._set_state(RuntimeState.RESETTING)
+        self._emit(RuntimeEventKind.BEFORE_RESET, {"previous_generation": self._generation})
+        self._reject_pending_mutations_for_generation_change()
+        self._end_participant_generation(AuthorityGenerationEndReason.RESET)
+        next_generation = self._generation + 1
+        generation_seed = derive_generation_seed(self._base_seed, next_generation)
+        self._seed_hook(self._base_seed, next_generation)
+        tick = normalize_backend_tick(
+            self._backend.reset(seed=generation_seed),
+            BackendTick(0, 0.0),
+        )
+        if tick.step_index != 0 or tick.sim_time_seconds != 0.0:
+            raise RuntimeInvariantError("backend reset must return generation tick zero")
+        with self._state_lock:
+            self._generation = next_generation
+        self._set_clock(tick)
+        self.world_state.begin_generation(next_generation)
+        self.observations.begin_generation(next_generation)
+        self.observations.reset(generation=next_generation, seed=generation_seed)
+        world_state, observation = self._commit_snapshots()
+        self._start_participant_generation(
+            seed=generation_seed,
+            reason=AuthorityGenerationStartReason.RESET,
+            world_state=world_state,
+            observation=observation,
+        )
+        self._emit(RuntimeEventKind.AFTER_RESET, {"generation": next_generation})
+        self._emit(RuntimeEventKind.RESET, {"seed": generation_seed})
+        self._set_state(previous)
+        return self.snapshot
+
+    def _do_step(self) -> RuntimeSnapshot:
+        self.assert_authority_thread()
+        self._emit(RuntimeEventKind.BEFORE_STEP, {})
+        self._apply_pending_mutations()
+        if self.state is RuntimeState.FAILED:
+            raise RuntimeFailedError("runtime failed while applying tick mutations")
+        step_mode = AuthorityStepMode.AUTOMATIC if self.state is RuntimeState.RUNNING else AuthorityStepMode.SINGLE_STEP
+        world_state_before, observation_before = self._latest_committed_snapshots()
+        tick_start = AuthorityTickStart(
+            runtime=self.snapshot,
+            next_tick=self._tick + 1,
+            nominal_dt_seconds=self._physics_dt,
+            mode=step_mode,
+            world_state=world_state_before,
+            observation=observation_before,
+        )
+        self._before_physics_participants(tick_start)
+        previous_tick = self._tick
+        previous_sim_time = self._sim_time
+        tick = normalize_backend_tick(
+            self._backend.step(),
+            BackendTick(previous_tick + 1, previous_sim_time + self._physics_dt),
+        )
+        if tick.step_index != previous_tick + 1:
+            raise RuntimeInvariantError(
+                f"backend step index must advance exactly once: {previous_tick} -> {tick.step_index}"
+            )
+        if tick.sim_time_seconds <= previous_sim_time:
+            raise RuntimeInvariantError("backend simulation time must increase on every step")
+        self._set_clock(tick)
+        world_state, observation = self._commit_snapshots()
+        pause_requests = self._after_commit_participants(
+            AuthorityTickCommit(
+                start=tick_start,
+                runtime=self.snapshot,
+                world_state=world_state,
+                observation=observation,
+            )
+        )
+        self._emit(RuntimeEventKind.AFTER_STEP, {})
+        self._emit(RuntimeEventKind.STEP_COMPLETED, {"observation_count": len(observation.values)})
+        if pause_requests and self.state is RuntimeState.RUNNING:
+            self._set_state(RuntimeState.PAUSING)
+            self._set_state(RuntimeState.PAUSED)
+            self._emit(
+                RuntimeEventKind.PAUSED,
+                {"reason": "authority_participant", "participant_ids": pause_requests},
+            )
+        return self.snapshot
+
+    def _commit_snapshots(self) -> tuple[WorldStateSnapshot, ObservationSnapshot]:
+        """Commit WorldState then Observation with one captured tick envelope."""
+
+        captured_ns = time.monotonic_ns()
+        world_snapshot = self.world_state.commit(
+            generation=self._generation,
+            sim_tick=self._tick,
+            sim_time_s=self._sim_time,
+            values=self._read_world_state_values(),
+            captured_monotonic_ns=captured_ns,
+        )
+        self._record_event(
+            RuntimeEventKind.WORLD_STATE_COMMITTED,
+            {"sequence": world_snapshot.sequence, "field_count": len(world_snapshot.values)},
+        )
+        collected = self.observations.collect(
+            tick=self._tick,
+            sim_time_seconds=self._sim_time,
+            generation=self._generation,
+            read=self._read_observation,
+            captured_monotonic_ns=captured_ns,
+        )
+        required_failures = []
+        for failure in collected.failures:
+            self._emit(
+                RuntimeEventKind.PROVIDER_FAILED,
+                {
+                    "provider_key": failure.key.value,
+                    "required": failure.required,
+                    "failure_policy": failure.failure_policy.value,
+                    "code": failure.code,
+                    "message": failure.message,
+                },
+            )
+            if failure.failure_policy is ProviderFailurePolicy.FAIL_RUNTIME:
+                required_failures.append(failure)
+        if required_failures:
+            names = ", ".join(failure.key.value for failure in required_failures)
+            raise RequiredObservationError(f"required observation provider failed: {names}")
+        self._record_event(
+            RuntimeEventKind.OBSERVATION_COMMITTED,
+            {"sequence": collected.snapshot.sequence, "field_count": len(collected.snapshot.values)},
+        )
+        return world_snapshot, collected.snapshot
+
+    def _read_world_state_values(self) -> Mapping[str, WorldStateValue]:
+        values: dict[str, WorldStateValue] = {
+            "runtime.sim_tick": WorldStateValue(
+                WorldStateFieldSchema(
+                    path="runtime.sim_tick",
+                    dtype="int64",
+                    shape=(),
+                    unit="dimensionless",
+                    frame="none",
+                    provider="fastsim.runtime",
+                    provider_version="1",
+                ),
+                self._tick,
+            ),
+            "runtime.sim_time_s": WorldStateValue(
+                WorldStateFieldSchema(
+                    path="runtime.sim_time_s",
+                    dtype="float64",
+                    shape=(),
+                    unit="s",
+                    frame="none",
+                    provider="fastsim.runtime",
+                    provider_version="1",
+                ),
+                float(self._sim_time),
+            ),
+        }
+        read = getattr(self._backend, "read_world_state", None)
+        if read is None:
+            return values
+        backend_values = read()
+        if not isinstance(backend_values, Mapping):
+            raise RuntimeInvariantError("backend read_world_state must return a mapping")
+        for path, value in backend_values.items():
+            if not isinstance(path, str) or not isinstance(value, WorldStateValue):
+                raise RuntimeInvariantError(
+                    "backend world-state mapping requires string paths and WorldStateValue values"
+                )
+            if path in values:
+                raise RuntimeInvariantError(f"backend world-state path conflicts with runtime field: {path}")
+            values[path] = value
+        return values
+
+    def _read_observation(self, entity_id: str, provider_key: str) -> object:
+        self.assert_authority_thread()
+        return self._backend.read_observation(entity_id, provider_key)
+
+    def _do_stop(self, *, close: bool) -> RuntimeSnapshot:
+        if self.state in {RuntimeState.CLOSED, RuntimeState.STOPPED}:
+            return self.snapshot
+        self._set_state(RuntimeState.STOPPING)
+        self._fail_pending_mutations(RuntimeFailedError("runtime stopped before mutation execution"))
+        generation_reason = AuthorityGenerationEndReason.CLOSE if close else AuthorityGenerationEndReason.STOP
+        close_reason = AuthorityCloseReason.CLOSE if close else AuthorityCloseReason.STOP
+        self._close_resources_once(
+            generation_reason=generation_reason,
+            close_reason=close_reason,
+        )
+        terminal_state = RuntimeState.CLOSED if close else RuntimeState.STOPPED
+        self._set_state(terminal_state)
+        self._emit(RuntimeEventKind.CLOSED if close else RuntimeEventKind.STOPPED, {})
+        return self.snapshot
+
+    def _close_resources_once(
+        self,
+        *,
+        generation_reason: AuthorityGenerationEndReason,
+        close_reason: AuthorityCloseReason,
+        cause: BaseException | None = None,
+    ) -> None:
+        self.assert_authority_thread()
+        self._cleanup_sequence += 1
+        self._cleanup_complete = False
+        errors: list[BaseException] = []
+        terminal_failures: list[tuple[str, BaseException]] = []
+        try:
+            self._end_participant_generation(generation_reason, cause=cause)
+        except BaseException as error:
+            errors.append(error)
+            terminal_failures.append(("participant.generation_ending", error))
+        close_cause = cause if cause is not None else (errors[0] if errors else None)
+        try:
+            self._close_authority_participants(close_reason, cause=close_cause)
+        except BaseException as error:
+            errors.append(error)
+            terminal_failures.append(("participant.close", error))
+        for stage, closer in (
+            ("observations.close", self.observations.close),
+            ("world_state.close", self.world_state.close),
+        ):
+            try:
+                closer()
+            except BaseException as error:
+                errors.append(error)
+                terminal_failures.append((stage, error))
+        stop_error: BaseException | None = None
+        if self._backend_prepared and not self._backend_stopped:
+            stop = getattr(self._backend, "stop", None)
+            if stop is None:
+                self._backend_stopped = True
+            else:
+                try:
+                    stop()
+                except BaseException as error:
+                    errors.append(error)
+                    stop_error = error
+                else:
+                    self._backend_stopped = True
+        try:
+            self._close_backend_once()
+        except BaseException as error:
+            errors.append(error)
+        if stop_error is not None and self._backend_closed:
+            terminal_failures.append(("backend.stop", stop_error))
+        for stage, terminal_error in terminal_failures:
+            self._latch_terminal_cleanup_failure(stage, terminal_error)
+        if not errors and self._cleanup_terminal_failure is None:
+            self._cleanup_complete = True
+            return
+        if not errors and self._cleanup_terminal_failure is not None:
+            errors.append(self._cleanup_terminal_failure)
+        if errors:
+            # Preserve typed participant failures for callers.  Untyped backend
+            # and provider cleanup errors are still wrapped by RuntimeTicket at
+            # the public request boundary.
+            first = errors[0]
+            if isinstance(first, AuthorityParticipantExecutionError):
+                raise first
+            raise RuntimeError(f"runtime cleanup failed: {_bounded_exception_text(first)}") from first
+
+    def _latch_terminal_cleanup_failure(self, stage: str, error: BaseException) -> None:
+        """Remember an at-most-once cleanup failure that cannot be retried safely."""
+
+        if self._cleanup_terminal_failure is None:
+            self._cleanup_terminal_failure = error
+        elif self._cleanup_terminal_failure is not error:
+            note = (
+                f"additional terminal cleanup failure at {stage}: "
+                f"{bounded_type_name(error, fallback='UnknownError')}: {_bounded_exception_text(error)}"
+            )
+            with suppress(BaseException):
+                self._cleanup_terminal_failure.add_note(note)
+        self._record_event(
+            RuntimeEventKind.FAILED,
+            {
+                "operation": "cleanup.non_retryable",
+                "stage": stage,
+                "error_type": bounded_type_name(error, fallback="UnknownError"),
+                "message": _bounded_exception_text(error),
+            },
+        )
+
+    def _close_backend_once(self) -> None:
+        if self._backend_closed:
+            return
+        if self._backend_prepared:
+            self._backend.close()
+        self._backend_closed = True
+
+    def _fail(
+        self,
+        error: BaseException,
+        operation: str,
+        *,
+        close_event_subscriptions: bool = True,
+        cleanup_already_attempted: bool = False,
+    ) -> None:
+        newly_failed = False
+        with self._state_lock:
+            if self._state is RuntimeState.CLOSED:
+                self._exit_requested = True
+                return
+            if self._state is not RuntimeState.FAILED:
+                previous = self._state
+                self._state = RuntimeState.FAILED
+                self._failure = error
+                self._failure_operation = operation
+                newly_failed = True
+        if newly_failed:
+            self._record_event(
+                RuntimeEventKind.STATE_CHANGED,
+                {"previous": previous.value, "current": RuntimeState.FAILED.value},
+            )
+        self._record_event(
+            RuntimeEventKind.FAILED,
+            {
+                "operation": operation,
+                "error_type": bounded_type_name(error, fallback="UnknownError"),
+                "message": _bounded_exception_text(error),
+            },
+        )
+        self._fail_pending()
+        if not cleanup_already_attempted:
+            try:
+                self._close_resources_once(
+                    generation_reason=AuthorityGenerationEndReason.FAILURE,
+                    close_reason=AuthorityCloseReason.FAILURE,
+                    cause=self.failure,
+                )
+            except BaseException as close_error:
+                self._record_event(
+                    RuntimeEventKind.FAILED,
+                    {
+                        "operation": "backend.close",
+                        "error_type": bounded_type_name(close_error, fallback="UnknownError"),
+                        "message": _bounded_exception_text(close_error),
+                    },
+                )
+        self._settle_pending_terminal_after_failure()
+        if close_event_subscriptions:
+            self._close_event_subscriptions()
+        if self._backend_closed:
+            self._cleanup_retry_ready.clear()
+            self._exit_requested = True
+        else:
+            self._exit_requested = False
+            self._cleanup_retry_ready.set()
+
+    def _fail_pending(self) -> None:
+        error = RuntimeFailedError(f"runtime terminated in state {self.state.value}")
+        self._fail_pending_mutations(error)
+        while True:
+            try:
+                envelope = self._mailbox.get_nowait()
+            except queue.Empty:
+                break
+            envelope.ticket._fail(error)
+
+    def _apply_pending_mutations(self) -> None:
+        applied = 0
+        while self._pending_mutations and applied < self._options.mailbox_batch_limit:
+            envelope = self._pending_mutations.popleft()
+            self._execute_envelope(envelope, terminal=False)
+            applied += 1
+            if self.state is RuntimeState.FAILED:
+                return
+
+    def _reject_pending_mutations_for_generation_change(self) -> None:
+        while self._pending_mutations:
+            envelope = self._pending_mutations.popleft()
+            envelope.ticket._fail(
+                RuntimeGenerationChangedError(
+                    f"mutation {envelope.operation!r} did not execute before reset generation barrier"
+                )
+            )
+
+    def _fail_pending_mutations(self, error: BaseException) -> None:
+        while self._pending_mutations:
+            self._pending_mutations.popleft().ticket._fail(error)
+
+    def _require_state(self, operation: str, *allowed: RuntimeState) -> None:
+        state = self.state
+        if state not in allowed:
+            raise InvalidRuntimeStateError(
+                operation=operation,
+                current_state=state.value,
+                allowed_states=tuple(item.value for item in allowed),
+            )
+
+    def _set_clock(self, tick: BackendTick) -> None:
+        with self._state_lock:
+            self._tick = tick.step_index
+            self._sim_time = tick.sim_time_seconds
+
+    def _set_state(self, state: RuntimeState) -> None:
+        with self._state_lock:
+            previous = self._state
+            self._state = state
+        self._emit(
+            RuntimeEventKind.STATE_CHANGED,
+            {"previous": previous.value, "current": state.value},
+        )
+
+    def _emit(self, kind: RuntimeEventKind, details: Mapping[str, Any]) -> RuntimeEvent:
+        event = self._record_event(kind, details)
+        with self._event_lock:
+            callbacks = tuple(
+                callback for callback in self._callbacks if callback.event_kind is None or callback.event_kind is kind
+            )
+        for registered in callbacks:
+            started = time.monotonic()
+            try:
+                registered.callback(event)
+            except BaseException as error:
+                self._record_event(
+                    RuntimeEventKind.CALLBACK_FAILED,
+                    {
+                        "callback": registered.name,
+                        "event": kind.value,
+                        "policy": registered.failure_policy.value,
+                        "error_type": bounded_type_name(error, fallback="UnknownError"),
+                        "message": _bounded_exception_text(error),
+                    },
+                )
+                if registered.failure_policy is CallbackFailurePolicy.FAIL_RUNTIME:
+                    raise CallbackExecutionError(registered.name, error) from error
+            finally:
+                duration = time.monotonic() - started
+                budget = self._options.callback_budget_seconds
+                if budget is not None and duration > budget:
+                    self._record_event(
+                        RuntimeEventKind.CALLBACK_SLOW,
+                        {
+                            "callback": registered.name,
+                            "event": kind.value,
+                            "duration_seconds": duration,
+                            "budget_seconds": budget,
+                        },
+                    )
+        return event
+
+    def _record_event(self, kind: RuntimeEventKind, details: Mapping[str, Any]) -> RuntimeEvent:
+        with self._event_lock:
+            self._event_sequence += 1
+            snapshot = self.snapshot
+            event = RuntimeEvent(
+                sequence=self._event_sequence,
+                run_id=self._run_id,
+                kind=kind,
+                state=snapshot.state,
+                tick=snapshot.tick,
+                sim_time_seconds=snapshot.sim_time_seconds,
+                wall_time_seconds=snapshot.wall_time_seconds,
+                generation=snapshot.generation,
+                details=details,
+            )
+            self._events.append(event)
+            live_subscriptions = {subscription for subscription in self._event_subscriptions if not subscription.closed}
+            self._event_subscriptions = live_subscriptions
+            subscriptions = tuple(live_subscriptions)
+        for subscription in subscriptions:
+            subscription._publish(event)
+        return event
+
+    def _record_command_event(
+        self,
+        kind: RuntimeEventKind,
+        ticket: RuntimeTicket[Any],
+    ) -> RuntimeEvent:
+        return self._record_event(
+            kind,
+            {
+                "ticket_id": ticket.ticket_id,
+                "operation": ticket.operation,
+                "generation": ticket.generation,
+                "submission_sequence": ticket.submission_sequence,
+                "execution_sequence": ticket.execution_sequence,
+                "state": ticket.state.value,
+            },
+        )
+
+    def _on_ticket_terminal(self, ticket: RuntimeTicket[Any]) -> None:
+        self._record_command_event(RuntimeEventKind.COMMAND_TERMINATED, ticket)
+
+    def _close_after_terminal(self) -> None:
+        self._require_cleanup_complete_before_close()
+        with self._state_lock:
+            previous = self._state
+            if previous is RuntimeState.CLOSED:
+                return
+            self._state = RuntimeState.CLOSED
+        self._record_event(
+            RuntimeEventKind.STATE_CHANGED,
+            {"previous": previous.value, "current": RuntimeState.CLOSED.value},
+        )
+        self._record_event(RuntimeEventKind.CLOSED, {})
+        self.observations.close()
+        self.world_state.close()
+        self._close_event_subscriptions()
+
+    def _close_event_subscriptions(self) -> None:
+        with self._event_lock:
+            self._event_stream_closed = True
+            subscriptions = tuple(self._event_subscriptions)
+            self._event_subscriptions.clear()
+        for subscription in subscriptions:
+            subscription.close()
+
+    def __enter__(self) -> RuntimeKernel:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()

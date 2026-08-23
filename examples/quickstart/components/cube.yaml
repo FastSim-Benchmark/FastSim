@@ -1,0 +1,11 @@
+schema: fastsim-component/1
+id: object://fastsim/quickstart-cube
+version: 1.0.0
+kind: object
+variants:
+  pybullet:
+    resources:
+      model:
+        uri: ../assets/cube.urdf
+        format: model/vnd.urdf+xml
+        role: simulation

@@ -1,0 +1,1099 @@
+"""Immutable, same-tick observation snapshots and bounded subscriptions."""
+
+from __future__ import annotations
+
+import math
+import re
+import threading
+import time
+import uuid
+from collections import deque
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, fields, is_dataclass, replace
+from enum import StrEnum
+from types import MappingProxyType
+from typing import Any, Protocol, runtime_checkable
+
+from ._validation import (
+    bounded_exception_text,
+    bounded_type_name,
+    canonical_float,
+    canonical_int,
+    canonical_string,
+    normalize_primitive_numpy_dtype,
+    normalize_timeout,
+)
+from .contracts import EntityId, ObservationKey
+from .errors import (
+    ObservationError,
+    ObservationHistoryUnavailableError,
+    ObservationMissingError,
+    ObservationSchemaError,
+    ObservationStaleError,
+)
+
+OBSERVATION_SCHEMA_VERSION = "fastsim.observation/1"
+OBSERVATION_BARRIER_SCHEMA_VERSION = "fastsim.observation-generation-barrier/v1"
+_FRAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]*$|^none$")
+_FRAME_ROOTS = {"none", "world", "base", "tool", "sensor"}
+_UNITS = {
+    "dimensionless",
+    "none",
+    "m",
+    "rad",
+    "s",
+    "m/s",
+    "rad/s",
+    "m/s^2",
+    "rad/s^2",
+    "N",
+    "N*m",
+    "kg",
+    "Pa",
+    "pixel",
+}
+
+
+def _bounded_error_text(error: BaseException) -> str:
+    """Render provider failures without trusting arbitrary ``__str__`` code."""
+
+    return bounded_exception_text(error)
+
+
+def _canonical_schema_string(value: object, label: str, *, allow_empty: bool = False) -> str:
+    try:
+        return canonical_string(value, label, allow_empty=allow_empty)
+    except (TypeError, ValueError) as error:
+        raise ObservationSchemaError(bounded_exception_text(error)) from error
+
+
+class Freshness(StrEnum):
+    FRESH = "fresh"
+    STALE = "stale"
+    MISSING = "missing"
+    ERROR = "error"
+
+
+class SubscriptionOverflowPolicy(StrEnum):
+    DROP_OLDEST = "drop_oldest"
+    DROP_NEWEST = "drop_newest"
+    DISCONNECT = "disconnect"
+
+
+class ProviderFailurePolicy(StrEnum):
+    FAIL_RUNTIME = "fail_runtime"
+    ISOLATE = "isolate"
+
+
+@dataclass(frozen=True, slots=True)
+class ObservationDescriptor:
+    key: ObservationKey
+    entity_id: EntityId
+    schema: str
+    shape: tuple[int, ...]
+    dtype: str
+    frame: str = "none"
+    unit: str = "dimensionless"
+    provider: str | None = None
+    provider_version: str | None = None
+    schema_version: str | None = None
+    provenance: Mapping[str, Any] = field(default_factory=dict)
+    required: bool = True
+    failure_policy: ProviderFailurePolicy = ProviderFailurePolicy.FAIL_RUNTIME
+    max_age_ticks: int = 0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.key, ObservationKey) or not isinstance(self.entity_id, EntityId):
+            raise TypeError("descriptor key and entity_id require canonical value types")
+        schema = _canonical_schema_string(self.schema, "observation schema")
+        try:
+            shape = tuple(canonical_int(size, "observation shape size") for size in self.shape)
+        except (TypeError, ValueError) as error:
+            raise ObservationSchemaError("observation shape must contain non-negative integers") from error
+        if any(size < 0 for size in shape):
+            raise ObservationSchemaError("observation shape must contain non-negative integers")
+        dtype_text = _canonical_schema_string(self.dtype, "observation dtype")
+        try:
+            dtype = normalize_primitive_numpy_dtype(dtype_text, "observation dtype")
+        except ValueError as error:
+            raise ObservationSchemaError(bounded_exception_text(error)) from error
+        frame = _canonical_schema_string(self.frame, "observation frame")
+        unit = _canonical_schema_string(self.unit, "observation unit")
+        _validate_frame(frame)
+        if unit not in _UNITS:
+            raise ObservationSchemaError(f"observation unit {unit!r} is unknown")
+        provider = (
+            self.key.value if self.provider is None else _canonical_schema_string(self.provider, "observation provider")
+        )
+        provider_version = _canonical_schema_string(
+            self.provenance.get("provider_version", "1") if self.provider_version is None else self.provider_version,
+            "observation provider_version",
+        )
+        schema_version = _canonical_schema_string(
+            (schema.rsplit("@", 1)[1] if "@" in schema else "1")
+            if self.schema_version is None
+            else self.schema_version,
+            "observation schema_version",
+        )
+        try:
+            max_age_ticks = canonical_int(self.max_age_ticks, "observation max_age_ticks")
+        except (TypeError, ValueError) as error:
+            raise ObservationSchemaError("max_age_ticks must be a non-negative integer") from error
+        if max_age_ticks < 0:
+            raise ObservationSchemaError("max_age_ticks must be a non-negative integer")
+        if not isinstance(self.failure_policy, ProviderFailurePolicy):
+            raise ObservationSchemaError("failure_policy must be ProviderFailurePolicy")
+        object.__setattr__(self, "shape", shape)
+        object.__setattr__(self, "schema", schema)
+        object.__setattr__(self, "dtype", dtype)
+        object.__setattr__(self, "frame", frame)
+        object.__setattr__(self, "unit", unit)
+        object.__setattr__(self, "provider", provider)
+        object.__setattr__(self, "provider_version", provider_version)
+        object.__setattr__(self, "schema_version", schema_version)
+        object.__setattr__(self, "max_age_ticks", max_age_ticks)
+        object.__setattr__(self, "provenance", _freeze_mapping(self.provenance))
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderLifecycleContext:
+    run_id: str
+    generation: int
+    seed: int
+
+
+@dataclass(frozen=True, slots=True)
+class ObservationContext:
+    run_id: str
+    generation: int
+    sim_tick: int
+    sim_time_s: float
+    sequence: int
+    captured_monotonic_ns: int
+    schema_version: str
+    source: ObservationReadPort
+
+    @property
+    def tick(self) -> int:
+        return self.sim_tick
+
+    @property
+    def sim_time_seconds(self) -> float:
+        return self.sim_time_s
+
+    @property
+    def wall_time_seconds(self) -> float:
+        return self.captured_monotonic_ns / 1_000_000_000
+
+
+@runtime_checkable
+class ObservationProvider(Protocol):
+    @property
+    def descriptor(self) -> ObservationDescriptor: ...
+
+    def sample(self, context: ObservationContext) -> object: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _RegisteredProvider:
+    provider: ObservationProvider
+    descriptor: ObservationDescriptor
+
+
+class ObservationReadPort:
+    """Capability-limited backend facade exposed to providers."""
+
+    __slots__ = ("__read",)
+
+    def __init__(self, reader: Callable[[str, str], object]):
+        self.__read = reader
+
+    def read(self, entity_id: EntityId | str, provider_key: ObservationKey | str) -> object:
+        entity = entity_id.value if isinstance(entity_id, EntityId) else entity_id
+        key = provider_key.value if isinstance(provider_key, ObservationKey) else provider_key
+        try:
+            entity = canonical_string(entity, "observation read entity_id")
+            key = canonical_string(key, "observation read provider_key")
+        except (TypeError, ValueError) as error:
+            raise TypeError("observation read requires string or canonical identifiers") from error
+        return self.__read(entity, key)
+
+
+class BackendObservationProvider:
+    def __init__(self, descriptor: ObservationDescriptor):
+        self._descriptor = descriptor
+
+    @property
+    def descriptor(self) -> ObservationDescriptor:
+        return self._descriptor
+
+    def sample(self, context: ObservationContext) -> object:
+        return context.source.read(self.descriptor.entity_id, self.descriptor.key)
+
+
+@dataclass(frozen=True, slots=True)
+class ObservationSample:
+    key: ObservationKey
+    entity_id: EntityId
+    value: object | None
+    schema: str
+    schema_version: str
+    shape: tuple[int, ...]
+    dtype: str
+    frame: str
+    unit: str
+    provider: str
+    provider_version: str
+    run_id: str
+    generation: int
+    sim_tick: int
+    sim_time_s: float
+    sequence: int
+    captured_monotonic_ns: int
+    provenance: Mapping[str, Any]
+    freshness: Freshness
+    age_ticks: int = 0
+    error_code: str | None = None
+    error_message: str | None = None
+
+    def __post_init__(self) -> None:
+        run_id = _canonical_schema_string(self.run_id, "observation sample run_id")
+        schema = _canonical_schema_string(self.schema, "observation sample schema")
+        schema_version = _canonical_schema_string(
+            self.schema_version,
+            "observation sample schema_version",
+        )
+        frame = _canonical_schema_string(self.frame, "observation sample frame")
+        unit = _canonical_schema_string(self.unit, "observation sample unit")
+        provider = _canonical_schema_string(self.provider, "observation sample provider")
+        provider_version = _canonical_schema_string(
+            self.provider_version,
+            "observation sample provider_version",
+        )
+        error_code = (
+            None
+            if self.error_code is None
+            else _canonical_schema_string(self.error_code, "observation sample error_code", allow_empty=True)
+        )
+        error_message = (
+            None
+            if self.error_message is None
+            else _canonical_schema_string(self.error_message, "observation sample error_message", allow_empty=True)
+        )
+        generation, sim_tick, sim_time_s, sequence, captured_monotonic_ns = _validate_envelope(
+            run_id,
+            self.generation,
+            self.sim_tick,
+            self.sim_time_s,
+            self.sequence,
+            self.captured_monotonic_ns,
+        )
+        try:
+            age_ticks = canonical_int(self.age_ticks, "observation sample age_ticks")
+        except (TypeError, ValueError) as error:
+            raise ObservationSchemaError("observation sample age_ticks must be non-negative") from error
+        if age_ticks < 0:
+            raise ObservationSchemaError("observation sample age_ticks must be non-negative")
+        dtype_text = _canonical_schema_string(self.dtype, "observation sample dtype")
+        try:
+            dtype = normalize_primitive_numpy_dtype(dtype_text, "observation sample dtype")
+        except ValueError as error:
+            raise ObservationSchemaError(bounded_exception_text(error)) from error
+        object.__setattr__(self, "run_id", run_id)
+        object.__setattr__(self, "schema", schema)
+        object.__setattr__(self, "schema_version", schema_version)
+        object.__setattr__(self, "dtype", dtype)
+        object.__setattr__(self, "frame", frame)
+        object.__setattr__(self, "unit", unit)
+        object.__setattr__(self, "provider", provider)
+        object.__setattr__(self, "provider_version", provider_version)
+        object.__setattr__(self, "error_code", error_code)
+        object.__setattr__(self, "error_message", error_message)
+        object.__setattr__(self, "generation", generation)
+        object.__setattr__(self, "sim_tick", sim_tick)
+        object.__setattr__(self, "sim_time_s", sim_time_s)
+        object.__setattr__(self, "sequence", sequence)
+        object.__setattr__(self, "captured_monotonic_ns", captured_monotonic_ns)
+        object.__setattr__(self, "age_ticks", age_ticks)
+        object.__setattr__(self, "value", freeze_observation_value(self.value))
+        object.__setattr__(self, "provenance", _freeze_mapping(self.provenance))
+
+    @property
+    def tick(self) -> int:
+        return self.sim_tick
+
+    @property
+    def sim_time_seconds(self) -> float:
+        return self.sim_time_s
+
+    @property
+    def wall_time_seconds(self) -> float:
+        return self.captured_monotonic_ns / 1_000_000_000
+
+
+@dataclass(frozen=True, slots=True)
+class ObservationSnapshot:
+    run_id: str
+    generation: int
+    sim_tick: int
+    sim_time_s: float
+    sequence: int
+    captured_monotonic_ns: int
+    schema_version: str
+    values: Mapping[str, ObservationSample]
+
+    def __post_init__(self) -> None:
+        run_id = _canonical_schema_string(self.run_id, "observation snapshot run_id")
+        schema_version = _canonical_schema_string(
+            self.schema_version,
+            "observation snapshot schema_version",
+        )
+        generation, sim_tick, sim_time_s, sequence, captured_monotonic_ns = _validate_envelope(
+            run_id,
+            self.generation,
+            self.sim_tick,
+            self.sim_time_s,
+            self.sequence,
+            self.captured_monotonic_ns,
+        )
+        values = dict(self.values)
+        for key, sample in values.items():
+            if type(key) is not str:
+                raise ObservationSchemaError("observation snapshot mappings require exact builtin string keys")
+            if key != sample.key.value:
+                raise ObservationSchemaError("snapshot key does not match sample descriptor")
+            envelope = (
+                sample.run_id,
+                sample.generation,
+                sample.sim_tick,
+                sample.sim_time_s,
+                sample.sequence,
+                sample.captured_monotonic_ns,
+            )
+            expected = (
+                run_id,
+                generation,
+                sim_tick,
+                sim_time_s,
+                sequence,
+                captured_monotonic_ns,
+            )
+            if envelope != expected:
+                raise ObservationSchemaError("snapshot contains a cross-envelope sample")
+        object.__setattr__(self, "run_id", run_id)
+        object.__setattr__(self, "schema_version", schema_version)
+        object.__setattr__(self, "generation", generation)
+        object.__setattr__(self, "sim_tick", sim_tick)
+        object.__setattr__(self, "sim_time_s", sim_time_s)
+        object.__setattr__(self, "sequence", sequence)
+        object.__setattr__(self, "captured_monotonic_ns", captured_monotonic_ns)
+        object.__setattr__(self, "values", MappingProxyType(values))
+
+    @property
+    def tick(self) -> int:
+        return self.sim_tick
+
+    @property
+    def sim_time_seconds(self) -> float:
+        return self.sim_time_s
+
+    @property
+    def wall_time_seconds(self) -> float:
+        return self.captured_monotonic_ns / 1_000_000_000
+
+
+@dataclass(frozen=True, slots=True)
+class ObservationGenerationBarrier:
+    """Typed reset boundary in an observation subscription stream."""
+
+    run_id: str
+    previous_generation: int
+    generation: int
+    sequence: int
+    captured_monotonic_ns: int
+    schema_version: str = OBSERVATION_BARRIER_SCHEMA_VERSION
+    event: str = "generation_barrier"
+
+    def __post_init__(self) -> None:
+        run_id = _canonical_schema_string(self.run_id, "generation barrier run_id")
+        schema_version = _canonical_schema_string(
+            self.schema_version,
+            "generation barrier schema_version",
+        )
+        event = _canonical_schema_string(self.event, "generation barrier event")
+        try:
+            previous_generation = canonical_int(self.previous_generation, "previous observation generation")
+            generation = canonical_int(self.generation, "observation generation")
+            sequence = canonical_int(self.sequence, "generation barrier sequence")
+            captured_monotonic_ns = canonical_int(
+                self.captured_monotonic_ns,
+                "generation barrier timestamp",
+            )
+        except (TypeError, ValueError) as error:
+            raise ObservationSchemaError("generation barrier counters must be integers") from error
+        if previous_generation <= 0 or generation != previous_generation + 1:
+            raise ObservationSchemaError("generation barrier generations must be consecutive")
+        if sequence <= 0 or captured_monotonic_ns <= 0:
+            raise ObservationSchemaError("generation barrier sequence/timestamp are invalid")
+        if event != "generation_barrier":
+            raise ObservationSchemaError("generation barrier event tag is invalid")
+        object.__setattr__(self, "run_id", run_id)
+        object.__setattr__(self, "schema_version", schema_version)
+        object.__setattr__(self, "event", event)
+        object.__setattr__(self, "previous_generation", previous_generation)
+        object.__setattr__(self, "generation", generation)
+        object.__setattr__(self, "sequence", sequence)
+        object.__setattr__(self, "captured_monotonic_ns", captured_monotonic_ns)
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderFailure:
+    key: ObservationKey
+    required: bool
+    failure_policy: ProviderFailurePolicy
+    code: str
+    message: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.key, ObservationKey):
+            raise ObservationSchemaError("provider failure key must be ObservationKey")
+        object.__setattr__(self, "code", _canonical_schema_string(self.code, "provider failure code"))
+        object.__setattr__(
+            self,
+            "message",
+            _canonical_schema_string(self.message, "provider failure message", allow_empty=True),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CollectionResult:
+    snapshot: ObservationSnapshot
+    failures: tuple[ProviderFailure, ...]
+
+
+ObservationStreamItem = ObservationGenerationBarrier | ObservationSnapshot
+
+
+class ObservationSubscription:
+    def __init__(
+        self,
+        capacity: int,
+        overflow: SubscriptionOverflowPolicy,
+        current_generation: int,
+    ):
+        if not isinstance(capacity, int) or isinstance(capacity, bool) or capacity <= 0:
+            raise ValueError("subscription capacity must be a positive integer")
+        self._capacity = capacity
+        self._overflow = overflow
+        self._items: deque[ObservationStreamItem] = deque()
+        # Generations are strictly monotonic and stream items are ordered.  A
+        # single watermark therefore carries the same causality information as
+        # retaining every barrier generation, without growing for the lifetime
+        # of a long-running subscription.
+        self._delivered_generation = current_generation
+        self._dropped = 0
+        self._closed = False
+        self._condition = threading.Condition()
+
+    @property
+    def dropped(self) -> int:
+        with self._condition:
+            return self._dropped
+
+    @property
+    def closed(self) -> bool:
+        with self._condition:
+            return self._closed
+
+    def _publish(self, item: ObservationStreamItem) -> bool:
+        disconnect = False
+        with self._condition:
+            if self._closed:
+                return False
+            if isinstance(item, ObservationSnapshot) and item.generation > 1:
+                barrier_available = item.generation == self._delivered_generation or any(
+                    isinstance(queued, ObservationGenerationBarrier) and queued.generation == item.generation
+                    for queued in self._items
+                )
+                if not barrier_available:
+                    self._dropped += 1
+                    return True
+            if len(self._items) >= self._capacity:
+                self._dropped += 1
+                if self._overflow is SubscriptionOverflowPolicy.DROP_NEWEST:
+                    return True
+                if self._overflow is SubscriptionOverflowPolicy.DISCONNECT:
+                    self._items.clear()
+                    self._closed = True
+                    self._condition.notify_all()
+                    disconnect = True
+                else:
+                    if isinstance(item, ObservationSnapshot):
+                        removable = next(
+                            (
+                                index
+                                for index, queued in enumerate(self._items)
+                                if isinstance(queued, ObservationSnapshot)
+                            ),
+                            None,
+                        )
+                        if removable is None:
+                            return True
+                        del self._items[removable]
+                    else:
+                        removed = self._items.popleft()
+                        if isinstance(removed, ObservationGenerationBarrier):
+                            while (
+                                self._items
+                                and isinstance(self._items[0], ObservationSnapshot)
+                                and self._items[0].generation == removed.generation
+                            ):
+                                self._items.popleft()
+                                self._dropped += 1
+            if not disconnect:
+                self._items.append(item)
+                self._condition.notify()
+        return not disconnect
+
+    def get(self, timeout: float | None = None) -> ObservationStreamItem:
+        timeout = normalize_timeout(timeout, "observation subscription timeout")
+        with self._condition:
+            available = self._condition.wait_for(lambda: bool(self._items) or self._closed, timeout)
+            if not available:
+                raise TimeoutError("observation subscription timed out")
+            if not self._items:
+                raise RuntimeError("observation subscription is closed")
+            item = self._items.popleft()
+            if isinstance(item, ObservationGenerationBarrier):
+                self._delivered_generation = item.generation
+            return item
+
+    def close(self) -> None:
+        with self._condition:
+            self._closed = True
+            self._condition.notify_all()
+
+    def __enter__(self) -> ObservationSubscription:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+
+class ObservationHub:
+    """Ordered providers, immutable snapshots, and typed generation queries."""
+
+    def __init__(self, history_capacity: int = 256, *, run_id: str | None = None):
+        if not isinstance(history_capacity, int) or isinstance(history_capacity, bool) or history_capacity <= 0:
+            raise ValueError("observation history capacity must be a positive integer")
+        self._run_id = _canonical_schema_string(
+            uuid.uuid4().hex if run_id is None else run_id,
+            "observation hub run_id",
+        )
+        self._providers: dict[str, _RegisteredProvider] = {}
+        self._history: deque[ObservationSnapshot] = deque(maxlen=history_capacity)
+        self._by_tick: dict[tuple[int, int], ObservationSnapshot] = {}
+        self._subscriptions: set[ObservationSubscription] = set()
+        self._generation = 0
+        self._sequence = 0
+        self._latest: ObservationSnapshot | None = None
+        self._sealed = False
+        self._prepared = False
+        self._owned_providers: list[_RegisteredProvider] = []
+        self._closed = False
+        self._lock = threading.RLock()
+        self._collection_lock = threading.Lock()
+
+    @property
+    def run_id(self) -> str:
+        return self._run_id
+
+    @property
+    def generation(self) -> int:
+        with self._lock:
+            return self._generation
+
+    @property
+    def descriptors(self) -> tuple[ObservationDescriptor, ...]:
+        with self._lock:
+            return tuple(registration.descriptor for registration in self._providers.values())
+
+    def register(self, provider: ObservationProvider) -> None:
+        if not isinstance(provider, ObservationProvider):
+            raise TypeError("provider does not implement ObservationProvider")
+        descriptor = provider.descriptor
+        if not isinstance(descriptor, ObservationDescriptor):
+            raise TypeError("provider descriptor must be ObservationDescriptor")
+        registration = _RegisteredProvider(provider, descriptor)
+        with self._lock:
+            if self._sealed:
+                raise RuntimeError("observation providers are sealed after runtime prepare")
+            if descriptor.key.value in self._providers:
+                raise ValueError(f"duplicate observation provider key: {descriptor.key.value}")
+            self._providers[descriptor.key.value] = registration
+
+    def seal(self) -> None:
+        with self._lock:
+            self._sealed = True
+
+    def prepare(self, *, generation: int, seed: int) -> None:
+        context = ProviderLifecycleContext(self._run_id, generation, seed)
+        with self._lock:
+            providers = tuple(self._providers.values())
+            if self._prepared:
+                raise RuntimeError("observation providers are already prepared")
+        for registration in providers:
+            provider = registration.provider
+            try:
+                method = getattr(provider, "prepare", None)
+                if method is not None:
+                    method(context)
+            except Exception as error:
+                message = _bounded_error_text(error)
+                raise ObservationError(
+                    f"observation provider {registration.descriptor.provider!r} prepare failed: {message}"
+                ) from error
+            self._owned_providers.append(registration)
+        with self._lock:
+            self._prepared = True
+
+    def reset(self, *, generation: int, seed: int) -> None:
+        context = ProviderLifecycleContext(self._run_id, generation, seed)
+        with self._lock:
+            providers = tuple(self._providers.values())
+        for registration in providers:
+            try:
+                method = getattr(registration.provider, "reset", None)
+                if method is not None:
+                    method(context)
+            except Exception as error:
+                message = _bounded_error_text(error)
+                raise ObservationError(
+                    f"observation provider {registration.descriptor.provider!r} reset failed: {message}"
+                ) from error
+
+    def begin_generation(self, generation: int) -> ObservationGenerationBarrier | None:
+        try:
+            generation = canonical_int(generation, "observation generation")
+        except (TypeError, ValueError) as error:
+            raise ValueError("generation must be a positive integer") from error
+        if generation <= 0:
+            raise ValueError("generation must be a positive integer")
+        with self._collection_lock:
+            with self._lock:
+                if generation <= self._generation:
+                    raise ValueError("observation generation must increase monotonically")
+                previous = self._generation
+                barrier = None
+                if previous > 0:
+                    self._sequence += 1
+                    barrier = ObservationGenerationBarrier(
+                        run_id=self._run_id,
+                        previous_generation=previous,
+                        generation=generation,
+                        sequence=self._sequence,
+                        captured_monotonic_ns=time.monotonic_ns(),
+                    )
+                self._generation = generation
+                self._latest = None
+                subscriptions = tuple(self._subscriptions)
+            if barrier is not None:
+                disconnected: list[ObservationSubscription] = []
+                for subscription in subscriptions:
+                    if not subscription._publish(barrier):
+                        disconnected.append(subscription)
+                if disconnected:
+                    with self._lock:
+                        self._subscriptions.difference_update(disconnected)
+            return barrier
+
+    def collect(
+        self,
+        *,
+        tick: int,
+        sim_time_seconds: float,
+        generation: int,
+        read: Callable[[str, str], object],
+        wall_time_seconds: float | None = None,
+        captured_monotonic_ns: int | None = None,
+    ) -> CollectionResult:
+        try:
+            tick = canonical_int(tick, "observation tick")
+            generation = canonical_int(generation, "observation generation")
+            sim_time_seconds = canonical_float(sim_time_seconds, "observation simulation time")
+            if captured_monotonic_ns is not None:
+                captured_monotonic_ns = canonical_int(
+                    captured_monotonic_ns,
+                    "observation captured_monotonic_ns",
+                )
+            if wall_time_seconds is not None:
+                wall_time_seconds = canonical_float(wall_time_seconds, "observation wall time")
+        except (TypeError, ValueError) as error:
+            raise ObservationSchemaError("observation collection envelope is invalid") from error
+        if (
+            tick < 0
+            or generation <= 0
+            or not math.isfinite(sim_time_seconds)
+            or sim_time_seconds < 0.0
+            or (captured_monotonic_ns is not None and captured_monotonic_ns <= 0)
+            or (wall_time_seconds is not None and (not math.isfinite(wall_time_seconds) or wall_time_seconds < 0.0))
+        ):
+            raise ObservationSchemaError("observation collection envelope is invalid")
+        captured = (
+            captured_monotonic_ns
+            if captured_monotonic_ns is not None
+            else (time.monotonic_ns() if wall_time_seconds is None else max(1, int(wall_time_seconds * 1_000_000_000)))
+        )
+        with self._collection_lock:
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("observation hub is closed")
+                if generation != self._generation:
+                    raise ValueError("observation collection generation does not match current generation")
+                if self._latest is not None and tick <= self._latest.sim_tick:
+                    raise ValueError("observation tick must advance within a generation")
+                providers = tuple(self._providers.values())
+                sequence = self._sequence + 1
+            context = ObservationContext(
+                run_id=self._run_id,
+                generation=generation,
+                sim_tick=tick,
+                sim_time_s=sim_time_seconds,
+                sequence=sequence,
+                captured_monotonic_ns=captured,
+                schema_version=OBSERVATION_SCHEMA_VERSION,
+                source=ObservationReadPort(read),
+            )
+            samples: dict[str, ObservationSample] = {}
+            failures: list[ProviderFailure] = []
+            for registration in providers:
+                descriptor = registration.descriptor
+                try:
+                    value = registration.provider.sample(context)
+                    _validate_value(descriptor, value)
+                    sample = _sample(descriptor, context, value, Freshness.FRESH)
+                except ObservationMissingError as error:
+                    message = _bounded_error_text(error)
+                    sample = _sample(
+                        descriptor,
+                        context,
+                        None,
+                        Freshness.MISSING,
+                        error_code="missing",
+                        error_message=message,
+                    )
+                    failures.append(
+                        ProviderFailure(
+                            descriptor.key,
+                            descriptor.required,
+                            descriptor.failure_policy,
+                            "missing",
+                            message,
+                        )
+                    )
+                except Exception as error:
+                    code = "schema" if isinstance(error, ObservationSchemaError) else "provider_error"
+                    message = _bounded_error_text(error)
+                    sample = _sample(
+                        descriptor,
+                        context,
+                        None,
+                        Freshness.ERROR,
+                        error_code=code,
+                        error_message=message,
+                    )
+                    failures.append(
+                        ProviderFailure(
+                            descriptor.key,
+                            descriptor.required,
+                            descriptor.failure_policy,
+                            code,
+                            message,
+                        )
+                    )
+                samples[descriptor.key.value] = sample
+            snapshot = ObservationSnapshot(
+                run_id=self._run_id,
+                generation=generation,
+                sim_tick=tick,
+                sim_time_s=sim_time_seconds,
+                sequence=sequence,
+                captured_monotonic_ns=captured,
+                schema_version=OBSERVATION_SCHEMA_VERSION,
+                values=samples,
+            )
+            self._publish(snapshot)
+            return CollectionResult(snapshot=snapshot, failures=tuple(failures))
+
+    def _publish(self, snapshot: ObservationSnapshot) -> None:
+        with self._lock:
+            if len(self._history) == self._history.maxlen:
+                evicted = self._history[0]
+                self._by_tick.pop((evicted.generation, evicted.sim_tick), None)
+            self._history.append(snapshot)
+            self._by_tick[(snapshot.generation, snapshot.sim_tick)] = snapshot
+            self._latest = snapshot
+            self._sequence = snapshot.sequence
+            subscriptions = tuple(self._subscriptions)
+        disconnected: list[ObservationSubscription] = []
+        for subscription in subscriptions:
+            if not subscription._publish(snapshot):
+                disconnected.append(subscription)
+        if disconnected:
+            with self._lock:
+                self._subscriptions.difference_update(disconnected)
+
+    def latest_snapshot(self, *, generation: int | None = None) -> ObservationSnapshot:
+        with self._lock:
+            requested = self._generation if generation is None else generation
+            if self._latest is None or self._latest.generation != requested:
+                raise ObservationHistoryUnavailableError(f"no observation snapshot for generation {requested}")
+            return self._latest
+
+    def snapshot(self, tick: int, *, generation: int | None = None) -> ObservationSnapshot:
+        with self._lock:
+            requested = self._generation if generation is None else generation
+            snapshot = self._by_tick.get((requested, tick))
+            if snapshot is None:
+                raise ObservationHistoryUnavailableError(
+                    f"observation generation {requested} tick {tick} is unavailable or evicted"
+                )
+            return snapshot
+
+    def latest(
+        self,
+        key: ObservationKey | str,
+        *,
+        generation: int | None = None,
+        current_tick: int | None = None,
+        max_age_ticks: int | None = None,
+        allow_stale: bool = False,
+    ) -> ObservationSample:
+        value = key.value if isinstance(key, ObservationKey) else key
+        snapshot = self.latest_snapshot(generation=generation)
+        sample = snapshot.values.get(value)
+        if sample is None:
+            available = ", ".join(sorted(snapshot.values)) or "<none>"
+            raise ObservationMissingError(f"observation {value!r} is not registered; available: {available}")
+        if sample.freshness is Freshness.MISSING:
+            raise ObservationMissingError(
+                sample.error_message or f"observation {value!r} is missing for tick {snapshot.sim_tick}"
+            )
+        if sample.freshness is Freshness.ERROR:
+            raise ObservationError(sample.error_message or f"observation {value!r} failed for tick {snapshot.sim_tick}")
+        now_tick = snapshot.sim_tick if current_tick is None else current_tick
+        if now_tick < sample.sim_tick:
+            raise ValueError("current_tick cannot precede the sample tick")
+        age = now_tick - sample.sim_tick
+        if max_age_ticks is None:
+            max_age_ticks = self._providers[value].descriptor.max_age_ticks
+        if not isinstance(max_age_ticks, int) or isinstance(max_age_ticks, bool) or max_age_ticks < 0:
+            raise ValueError("max_age_ticks must be a non-negative integer")
+        if age > max_age_ticks and sample.freshness is Freshness.FRESH:
+            stale = replace(sample, freshness=Freshness.STALE, age_ticks=age)
+            if not allow_stale:
+                raise ObservationStaleError(f"observation {value!r} is stale by {age} ticks (limit {max_age_ticks})")
+            return stale
+        return replace(sample, age_ticks=age)
+
+    def subscribe(
+        self,
+        capacity: int = 16,
+        overflow: SubscriptionOverflowPolicy = SubscriptionOverflowPolicy.DROP_OLDEST,
+    ) -> ObservationSubscription:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("observation hub is closed")
+            self._subscriptions = {subscription for subscription in self._subscriptions if not subscription.closed}
+            subscription = ObservationSubscription(capacity, overflow, self._generation)
+            self._subscriptions.add(subscription)
+        return subscription
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            providers = tuple(reversed(tuple(self._owned_providers)))
+            self._owned_providers.clear()
+            subscriptions = tuple(self._subscriptions)
+            self._subscriptions.clear()
+        for subscription in subscriptions:
+            subscription.close()
+        errors: list[tuple[str, BaseException]] = []
+        for registration in providers:
+            try:
+                method = getattr(registration.provider, "close", None)
+                if method is not None:
+                    method()
+            except Exception as error:
+                identity = registration.descriptor.provider or registration.descriptor.key.value
+                errors.append((identity, error))
+        if errors:
+            identity, error = errors[0]
+            message = _bounded_error_text(error)
+            raise ObservationError(f"observation provider {identity!r} close failed: {message}") from error
+
+
+def _sample(
+    descriptor: ObservationDescriptor,
+    context: ObservationContext,
+    value: object | None,
+    freshness: Freshness,
+    *,
+    error_code: str | None = None,
+    error_message: str | None = None,
+) -> ObservationSample:
+    provenance = dict(descriptor.provenance)
+    provenance.setdefault("provider_key", descriptor.key.value)
+    provenance.setdefault("entity_id", descriptor.entity_id.value)
+    return ObservationSample(
+        key=descriptor.key,
+        entity_id=descriptor.entity_id,
+        value=value,
+        schema=descriptor.schema,
+        schema_version=descriptor.schema_version or "1",
+        shape=descriptor.shape,
+        dtype=descriptor.dtype,
+        frame=descriptor.frame,
+        unit=descriptor.unit,
+        provider=descriptor.provider or descriptor.key.value,
+        provider_version=descriptor.provider_version or "1",
+        run_id=context.run_id,
+        generation=context.generation,
+        sim_tick=context.sim_tick,
+        sim_time_s=context.sim_time_s,
+        sequence=context.sequence,
+        captured_monotonic_ns=context.captured_monotonic_ns,
+        provenance=provenance,
+        freshness=freshness,
+        error_code=error_code,
+        error_message=error_message,
+    )
+
+
+def _validate_value(descriptor: ObservationDescriptor, value: object) -> None:
+    try:
+        import numpy as np
+
+        array = np.asarray(value)
+    except Exception as error:
+        message = _bounded_error_text(error)
+        raise ObservationSchemaError(f"value cannot be represented as an array: {message}") from error
+    try:
+        dtype = normalize_primitive_numpy_dtype(array.dtype, "observation value dtype")
+    except ValueError as error:
+        raise ObservationSchemaError(bounded_exception_text(error)) from error
+    shape = tuple(int(size) for size in array.shape)
+    if shape != descriptor.shape:
+        raise ObservationSchemaError(
+            f"provider {descriptor.key.value!r} returned shape {shape}, expected {descriptor.shape}"
+        )
+    if dtype != descriptor.dtype:
+        raise ObservationSchemaError(
+            f"provider {descriptor.key.value!r} returned dtype {dtype!r}, expected {descriptor.dtype!r}"
+        )
+    if array.dtype.kind in "fc" and not bool(np.isfinite(array).all()):
+        raise ObservationSchemaError(f"provider {descriptor.key.value!r} returned non-finite data")
+
+
+def _validate_frame(frame: object) -> None:
+    if not isinstance(frame, str) or not _FRAME.fullmatch(frame):
+        raise ObservationSchemaError(f"observation frame {frame!r} is invalid")
+    # Canonical unqualified frame classes are intentionally small. Entity-specific
+    # frame IDs remain extensible through a namespace separator (robot.base,
+    # robot/tool, camera:sensor), while accidental unknown bare words fail early.
+    if frame not in _FRAME_ROOTS and not any(separator in frame for separator in (".", "/", ":")):
+        raise ObservationSchemaError(f"observation frame {frame!r} is unknown")
+
+
+def _validate_envelope(
+    run_id: object,
+    generation: object,
+    sim_tick: object,
+    sim_time_s: object,
+    sequence: object,
+    captured_monotonic_ns: object,
+) -> tuple[int, int, float, int, int]:
+    if not isinstance(run_id, str) or not run_id:
+        raise ObservationSchemaError("observation envelope requires run_id")
+    try:
+        normalized = (
+            canonical_int(generation, "observation generation"),
+            canonical_int(sim_tick, "observation sim_tick"),
+            canonical_float(sim_time_s, "observation sim_time_s"),
+            canonical_int(sequence, "observation sequence"),
+            canonical_int(captured_monotonic_ns, "observation captured_monotonic_ns"),
+        )
+    except (TypeError, ValueError) as error:
+        raise ObservationSchemaError("observation envelope counters must be integers") from error
+    generation_value, sim_tick_value, sim_time_value, sequence_value, captured_value = normalized
+    if generation_value <= 0 or sim_tick_value < 0 or sequence_value <= 0 or captured_value <= 0:
+        raise ObservationSchemaError("observation envelope counters are invalid")
+    if not math.isfinite(sim_time_value) or sim_time_value < 0:
+        raise ObservationSchemaError("observation envelope sim_time_s is invalid")
+    return normalized
+
+
+def freeze_observation_value(value: object) -> object:
+    """Recursively freeze supported values; reject opaque mutable custom objects."""
+
+    if value is None:
+        return None
+    # Builtin scalar subclasses may carry an instance dictionary containing a
+    # backend-native handle.  Reconstruct exact builtins before publication.
+    if isinstance(value, bool):
+        return bool(value)
+    if isinstance(value, str):
+        return canonical_string(value, "observation string", allow_empty=True)
+    if isinstance(value, bytes):
+        return bytes.__getitem__(value, slice(None))
+    if isinstance(value, int):
+        return int.__int__(value)
+    if isinstance(value, float):
+        return float.__float__(value)
+    if isinstance(value, complex):
+        return complex.__add__(value, 0j)
+    try:
+        import numpy as np
+
+        if isinstance(value, np.ndarray):
+            copied = np.array(value, copy=True, subok=False)
+            try:
+                normalize_primitive_numpy_dtype(copied.dtype, "observation array dtype")
+            except ValueError as error:
+                raise ObservationSchemaError(bounded_exception_text(error)) from error
+            copied.flags.writeable = False
+            return copied
+        if isinstance(value, np.generic):
+            try:
+                normalize_primitive_numpy_dtype(value.dtype, "observation scalar dtype")
+            except ValueError as error:
+                raise ObservationSchemaError(bounded_exception_text(error)) from error
+            return freeze_observation_value(value.item())
+    except ImportError:
+        pass
+    if is_dataclass(value) and not isinstance(value, type):
+        return _freeze_mapping({item.name: getattr(value, item.name) for item in fields(value)})
+    freezer = getattr(value, "__fastsim_freeze__", None)
+    if freezer is not None:
+        return freeze_observation_value(freezer())
+    if isinstance(value, Mapping):
+        return _freeze_mapping(value)
+    if isinstance(value, (list, tuple)):
+        return tuple(freeze_observation_value(item) for item in value)
+    if isinstance(value, (set, frozenset)):
+        return frozenset(freeze_observation_value(item) for item in value)
+    raise ObservationSchemaError(
+        f"unsupported observation value type {bounded_type_name(value)}; "
+        "return arrays, scalars, containers, dataclasses, or __fastsim_freeze__"
+    )
+
+
+def _freeze_mapping(value: Mapping[str, Any]) -> Mapping[str, Any]:
+    frozen: dict[str, Any] = {}
+    for key, item in value.items():
+        if type(key) is not str:
+            raise ObservationSchemaError("observation mappings require exact builtin string keys")
+        frozen[key] = freeze_observation_value(item)
+    return MappingProxyType(frozen)

@@ -1,0 +1,1895 @@
+"""Private RuntimeBackend and actuation port over UniRoboSim's public API."""
+
+from __future__ import annotations
+
+import math
+import re
+import secrets
+import threading
+from collections import deque
+from collections.abc import Callable, Iterable, Mapping
+from contextlib import suppress
+from dataclasses import dataclass, replace
+from importlib import import_module, metadata
+from types import MappingProxyType
+from typing import Any, cast
+
+import numpy as np
+
+from fastsim.control import (
+    ActuatorResource,
+    AppliedControlFrame,
+    AuthorityActuationPort,
+    ControllerId,
+    ResourceSet,
+    TerminalPolicy,
+)
+from fastsim.control.errors import ControlBackendError
+from fastsim.plan import ExecutionPlan, content_digest
+from fastsim.runtime import (
+    AuthorityGuard,
+    BackendTick,
+    ObservationMissingError,
+    RuntimeInvariantError,
+    ThreadAffinityError,
+    WorldStateFieldSchema,
+    WorldStateValue,
+)
+from fastsim.runtime._validation import (
+    bounded_exception_text,
+    bounded_type_name,
+    canonical_float,
+    canonical_int,
+    canonical_string,
+)
+
+from .asset_validation import LocalArticulationAssetError, validate_local_articulation_asset
+from .discovery import PROVIDER_ENTRY_POINT_GROUP, ProviderEntryPoint, ProviderEntryPointSource
+from .projection import ProjectedArticulation, UniRoboSimProjection
+
+_POSITION_CONTROLLER = "joint.passthrough@1"
+_POSITION_SPACE = "joint.position@1"
+_LIFECYCLE_TRACE_CAPACITY = 256
+_APPLIED_CONTROL_TRACE_CAPACITY = 1024
+_AUTHORITY_REJECTION_CAPACITY = 64
+_RUNTIME_DIAGNOSTICS_TRACE_CAPACITY = 64
+_RUNTIME_DIAGNOSTICS_CAPABILITY = "runtime.diagnostics@1"
+_DIAGNOSTICS_MAX_DEPTH = 16
+_DIAGNOSTICS_MAX_CONTAINER_ITEMS = 1024
+_DIAGNOSTICS_MAX_TEXT = 4096
+_DIAGNOSTICS_MAX_KEY_TEXT = 256
+_DIAGNOSTICS_MAX_INT_BITS = 2048
+_PROVIDER_DIAGNOSTICS_MAX_NODES = 4096
+# The public snapshot combines two provider-origin graphs with every retained
+# internal trace.  One applied-control entry has eight scalar fields and three
+# sequences; each sequence can contain at most the portable container limit.
+# This formula is the finite worst-case node budget for all traces at capacity,
+# plus a conservative fixed allowance for the top-level scalar fields.
+_PUBLIC_DIAGNOSTICS_FIXED_NODES = 256
+_PUBLIC_DIAGNOSTICS_MAX_NODES = (
+    _PUBLIC_DIAGNOSTICS_FIXED_NODES
+    + 2 * _PROVIDER_DIAGNOSTICS_MAX_NODES
+    + 1
+    + _LIFECYCLE_TRACE_CAPACITY
+    + 1
+    + _APPLIED_CONTROL_TRACE_CAPACITY * (12 + 3 * _DIAGNOSTICS_MAX_CONTAINER_ITEMS)
+    + 1
+    + _AUTHORITY_REJECTION_CAPACITY * 7
+    + 1
+    + _RUNTIME_DIAGNOSTICS_TRACE_CAPACITY * 6
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _LiveArticulation:
+    projected: ProjectedArticulation
+    handle: object
+
+
+@dataclass(frozen=True, slots=True)
+class _CapturedArticulationState:
+    joint_positions: np.ndarray
+    joint_velocities: np.ndarray
+    joint_position_units: tuple[str, ...]
+    joint_velocity_units: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _PlanningSceneCapture:
+    """One authority-thread capture with the native identity kept private."""
+
+    catalog: object
+    state: object
+    provider_id: str
+    world_id: str
+    generation: int
+    tick: object
+
+
+@dataclass(frozen=True, slots=True)
+class _PlanningSceneDeltaCapture:
+    """One authority-thread delta with its native identity envelope."""
+
+    delta: object
+    provider_id: str
+    world_id: str
+    generation: int
+    tick: object
+
+
+@dataclass(frozen=True, slots=True)
+class _PlanningResourceOpen:
+    """Detached resource metadata returned across the authority mailbox."""
+
+    token: str
+    descriptor: object
+
+
+@dataclass(frozen=True, slots=True)
+class _NativePlanningLease:
+    """Adapter-only native lease state; this value never crosses authority."""
+
+    lease: object
+    descriptor: object
+    generation: int
+    read: Callable[..., object]
+    close: Callable[[], object]
+
+
+@dataclass(frozen=True, slots=True)
+class _NativePlanningCleanupLease:
+    """An unregistered native lease retained only for bounded close retry."""
+
+    lease: object
+    close: Callable[[], object] | None
+
+
+class _PlanningResourceFault(RuntimeError):
+    """Bounded adapter fault with no retained native exception graph."""
+
+    __slots__ = ("kind",)
+
+    def __init__(self, kind: str, message: str) -> None:
+        self.kind = kind
+        super().__init__(message)
+
+
+class _PlanningDeltaContinuityFault(RuntimeError):
+    """Stable signal requesting a full planning-scene recapture."""
+
+
+class _UniRoboSimAdapter(AuthorityActuationPort):
+    """Own exactly one Provider, Session and World on one authority thread."""
+
+    def __init__(
+        self,
+        projection: UniRoboSimProjection,
+        *,
+        entry_points: ProviderEntryPointSource | None = None,
+    ) -> None:
+        if not isinstance(projection, UniRoboSimProjection):
+            raise TypeError("projection must be UniRoboSimProjection")
+        if entry_points is not None and not callable(entry_points):
+            raise TypeError("entry_points must be callable or None")
+        self._projection = projection
+        self._entry_points = _backend_entry_points if entry_points is None else entry_points
+        self._guard = AuthorityGuard()
+        self._state = "new"
+        self._provider: object | None = None
+        self._provider_open_entered = False
+        self._session: object | None = None
+        self._world: object | None = None
+        self._live: dict[str, _LiveArticulation] = {}
+        self._generation = 0
+        self._local_tick = 0
+        self._native_origin_step = 0
+        self._native_origin_time = 0.0
+        self._state_cache_key: tuple[int, int] | None = None
+        self._state_cache: dict[str, _CapturedArticulationState] = {}
+        self._persistent_targets: dict[ActuatorResource, tuple[float, ...]] = {}
+        self._provider_id: str | None = None
+        self._provider_version: str | None = None
+        self._provider_descriptor: dict[str, object] | None = None
+        self._probe_report: dict[str, object] | None = None
+        self._selected_entry_point: dict[str, str] | None = None
+        self._last_reset_seed: int | None = None
+        self._trace: deque[str] = deque(maxlen=_LIFECYCLE_TRACE_CAPACITY)
+        self._trace_dropped = 0
+        self._applied_control_trace: deque[dict[str, object]] = deque(maxlen=_APPLIED_CONTROL_TRACE_CAPACITY)
+        self._applied_control_trace_dropped = 0
+        self._authority_rejections: deque[dict[str, object]] = deque(maxlen=_AUTHORITY_REJECTION_CAPACITY)
+        self._authority_rejections_dropped = 0
+        self._runtime_diagnostics_trace: deque[dict[str, object]] = deque(maxlen=_RUNTIME_DIAGNOSTICS_TRACE_CAPACITY)
+        self._runtime_diagnostics_trace_dropped = 0
+        self._native_state_reads = 0
+        self._native_commands = 0
+        self._world_close_attempts = 0
+        self._session_close_attempts = 0
+
+    @property
+    def generation(self) -> int:
+        return self._generation
+
+    def _planning_capture(self) -> _PlanningSceneCapture:
+        """Capture one coherent portable planning pair on simulation authority."""
+
+        self._require_prepared("planning_scene.capture")
+        api = _api()
+        world = cast(Any, self._required_world())
+        if not _invoke(
+            "planning_scene.protocol",
+            self._projection.backend.alias,
+            lambda: isinstance(world, api.PlanningSceneWorld),
+        ):
+            raise _runtime_error(
+                "planning_scene",
+                self._projection.backend.alias,
+                "PLANNING_SCENE_INCOMPLETE",
+            )
+        catalog = _invoke(
+            "planning_scene.catalog",
+            self._projection.backend.alias,
+            lambda: world.planning_scene_catalog(0),
+        )
+        state = _invoke(
+            "planning_scene.state",
+            self._projection.backend.alias,
+            lambda: world.planning_scene_state(0),
+        )
+        native_identity = _invoke(
+            "planning_scene.identity",
+            self._projection.backend.alias,
+            lambda: (world.world_id, world.tick),
+        )
+        if type(native_identity) is not tuple or len(native_identity) != 2 or self._provider_id is None:
+            raise _runtime_error(
+                "planning_scene",
+                self._projection.backend.alias,
+                "PLANNING_SCENE_INCOMPLETE",
+            )
+        if type(state) is not api.PlanningSceneState or state.tick != native_identity[1]:
+            raise _runtime_error(
+                "planning_scene",
+                self._projection.backend.alias,
+                "PLANNING_SCENE_INCOMPLETE",
+            )
+        self._validate_planning_axis_units(catalog, state)
+        local_tick = api.Tick(
+            self._local_tick,
+            self._local_tick * self._projection.physics_dt_seconds,
+        )
+        state = replace(state, tick=local_tick)
+        return _PlanningSceneCapture(
+            catalog=catalog,
+            state=state,
+            provider_id=self._provider_id,
+            world_id=native_identity[0],
+            generation=self._generation,
+            tick=local_tick,
+        )
+
+    def _planning_delta(self, base_sequence: int) -> _PlanningSceneDeltaCapture:
+        """Capture one exact Uni delta without releasing the native World."""
+
+        self._require_prepared("planning_scene.delta")
+        if type(base_sequence) is not int or base_sequence <= 0:
+            raise _runtime_error(
+                "planning_scene.delta",
+                self._projection.backend.alias,
+                "base sequence must be a positive exact integer",
+            )
+        api = _api()
+        world = cast(Any, self._required_world())
+        if not _invoke(
+            "planning_scene.protocol",
+            self._projection.backend.alias,
+            lambda: isinstance(world, api.PlanningSceneWorld),
+        ):
+            raise _runtime_error(
+                "planning_scene",
+                self._projection.backend.alias,
+                "PLANNING_SCENE_INCOMPLETE",
+            )
+        try:
+            delta = world.planning_scene_delta(base_sequence, 0)
+        except api.PlanningSceneDeltaContinuityError as error:
+            _scrub_exception(error)
+            raise _PlanningDeltaContinuityFault("planning delta continuity was lost") from None
+        except BaseException as error:
+            _scrub_exception(error)
+            raise _runtime_error(
+                "planning_scene.delta",
+                self._projection.backend.alias,
+                "PLANNING_SCENE_INCOMPLETE",
+            ) from None
+        native_identity = _invoke(
+            "planning_scene.delta_identity",
+            self._projection.backend.alias,
+            lambda: (world.world_id, world.tick),
+        )
+        if type(native_identity) is not tuple or len(native_identity) != 2 or self._provider_id is None:
+            raise _runtime_error(
+                "planning_scene.delta",
+                self._projection.backend.alias,
+                "PLANNING_SCENE_INCOMPLETE",
+            )
+        if type(delta) is not api.PlanningSceneDelta or delta.tick != native_identity[1]:
+            raise _runtime_error(
+                "planning_scene.delta",
+                self._projection.backend.alias,
+                "PLANNING_SCENE_INCOMPLETE",
+            )
+        local_tick = api.Tick(
+            self._local_tick,
+            self._local_tick * self._projection.physics_dt_seconds,
+        )
+        state = None if delta.state is None else replace(delta.state, tick=local_tick)
+        delta = replace(delta, tick=local_tick, state=state)
+        return _PlanningSceneDeltaCapture(
+            delta=delta,
+            provider_id=self._provider_id,
+            world_id=native_identity[0],
+            generation=self._generation,
+            tick=local_tick,
+        )
+
+    def _validate_planning_axis_units(self, catalog: object, state: object) -> None:
+        """Close native planning names and units against the frozen projection."""
+
+        api = _api()
+        if type(catalog) is not api.PlanningSceneCatalog or type(state) is not api.PlanningSceneState:
+            raise _runtime_error(
+                "planning_scene",
+                self._projection.backend.alias,
+                "PLANNING_SCENE_INCOMPLETE",
+            )
+        _invoke(
+            "planning_scene.validate",
+            self._projection.backend.alias,
+            lambda: state.validate_against(catalog),
+        )
+        joint_by_id = {joint.joint_id: joint for joint in catalog.joints}
+        state_by_entity = {item.entity_id: item for item in state.articulations}
+        for projected in self._projection.articulations:
+            matching_entities = tuple(item for item in catalog.entities if item.path == projected.path.value)
+            if len(matching_entities) != 1:
+                raise _runtime_error(
+                    "planning_scene",
+                    self._projection.backend.alias,
+                    "PLANNING_SCENE_INCOMPLETE",
+                )
+            entity = matching_entities[0]
+            try:
+                native_joints = tuple(joint_by_id[joint_id] for joint_id in entity.joint_ids)
+                articulation_state = state_by_entity[entity.entity_id]
+            except KeyError:
+                raise _runtime_error(
+                    "planning_scene",
+                    self._projection.backend.alias,
+                    "PLANNING_SCENE_INCOMPLETE",
+                ) from None
+            native_by_name: dict[str, list[Any]] = {}
+            for joint in native_joints:
+                native_by_name.setdefault(joint.authored_name, []).append(joint)
+            state_unit_by_joint_id = dict(
+                zip(
+                    articulation_state.joint_ids,
+                    articulation_state.position_units,
+                    strict=True,
+                )
+            )
+            projected_units_close = True
+            for joint_name, expected_unit in zip(
+                projected.joint_names,
+                projected.joint_position_units,
+                strict=True,
+            ):
+                matches = native_by_name.get(joint_name, ())
+                if len(matches) != 1:
+                    projected_units_close = False
+                    break
+                native_joint = matches[0]
+                expected_joint_types = (
+                    {api.PlanningJointType.PRISMATIC}
+                    if expected_unit == "m"
+                    else {
+                        api.PlanningJointType.REVOLUTE,
+                        api.PlanningJointType.CONTINUOUS,
+                    }
+                )
+                if (
+                    native_joint.position_unit != expected_unit
+                    or native_joint.joint_type not in expected_joint_types
+                    or state_unit_by_joint_id.get(native_joint.joint_id) != expected_unit
+                ):
+                    projected_units_close = False
+                    break
+            if not projected_units_close:
+                raise _runtime_error(
+                    "planning_scene",
+                    self._projection.backend.alias,
+                    "PLANNING_SCENE_INCOMPLETE",
+                )
+
+    def _planning_open_resource(
+        self,
+        geometry_id: str,
+        representation: object,
+        catalog: object,
+        *,
+        generation: int,
+        catalog_revision: int,
+        sha256: str,
+    ) -> _PlanningResourceOpen:
+        """Open and retain one native geometry lease on simulation authority."""
+
+        self._require_prepared("planning_geometry.open")
+        api = _api()
+        if (
+            type(geometry_id) is not str
+            or not geometry_id
+            or type(representation) is not api.PlanningGeometryRepresentation
+            or type(catalog) is not api.PlanningSceneCatalog
+            or type(generation) is not int
+            or generation != self._generation
+            or type(catalog_revision) is not int
+            or catalog_revision <= 0
+            or type(sha256) is not str
+            or len(sha256) != 64
+            or not frozenset(sha256) <= frozenset("0123456789abcdef")
+        ):
+            raise _PlanningResourceFault("integrity", "planning resource request is invalid") from None
+        catalog_value = cast(Any, catalog)
+        if (
+            catalog_value.provider_id != self._provider_id
+            or catalog_value.world_id != self._projection.world_spec.world_id
+            or catalog_value.environment_index != 0
+            or catalog_value.generation != generation
+            or catalog_value.catalog_revision != catalog_revision
+        ):
+            raise _PlanningResourceFault("stale_generation", "planning resource catalog is stale") from None
+        geometry = next((item for item in catalog_value.geometries if item.geometry_id == geometry_id), None)
+        if geometry is None:
+            raise _PlanningResourceFault("lookup", "planning geometry is absent") from None
+        if geometry.representation is not representation:
+            raise _PlanningResourceFault("representation", "planning geometry representation differs") from None
+        if geometry.sha256 != sha256 or geometry.resolution_key is None:
+            raise _PlanningResourceFault("integrity", "planning geometry digest is inconsistent") from None
+
+        lease: object | None = None
+        lease_close: Callable[[], object] | None = None
+        try:
+            world = cast(Any, self._required_world())
+            current_catalog = world.planning_scene_catalog(0)
+            if type(current_catalog) is not api.PlanningSceneCatalog or current_catalog != catalog:
+                raise _PlanningResourceFault("stale_generation", "planning resource catalog changed") from None
+            lease = world.resolve_planning_geometry(geometry_id, representation, 0)
+            lease_value = cast(Any, lease)
+            descriptor = lease_value.descriptor
+            closed = lease_value.closed
+            read = lease_value.read
+            close = lease_value.close
+            lease_close = close
+            if (
+                type(descriptor) is not api.PlanningGeometryResourceDescriptor
+                or type(closed) is not bool
+                or not callable(read)
+                or not callable(close)
+            ):
+                raise _PlanningResourceFault("integrity", "planning resource descriptor is invalid") from None
+            if closed:
+                raise _PlanningResourceFault("unavailable", "planning resource lease is closed") from None
+            descriptor.validate_against(catalog)
+            if (
+                descriptor.geometry_id != geometry_id
+                or descriptor.representation is not representation
+                or descriptor.sha256 != sha256
+                or descriptor.catalog_revision != catalog_revision
+                or descriptor.generation != generation
+                or descriptor.byte_size > 8 * 1024 * 1024 * 1024
+            ):
+                raise _PlanningResourceFault("integrity", "planning resource descriptor closure failed") from None
+            registry = self._planning_resource_registry()
+            token = secrets.token_hex(32)
+            while token in registry:
+                token = secrets.token_hex(32)
+            registry[token] = _NativePlanningLease(lease, descriptor, generation, read, close)
+            return _PlanningResourceOpen(token=token, descriptor=descriptor)
+        except _PlanningResourceFault:
+            if lease is not None:
+                self._close_or_retain_unregistered_planning_lease(lease, lease_close)
+            raise
+        except BaseException as error:
+            if lease is not None:
+                self._close_or_retain_unregistered_planning_lease(lease, lease_close)
+            fault = _planning_resource_fault(error)
+            _scrub_exception(error)
+            raise fault from None
+
+    def _planning_read_resource(
+        self,
+        token: str,
+        offset: int,
+        length: int | None,
+        *,
+        generation: int,
+    ) -> bytes:
+        """Read at most 64 MiB from an adapter-retained native lease."""
+
+        self._require_prepared("planning_geometry.read")
+        if type(token) is not str or not token or type(generation) is not int:
+            raise _PlanningResourceFault("lookup", "planning resource token is invalid") from None
+        registry = cast(dict[str, _NativePlanningLease] | None, getattr(self, "_planning_resource_leases", None))
+        retained = None if registry is None else registry.get(token)
+        if retained is None:
+            raise _PlanningResourceFault("lookup", "planning resource token is unavailable") from None
+        if generation != self._generation or retained.generation != generation:
+            raise _PlanningResourceFault("stale_generation", "planning resource generation is stale") from None
+        api = _api()
+        try:
+            descriptor = cast(Any, retained.descriptor)
+            if type(descriptor) is not api.PlanningGeometryResourceDescriptor:
+                raise _PlanningResourceFault("integrity", "planning resource descriptor is invalid") from None
+            span_offset, span_length = descriptor.read_span(offset, length)
+            if span_length > 64 * 1024 * 1024:
+                raise _PlanningResourceFault("integrity", "planning resource read exceeds 64 MiB") from None
+            payload = retained.read(span_offset, span_length)
+            if type(payload) is not bytes or len(payload) != span_length:
+                raise _PlanningResourceFault("integrity", "planning resource read length differs") from None
+            return payload
+        except _PlanningResourceFault:
+            raise
+        except BaseException as error:
+            fault = _planning_resource_fault(error)
+            _scrub_exception(error)
+            raise fault from None
+
+    def _planning_close_resource(self, token: str, *, generation: int) -> None:
+        """Close one adapter-retained native lease; failed closes remain retryable."""
+
+        self._require_prepared("planning_geometry.close")
+        if type(token) is not str or not token or type(generation) is not int:
+            raise _PlanningResourceFault("lookup", "planning resource token is invalid") from None
+        registry = cast(dict[str, _NativePlanningLease] | None, getattr(self, "_planning_resource_leases", None))
+        retained = None if registry is None else registry.get(token)
+        if retained is None:
+            return
+        if generation != self._generation or retained.generation != generation:
+            raise _PlanningResourceFault("stale_generation", "planning resource generation is stale") from None
+        try:
+            result = retained.close()
+            closed = cast(Any, retained.lease).closed
+            if result is not None or type(closed) is not bool or not closed:
+                raise _PlanningResourceFault("integrity", "planning resource close was incomplete") from None
+        except _PlanningResourceFault:
+            raise
+        except BaseException as error:
+            fault = _planning_resource_fault(error)
+            _scrub_exception(error)
+            raise fault from None
+        assert registry is not None
+        registry.pop(token, None)
+        if not registry:
+            delattr(self, "_planning_resource_leases")
+
+    def _planning_revoke_resources(self) -> None:
+        """Attempt every native lease close and aggregate a bounded failure."""
+
+        self._assert_authority("planning_geometry.revoke")
+        failures = self._close_planning_resources()
+        if failures:
+            raise _PlanningResourceFault(
+                "unavailable",
+                f"planning resource revoke failed for {len(failures)} lease(s)",
+            ) from None
+
+    def _planning_resource_registry(self) -> dict[str, _NativePlanningLease]:
+        registry = cast(dict[str, _NativePlanningLease] | None, getattr(self, "_planning_resource_leases", None))
+        if registry is None:
+            registry = {}
+            self._planning_resource_leases = registry
+        return registry
+
+    def _close_or_retain_unregistered_planning_lease(
+        self,
+        lease: object,
+        close: Callable[[], object] | None,
+    ) -> None:
+        retained = _NativePlanningCleanupLease(lease, close)
+        failure = self._close_unregistered_planning_lease(retained)
+        if failure is None:
+            return
+        cleanup = cast(
+            list[_NativePlanningCleanupLease] | None,
+            getattr(self, "_planning_cleanup_leases", None),
+        )
+        if cleanup is None:
+            cleanup = []
+            self._planning_cleanup_leases = cleanup
+        if all(item.lease is not lease for item in cleanup):
+            cleanup.append(retained)
+
+    def _close_unregistered_planning_lease(
+        self,
+        retained: _NativePlanningCleanupLease,
+    ) -> _PlanningResourceFault | None:
+        try:
+            close = retained.close
+            if close is None:
+                close = cast(Any, retained.lease).close
+            if not callable(close):
+                raise _PlanningResourceFault("integrity", "planning resource close is unavailable") from None
+            result = close()
+            closed = cast(Any, retained.lease).closed
+            if result is not None or type(closed) is not bool or not closed:
+                raise _PlanningResourceFault("integrity", "planning resource close was incomplete") from None
+        except _PlanningResourceFault as error:
+            return error
+        except BaseException as error:
+            fault = _planning_resource_fault(error)
+            _scrub_exception(error)
+            return fault
+        return None
+
+    def _close_planning_resources(self) -> tuple[BaseException, ...]:
+        registry = cast(dict[str, _NativePlanningLease] | None, getattr(self, "_planning_resource_leases", None))
+        failures: list[BaseException] = []
+        if registry:
+            for token, registered in tuple(registry.items()):
+                try:
+                    result = registered.close()
+                    closed = cast(Any, registered.lease).closed
+                    if result is not None or type(closed) is not bool or not closed:
+                        raise _PlanningResourceFault("integrity", "planning resource close was incomplete") from None
+                except _PlanningResourceFault as error:
+                    failures.append(error)
+                except BaseException as error:
+                    failures.append(_planning_resource_fault(error))
+                    _scrub_exception(error)
+                else:
+                    registry.pop(token, None)
+        if registry is not None and not registry:
+            delattr(self, "_planning_resource_leases")
+        cleanup = cast(
+            list[_NativePlanningCleanupLease] | None,
+            getattr(self, "_planning_cleanup_leases", None),
+        )
+        if cleanup:
+            for unregistered in tuple(cleanup):
+                failure = self._close_unregistered_planning_lease(unregistered)
+                if failure is None:
+                    cleanup.remove(unregistered)
+                else:
+                    failures.append(failure)
+        if cleanup is not None and not cleanup:
+            delattr(self, "_planning_cleanup_leases")
+        return tuple(failures)
+
+    @property
+    def diagnostics(self) -> Mapping[str, object]:
+        """Return only portable evidence; lifecycle objects and handles stay private."""
+
+        return MappingProxyType(
+            _portable_diagnostics_mapping(
+                {
+                    "backend_alias": self._projection.backend.alias,
+                    "provider_id": self._provider_id,
+                    "provider_version": self._provider_version,
+                    "provider_open_entered": self._provider_open_entered,
+                    "provider_descriptor": self._provider_descriptor,
+                    "probe_report": self._probe_report,
+                    "selected_entry_point": self._selected_entry_point,
+                    "last_reset_seed": self._last_reset_seed,
+                    "state": self._state,
+                    "generation": self._generation,
+                    "local_tick": self._local_tick,
+                    "native_origin_step": self._native_origin_step,
+                    "native_origin_time_s": self._native_origin_time,
+                    "native_state_reads": self._native_state_reads,
+                    "native_commands": self._native_commands,
+                    "live_entity_count": len(self._live),
+                    "state_cache_entry_count": len(self._state_cache),
+                    "persistent_target_count": len(self._persistent_targets),
+                    "world_close_attempts": self._world_close_attempts,
+                    "session_close_attempts": self._session_close_attempts,
+                    "authority_thread_id": self._guard.owner_thread_id,
+                    "trace": tuple(self._trace),
+                    "trace_capacity": _LIFECYCLE_TRACE_CAPACITY,
+                    "trace_retained": len(self._trace),
+                    "trace_dropped": self._trace_dropped,
+                    "applied_control_trace": tuple(self._applied_control_trace),
+                    "applied_control_trace_capacity": _APPLIED_CONTROL_TRACE_CAPACITY,
+                    "applied_control_trace_retained": len(self._applied_control_trace),
+                    "applied_control_trace_dropped": self._applied_control_trace_dropped,
+                    "authority_rejections": tuple(self._authority_rejections),
+                    "authority_rejection_capacity": _AUTHORITY_REJECTION_CAPACITY,
+                    "authority_rejection_retained": len(self._authority_rejections),
+                    "authority_rejection_dropped": self._authority_rejections_dropped,
+                    "runtime_diagnostics_required": self._runtime_diagnostics_required,
+                    "runtime_diagnostics_last": self._runtime_diagnostics_trace[-1]
+                    if self._runtime_diagnostics_trace
+                    else None,
+                    "runtime_diagnostics_trace": tuple(self._runtime_diagnostics_trace),
+                    "runtime_diagnostics_trace_capacity": _RUNTIME_DIAGNOSTICS_TRACE_CAPACITY,
+                    "runtime_diagnostics_trace_retained": len(self._runtime_diagnostics_trace),
+                    "runtime_diagnostics_trace_dropped": self._runtime_diagnostics_trace_dropped,
+                },
+                max_nodes=_PUBLIC_DIAGNOSTICS_MAX_NODES,
+            )
+        )
+
+    @property
+    def _runtime_diagnostics_required(self) -> bool:
+        return _RUNTIME_DIAGNOSTICS_CAPABILITY in self._projection.backend.required_capabilities
+
+    def prepare(self, plan: object, *, seed: int) -> BackendTick:
+        self._bind_authority("prepare")
+        if self._state != "new":
+            raise _runtime_error("lifecycle", self._projection.backend.alias, "prepare may run exactly once")
+        if not isinstance(plan, ExecutionPlan):
+            raise _runtime_error("plan_lowering", self._projection.backend.alias, "Runtime supplied a non-Plan")
+        portable_digest = content_digest(plan.to_dict(include_digest=False, portable=True))
+        if (
+            plan.digest != self._projection.plan_digest
+            or portable_digest != self._projection.plan_content_digest
+            or plan.backend != self._projection.backend.alias
+        ):
+            raise _runtime_error(
+                "plan_lowering", self._projection.backend.alias, "Runtime Plan differs from projection"
+            )
+        if seed != self._projection.initial_generation_seed:
+            raise _runtime_error(
+                "plan_lowering",
+                self._projection.backend.alias,
+                "Runtime generation seed differs from projected provenance",
+            )
+
+        api = _api()
+        try:
+            entry_point = self._select_entry_point()
+            self._record("discovery.selected")
+            factory = _invoke("discovery.load", self._projection.backend.alias, entry_point.load)
+            if not callable(factory):
+                raise _runtime_error("discovery", self._projection.backend.alias, "entry point did not load a factory")
+            provider = _invoke("provider.factory", self._projection.backend.alias, factory)
+            if not _invoke(
+                "provider.protocol", self._projection.backend.alias, lambda: isinstance(provider, api.Provider)
+            ):
+                raise _runtime_error("provider", self._projection.backend.alias, "factory result is not a Provider")
+            # Provider construction is allocation-free by SPI contract.  Do not
+            # retain a value that has not passed the Provider protocol: there is
+            # no Provider cleanup surface that could make such a value releasable.
+            self._provider = provider
+            self._record("provider.created")
+            report = _invoke("provider.probe", self._projection.backend.alias, provider.probe)
+            if not isinstance(report, api.ProbeReport):
+                raise _runtime_error(
+                    "provider.probe", self._projection.backend.alias, "probe returned an invalid report"
+                )
+            descriptor = _invoke("provider.descriptor", self._projection.backend.alias, lambda: provider.descriptor)
+            if report.descriptor != descriptor:
+                raise _runtime_error(
+                    "provider.probe", self._projection.backend.alias, "probe and Provider descriptors differ"
+                )
+            self._provider_descriptor = _portable_provider_descriptor(descriptor)
+            self._probe_report = _portable_diagnostics_mapping(
+                {
+                    "available": report.available,
+                    "reason": report.reason,
+                    "details": report.details.to_dict(),
+                }
+            )
+            self._verify_descriptor(descriptor)
+            if not report.available:
+                reason = self._probe_report["reason"] or "no reason reported"
+                raise _runtime_error(
+                    "provider.probe", self._projection.backend.alias, f"selected Provider is unavailable: {reason}"
+                )
+            self._provider_id = cast(str, self._provider_descriptor["provider_id"])
+            self._provider_version = cast(str, self._provider_descriptor["version"])
+            self._record("provider.probed")
+            self._sample_runtime_diagnostics("provider.probed", live_worlds=0, native_clients=0)
+
+            self._provider_open_entered = True
+            session = _invoke("provider.open", self._projection.backend.alias, provider.open)
+            session_closeable = _has_cleanup_contract(session)
+            if session_closeable:
+                self._session = session
+            session_valid = _invoke(
+                "session.protocol", self._projection.backend.alias, lambda: isinstance(session, api.Session)
+            )
+            if not session_closeable or not session_valid:
+                raise _runtime_error(
+                    "provider.open", self._projection.backend.alias, "Provider returned an invalid Session"
+                )
+            session_descriptor = _invoke(
+                "session.descriptor", self._projection.backend.alias, lambda: session.descriptor
+            )
+            if session_descriptor != descriptor:
+                raise _runtime_error("provider.open", self._projection.backend.alias, "Session descriptor differs")
+            self._record("session.opened")
+            self._sample_runtime_diagnostics("session.opened", live_worlds=0, native_clients=0)
+            negotiation = _invoke(
+                "session.negotiate",
+                self._projection.backend.alias,
+                lambda: session.negotiate(self._projection.world_spec.requirements),
+            )
+            if not isinstance(negotiation, api.NegotiationReport) or not negotiation.accepted:
+                raise _runtime_error(
+                    "negotiate", self._projection.backend.alias, "required World capabilities were rejected"
+                )
+            expected = tuple(item.capability for item in self._projection.world_spec.requirements)
+            matched = tuple(negotiation.matched)
+            if (
+                len(matched) != len(expected)
+                or len(set(matched)) != len(matched)
+                or tuple(sorted(matched, key=lambda item: item.value))
+                != tuple(sorted(expected, key=lambda item: item.value))
+                or negotiation.required_issues
+                or negotiation.optional_issues
+            ):
+                raise _runtime_error(
+                    "negotiate", self._projection.backend.alias, "negotiation result did not match exact requirements"
+                )
+            self._record("session.negotiated")
+
+            self._revalidate_assets()
+            if self._projection.build_input is None:
+                world = _invoke(
+                    "build",
+                    self._projection.backend.alias,
+                    lambda: session.build(self._projection.world_spec),
+                )
+            else:
+                world = _invoke(
+                    "build",
+                    self._projection.backend.alias,
+                    lambda: session.build(
+                        self._projection.world_spec,
+                        build_input=self._projection.build_input,
+                    ),
+                )
+            world_closeable = _has_cleanup_contract(world)
+            if world_closeable:
+                self._world = world
+            world_valid = _invoke(
+                "world.protocol", self._projection.backend.alias, lambda: isinstance(world, api.World)
+            )
+            if not world_closeable or not world_valid:
+                raise _runtime_error("build", self._projection.backend.alias, "Session returned an invalid World")
+            report = _invoke("build.report", self._projection.backend.alias, lambda: world.build_report)
+            self._verify_build_report(report, descriptor)
+            world_identity = _invoke(
+                "build.identity",
+                self._projection.backend.alias,
+                lambda: (world.world_id, world.generation, world.state, session.state),
+            )
+            if world_identity != (
+                self._projection.world_spec.world_id,
+                report.generation,
+                api.WorldState.READY,
+                api.SessionState.READY,
+            ):
+                raise _runtime_error(
+                    "build", self._projection.backend.alias, "World/Session live identity differs from build report"
+                )
+            self._record("world.built")
+            expected_clients = self._projection.backend.native_clients_per_environment
+            self._sample_runtime_diagnostics("world.built", live_worlds=1, native_clients=expected_clients)
+            self._resolve_all()
+            native_tick = self._native_tick("build")
+            self._native_origin_step, self._native_origin_time = _portable_tick_fields(native_tick, "build")
+            self._generation = 1
+            self._local_tick = 0
+            self._invalidate_caches()
+            self._state = "prepared"
+            self._record("prepare.complete")
+            return BackendTick(0, 0.0)
+        except BaseException as error:
+            self._state = "failed"
+            cleanup_errors = self._cleanup()
+            for index, cleanup_error in enumerate(cleanup_errors, start=1):
+                note = (
+                    f"cleanup failure {index}: {bounded_type_name(cleanup_error, fallback='UnknownError')}: "
+                    f"{bounded_exception_text(cleanup_error)}"
+                )
+                with suppress(BaseException):
+                    error.add_note(note)
+            raise
+
+    def reset(self, *, seed: int) -> BackendTick:
+        self._require_prepared("reset")
+        if not isinstance(seed, int) or isinstance(seed, bool):
+            raise _runtime_error("reset", self._projection.backend.alias, "FastSim reset seed must be an integer")
+        try:
+            self._last_reset_seed = canonical_int(seed, "UniRoboSim reset seed")
+        except (TypeError, ValueError) as error:
+            raise _runtime_error(
+                "reset", self._projection.backend.alias, "FastSim reset seed must be an integer"
+            ) from error
+        self._live.clear()
+        self._invalidate_caches()
+        self._persistent_targets.clear()
+        try:
+            api = _api()
+            world = self._required_world()
+            result = _invoke("reset", self._projection.backend.alias, lambda: world.reset(None))
+            if not isinstance(result, api.ResetResult) or result.environment_indices != (0,):
+                raise _runtime_error("reset", self._projection.backend.alias, "World reset result is invalid")
+            current = self._native_tick("reset")
+            if result.tick != current:
+                raise _runtime_error(
+                    "reset", self._projection.backend.alias, "reset result tick differs from World tick"
+                )
+            self._resolve_all()
+            self._native_origin_step, self._native_origin_time = _portable_tick_fields(current, "reset")
+            self._generation += 1
+            self._local_tick = 0
+            self._record("world.reset")
+            expected_clients = self._projection.backend.native_clients_per_environment
+            self._sample_runtime_diagnostics("world.reset", live_worlds=1, native_clients=expected_clients)
+            return BackendTick(0, 0.0)
+        except BaseException:
+            self._state = "failed"
+            self._live.clear()
+            self._invalidate_caches()
+            self._persistent_targets.clear()
+            raise
+
+    def step(self) -> BackendTick:
+        self._require_prepared("step")
+        world = self._required_world()
+        before = self._native_tick("step")
+        expected_before_step = self._native_origin_step + self._local_tick
+        if before.step_index != expected_before_step:
+            raise _runtime_error("step", self._projection.backend.alias, "native tick changed outside FastSim step")
+        stepped = _invoke("step", self._projection.backend.alias, lambda: world.step(1))
+        api = _api()
+        if not isinstance(stepped, api.Tick):
+            raise _runtime_error("step", self._projection.backend.alias, "World.step returned an invalid Tick")
+        after = self._native_tick("step")
+        if stepped != after or after.step_index != before.step_index + 1:
+            raise _runtime_error("step", self._projection.backend.alias, "native tick did not advance exactly once")
+        delta = after.sim_time_seconds - before.sim_time_seconds
+        if not math.isclose(delta, self._projection.physics_dt_seconds, rel_tol=1e-12, abs_tol=1e-12):
+            raise _runtime_error("step", self._projection.backend.alias, "native time delta differs from Plan dt")
+        self._local_tick += 1
+        self._invalidate_caches()
+        return BackendTick(self._local_tick, self._local_tick * self._projection.physics_dt_seconds)
+
+    def read_world_state(self) -> Mapping[str, WorldStateValue]:
+        self._require_prepared("read_world_state")
+        self._capture_state()
+        assert self._provider_id is not None and self._provider_version is not None
+        result: dict[str, WorldStateValue] = {}
+        for entity_id, state in self._state_cache.items():
+            projected = self._projection.articulation(entity_id)
+            if len(set(state.joint_position_units)) == 1:
+                fields = (
+                    ("joint_position", state.joint_positions, state.joint_position_units[0]),
+                    ("joint_velocity", state.joint_velocities, state.joint_velocity_units[0]),
+                )
+            else:
+                fields = tuple(
+                    field
+                    for index, joint in enumerate(projected.joint_names)
+                    for field in (
+                        (
+                            f"joint_position.{joint}",
+                            state.joint_positions[index : index + 1],
+                            state.joint_position_units[index],
+                        ),
+                        (
+                            f"joint_velocity.{joint}",
+                            state.joint_velocities[index : index + 1],
+                            state.joint_velocity_units[index],
+                        ),
+                    )
+                )
+            for suffix, values, unit in fields:
+                path = f"{entity_id}.{suffix}"
+                result[path] = WorldStateValue(
+                    WorldStateFieldSchema(
+                        path=path,
+                        dtype="float64",
+                        shape=values.shape,
+                        unit=unit,
+                        frame="none",
+                        provider=self._provider_id,
+                        provider_version=self._provider_version,
+                        schema_version="1",
+                        max_age_ticks=0,
+                    ),
+                    values,
+                )
+        return result
+
+    def read_observation(self, entity_id: str, provider_key: str) -> object:
+        self._require_prepared("read_observation")
+        if entity_id != self._projection.default_entity_id:
+            raise ObservationMissingError(f"no UniRoboSim observation for {entity_id}:{provider_key}")
+        projected = self._projection.articulation(entity_id)
+        homogeneous = len(set(projected.joint_position_units)) == 1
+        value_name: str | None = None
+        axis_index: int | None = None
+        if homogeneous and provider_key in {"robot.joint_position", "robot.joint_velocity"}:
+            value_name = "position" if provider_key.endswith("joint_position") else "velocity"
+        elif not homogeneous:
+            for candidate, name in (
+                ("robot.joint_position.", "position"),
+                ("robot.joint_velocity.", "velocity"),
+            ):
+                if provider_key.startswith(candidate):
+                    joint = provider_key.removeprefix(candidate)
+                    axis_index = projected.joint_indices.get(joint)
+                    value_name = name if axis_index is not None else None
+                    break
+        if value_name is None:
+            raise ObservationMissingError(f"no UniRoboSim observation for {entity_id}:{provider_key}")
+        self._capture_state()
+        state = self._state_cache[entity_id]
+        values = state.joint_positions if value_name == "position" else state.joint_velocities
+        if axis_index is None:
+            return values.copy()
+        return values[axis_index : axis_index + 1].copy()
+
+    def apply_control(self, frame: AppliedControlFrame) -> None:
+        self._require_control_ready("apply_control")
+        if not isinstance(frame, AppliedControlFrame):
+            raise _control_error(self._projection.backend.alias, "frame must be AppliedControlFrame")
+        if frame.generation != self._generation:
+            raise _control_error(self._projection.backend.alias, "frame generation is stale")
+        if frame.apply_tick != self._local_tick + 1:
+            raise _control_error(self._projection.backend.alias, "frame apply_tick is not the next physics tick")
+        expected_time = frame.apply_tick * self._projection.physics_dt_seconds
+        if not math.isclose(frame.apply_sim_time_s, expected_time, rel_tol=1e-12, abs_tol=1e-12):
+            raise _control_error(self._projection.backend.alias, "frame apply time differs from Plan clock")
+        if len(frame.commands) != 1:
+            raise _control_error(self._projection.backend.alias, "one atomic frame may contain exactly one command")
+        command = frame.commands[0]
+        live, joint_indices = self._validate_command(command)
+        api = _api()
+        native = api.ArticulationCommand(
+            handle=live.handle,
+            mode=api.CommandMode.POSITION,
+            targets=api.ArrayValue(shape=(1, len(command.values)), values=command.values, dtype="float64"),
+            environment_indices=(0,),
+            degree_of_freedom_indices=joint_indices,
+            target_units=tuple(command.units),
+        )
+        try:
+            self._required_world().apply_articulation_command(native)
+        except api.CommandError as error:
+            raise _control_error(self._projection.backend.alias, "native articulation command failed") from error
+        self._persistent_targets[command.resource] = command.values
+        self._native_commands += 1
+        self._append_applied_control_trace(
+            {
+                "generation": frame.generation,
+                "apply_tick": frame.apply_tick,
+                "apply_sim_time_s": frame.apply_sim_time_s,
+                "chunk_id": frame.chunk_id,
+                "session_id": frame.session_id,
+                "resource": str(command.resource),
+                "controller": command.controller.value,
+                "command_space": command.command_space.value,
+                "axes": tuple(command.axes),
+                "values": tuple(command.values),
+                "units": tuple(command.units),
+            }
+        )
+        self._record("control.applied")
+
+    def apply_terminal(self, resources: ResourceSet, policy: TerminalPolicy) -> None:
+        self._require_control_ready("apply_terminal")
+        if not isinstance(resources, ResourceSet) or not isinstance(policy, TerminalPolicy):
+            raise _control_error(self._projection.backend.alias, "terminal request is invalid")
+        if policy is TerminalPolicy.HOLD:
+            for resource in resources:
+                self._resource_binding(resource)
+            self._record("terminal.hold")
+            return
+        if policy is TerminalPolicy.CONTROLLER_DEFAULT:
+            raise _control_error(self._projection.backend.alias, "controller_default is unsupported")
+        if len(resources) != 1:
+            raise _control_error(
+                self._projection.backend.alias,
+                "atomic zero terminal requires exactly one resource in the first integrated slice",
+            )
+        commands: list[tuple[ActuatorResource, object]] = []
+        api = _api()
+        for resource in resources:
+            live, axes = self._resource_binding(resource)
+            indices = tuple(live.projected.joint_indices[axis] for axis in axes)
+            commands.append(
+                (
+                    resource,
+                    api.ArticulationCommand(
+                        handle=live.handle,
+                        mode=api.CommandMode.POSITION,
+                        targets=api.ArrayValue(shape=(1, len(axes)), values=(0.0,) * len(axes)),
+                        environment_indices=(0,),
+                        degree_of_freedom_indices=indices,
+                        target_units=tuple(live.projected.joint_units[axis] for axis in axes),
+                    ),
+                )
+            )
+        for resource, command in commands:
+            try:
+                self._required_world().apply_articulation_command(command)
+            except api.CommandError as error:
+                raise _control_error(self._projection.backend.alias, "native zero terminal failed") from error
+            self._persistent_targets[resource] = tuple(0.0 for _ in self._resource_binding(resource)[1])
+            self._native_commands += 1
+        self._record("terminal.zero")
+
+    def controller_converged(self, controller: ControllerId, resource: ActuatorResource) -> bool:
+        self._require_control_ready("controller_converged")
+        self._resource_binding(resource)
+        if not isinstance(controller, ControllerId) or controller.value != _POSITION_CONTROLLER:
+            raise _control_error(self._projection.backend.alias, "controller is unsupported")
+        raise _control_error(self._projection.backend.alias, "controller convergence is unsupported")
+
+    def close(self) -> None:
+        if self._state == "closed":
+            return
+        if self._guard.owner_thread_id is not None:
+            self._assert_authority("close")
+        errors = self._cleanup()
+        if errors:
+            self._state = "failed"
+            self._record("close.incomplete")
+            failure = _runtime_error("cleanup", self._projection.backend.alias, "cleanup failed")
+            for index, extra in enumerate(errors[1:], start=2):
+                note = (
+                    f"cleanup failure {index}: {bounded_type_name(extra, fallback='UnknownError')}: "
+                    f"{bounded_exception_text(extra)}"
+                )
+                with suppress(BaseException):
+                    failure.add_note(note)
+            raise failure from errors[0]
+        self._state = "closed"
+        self._record("close.complete")
+
+    def _select_entry_point(self) -> ProviderEntryPoint:
+        try:
+            entries = tuple(self._entry_points())
+        except BaseException as error:
+            raise _runtime_error(
+                "discovery", self._projection.backend.alias, "entry-point enumeration failed"
+            ) from error
+        matches = tuple(entry for entry in entries if getattr(entry, "name", None) == self._projection.backend.alias)
+        if not matches:
+            raise _runtime_error(
+                "discovery",
+                self._projection.backend.alias,
+                f"adapter is not installed; install {self._projection.backend.distribution!r}",
+            )
+        if len(matches) != 1:
+            raise _runtime_error("discovery", self._projection.backend.alias, "adapter installation is ambiguous")
+        entry_point = cast(ProviderEntryPoint, matches[0])
+        group = _invoke(
+            "discovery.group",
+            self._projection.backend.alias,
+            lambda: entry_point.group,
+        )
+        if type(group) is not str or group != PROVIDER_ENTRY_POINT_GROUP:
+            raise _runtime_error(
+                "discovery",
+                self._projection.backend.alias,
+                f"entry-point group must equal {PROVIDER_ENTRY_POINT_GROUP!r}",
+            )
+        value, distribution_metadata = _invoke(
+            "discovery.metadata",
+            self._projection.backend.alias,
+            lambda: (entry_point.value, entry_point.dist),
+        )
+        if distribution_metadata is None:
+            raise _runtime_error(
+                "discovery",
+                self._projection.backend.alias,
+                "entry point has no installed distribution metadata",
+            )
+        distribution, version = _invoke(
+            "discovery.metadata",
+            self._projection.backend.alias,
+            lambda: (distribution_metadata.name, distribution_metadata.version),
+        )
+        expected = self._projection.backend
+        self._selected_entry_point = _portable_diagnostics_mapping(
+            {
+                "name": expected.alias,
+                "group": group,
+                "value": value,
+                "distribution": distribution,
+                "version": version,
+            }
+        )
+        if (
+            value != expected.entry_point_value
+            or _normalized_distribution_name(distribution) != _normalized_distribution_name(expected.distribution)
+            or version != expected.provider_version
+        ):
+            raise _runtime_error(
+                "discovery",
+                self._projection.backend.alias,
+                "entry-point value/distribution/version differs from frozen alias metadata",
+            )
+        return entry_point
+
+    def _verify_descriptor(self, descriptor: object) -> None:
+        expected = self._projection.backend
+        actual = (
+            getattr(descriptor, "provider_id", None),
+            getattr(descriptor, "version", None),
+            getattr(descriptor, "contract_version", None),
+        )
+        if actual != (expected.provider_id, expected.provider_version, expected.contract_version):
+            raise _runtime_error("provider", expected.alias, "Provider descriptor differs from pinned alias metadata")
+
+    def _verify_build_report(self, report: object, descriptor: object) -> None:
+        api = _api()
+        if not isinstance(report, api.BuildReport):
+            raise _runtime_error("build", self._projection.backend.alias, "World has no valid build report")
+        fingerprint = report.fingerprint
+        expected = (
+            descriptor.provider_id,
+            descriptor.version,
+            descriptor.contract_version,
+            self._projection.world_spec.digest,
+            descriptor.capabilities.digest,
+        )
+        actual = (
+            fingerprint.provider_id,
+            fingerprint.provider_version,
+            fingerprint.contract_version,
+            fingerprint.world_digest,
+            fingerprint.capability_digest,
+        )
+        if actual != expected:
+            raise _runtime_error("build", self._projection.backend.alias, "build fingerprint differs from projection")
+        if (
+            report.world_id != self._projection.world_spec.world_id
+            or report.environment_count != 1
+            or report.entity_count != len(self._projection.world_spec.entities)
+        ):
+            raise _runtime_error("build", self._projection.backend.alias, "build report counts or identity differ")
+
+    def _revalidate_assets(self) -> None:
+        """Close the projection-to-build mutation window before native loading."""
+
+        articulation_paths = frozenset(articulation.path for articulation in self._projection.articulations)
+        for entity in self._projection.entities:
+            if entity.path in articulation_paths:
+                continue
+            selected = tuple(
+                resource for resource in entity.resources if resource.name == entity.simulation_resource_name
+            )
+            if len(selected) != 1:
+                raise _runtime_error(
+                    "asset_revalidation",
+                    self._projection.backend.alias,
+                    "projected physical simulation asset is missing or ambiguous",
+                )
+            resource = selected[0]
+            try:
+                validate_local_articulation_asset(
+                    self._projection.backend,
+                    media_type=resource.media_type,
+                    local_path=resource.local_path,
+                    sha256=resource.sha256,
+                    requested_uri=resource.requested_uri,
+                    resolved_uri=resource.resolved_uri,
+                    cache_hit=resource.cache_hit,
+                )
+            except LocalArticulationAssetError as error:
+                messages = {
+                    "media_type": "projected asset media type changed",
+                    "path": "projected asset path is invalid",
+                    "canonical": f"projected asset is not a canonical regular {error.detail}",
+                    "hash": "projected asset could not be hashed",
+                    "digest": "projected asset digest changed before build",
+                    "provenance": "projected asset provenance changed before build",
+                }
+                raise _runtime_error(
+                    "asset_revalidation",
+                    self._projection.backend.alias,
+                    messages[error.code],
+                ) from error
+            entity_specs = tuple(
+                candidate for candidate in self._projection.world_spec.entities if candidate.path == entity.path
+            )
+            if len(entity_specs) != 1 or entity_specs[0].asset_uri != resource.resolved_uri:
+                raise _runtime_error(
+                    "asset_revalidation",
+                    self._projection.backend.alias,
+                    "projected asset URI differs from the WorldSpec",
+                )
+
+        for articulation in self._projection.articulations:
+            try:
+                validate_local_articulation_asset(
+                    self._projection.backend,
+                    media_type=articulation.asset_media_type,
+                    local_path=articulation.asset_path,
+                    sha256=articulation.asset_sha256,
+                    requested_uri=articulation.asset_requested_uri,
+                    resolved_uri=articulation.asset_resolved_uri,
+                    cache_hit=articulation.asset_cache_hit,
+                )
+            except LocalArticulationAssetError as error:
+                messages = {
+                    "media_type": "projected asset media type changed",
+                    "path": "projected asset path is invalid",
+                    "canonical": f"projected asset is not a canonical regular {error.detail}",
+                    "hash": "projected asset could not be hashed",
+                    "digest": "projected asset digest changed before build",
+                    "provenance": "projected asset provenance changed before build",
+                }
+                raise _runtime_error(
+                    "asset_revalidation",
+                    self._projection.backend.alias,
+                    messages[error.code],
+                ) from error
+            entity_specs = tuple(
+                entity for entity in self._projection.world_spec.entities if entity.path == articulation.path
+            )
+            if len(entity_specs) != 1 or entity_specs[0].asset_uri != articulation.asset_resolved_uri:
+                raise _runtime_error(
+                    "asset_revalidation",
+                    self._projection.backend.alias,
+                    "projected asset URI differs from the WorldSpec",
+                )
+        self._record("assets.revalidated")
+
+    def _resolve_all(self) -> None:
+        api = _api()
+        world = self._required_world()
+        resolved: dict[str, _LiveArticulation] = {}
+        for projected in self._projection.articulations:
+            handle = _invoke(
+                "resolve", self._projection.backend.alias, lambda projected=projected: world.resolve(projected.path)
+            )
+            if not isinstance(handle, api.EntityHandle):
+                raise _runtime_error("resolve", self._projection.backend.alias, "World returned an invalid handle")
+            identity = _invoke(
+                "resolve.identity",
+                self._projection.backend.alias,
+                lambda handle=handle, world=world, session=self._session: (
+                    handle.provider_id,
+                    handle.world_id,
+                    handle.generation,
+                    handle.path,
+                    handle.entity_kind,
+                    handle.session_id,
+                    world.world_id,
+                    world.generation,
+                    session.session_id,
+                ),
+            )
+            handle_identity = identity[:6]
+            world_id, world_generation, session_id = identity[6:]
+            expected = (
+                self._provider_id,
+                world_id,
+                world_generation,
+                projected.path,
+                api.EntityKind.ARTICULATION,
+                session_id,
+            )
+            if handle_identity != expected:
+                raise _runtime_error("resolve", self._projection.backend.alias, "resolved handle has foreign identity")
+            resolved[projected.entity_id] = _LiveArticulation(projected, handle)
+            self._record(f"entity.resolved:{projected.entity_id}")
+        self._live = resolved
+
+    def _capture_state(self) -> None:
+        key = (self._generation, self._local_tick)
+        if self._state_cache_key == key:
+            return
+        api = _api()
+        world = self._required_world()
+        native_tick = self._native_tick("state")
+        expected_step = self._native_origin_step + self._local_tick
+        expected_time = self._native_origin_time + self._local_tick * self._projection.physics_dt_seconds
+        if native_tick.step_index != expected_step or not math.isclose(
+            native_tick.sim_time_seconds, expected_time, rel_tol=1e-12, abs_tol=1e-12
+        ):
+            raise _runtime_error(
+                "state", self._projection.backend.alias, "native state tick is outside FastSim envelope"
+            )
+        captured: dict[str, _CapturedArticulationState] = {}
+        for entity_id, live in self._live.items():
+            state = _invoke(
+                "state",
+                self._projection.backend.alias,
+                lambda live=live: world.read_articulation(live.handle),
+            )
+            self._native_state_reads += 1
+            if (
+                not isinstance(state, api.ArticulationState)
+                or state.tick != native_tick
+                or state.entity_id != live.projected.path.value
+                or state.generation != live.handle.generation
+                or state.joint_names != live.projected.joint_names
+            ):
+                raise _runtime_error("state", self._projection.backend.alias, "articulation state envelope is invalid")
+            expected_position_units = live.projected.joint_position_units
+            expected_velocity_units = tuple(_velocity_unit(unit) for unit in expected_position_units)
+            if (
+                state.joint_position_units != expected_position_units
+                or state.joint_velocity_units != expected_velocity_units
+            ):
+                raise _runtime_error("state", self._projection.backend.alias, "articulation state units are invalid")
+            expected_shape = (1, len(live.projected.joint_names))
+            if state.joint_positions.shape != expected_shape or state.joint_velocities.shape != expected_shape:
+                raise _runtime_error("state", self._projection.backend.alias, "articulation state shape is invalid")
+            try:
+                positions = np.asarray(state.joint_positions.rows()[0], dtype=np.float64).copy()
+                velocities = np.asarray(state.joint_velocities.rows()[0], dtype=np.float64).copy()
+            except (OverflowError, TypeError, ValueError) as error:
+                raise _runtime_error(
+                    "state", self._projection.backend.alias, "articulation state cannot be converted to float64"
+                ) from error
+            if not bool(np.isfinite(positions).all()) or not bool(np.isfinite(velocities).all()):
+                raise _runtime_error("state", self._projection.backend.alias, "articulation state is non-finite")
+            captured[entity_id] = _CapturedArticulationState(
+                positions,
+                velocities,
+                state.joint_position_units,
+                state.joint_velocity_units,
+            )
+        self._state_cache = captured
+        self._state_cache_key = key
+
+    def _validate_command(self, command: object) -> tuple[_LiveArticulation, tuple[int, ...]]:
+        resource = getattr(command, "resource", None)
+        live, group_axes = self._resource_binding(resource)
+        if getattr(getattr(command, "controller", None), "value", None) != _POSITION_CONTROLLER:
+            raise _control_error(self._projection.backend.alias, "controller is unsupported")
+        if getattr(getattr(command, "command_space", None), "value", None) != _POSITION_SPACE:
+            raise _control_error(self._projection.backend.alias, "command space is unsupported")
+        axes = getattr(command, "axes", ())
+        values = getattr(command, "values", ())
+        units = getattr(command, "units", ())
+        if (
+            getattr(command, "dtype", None) != "float64"
+            or getattr(command, "frame", object()) is not None
+            or not axes
+            or len(set(axes)) != len(axes)
+            or any(axis not in group_axes for axis in axes)
+            or len(values) != len(axes)
+            or tuple(units) != tuple(live.projected.joint_units[axis] for axis in axes)
+            or not _all_finite_numbers(values)
+        ):
+            raise _control_error(self._projection.backend.alias, "command axes/values/units/frame are invalid")
+        return live, tuple(live.projected.joint_indices[axis] for axis in axes)
+
+    def _resource_binding(self, resource: object) -> tuple[_LiveArticulation, tuple[str, ...]]:
+        if not isinstance(resource, ActuatorResource):
+            raise _control_error(self._projection.backend.alias, "resource is invalid")
+        live = self._live.get(resource.entity_id.value)
+        if live is None:
+            raise _control_error(self._projection.backend.alias, "resource entity is unknown")
+        try:
+            axes = live.projected.group(resource.group.value)
+        except KeyError:
+            raise _control_error(self._projection.backend.alias, "resource group is unknown") from None
+        return live, axes
+
+    def _native_tick(self, stage: str) -> object:
+        api = _api()
+        tick = _invoke(stage, self._projection.backend.alias, lambda: self._required_world().tick)
+        if not isinstance(tick, api.Tick):
+            raise _runtime_error(stage, self._projection.backend.alias, "World tick is invalid")
+        return tick
+
+    def _required_world(self) -> object:
+        if self._world is None:
+            raise _runtime_error("lifecycle", self._projection.backend.alias, "World is unavailable")
+        return self._world
+
+    def _require_prepared(self, stage: str) -> None:
+        self._assert_authority(stage)
+        if self._state != "prepared":
+            raise _runtime_error(stage, self._projection.backend.alias, "adapter is not prepared")
+
+    def _require_control_ready(self, operation: str) -> None:
+        self._assert_authority(operation, control=True)
+        if self._state != "prepared":
+            raise _control_error(self._projection.backend.alias, f"operation={operation}: adapter is not prepared")
+
+    def _bind_authority(self, operation: str) -> None:
+        try:
+            self._guard.bind()
+        except ThreadAffinityError as error:
+            self._record_authority_rejection(operation, error)
+            raise _runtime_error(
+                f"{operation}.authority",
+                self._projection.backend.alias,
+                f"operation={operation}: authority thread rejected the call",
+            ) from error
+
+    def _assert_authority(self, operation: str, *, control: bool = False) -> None:
+        try:
+            self._guard.assert_current()
+        except ThreadAffinityError as error:
+            self._record_authority_rejection(operation, error)
+            if control:
+                raise ControlBackendError(
+                    f"unirobosim.control.authority: backend={self._projection.backend.alias}: "
+                    f"operation={operation}: authority thread rejected the call"
+                ) from error
+            raise _runtime_error(
+                f"{operation}.authority",
+                self._projection.backend.alias,
+                f"operation={operation}: authority thread rejected the call",
+            ) from error
+
+    def _invalidate_caches(self) -> None:
+        self._state_cache_key = None
+        self._state_cache.clear()
+
+    def _cleanup(self) -> tuple[BaseException, ...]:
+        """Release owned resources in reverse order without losing retry handles."""
+
+        errors: list[BaseException] = list(self._close_planning_resources())
+        world, session = self._world, self._session
+        diagnostics_confirmed = False
+        if world is not None:
+            self._world_close_attempts += 1
+            try:
+                world.close()
+            except BaseException as error:
+                errors.append(error)
+            else:
+                self._world = None
+            self._record("world.close_attempted")
+            try:
+                self._sample_runtime_diagnostics("world.close_attempted", live_worlds=0, native_clients=0)
+            except BaseException as error:
+                errors.append(error)
+            else:
+                diagnostics_confirmed = True
+        if session is not None:
+            self._session_close_attempts += 1
+            try:
+                session.close()
+            except BaseException as error:
+                errors.append(error)
+            else:
+                self._session = None
+            self._record("session.close_attempted")
+            try:
+                self._sample_runtime_diagnostics("session.close_attempted", live_worlds=0, native_clients=0)
+            except BaseException as error:
+                errors.append(error)
+            else:
+                diagnostics_confirmed = True
+        if (
+            self._provider is not None
+            and self._provider_open_entered
+            and self._world is None
+            and self._session is None
+            and not diagnostics_confirmed
+        ):
+            try:
+                self._sample_runtime_diagnostics("provider.cleanup", live_worlds=0, native_clients=0)
+            except BaseException as error:
+                errors.append(error)
+            else:
+                diagnostics_confirmed = True
+        if (
+            not errors
+            and self._world is None
+            and self._session is None
+            and (diagnostics_confirmed or not self._runtime_diagnostics_required or not self._provider_open_entered)
+        ):
+            self._provider = None
+            self._provider_open_entered = False
+        if self._world is None:
+            for name in ("_planning_resource_leases", "_planning_cleanup_leases"):
+                if hasattr(self, name):
+                    delattr(self, name)
+        self._live.clear()
+        self._invalidate_caches()
+        self._persistent_targets.clear()
+        return tuple(errors)
+
+    def _sample_runtime_diagnostics(
+        self,
+        stage: str,
+        *,
+        live_worlds: int,
+        native_clients: int | None,
+    ) -> None:
+        if not self._runtime_diagnostics_required:
+            return
+        provider = self._provider
+        if provider is None:
+            raise _runtime_error(
+                "runtime_diagnostics",
+                self._projection.backend.alias,
+                "required Provider diagnostics are unavailable",
+            )
+        api = _api()
+        snapshot = _invoke(
+            "runtime_diagnostics",
+            self._projection.backend.alias,
+            lambda: api.read_runtime_diagnostics(provider),
+        )
+        if not isinstance(snapshot, api.RuntimeDiagnostics):
+            raise _runtime_error(
+                "runtime_diagnostics",
+                self._projection.backend.alias,
+                "Provider returned an invalid runtime diagnostics snapshot",
+            )
+        expected_mode = self._projection.backend.runtime_connection_mode
+        portable = _portable_diagnostics_mapping(snapshot.to_dict())
+        if portable.get("provider_id") != self._provider_id:
+            raise _runtime_error(
+                "runtime_diagnostics",
+                self._projection.backend.alias,
+                "Provider diagnostics identity differs from the selected Provider",
+            )
+        if expected_mode is not None and portable.get("connection_mode") != expected_mode:
+            raise _runtime_error(
+                "runtime_diagnostics",
+                self._projection.backend.alias,
+                "Provider connection mode differs from pinned backend metadata",
+            )
+        if portable.get("live_worlds") != live_worlds:
+            raise _runtime_error(
+                "runtime_diagnostics",
+                self._projection.backend.alias,
+                f"Provider reported {portable.get('live_worlds')} live Worlds; expected {live_worlds}",
+            )
+        if native_clients is not None and portable.get("native_clients") != native_clients:
+            raise _runtime_error(
+                "runtime_diagnostics",
+                self._projection.backend.alias,
+                f"Provider reported {portable.get('native_clients')} native clients; expected {native_clients}",
+            )
+        if len(self._runtime_diagnostics_trace) == _RUNTIME_DIAGNOSTICS_TRACE_CAPACITY:
+            self._runtime_diagnostics_trace_dropped += 1
+        self._runtime_diagnostics_trace.append(_portable_diagnostics_mapping({"stage": stage, **portable}))
+
+    def _record(self, value: str) -> None:
+        if len(self._trace) == _LIFECYCLE_TRACE_CAPACITY:
+            self._trace_dropped += 1
+        try:
+            portable = canonical_string(value, "UniRoboSim lifecycle trace")
+        except (TypeError, ValueError) as error:
+            raise RuntimeInvariantError("UniRoboSim lifecycle trace is not portable") from error
+        self._trace.append(portable)
+
+    def _append_applied_control_trace(self, item: dict[str, object]) -> None:
+        if len(self._applied_control_trace) == _APPLIED_CONTROL_TRACE_CAPACITY:
+            self._applied_control_trace_dropped += 1
+        self._applied_control_trace.append(_portable_diagnostics_mapping(item))
+
+    def _record_authority_rejection(self, operation: str, error: ThreadAffinityError) -> None:
+        if len(self._authority_rejections) == _AUTHORITY_REJECTION_CAPACITY:
+            self._authority_rejections_dropped += 1
+        self._authority_rejections.append(
+            {
+                "operation": operation,
+                "backend": self._projection.backend.alias,
+                "owner_thread_id": self._guard.owner_thread_id,
+                "caller_thread_id": threading.get_ident(),
+                "error_type": bounded_type_name(error, fallback="UnknownError"),
+                "message": bounded_exception_text(error),
+            }
+        )
+        self._record(f"authority.rejected:{operation}")
+
+
+def _api() -> Any:
+    return import_module("unirobosim.api")
+
+
+def _planning_resource_fault(error: BaseException) -> _PlanningResourceFault:
+    """Detach an upstream resource error into one bounded stable category."""
+
+    api = _api()
+    exact = type(error)
+    if exact is api.PlanningSceneNotFoundError:
+        kind = "lookup"
+    elif exact is api.PlanningSceneRepresentationError:
+        kind = "representation"
+    elif exact is api.PlanningSceneStaleGenerationError:
+        kind = "stale_generation"
+    elif exact in {api.PlanningSceneHashMismatchError, api.PlanningSceneContractError}:
+        kind = "integrity"
+    else:
+        kind = "unavailable"
+    messages = {
+        "lookup": "planning resource was not found",
+        "representation": "planning resource representation is unavailable",
+        "stale_generation": "planning resource generation is stale",
+        "integrity": "planning resource integrity validation failed",
+        "unavailable": "planning resource operation failed",
+    }
+    return _PlanningResourceFault(kind, messages[kind])
+
+
+def _scrub_exception(error: BaseException) -> None:
+    try:
+        error.__traceback__ = None
+        error.__cause__ = None
+        error.__context__ = None
+    except BaseException:
+        return
+
+
+def _has_cleanup_contract(value: object) -> bool:
+    """Return whether a pre-validation child can be retried through ``close``."""
+
+    try:
+        close = value.close  # type: ignore[attr-defined]
+    except BaseException:
+        return False
+    return callable(close)
+
+
+def _all_finite_numbers(values: Iterable[object]) -> bool:
+    try:
+        return all(math.isfinite(float(value)) for value in values)
+    except (OverflowError, TypeError, ValueError):
+        return False
+
+
+def _velocity_unit(position_unit: str) -> str:
+    return "rad/s" if position_unit == "rad" else "m/s"
+
+
+def _portable_diagnostics(
+    value: object,
+    *,
+    max_nodes: int = _PROVIDER_DIAGNOSTICS_MAX_NODES,
+) -> object:
+    """Detach one bounded diagnostics graph into exact portable builtins."""
+
+    node_count = [0]
+    active: set[int] = set()
+
+    def lower(item: object, *, depth: int, path: str) -> object:
+        node_count[0] += 1
+        if node_count[0] > max_nodes:
+            raise RuntimeInvariantError("UniRoboSim diagnostics exceed the portable node limit")
+        if depth > _DIAGNOSTICS_MAX_DEPTH:
+            raise RuntimeInvariantError("UniRoboSim diagnostics exceed the portable depth limit")
+        if item is None:
+            return None
+        if isinstance(item, bool):
+            return bool(item)
+        if isinstance(item, str):
+            text = canonical_string(item, f"diagnostics value at {path}", allow_empty=True)
+            if len(text) > _DIAGNOSTICS_MAX_TEXT:
+                return f"{text[:_DIAGNOSTICS_MAX_TEXT]}…"
+            return text
+        if isinstance(item, int):
+            integer = canonical_int(item, f"diagnostics value at {path}")
+            if integer.bit_length() > _DIAGNOSTICS_MAX_INT_BITS:
+                raise RuntimeInvariantError("UniRoboSim diagnostics integer exceeds the portable limit")
+            return integer
+        if isinstance(item, float):
+            number = canonical_float(item, f"diagnostics value at {path}")
+            if not math.isfinite(number):
+                raise RuntimeInvariantError("UniRoboSim diagnostics contain a non-finite float")
+            return number
+        if isinstance(item, np.generic):
+            return lower(item.item(), depth=depth + 1, path=path)
+        if isinstance(item, Mapping):
+            identity = id(item)
+            if identity in active:
+                raise RuntimeInvariantError("UniRoboSim diagnostics contain a cycle")
+            if len(item) > _DIAGNOSTICS_MAX_CONTAINER_ITEMS:
+                raise RuntimeInvariantError("UniRoboSim diagnostics mapping exceeds the item limit")
+            active.add(identity)
+            try:
+                result: dict[str, object] = {}
+                for key, child in item.items():
+                    if not isinstance(key, str):
+                        raise RuntimeInvariantError("UniRoboSim diagnostics mapping keys must be strings")
+                    portable_key = canonical_string(key, f"diagnostics key at {path}")
+                    if len(portable_key) > _DIAGNOSTICS_MAX_KEY_TEXT:
+                        raise RuntimeInvariantError("UniRoboSim diagnostics mapping key exceeds the text limit")
+                    if portable_key in result:
+                        raise RuntimeInvariantError("UniRoboSim diagnostics key normalization collided")
+                    result[portable_key] = lower(
+                        child,
+                        depth=depth + 1,
+                        path=f"{path}.{portable_key}",
+                    )
+                return result
+            finally:
+                active.remove(identity)
+        if isinstance(item, (list, tuple)):
+            identity = id(item)
+            if identity in active:
+                raise RuntimeInvariantError("UniRoboSim diagnostics contain a cycle")
+            if len(item) > _DIAGNOSTICS_MAX_CONTAINER_ITEMS:
+                raise RuntimeInvariantError("UniRoboSim diagnostics sequence exceeds the item limit")
+            active.add(identity)
+            try:
+                lowered = tuple(
+                    lower(child, depth=depth + 1, path=f"{path}[{index}]") for index, child in enumerate(item)
+                )
+                return list(lowered) if isinstance(item, list) else lowered
+            finally:
+                active.remove(identity)
+        raise RuntimeInvariantError(f"UniRoboSim diagnostics contain unsupported value type {bounded_type_name(item)}")
+
+    return lower(value, depth=0, path="$")
+
+
+def _portable_diagnostics_mapping(
+    value: Mapping[str, object],
+    *,
+    max_nodes: int = _PROVIDER_DIAGNOSTICS_MAX_NODES,
+) -> dict[str, object]:
+    lowered = _portable_diagnostics(value, max_nodes=max_nodes)
+    if not isinstance(lowered, dict):
+        raise RuntimeInvariantError("UniRoboSim diagnostics root must be a mapping")
+    return cast(dict[str, object], lowered)
+
+
+def _portable_tick_fields(tick: object, stage: str) -> tuple[int, float]:
+    try:
+        step = canonical_int(tick.step_index, f"UniRoboSim {stage} tick step")  # type: ignore[attr-defined]
+        sim_time = canonical_float(
+            tick.sim_time_seconds,  # type: ignore[attr-defined]
+            f"UniRoboSim {stage} tick time",
+        )
+    except (AttributeError, TypeError, ValueError) as error:
+        raise RuntimeInvariantError(f"UniRoboSim {stage} tick contains non-portable values") from error
+    if step < 0 or not math.isfinite(sim_time) or sim_time < 0.0:
+        raise RuntimeInvariantError(f"UniRoboSim {stage} tick contains non-portable values")
+    return step, sim_time
+
+
+def _backend_entry_points() -> tuple[ProviderEntryPoint, ...]:
+    return cast(
+        tuple[ProviderEntryPoint, ...],
+        tuple(metadata.entry_points(group=PROVIDER_ENTRY_POINT_GROUP)),
+    )
+
+
+def _invoke(stage: str, alias: str, function: Callable[[], Any]) -> Any:
+    try:
+        return function()
+    except RuntimeInvariantError:
+        raise
+    except BaseException as error:
+        raise _runtime_error(stage, alias, f"{stage} failed") from error
+
+
+def _runtime_error(stage: str, alias: str, message: str) -> RuntimeInvariantError:
+    return RuntimeInvariantError(f"unirobosim.{stage}: backend={alias}: {message}")
+
+
+def _control_error(alias: str, message: str) -> ControlBackendError:
+    return ControlBackendError(f"unirobosim.control: backend={alias}: {message}")
+
+
+def _normalized_distribution_name(value: object) -> str:
+    if not isinstance(value, str) or not value:
+        return ""
+    return re.sub(r"[-_.]+", "-", value).lower()
+
+
+def _portable_provider_descriptor(descriptor: object) -> dict[str, object]:
+    return _portable_diagnostics_mapping(
+        {
+            "provider_id": descriptor.provider_id,
+            "display_name": descriptor.display_name,
+            "version": descriptor.version,
+            "contract_version": descriptor.contract_version,
+            "capabilities": [declaration.to_dict() for declaration in descriptor.capabilities],
+            "metadata": descriptor.metadata.to_dict(),
+        }
+    )
+
+
+__all__: tuple[str, ...] = ()

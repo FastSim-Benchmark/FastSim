@@ -1,0 +1,1719 @@
+"""Composition-root broker for capability-limited plugin services."""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import re
+import threading
+import time
+from collections import deque
+from collections.abc import Mapping
+from contextlib import suppress
+from dataclasses import dataclass, field, replace
+from enum import StrEnum
+from types import MappingProxyType
+from typing import Protocol, cast
+
+from fastsim.api.artifacts import ARTIFACT_READ_SERVICE_ID
+from fastsim.api.planning import PLANNING_CAPTURE_SERVICE_ID, PLANNING_CAPTURE_SERVICE_KEY
+from fastsim.api.scenario import (
+    SCENARIO_READ_SERVICE_ID,
+    SCENARIO_READ_SERVICE_KEY,
+    ScenarioComponentSelection,
+    ScenarioIdentity,
+    ScenarioReadError,
+    ScenarioReadErrorCode,
+    ScenarioSection,
+)
+from fastsim.api.services import (
+    CONTROL_SERVICE_ID,
+    CONTROL_TARGET_SERVICE_ID,
+    EVENT_PUBLISH_SERVICE_ID,
+    OBSERVATION_SERVICE_ID,
+    RUN_INFO_SERVICE_ID,
+    ControlAxisDescriptor,
+    ControlCommandSpaceDescriptor,
+    ControlControllerExecutionDescriptor,
+    ControlTargetDescriptor,
+    PublishedPluginEvent,
+    RunInfoSnapshot,
+)
+from fastsim.control import (
+    ActuatorResource,
+    BoundControlService,
+    ChunkTicket,
+    ControlChunk,
+    ControlContext,
+    ControlOperationTicket,
+    ControlPolicyFactory,
+    ControlService,
+    ControlSession,
+    ControlSessionState,
+    ControlSubmission,
+    ResourceGroupId,
+)
+from fastsim.plan import ExecutionPlan, FrozenDict
+from fastsim.plugins.errors import PluginServiceAccessError, PluginServiceRevokedError
+from fastsim.plugins.spi import PLUGIN_PUBLIC_SERVICE_KEYS, PluginBinding, PluginServices
+from fastsim.runtime import (
+    EntityId,
+    ObservationDescriptor,
+    ObservationGenerationBarrier,
+    ObservationKey,
+    ObservationSample,
+    ObservationService,
+    ObservationSnapshot,
+    ObservationStreamItem,
+    ObservationSubscription,
+    RuntimeService,
+    SubscriptionOverflowPolicy,
+)
+
+from ._planning_capture import ScopedPlanningCaptureGrant
+from ._planning_services import (
+    PlanningReadProvider,
+    planning_service_grants,
+    validate_planning_read_provider,
+)
+from .artifacts import ScopedArtifactReadGrant, artifact_records
+
+_SUPPORTED_EXPLICIT_SERVICES = PLUGIN_PUBLIC_SERVICE_KEYS | {PLANNING_CAPTURE_SERVICE_KEY}
+_EVENT_TOPIC = re.compile(r"^[A-Za-z][A-Za-z0-9]*(?:[._:/-][A-Za-z0-9]+)*$")
+_SCOPE_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9]*(?:[._:/-][A-Za-z0-9]+)*$")
+_EVENT_TOPIC_LENGTH = 256
+_EVENT_PAYLOAD_DEPTH = 16
+_EVENT_PAYLOAD_NODES = 2048
+_EVENT_PAYLOAD_TEXT_BYTES = 65_536
+_EVENT_PAYLOAD_INTEGER_BITS = 4096
+_FROZEN_MAPPING_TYPE = type(MappingProxyType({}))
+
+
+class _GrantState(StrEnum):
+    ACTIVE = "active"
+    REVOKING = "revoking"
+    REVOKED = "revoked"
+
+
+class _RevocationToken:
+    __slots__ = ("_instance", "_lock", "_reason", "_state")
+
+    def __init__(self, instance: str) -> None:
+        self._instance = instance
+        self._lock = threading.Lock()
+        self._state = _GrantState.ACTIVE
+        self._reason = "service grant revoked"
+
+    @property
+    def active(self) -> bool:
+        with self._lock:
+            return self._state is _GrantState.ACTIVE
+
+    def require_active(self, service_id: str) -> None:
+        with self._lock:
+            if self._state is _GrantState.ACTIVE:
+                return
+            reason = self._reason
+        raise PluginServiceRevokedError(
+            service_id=service_id,
+            instance=self._instance,
+            reason=reason,
+        ) from None
+
+    def revoked_error(self, service_id: str) -> PluginServiceRevokedError:
+        with self._lock:
+            reason = self._reason
+        return PluginServiceRevokedError(
+            service_id=service_id,
+            instance=self._instance,
+            reason=reason,
+        )
+
+    def begin(self, reason: str) -> bool:
+        with self._lock:
+            if self._state is not _GrantState.ACTIVE:
+                return False
+            self._reason = reason
+            self._state = _GrantState.REVOKING
+            return True
+
+    def finish(self) -> None:
+        with self._lock:
+            self._state = _GrantState.REVOKED
+
+
+class _RevocableGrant(Protocol):
+    async def _revoke(self, deadline: float) -> None: ...
+
+
+class _ScopedControlSession:
+    __slots__ = ("_grant", "_lock", "_root", "_run_id", "_session_id", "_source_id", "_token")
+
+    def __init__(self, root: ControlSession, token: _RevocationToken, grant: _ControlGrant) -> None:
+        self._root: ControlSession | None = root
+        self._token = token
+        self._grant = grant
+        self._session_id = root.session_id
+        self._run_id = root.run_id
+        self._source_id = root.source_id
+        self._lock = threading.Lock()
+
+    @property
+    def session_id(self) -> str:
+        return self._session_id
+
+    @property
+    def run_id(self) -> str:
+        return self._run_id
+
+    @property
+    def source_id(self) -> str:
+        return self._source_id
+
+    @property
+    def closed(self) -> bool:
+        with self._lock:
+            root = self._root
+        return root is None or root.closed
+
+    @property
+    def state(self) -> ControlSessionState:
+        with self._lock:
+            root = self._root
+        return ControlSessionState.CLOSED if root is None else root.state
+
+    async def submit(
+        self,
+        chunk: ControlChunk,
+        *,
+        planning_submission: object | None = None,
+    ) -> ControlSubmission:
+        return await self._active_root().submit_async(
+            chunk,
+            planning_submission=planning_submission,
+        )
+
+    async def cancel(self, chunk_id: str, timeout: float | None = None) -> ControlOperationTicket[bool]:
+        return await self._active_root().cancel_async(chunk_id, timeout)
+
+    async def heartbeat(self, timeout: float | None = None) -> ControlOperationTicket[None]:
+        return await self._active_root().heartbeat_async(timeout)
+
+    async def observe(self, timeout: float | None = None) -> ControlContext:
+        return await self._active_root().observe_async(timeout)
+
+    async def query(self, chunk_id: str, timeout: float | None = None) -> ChunkTicket:
+        return await self._active_root().query_async(chunk_id, timeout)
+
+    async def close(self, timeout: float | None = None) -> None:
+        with self._lock:
+            root = self._root
+        if root is None:
+            return
+        await root.close_async(timeout)
+        self._release(root)
+
+    def _active_root(self) -> ControlSession:
+        self._token.require_active(CONTROL_SERVICE_ID)
+        with self._lock:
+            root = self._root
+        if root is None:
+            raise RuntimeError(f"scoped control session {self._session_id!r} is closed")
+        return root
+
+    async def _force_close(self, deadline: float) -> None:
+        with self._lock:
+            root = self._root
+        if root is None:
+            return
+        try:
+            remaining = _remaining(deadline)
+            if remaining <= 0.0:
+                await root.close_async(0.0)
+            else:
+                await asyncio.wait_for(root.close_async(remaining), timeout=remaining)
+        finally:
+            # Revocation is terminal even when the root close reports a
+            # timeout/failure.  Sever the plugin-side reference while the
+            # retained executor close request completes or core reports it.
+            self._release(root)
+
+    def _release(self, root: ControlSession) -> None:
+        with self._lock:
+            if self._root is root:
+                self._root = None
+        self._grant._forget_session(self)
+
+
+class _ControlGrant:
+    __slots__ = ("_bound", "_instance", "_lock", "_pending", "_revoked", "_sessions", "_token")
+
+    def __init__(self, bound: BoundControlService, token: _RevocationToken, instance: str) -> None:
+        self._bound: BoundControlService | None = bound
+        self._token = token
+        self._instance = instance
+        self._lock = threading.Lock()
+        self._pending: set[asyncio.Task[object]] = set()
+        self._sessions: list[_ScopedControlSession] = []
+        self._revoked = False
+
+    @property
+    def service_id(self) -> str:
+        return CONTROL_SERVICE_ID
+
+    async def open_session(self, timeout: float | None = None) -> _ScopedControlSession:
+        normalized_timeout = _normalize_optional_timeout(timeout, "control session open timeout")
+        task = asyncio.current_task()
+        if task is None:
+            raise RuntimeError("scoped control sessions require an asyncio Task")
+        with self._lock:
+            self._token.require_active(self.service_id)
+            bound = self._bound
+            if bound is None:
+                raise self._token.revoked_error(self.service_id) from None
+            self._pending.add(task)
+
+        session: ControlSession | None = None
+        wrapper: _ScopedControlSession | None = None
+        try:
+            opening = bound.open_session_async()
+            session = (
+                await opening
+                if normalized_timeout is None
+                else await asyncio.wait_for(opening, timeout=normalized_timeout)
+            )
+            wrapper = _ScopedControlSession(session, self._token, self)
+            with self._lock:
+                self._sessions.append(wrapper)
+            if not self._token.active:
+                await wrapper._force_close(time.monotonic() + 1.0)
+                raise self._token.revoked_error(self.service_id) from None
+            return wrapper
+        except asyncio.CancelledError:
+            if not self._token.active:
+                raise self._token.revoked_error(self.service_id) from None
+            raise
+        except PluginServiceRevokedError:
+            raise
+        except Exception:
+            if not self._token.active:
+                if wrapper is not None:
+                    with suppress(Exception):
+                        await wrapper._force_close(time.monotonic() + 1.0)
+                elif session is not None:
+                    with suppress(Exception):
+                        await session.close_async(1.0)
+                raise self._token.revoked_error(self.service_id) from None
+            raise
+        finally:
+            with self._lock:
+                self._pending.discard(task)
+
+    def _forget_session(self, session: _ScopedControlSession) -> None:
+        with self._lock, suppress(ValueError):
+            self._sessions.remove(session)
+
+    def _owns_session(self, session_id: str) -> bool:
+        """Return whether one currently open scoped session belongs to this grant."""
+
+        with self._lock:
+            return any(session.session_id == session_id and not session.closed for session in self._sessions)
+
+    async def _revoke(self, deadline: float) -> None:
+        with self._lock:
+            if self._revoked:
+                return
+            self._revoked = True
+            self._bound = None
+            pending = tuple(self._pending)
+        for task in pending:
+            task.cancel()
+
+        failures: list[Exception] = []
+        if pending:
+            _, unfinished = await asyncio.wait(pending, timeout=_remaining(deadline))
+            if unfinished:
+                failures.append(TimeoutError(f"control grant {self._instance!r} session opening cleanup timed out"))
+
+        with self._lock:
+            sessions = tuple(reversed(self._sessions))
+        for session in sessions:
+            try:
+                await session._force_close(deadline)
+            except Exception as error:
+                failures.append(error)
+        with self._lock:
+            self._sessions.clear()
+            self._pending.clear()
+        if failures:
+            raise ExceptionGroup(f"control grant {self._instance!r} revocation failed", failures)
+
+
+class _ScopedObservationSubscription:
+    __slots__ = ("_allowed", "_dropped", "_grant", "_lock", "_root", "_token")
+
+    def __init__(
+        self,
+        root: ObservationSubscription,
+        token: _RevocationToken,
+        grant: _ObservationGrant,
+        allowed: frozenset[str],
+    ) -> None:
+        self._root: ObservationSubscription | None = root
+        self._token = token
+        self._grant = grant
+        self._allowed = allowed
+        self._lock = threading.Lock()
+        self._dropped = 0
+
+    @property
+    def closed(self) -> bool:
+        with self._lock:
+            root = self._root
+        return root is None or root.closed
+
+    @property
+    def dropped(self) -> int:
+        with self._lock:
+            root = self._root
+            cached = self._dropped
+        return cached if root is None else root.dropped
+
+    def get(self, timeout: float | None = None) -> ObservationStreamItem:
+        root = self._active_root()
+        try:
+            item = root.get(timeout)
+        except Exception:
+            self._token.require_active(OBSERVATION_SERVICE_ID)
+            raise
+        if isinstance(item, ObservationGenerationBarrier):
+            return item
+        return _filter_snapshot(item, self._allowed)
+
+    async def get_async(self, timeout: float | None = None) -> ObservationStreamItem:
+        """Wait without blocking the application asyncio loop."""
+
+        return await asyncio.to_thread(self.get, timeout)
+
+    def close(self) -> None:
+        with self._lock:
+            root = self._root
+        if root is None:
+            return
+        self._release(root)
+
+    def _active_root(self) -> ObservationSubscription:
+        self._token.require_active(OBSERVATION_SERVICE_ID)
+        with self._lock:
+            root = self._root
+        if root is None:
+            raise RuntimeError("scoped observation subscription is closed")
+        return root
+
+    def _force_close(self) -> None:
+        with self._lock:
+            root = self._root
+        if root is not None:
+            self._release(root)
+
+    def _release(self, root: ObservationSubscription) -> None:
+        with self._lock:
+            if self._root is not root:
+                return
+            self._dropped = root.dropped
+            self._root = None
+        root.close()
+        self._grant._forget_subscription(self)
+
+
+class _ObservationGrant:
+    __slots__ = ("_allowed", "_channels", "_instance", "_lock", "_revoked", "_root", "_subscriptions", "_token")
+
+    def __init__(
+        self,
+        root: ObservationService,
+        token: _RevocationToken,
+        instance: str,
+        channels: tuple[str, ...],
+    ) -> None:
+        self._root: ObservationService | None = root
+        self._token = token
+        self._instance = instance
+        self._channels = channels
+        self._allowed = frozenset(channels)
+        self._subscriptions: list[_ScopedObservationSubscription] = []
+        self._lock = threading.Lock()
+        self._revoked = False
+
+    @property
+    def service_id(self) -> str:
+        return OBSERVATION_SERVICE_ID
+
+    @property
+    def channels(self) -> tuple[str, ...]:
+        self._token.require_active(self.service_id)
+        return self._channels
+
+    @property
+    def descriptors(self) -> tuple[ObservationDescriptor, ...]:
+        root = self._active_root()
+        return tuple(descriptor for descriptor in root.descriptors if descriptor.key.value in self._allowed)
+
+    def latest_snapshot(self, *, generation: int | None = None) -> ObservationSnapshot:
+        return _filter_snapshot(self._active_root().latest_snapshot(generation=generation), self._allowed)
+
+    def snapshot(self, tick: int, *, generation: int | None = None) -> ObservationSnapshot:
+        return _filter_snapshot(self._active_root().snapshot(tick, generation=generation), self._allowed)
+
+    def latest(
+        self,
+        key: ObservationKey | str,
+        *,
+        generation: int | None = None,
+        current_tick: int | None = None,
+        max_age_ticks: int | None = None,
+        allow_stale: bool = False,
+    ) -> ObservationSample:
+        self._token.require_active(self.service_id)
+        channel = key.value if isinstance(key, ObservationKey) else key
+        if type(channel) is not str:
+            raise TypeError("scoped observation key must be ObservationKey or an exact string")
+        if channel not in self._allowed:
+            raise PluginServiceAccessError(
+                service_id=self.service_id,
+                instance=self._instance,
+                reason=f"observation channel {channel!r} is outside the exact grant",
+            ) from None
+        return self._active_root().latest(
+            channel,
+            generation=generation,
+            current_tick=current_tick,
+            max_age_ticks=max_age_ticks,
+            allow_stale=allow_stale,
+        )
+
+    def subscribe(
+        self,
+        capacity: int = 16,
+        overflow: SubscriptionOverflowPolicy = SubscriptionOverflowPolicy.DROP_OLDEST,
+    ) -> _ScopedObservationSubscription:
+        with self._lock:
+            self._token.require_active(self.service_id)
+            root = self._root
+            if root is None:
+                raise self._token.revoked_error(self.service_id) from None
+            subscription = _ScopedObservationSubscription(
+                root.subscribe(capacity, overflow),
+                self._token,
+                self,
+                self._allowed,
+            )
+            self._subscriptions.append(subscription)
+            return subscription
+
+    def _active_root(self) -> ObservationService:
+        self._token.require_active(self.service_id)
+        with self._lock:
+            root = self._root
+        if root is None:
+            raise self._token.revoked_error(self.service_id) from None
+        return root
+
+    def _forget_subscription(self, subscription: _ScopedObservationSubscription) -> None:
+        with self._lock, suppress(ValueError):
+            self._subscriptions.remove(subscription)
+
+    async def _revoke(self, deadline: float) -> None:
+        del deadline
+        with self._lock:
+            if self._revoked:
+                return
+            self._revoked = True
+            self._root = None
+            subscriptions = tuple(reversed(self._subscriptions))
+            self._subscriptions.clear()
+        failures: list[Exception] = []
+        for subscription in subscriptions:
+            try:
+                subscription._force_close()
+            except Exception as error:
+                failures.append(error)
+        if failures:
+            raise ExceptionGroup(f"observation grant {self._instance!r} revocation failed", failures)
+
+
+class _ControlTargetsGrant:
+    __slots__ = ("_descriptors", "_index", "_instance", "_lock", "_revoked", "_token")
+
+    def __init__(
+        self,
+        descriptors: tuple[ControlTargetDescriptor, ...],
+        token: _RevocationToken,
+        instance: str,
+    ) -> None:
+        if (
+            not isinstance(descriptors, tuple)
+            or not descriptors
+            or any(type(descriptor) is not ControlTargetDescriptor for descriptor in descriptors)
+        ):
+            raise TypeError("control target grant requires immutable descriptors")
+        keys = tuple((descriptor.binding_role, descriptor.resource_group) for descriptor in descriptors)
+        if len(set(keys)) != len(keys):
+            raise ValueError("control target descriptors must have unique binding-role/resource-group keys")
+        self._descriptors: tuple[ControlTargetDescriptor, ...] | None = descriptors
+        self._index: Mapping[tuple[str, str], ControlTargetDescriptor] | None = MappingProxyType(
+            dict(zip(keys, descriptors, strict=True))
+        )
+        self._token = token
+        self._instance = instance
+        self._lock = threading.Lock()
+        self._revoked = False
+
+    @property
+    def service_id(self) -> str:
+        return CONTROL_TARGET_SERVICE_ID
+
+    @property
+    def descriptors(self) -> tuple[ControlTargetDescriptor, ...]:
+        self._token.require_active(self.service_id)
+        with self._lock:
+            descriptors = self._descriptors
+        if descriptors is None:
+            raise self._token.revoked_error(self.service_id) from None
+        return descriptors
+
+    def get(self, binding_role: str, resource_group: str) -> ControlTargetDescriptor:
+        self._token.require_active(self.service_id)
+        if (
+            type(binding_role) is not str
+            or _SCOPE_NAME.fullmatch(binding_role) is None
+            or type(resource_group) is not str
+            or _SCOPE_NAME.fullmatch(resource_group) is None
+        ):
+            raise TypeError("control target lookup requires exact stable binding role and resource group strings")
+        with self._lock:
+            index = self._index
+        if index is None:
+            raise self._token.revoked_error(self.service_id) from None
+        try:
+            return index[(binding_role, resource_group)]
+        except KeyError:
+            raise PluginServiceAccessError(
+                service_id=self.service_id,
+                instance=self._instance,
+                reason=f"control target {binding_role!r}/{resource_group!r} is outside the exact grant",
+            ) from None
+
+    async def _revoke(self, deadline: float) -> None:
+        del deadline
+        with self._lock:
+            if self._revoked:
+                return
+            self._revoked = True
+            self._descriptors = None
+            self._index = None
+
+
+class _RunInfoGrant:
+    __slots__ = ("_instance", "_revoked", "_snapshot", "_token")
+
+    def __init__(self, snapshot: RunInfoSnapshot, token: _RevocationToken, instance: str) -> None:
+        self._snapshot = snapshot
+        self._token = token
+        self._instance = instance
+        self._revoked = False
+
+    @property
+    def service_id(self) -> str:
+        return RUN_INFO_SERVICE_ID
+
+    @property
+    def snapshot(self) -> RunInfoSnapshot:
+        self._token.require_active(self.service_id)
+        return self._snapshot
+
+    def get(self) -> RunInfoSnapshot:
+        return self.snapshot
+
+    async def _revoke(self, deadline: float) -> None:
+        del deadline
+        self._revoked = True
+
+
+class _EventJournal:
+    __slots__ = ("_events", "_lock", "_plan_digest", "_run_id", "_sequence")
+
+    def __init__(self, *, run_id: str, plan_digest: str, capacity: int) -> None:
+        self._run_id = run_id
+        self._plan_digest = plan_digest
+        self._events: deque[PublishedPluginEvent] = deque(maxlen=capacity)
+        self._sequence = 0
+        self._lock = threading.Lock()
+
+    @property
+    def events(self) -> tuple[PublishedPluginEvent, ...]:
+        with self._lock:
+            return tuple(self._events)
+
+    def publish(self, *, instance: str, topic: str, payload: Mapping[str, object] | None) -> PublishedPluginEvent:
+        canonical_topic = _canonical_event_topic(topic)
+        canonical_payload = _freeze_event_payload({} if payload is None else payload)
+        with self._lock:
+            self._sequence += 1
+            event = PublishedPluginEvent(
+                run_id=self._run_id,
+                plan_digest=self._plan_digest,
+                instance=instance,
+                topic=canonical_topic,
+                sequence=self._sequence,
+                published_monotonic_ns=time.monotonic_ns(),
+                payload=canonical_payload,
+            )
+            self._events.append(event)
+            return event
+
+
+class _EventPublishGrant:
+    __slots__ = ("_instance", "_journal", "_lock", "_revoked", "_token")
+
+    def __init__(self, journal: _EventJournal, token: _RevocationToken, instance: str) -> None:
+        self._journal: _EventJournal | None = journal
+        self._token = token
+        self._instance = instance
+        self._lock = threading.Lock()
+        self._revoked = False
+
+    @property
+    def service_id(self) -> str:
+        return EVENT_PUBLISH_SERVICE_ID
+
+    def publish(
+        self,
+        topic: str,
+        payload: Mapping[str, object] | None = None,
+    ) -> PublishedPluginEvent:
+        self._token.require_active(self.service_id)
+        with self._lock:
+            journal = self._journal
+        if journal is None:
+            raise self._token.revoked_error(self.service_id) from None
+        return journal.publish(instance=self._instance, topic=topic, payload=payload)
+
+    async def _revoke(self, deadline: float) -> None:
+        del deadline
+        with self._lock:
+            if self._revoked:
+                return
+            self._revoked = True
+            self._journal = None
+
+
+class _ScenarioReadGrant:
+    """A projection that retains only sections authorized for one plugin."""
+
+    __slots__ = ("_authorized", "_identity", "_lock", "_run_id", "_sections", "_token")
+
+    def __init__(
+        self,
+        identity: ScenarioIdentity,
+        sections: Mapping[ScenarioSection, FrozenDict[str, object] | None],
+        token: _RevocationToken,
+    ) -> None:
+        self._identity: ScenarioIdentity | None = identity
+        self._run_id = identity.run_id
+        self._sections: Mapping[ScenarioSection, FrozenDict[str, object] | None] = MappingProxyType(dict(sections))
+        self._authorized = frozenset(sections)
+        self._token = token
+        self._lock = threading.Lock()
+
+    @property
+    def service_id(self) -> str:
+        return SCENARIO_READ_SERVICE_ID
+
+    @property
+    def available_sections(self) -> tuple[ScenarioSection, ...]:
+        identity, sections = self._active_projection()
+        del identity
+        return tuple(section for section in ScenarioSection if section in sections and sections[section] is not None)
+
+    def identity(self) -> ScenarioIdentity:
+        identity, _ = self._active_projection()
+        return identity
+
+    def get(self, section: ScenarioSection | str) -> FrozenDict[str, object] | None:
+        identity, sections = self._active_projection()
+        try:
+            canonical = ScenarioSection(section)
+        except (TypeError, ValueError):
+            raise ScenarioReadError(
+                ScenarioReadErrorCode.SCENARIO_SECTION_DENIED,
+                "requested Scenario section is outside the @1 contract",
+                run_id=identity.run_id,
+            ) from None
+        if canonical not in self._authorized:
+            raise ScenarioReadError(
+                ScenarioReadErrorCode.SCENARIO_SECTION_DENIED,
+                f"Scenario section {canonical.value!r} is outside this plugin grant",
+                run_id=identity.run_id,
+            ) from None
+        return sections[canonical]
+
+    async def _revoke(self, deadline: float) -> None:
+        del deadline
+        with self._lock:
+            self._identity = None
+            self._sections = MappingProxyType({})
+
+    def _active_projection(
+        self,
+    ) -> tuple[ScenarioIdentity, Mapping[ScenarioSection, FrozenDict[str, object] | None]]:
+        try:
+            self._token.require_active(self.service_id)
+        except PluginServiceRevokedError as error:
+            raise ScenarioReadError(
+                ScenarioReadErrorCode.SERVICE_REVOKED,
+                error.reason,
+                run_id=self._run_id,
+            ) from None
+        with self._lock:
+            identity = self._identity
+            sections = self._sections
+        if identity is None:
+            raise ScenarioReadError(
+                ScenarioReadErrorCode.SERVICE_REVOKED,
+                "Scenario read grant was revoked",
+                run_id=self._run_id,
+            ) from None
+        return identity, sections
+
+
+@dataclass(slots=True)
+class _GrantRecord:
+    instance: str
+    token: _RevocationToken
+    resources: tuple[_RevocableGrant, ...]
+    services: PluginServices
+    revoke_task: asyncio.Task[None] | None = field(default=None, repr=False)
+
+
+class ServiceBroker:
+    """Issue and revoke one immutable service catalog per plugin instance."""
+
+    __slots__ = (
+        "_closed",
+        "_control",
+        "_journal",
+        "_lock",
+        "_observations",
+        "_plan",
+        "_planning_reads",
+        "_policy_factory",
+        "_records",
+        "_revoke_timeout_seconds",
+        "_run_info",
+    )
+
+    def __init__(
+        self,
+        plan: ExecutionPlan,
+        runtime: RuntimeService,
+        control: ControlService,
+        *,
+        planning_reads: PlanningReadProvider | None = None,
+        event_history_capacity: int = 1024,
+        revoke_timeout_seconds: float = 5.0,
+    ) -> None:
+        if not isinstance(plan, ExecutionPlan):
+            raise TypeError("ServiceBroker requires an ExecutionPlan")
+        if not isinstance(runtime, RuntimeService):
+            raise TypeError("ServiceBroker requires the root RuntimeService")
+        if not isinstance(control, ControlService):
+            raise TypeError("ServiceBroker requires the root ControlService")
+        if type(event_history_capacity) is not int or not 1 <= event_history_capacity <= 1_000_000:
+            raise ValueError("event_history_capacity must be an exact integer between 1 and 1000000")
+        revoke_timeout = _positive_seconds(revoke_timeout_seconds, "revoke_timeout_seconds")
+        run_id = runtime.snapshot.run_id
+        if control.run_id != run_id:
+            raise ValueError("runtime and control roots must belong to the same run")
+        planning_reads = validate_planning_read_provider(
+            plan,
+            planning_reads,
+            run_id=run_id,
+            generation=runtime.snapshot.generation,
+        )
+
+        self._plan = plan
+        self._closed = False
+        self._observations = runtime.observations
+        self._planning_reads = planning_reads
+        self._control = control
+        self._policy_factory = ControlPolicyFactory(plan)
+        self._revoke_timeout_seconds = revoke_timeout
+        self._run_info = RunInfoSnapshot(
+            run_id=run_id,
+            plan_digest=plan.digest,
+            name=plan.name,
+            backend=plan.backend,
+        )
+        self._journal = _EventJournal(run_id=run_id, plan_digest=plan.digest, capacity=event_history_capacity)
+        self._records: dict[str, _GrantRecord] = {}
+        self._lock = threading.RLock()
+
+    @property
+    def events(self) -> tuple[PublishedPluginEvent, ...]:
+        """Return the bounded immutable event history for trusted application code."""
+
+        return self._journal.events
+
+    def grant(self, binding: PluginBinding) -> PluginServices:
+        """Build the least-privilege catalog for one canonical compiled binding."""
+
+        if type(binding) is not PluginBinding:
+            raise TypeError("ServiceBroker grants require a canonical PluginBinding")
+        canonical = PluginBinding.from_plan(self._plan, binding.instance)
+        if binding != canonical:
+            raise PluginServiceAccessError(
+                service_id="fastsim.plugin-services@1",
+                instance=binding.instance,
+                reason="binding does not exactly match the compiled ExecutionPlan",
+            ) from None
+
+        with self._lock:
+            if self._closed:
+                raise PluginServiceAccessError(
+                    service_id="fastsim.plugin-services@1",
+                    instance=binding.instance,
+                    reason="service broker is closed",
+                ) from None
+            if binding.instance in self._records:
+                raise PluginServiceAccessError(
+                    service_id="fastsim.plugin-services@1",
+                    instance=binding.instance,
+                    reason="an instance service grant already exists",
+                ) from None
+            control_scope, observe_scope, requested = _validated_access(binding)
+            has_control = any(bool(groups) for groups in control_scope.values())
+            has_observations = bool(observe_scope)
+            scenario_inputs = _validated_scenario_inputs(self._plan, binding)
+            compiled_artifacts = ()
+            if "artifact.read" in requested:
+                try:
+                    compiled_artifacts = artifact_records(self._plan, binding.instance)
+                except PluginServiceAccessError:
+                    raise
+                except Exception as error:
+                    raise PluginServiceAccessError(
+                        service_id=ARTIFACT_READ_SERVICE_ID,
+                        instance=binding.instance,
+                        reason=f"compiled artifacts cannot be granted: {type(error).__name__}",
+                    ) from None
+            _validate_requested_services(
+                binding.instance,
+                requested,
+                has_control=has_control,
+                has_observations=has_observations,
+                has_artifacts=bool(compiled_artifacts),
+                has_scenario_inputs=any(mode != "none" for mode in scenario_inputs.values()),
+                requires_scenario_inputs=any(mode == "required" for mode in scenario_inputs.values()),
+            )
+
+            token = _RevocationToken(binding.instance)
+            catalog: dict[str, object] = {}
+            resources: list[_RevocableGrant] = []
+
+            if SCENARIO_READ_SERVICE_KEY in requested:
+                scenario_grant = _scenario_read_grant(
+                    self._plan,
+                    binding,
+                    scenario_inputs,
+                    token,
+                    run_id=self._run_info.run_id,
+                )
+                catalog[SCENARIO_READ_SERVICE_KEY] = scenario_grant
+                resources.append(scenario_grant)
+
+            control_grant: _ControlGrant | None = None
+            target_descriptors: tuple[ControlTargetDescriptor, ...] = ()
+            if has_control:
+                try:
+                    policy = self._policy_factory.for_plugin(binding.instance)
+                    control_grant = _ControlGrant(
+                        self._control.bind_session_factory(policy),
+                        token,
+                        binding.instance,
+                    )
+                except Exception as error:
+                    raise PluginServiceAccessError(
+                        service_id=CONTROL_SERVICE_ID,
+                        instance=binding.instance,
+                        reason=f"compiled control scope cannot be granted: {type(error).__name__}",
+                    ) from None
+                catalog["control"] = control_grant
+                resources.append(control_grant)
+
+                if "control.targets" in requested or PLANNING_CAPTURE_SERVICE_KEY in requested:
+                    try:
+                        target_descriptors = _control_target_descriptors(
+                            binding,
+                            control_scope,
+                            self._control,
+                        )
+                        target_grant = _ControlTargetsGrant(
+                            target_descriptors,
+                            token,
+                            binding.instance,
+                        )
+                    except Exception as error:
+                        raise PluginServiceAccessError(
+                            service_id=CONTROL_TARGET_SERVICE_ID,
+                            instance=binding.instance,
+                            reason=f"compiled control targets cannot be granted: {type(error).__name__}",
+                        ) from None
+                    if "control.targets" in requested:
+                        catalog["control.targets"] = target_grant
+                        resources.append(target_grant)
+
+            planning_grants = planning_service_grants(
+                requested,
+                self._planning_reads,
+                token,
+                binding,
+            )
+            catalog.update(planning_grants)
+            resources.extend(cast(_RevocableGrant, grant) for grant in planning_grants.values())
+
+            if PLANNING_CAPTURE_SERVICE_KEY in requested:
+                if self._planning_reads is None or control_grant is None or not target_descriptors:
+                    raise PluginServiceAccessError(
+                        service_id=PLANNING_CAPTURE_SERVICE_ID,
+                        instance=binding.instance,
+                        reason="planning.capture requires coherent planning reads and a non-empty control grant",
+                    ) from None
+                try:
+                    capture_grant = ScopedPlanningCaptureGrant(
+                        self._planning_reads,
+                        token,
+                        binding,
+                        target_descriptors,
+                        owns_session=control_grant._owns_session,
+                    )
+                except Exception as error:
+                    raise PluginServiceAccessError(
+                        service_id=PLANNING_CAPTURE_SERVICE_ID,
+                        instance=binding.instance,
+                        reason=f"planning capture scope cannot be granted: {type(error).__name__}",
+                    ) from None
+                catalog[PLANNING_CAPTURE_SERVICE_KEY] = capture_grant
+                resources.append(capture_grant)
+
+            if has_observations:
+                observation_grant = _ObservationGrant(
+                    self._observations,
+                    token,
+                    binding.instance,
+                    observe_scope,
+                )
+                catalog["observations"] = observation_grant
+                resources.append(observation_grant)
+
+            if compiled_artifacts:
+                artifact_grant = ScopedArtifactReadGrant(
+                    compiled_artifacts,
+                    token,
+                    binding.instance,
+                )
+                catalog["artifact.read"] = artifact_grant
+                resources.append(artifact_grant)
+
+            if "run.info" in requested:
+                run_info_grant = _RunInfoGrant(self._run_info, token, binding.instance)
+                catalog["run.info"] = run_info_grant
+                resources.append(run_info_grant)
+
+            if "event.publish" in requested:
+                event_grant = _EventPublishGrant(self._journal, token, binding.instance)
+                catalog["event.publish"] = event_grant
+                resources.append(event_grant)
+
+            services = PluginServices(catalog)
+            self._records[binding.instance] = _GrantRecord(
+                instance=binding.instance,
+                token=token,
+                resources=tuple(resources),
+                services=services,
+            )
+            return services
+
+    async def revoke(self, instance: str, reason: str = "plugin stopped") -> None:
+        """Irrevocably close one instance's services inside a total wall budget."""
+
+        canonical_reason = _revoke_reason(reason)
+        deadline = time.monotonic() + self._revoke_timeout_seconds
+        with self._lock:
+            record = self._records.get(instance)
+            if record is None:
+                raise PluginServiceAccessError(
+                    service_id="fastsim.plugin-services@1",
+                    instance=instance,
+                    reason="no service grant exists for this instance",
+                ) from None
+            if record.revoke_task is None:
+                record.token.begin(canonical_reason)
+                record.revoke_task = asyncio.create_task(
+                    self._revoke_record(record, deadline),
+                    name=f"fastsim-service-revoke:{instance}",
+                )
+                record.revoke_task.add_done_callback(_consume_revoke_outcome)
+            task = record.revoke_task
+        if task.done():
+            task.result()
+            return
+        await asyncio.shield(task)
+
+    async def revoke_all(self, reason: str = "plugin host stopped") -> None:
+        """Revoke every catalog in reverse grant order under one wall budget."""
+
+        canonical_reason = _revoke_reason(reason)
+        deadline = time.monotonic() + self._revoke_timeout_seconds
+        tasks: list[asyncio.Task[None]] = []
+        failures: list[Exception] = []
+        predecessor: asyncio.Task[None] | None = None
+        with self._lock:
+            records = tuple(reversed(tuple(self._records.values())))
+            for record in records:
+                if record.revoke_task is None:
+                    record.token.begin(canonical_reason)
+                    record.revoke_task = asyncio.create_task(
+                        self._revoke_after(record, predecessor, deadline),
+                        name=f"fastsim-service-revoke:{record.instance}",
+                    )
+                    record.revoke_task.add_done_callback(_consume_revoke_outcome)
+                task = record.revoke_task
+                if task.done():
+                    try:
+                        task.result()
+                    except Exception as error:
+                        failures.append(error)
+                    continue
+                predecessor = task
+                tasks.append(task)
+        if tasks:
+            results = await asyncio.gather(*(asyncio.shield(task) for task in tasks), return_exceptions=True)
+            failures.extend(result for result in results if isinstance(result, Exception))
+        if failures:
+            raise ExceptionGroup("one or more plugin service revocations failed", failures)
+
+    def synchronize_planning_generation(
+        self,
+        generation: int,
+        timeout: float | None = None,
+    ) -> None:
+        """Wait for the mapped root and invalidate every old-generation lease."""
+
+        if type(generation) is not int or generation <= 0:
+            raise TypeError("planning generation must be a positive exact integer")
+        normalized_timeout = _normalize_optional_timeout(timeout, "planning synchronization timeout")
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("service broker is closed")
+            provider = self._planning_reads
+            records = tuple(self._records.values())
+        if provider is None:
+            return
+        started = time.monotonic()
+        provider.synchronize_generation(generation, normalized_timeout)
+        deadline = math.inf if normalized_timeout is None else started + normalized_timeout
+        failures: list[Exception] = []
+        for record in records:
+            for resource in record.resources:
+                synchronize = getattr(resource, "_synchronize_generation", None)
+                if callable(synchronize):
+                    try:
+                        synchronize(generation, deadline)
+                    except Exception as error:
+                        failures.append(error)
+        if failures:
+            raise ExceptionGroup("planning generation synchronization failed", failures)
+
+    async def close(self, reason: str = "service broker closed") -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        failures: list[Exception] = []
+        try:
+            await self.revoke_all(reason)
+        except Exception as error:
+            failures.append(error)
+        provider = self._planning_reads
+        if provider is not None:
+            try:
+                provider.close()
+            except Exception as error:
+                failures.append(error)
+        if failures:
+            raise ExceptionGroup("service broker close failed", failures)
+
+    async def _revoke_after(
+        self,
+        record: _GrantRecord,
+        predecessor: asyncio.Task[None] | None,
+        deadline: float,
+    ) -> None:
+        if predecessor is not None:
+            with suppress(asyncio.CancelledError, Exception):
+                await asyncio.shield(predecessor)
+        await self._revoke_record(record, deadline)
+
+    async def _revoke_record(self, record: _GrantRecord, deadline: float) -> None:
+        failures: list[Exception] = []
+        try:
+            for resource in reversed(record.resources):
+                try:
+                    await resource._revoke(deadline)
+                except Exception as error:
+                    failures.append(error)
+        finally:
+            record.token.finish()
+        if failures:
+            raise ExceptionGroup(f"service grant {record.instance!r} revocation failed", failures)
+
+
+def _validated_access(
+    binding: PluginBinding,
+) -> tuple[FrozenDict[str, object], tuple[str, ...], tuple[str, ...]]:
+    access = binding.access
+    if frozenset(access) != {"control", "observe", "services"}:
+        raise PluginServiceAccessError(
+            service_id="fastsim.plugin-services@1",
+            instance=binding.instance,
+            reason="compiled access must contain exactly services/control/observe",
+        ) from None
+    control = access.get("control")
+    observe = access.get("observe")
+    services = access.get("services")
+    if not isinstance(control, FrozenDict):
+        raise PluginServiceAccessError(
+            service_id=CONTROL_SERVICE_ID,
+            instance=binding.instance,
+            reason="compiled control access is not an immutable role mapping",
+        ) from None
+    for role, groups in control.items():
+        if type(role) is not str or _SCOPE_NAME.fullmatch(role) is None:
+            raise PluginServiceAccessError(
+                service_id=CONTROL_SERVICE_ID,
+                instance=binding.instance,
+                reason="compiled control roles must be stable exact strings",
+            ) from None
+        if (
+            not isinstance(groups, tuple)
+            or any(type(group) is not str or _SCOPE_NAME.fullmatch(group) is None for group in groups)
+            or len(set(groups)) != len(groups)
+        ):
+            raise PluginServiceAccessError(
+                service_id=CONTROL_SERVICE_ID,
+                instance=binding.instance,
+                reason=f"compiled control role {role!r} must contain unique stable group names",
+            ) from None
+    if not isinstance(observe, tuple) or any(
+        type(channel) is not str or _SCOPE_NAME.fullmatch(channel) is None for channel in observe
+    ):
+        raise PluginServiceAccessError(
+            service_id=OBSERVATION_SERVICE_ID,
+            instance=binding.instance,
+            reason="compiled observation access is not an immutable channel tuple",
+        ) from None
+    if not isinstance(services, tuple) or any(
+        type(service) is not str or _SCOPE_NAME.fullmatch(service) is None for service in services
+    ):
+        raise PluginServiceAccessError(
+            service_id="fastsim.plugin-services@1",
+            instance=binding.instance,
+            reason="compiled explicit services are not an immutable name tuple",
+        ) from None
+    if len(set(observe)) != len(observe) or len(set(services)) != len(services):
+        raise PluginServiceAccessError(
+            service_id="fastsim.plugin-services@1",
+            instance=binding.instance,
+            reason="compiled service and observation scopes must not contain duplicates",
+        ) from None
+    _validate_access_within_requirements(
+        binding,
+        control=control,
+        observe=observe,
+        services=services,
+    )
+    return control, observe, services
+
+
+def _control_target_descriptors(
+    binding: PluginBinding,
+    control_scope: FrozenDict[str, object],
+    control: ControlService,
+) -> tuple[ControlTargetDescriptor, ...]:
+    descriptors: list[ControlTargetDescriptor] = []
+    for role, groups in sorted(control_scope.items()):
+        entity = binding.bindings.get(role)
+        if type(role) is not str or type(entity) is not str or not isinstance(groups, tuple):
+            raise TypeError("compiled control target binding is invalid")
+        for group in sorted(groups):
+            if type(group) is not str:
+                raise TypeError("compiled control target resource group is invalid")
+            capability = control.describe_target(ActuatorResource(EntityId(entity), ResourceGroupId(group)))
+            command_spaces = tuple(
+                ControlCommandSpaceDescriptor(
+                    command_space_id=item.command_space_id.value,
+                    controller_ids=tuple(controller_id.value for controller_id in item.controller_ids),
+                    axes=tuple(ControlAxisDescriptor(name=axis.name, units=axis.units) for axis in item.axes),
+                    unit_rule=item.unit_rule.value,
+                    supports_linear=item.supports_linear,
+                    frame_requirement=item.frame_requirement.value,
+                    allowed_frames=item.allowed_frames,
+                    default_frame=item.default_frame,
+                    required_semantics=MappingProxyType(dict(item.required_semantics)),
+                )
+                for item in capability.command_spaces
+            )
+            descriptors.append(
+                ControlTargetDescriptor(
+                    binding_role=role,
+                    entity_id=capability.resource.entity_id.value,
+                    resource_group=capability.resource.group.value,
+                    controller_ids=tuple(item.value for item in capability.controller_ids),
+                    controller_executions=tuple(
+                        ControlControllerExecutionDescriptor(
+                            controller_id=item.controller_id.value,
+                            terminal_policies=tuple(policy.value for policy in item.terminal_policies),
+                            supports_convergence=item.supports_convergence,
+                        )
+                        for item in capability.controller_executions
+                    ),
+                    command_space_ids=tuple(item.command_space_id for item in command_spaces),
+                    command_spaces=command_spaces,
+                    max_command_rate_hz=capability.max_command_rate_hz,
+                )
+            )
+    return tuple(descriptors)
+
+
+def _validate_access_within_requirements(
+    binding: PluginBinding,
+    *,
+    control: FrozenDict[str, object],
+    observe: tuple[str, ...],
+    services: tuple[str, ...],
+) -> None:
+    required_control = binding.requirements.get("control_groups")
+    required_observe = binding.requirements.get("observation_channels")
+    required_services = binding.requirements.get("services")
+    if not isinstance(required_control, FrozenDict):
+        raise PluginServiceAccessError(
+            service_id="fastsim.plugin-services@1",
+            instance=binding.instance,
+            reason="compiled requirements control_groups is not an immutable role mapping",
+        ) from None
+    if not isinstance(required_observe, tuple) or any(type(channel) is not str for channel in required_observe):
+        raise PluginServiceAccessError(
+            service_id=OBSERVATION_SERVICE_ID,
+            instance=binding.instance,
+            reason="compiled requirement observation_channels is not an immutable string tuple",
+        ) from None
+    if not isinstance(required_services, tuple) or any(type(service) is not str for service in required_services):
+        raise PluginServiceAccessError(
+            service_id="fastsim.plugin-services@1",
+            instance=binding.instance,
+            reason="compiled requirement services is not an immutable string tuple",
+        ) from None
+    if not set(observe).issubset(required_observe):
+        raise PluginServiceAccessError(
+            service_id=OBSERVATION_SERVICE_ID,
+            instance=binding.instance,
+            reason="compiled observation access exceeds the locked Plugin requirements",
+        ) from None
+    if not set(services).issubset(required_services):
+        raise PluginServiceAccessError(
+            service_id="fastsim.plugin-services@1",
+            instance=binding.instance,
+            reason="compiled explicit service scope exceeds the locked Plugin requirements",
+        ) from None
+    for role, groups in control.items():
+        allowed = required_control.get(role)
+        if not isinstance(allowed, tuple) or any(type(group) is not str for group in allowed):
+            raise PluginServiceAccessError(
+                service_id=CONTROL_SERVICE_ID,
+                instance=binding.instance,
+                reason=f"compiled control role {role!r} is absent from the locked Plugin requirements",
+            ) from None
+        assert isinstance(groups, tuple)
+        if not set(groups).issubset(allowed):
+            raise PluginServiceAccessError(
+                service_id=CONTROL_SERVICE_ID,
+                instance=binding.instance,
+                reason=f"compiled control role {role!r} exceeds the locked Plugin requirements",
+            ) from None
+
+
+def _validate_requested_services(
+    instance: str,
+    requested: tuple[str, ...],
+    *,
+    has_control: bool,
+    has_observations: bool,
+    has_artifacts: bool,
+    has_scenario_inputs: bool,
+    requires_scenario_inputs: bool,
+) -> None:
+    unknown = sorted(set(requested) - _SUPPORTED_EXPLICIT_SERVICES)
+    if unknown:
+        raise PluginServiceAccessError(
+            service_id="fastsim.plugin-services@1",
+            instance=instance,
+            reason=f"unsupported explicit service: {', '.join(unknown)}",
+        ) from None
+    if "control" in requested and not has_control:
+        raise PluginServiceAccessError(
+            service_id=CONTROL_SERVICE_ID,
+            instance=instance,
+            reason="the explicit control key cannot create an empty control grant",
+        ) from None
+    if "control.targets" in requested and not has_control:
+        raise PluginServiceAccessError(
+            service_id=CONTROL_TARGET_SERVICE_ID,
+            instance=instance,
+            reason="the explicit control.targets key cannot create an empty control grant",
+        ) from None
+    if PLANNING_CAPTURE_SERVICE_KEY in requested and (
+        not has_control or "control.targets" not in requested or "control" not in requested
+    ):
+        raise PluginServiceAccessError(
+            service_id=PLANNING_CAPTURE_SERVICE_ID,
+            instance=instance,
+            reason="planning.capture requires explicit control and control.targets access",
+        ) from None
+    if "observations" in requested and not has_observations:
+        raise PluginServiceAccessError(
+            service_id=OBSERVATION_SERVICE_ID,
+            instance=instance,
+            reason="the explicit observations key cannot create an empty observation grant",
+        ) from None
+    if "artifact.read" in requested and not has_artifacts:
+        raise PluginServiceAccessError(
+            service_id=ARTIFACT_READ_SERVICE_ID,
+            instance=instance,
+            reason="the explicit artifact.read key cannot create an empty artifact grant",
+        ) from None
+    if SCENARIO_READ_SERVICE_KEY in requested and not has_scenario_inputs:
+        raise PluginServiceAccessError(
+            service_id=SCENARIO_READ_SERVICE_ID,
+            instance=instance,
+            reason="the scenario.read key cannot create an empty Scenario-section grant",
+        ) from None
+    if requires_scenario_inputs and SCENARIO_READ_SERVICE_KEY not in requested:
+        raise PluginServiceAccessError(
+            service_id=SCENARIO_READ_SERVICE_ID,
+            instance=instance,
+            reason="required Scenario inputs cannot be granted without scenario.read access",
+        ) from None
+
+
+def _validated_scenario_inputs(plan: ExecutionPlan, binding: PluginBinding) -> dict[str, str]:
+    sections = ("scene", "behavior", "evaluation")
+    modes = frozenset({"required", "optional", "none"})
+    declared = binding.requirements.get("scenario_inputs")
+    if declared is None:
+        locked: dict[str, str] = {}
+    elif not isinstance(declared, FrozenDict) or frozenset(declared) != frozenset(sections):
+        raise PluginServiceAccessError(
+            service_id=SCENARIO_READ_SERVICE_ID,
+            instance=binding.instance,
+            reason="compiled scenario_inputs must contain exactly scene, behavior, and evaluation",
+        ) from None
+    else:
+        locked = {}
+        for section in sections:
+            mode = declared.get(section)
+            if type(mode) is not str or mode not in modes:
+                raise PluginServiceAccessError(
+                    service_id=SCENARIO_READ_SERVICE_ID,
+                    instance=binding.instance,
+                    reason=f"compiled scenario_inputs.{section} has an invalid mode",
+                ) from None
+            locked[section] = mode
+
+    component = next(
+        (
+            item
+            for item in plan.components
+            if item.kind == "plugin"
+            and item.identity == binding.plugin_id
+            and item.version == binding.plugin_version
+            and item.variant == binding.variant
+            and item.manifest_sha256 == binding.manifest_sha256
+        ),
+        None,
+    )
+    if component is None:
+        raise PluginServiceAccessError(
+            service_id=SCENARIO_READ_SERVICE_ID,
+            instance=binding.instance,
+            reason="compiled Plugin does not join an exact locked component release",
+        ) from None
+    plugin_semantics = component.semantics.get("plugin")
+    if not isinstance(plugin_semantics, FrozenDict):
+        raise PluginServiceAccessError(
+            service_id=SCENARIO_READ_SERVICE_ID,
+            instance=binding.instance,
+            reason="locked Plugin semantics are malformed",
+        ) from None
+    if "scenario_inputs" not in plugin_semantics:
+        expected: dict[str, str] = {}
+    else:
+        manifest_value = plugin_semantics.get("scenario_inputs")
+        if not isinstance(manifest_value, FrozenDict) or any(section not in sections for section in manifest_value):
+            raise PluginServiceAccessError(
+                service_id=SCENARIO_READ_SERVICE_ID,
+                instance=binding.instance,
+                reason="locked Plugin scenario_inputs declaration is malformed",
+            ) from None
+        expected = {}
+        for section in sections:
+            mode = manifest_value.get(section, "none")
+            if type(mode) is not str or mode not in modes:
+                raise PluginServiceAccessError(
+                    service_id=SCENARIO_READ_SERVICE_ID,
+                    instance=binding.instance,
+                    reason=f"locked Plugin scenario_inputs.{section} has an invalid mode",
+                ) from None
+            expected[section] = mode
+    if locked != expected:
+        raise PluginServiceAccessError(
+            service_id=SCENARIO_READ_SERVICE_ID,
+            instance=binding.instance,
+            reason="compiled scenario_inputs differ from the exact locked Plugin Manifest",
+        ) from None
+    return locked
+
+
+def _scenario_read_grant(
+    plan: ExecutionPlan,
+    binding: PluginBinding,
+    scenario_inputs: Mapping[str, str],
+    token: _RevocationToken,
+    *,
+    run_id: str,
+) -> _ScenarioReadGrant:
+    source = plan.scenario.source
+    if not isinstance(source, FrozenDict):
+        raise PluginServiceAccessError(
+            service_id=SCENARIO_READ_SERVICE_ID,
+            instance=binding.instance,
+            reason="locked Scenario source is not an immutable mapping",
+        ) from None
+    source_kind = source.get("kind")
+    selected: ScenarioComponentSelection | None
+    if source_kind == "inline":
+        if frozenset(source) != {"kind", "authoring_path"} or source.get("authoring_path") != "scenario":
+            raise PluginServiceAccessError(
+                service_id=SCENARIO_READ_SERVICE_ID,
+                instance=binding.instance,
+                reason="locked inline Scenario source identity is malformed",
+            ) from None
+        selected = None
+    elif source_kind == "component":
+        expected_fields = {"kind", "identity", "requested", "version", "variant", "manifest_sha256"}
+        if frozenset(source) != expected_fields or any(
+            type(source.get(field)) is not str for field in expected_fields - {"kind"}
+        ):
+            raise PluginServiceAccessError(
+                service_id=SCENARIO_READ_SERVICE_ID,
+                instance=binding.instance,
+                reason="locked Scenario component source identity is malformed",
+            ) from None
+        try:
+            selected = ScenarioComponentSelection(
+                identity=source["identity"],
+                requested=source["requested"],
+                version=source["version"],
+                variant=source["variant"],
+                manifest_sha256=source["manifest_sha256"],
+            )
+        except (KeyError, TypeError, ValueError) as error:
+            raise PluginServiceAccessError(
+                service_id=SCENARIO_READ_SERVICE_ID,
+                instance=binding.instance,
+                reason=f"locked Scenario component identity is malformed: {type(error).__name__}",
+            ) from None
+        selected_release = next(
+            (
+                item
+                for item in plan.components
+                if item.kind == "scenario"
+                and item.identity == selected.identity
+                and item.requested == selected.requested
+                and item.version == selected.version
+                and item.variant == selected.variant
+                and item.manifest_sha256 == selected.manifest_sha256
+            ),
+            None,
+        )
+        if selected_release is None:
+            raise PluginServiceAccessError(
+                service_id=SCENARIO_READ_SERVICE_ID,
+                instance=binding.instance,
+                reason="locked Scenario source does not join an exact Scenario component release",
+            ) from None
+    else:
+        raise PluginServiceAccessError(
+            service_id=SCENARIO_READ_SERVICE_ID,
+            instance=binding.instance,
+            reason="locked Scenario source kind is invalid",
+        ) from None
+    try:
+        identity = ScenarioIdentity(
+            run_id=run_id,
+            plan_digest=plan.digest,
+            scenario_digest=plan.scenario.digest,
+            source_kind=str(source_kind),
+            selected_component=selected,
+        )
+    except (TypeError, ValueError) as error:
+        raise PluginServiceAccessError(
+            service_id=SCENARIO_READ_SERVICE_ID,
+            instance=binding.instance,
+            reason=f"locked Scenario identity is malformed: {type(error).__name__}",
+        ) from None
+
+    values = {
+        ScenarioSection.SCENE: plan.scenario.scene,
+        ScenarioSection.BEHAVIOR: plan.scenario.behavior,
+        ScenarioSection.EVALUATION: plan.scenario.evaluation,
+    }
+    authorized: dict[ScenarioSection, FrozenDict[str, object] | None] = {}
+    for section in ScenarioSection:
+        mode = scenario_inputs.get(section.value, "none")
+        if mode == "none":
+            continue
+        value = values[section]
+        if mode == "required" and value is None:
+            raise PluginServiceAccessError(
+                service_id=SCENARIO_READ_SERVICE_ID,
+                instance=binding.instance,
+                reason=f"required Scenario section {section.value!r} is absent",
+            ) from None
+        authorized[section] = value
+    return _ScenarioReadGrant(identity, authorized, token)
+
+
+def _filter_snapshot(snapshot: ObservationSnapshot, allowed: frozenset[str]) -> ObservationSnapshot:
+    return replace(snapshot, values={key: value for key, value in snapshot.values.items() if key in allowed})
+
+
+@dataclass(slots=True)
+class _PayloadBudget:
+    nodes: int = 0
+    text_bytes: int = 0
+
+
+def _freeze_event_payload(payload: Mapping[str, object]) -> Mapping[str, object]:
+    if type(payload) not in {dict, _FROZEN_MAPPING_TYPE}:
+        raise TypeError("plugin event payload must be an exact dict or immutable mapping")
+    budget = _PayloadBudget()
+    frozen = _freeze_event_value(payload, depth=0, budget=budget)
+    assert type(frozen) is _FROZEN_MAPPING_TYPE
+    return frozen
+
+
+def _freeze_event_value(value: object, *, depth: int, budget: _PayloadBudget) -> object:
+    if depth > _EVENT_PAYLOAD_DEPTH:
+        raise ValueError(f"plugin event payload exceeds maximum depth {_EVENT_PAYLOAD_DEPTH}")
+    budget.nodes += 1
+    if budget.nodes > _EVENT_PAYLOAD_NODES:
+        raise ValueError(f"plugin event payload exceeds maximum node count {_EVENT_PAYLOAD_NODES}")
+
+    value_type = type(value)
+    if value is None or value_type is bool:
+        return value
+    if value_type is int:
+        if abs(value).bit_length() > _EVENT_PAYLOAD_INTEGER_BITS:
+            raise ValueError("plugin event payload integer is too large")
+        return value
+    if value_type is float:
+        if not math.isfinite(value):
+            raise ValueError("plugin event payload floats must be finite")
+        return value
+    if value_type is str:
+        _consume_text(value, budget)
+        return value
+    if value_type in {list, tuple}:
+        return tuple(_freeze_event_value(item, depth=depth + 1, budget=budget) for item in value)
+    if value_type in {dict, _FROZEN_MAPPING_TYPE}:
+        items = tuple(value.items())
+        result: dict[str, object] = {}
+        for key, item in items:
+            if type(key) is not str:
+                raise TypeError("plugin event payload mappings require exact string keys")
+            _consume_text(key, budget)
+            result[key] = _freeze_event_value(item, depth=depth + 1, budget=budget)
+        return MappingProxyType(result)
+    raise TypeError(f"plugin event payload type {value_type.__name__!r} is not portable")
+
+
+def _consume_text(value: str, budget: _PayloadBudget) -> None:
+    try:
+        size = len(value.encode("utf-8"))
+    except UnicodeEncodeError as error:
+        raise ValueError("plugin event payload text must be valid UTF-8") from error
+    budget.text_bytes += size
+    if budget.text_bytes > _EVENT_PAYLOAD_TEXT_BYTES:
+        raise ValueError(f"plugin event payload exceeds {_EVENT_PAYLOAD_TEXT_BYTES} UTF-8 bytes")
+
+
+def _canonical_event_topic(topic: object) -> str:
+    if type(topic) is not str or not topic or len(topic) > _EVENT_TOPIC_LENGTH or _EVENT_TOPIC.fullmatch(topic) is None:
+        raise ValueError("plugin event topic must be a stable bounded local ASCII identifier")
+    return topic
+
+
+def _positive_seconds(value: object, label: str) -> float:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        raise TypeError(f"{label} must be finite and positive")
+    result = float(value)
+    if not math.isfinite(result) or result <= 0.0:
+        raise ValueError(f"{label} must be finite and positive")
+    return result
+
+
+def _normalize_optional_timeout(value: object | None, label: str) -> float | None:
+    if value is None:
+        return None
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        raise TypeError(f"{label} must be finite and non-negative")
+    result = float(value)
+    if not math.isfinite(result) or result < 0.0:
+        raise ValueError(f"{label} must be finite and non-negative")
+    return result
+
+
+def _revoke_reason(reason: object) -> str:
+    if not isinstance(reason, str):
+        raise TypeError("plugin service revocation reason must be a non-empty string")
+    result = str.__str__(reason)
+    if not result:
+        raise ValueError("plugin service revocation reason must be a non-empty string")
+    return result[:1024]
+
+
+def _remaining(deadline: float) -> float:
+    return max(0.0, deadline - time.monotonic())
+
+
+def _consume_revoke_outcome(task: asyncio.Task[None]) -> None:
+    """Consume detached cleanup failures without erasing their terminal result."""
+
+    if task.cancelled():
+        return
+    with suppress(BaseException):
+        task.exception()
+
+
+__all__ = ("ServiceBroker",)

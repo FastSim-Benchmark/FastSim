@@ -1,0 +1,2790 @@
+"""Compile the five-block Plugin authoring contract.
+
+The compiler deliberately keeps the five authoring blocks separate:
+
+``bindings`` selects scene entities, ``access`` narrows capabilities,
+``session`` contains core-owned runtime policy, and ``config`` remains private
+to the plugin.  This module compiles only the first three; private config is
+validated against the component manifest by :mod:`fastsim.config.compiler`.
+"""
+
+from __future__ import annotations
+
+import copy
+import math
+import re
+from collections.abc import Mapping
+from typing import Any
+
+from fastsim.diagnostics import Diagnostic
+from fastsim.plan import ResolvedComponent, thaw
+from fastsim.plan.immutable import _safe_type_name
+
+_PLUGIN_ROLES = {"control_producer", "data_consumer", "extension", "interface"}
+_PLUGIN_SEMANTIC_FIELDS = {
+    "artifacts",
+    "bindings",
+    "control",
+    "role",
+    "runtime",
+    "scenario_inputs",
+    "services",
+    "session",
+}
+_PLUGIN_RUNTIME_FIELDS = {
+    "api_version",
+    "distribution",
+    "distribution_version",
+    "entry_point",
+    "value",
+}
+_DYNAMIC_BINDING_FIELDS = {"allowed_entity_kinds", "implicit", "mode"}
+_SERVICE_DECLARATION_FIELDS = {"optional", "required"}
+_CONTROL_DECLARATION_FIELDS = {"target_discovery"}
+# Kept private so old helpers remain import-safe while the v1 contract is
+# rejected at the Registry boundary.
+_BINDING_SPEC_FIELDS = {"default", "kinds", "required"}
+_ACCESS_DECLARATION_FIELDS = {"allowed", "defaults", "selectors"}
+_ACCESS_FIELDS = {"services", "control", "observe"}
+_ACCESS_SELECTOR_FIELDS = {"control", "observe"}
+_CONTROL_SELECTOR_FIELDS = {"binding", "group"}
+_ARTIFACT_SELECTOR_FIELDS = {"format", "required", "sha256", "uri"}
+_SESSION_FIELDS = {"freshness", "lease", "heartbeat"}
+_FRESHNESS_FIELDS = {"max_observation_age_sim_s"}
+_TIMEOUT_FIELDS = {"timeout_s"}
+_CONTROLLABLE_KINDS = frozenset({"articulation", "robot"})
+_ENTITY_GROUPS_BY_KIND = {
+    "articulation": "articulations",
+    "deformable": "deformables",
+    "environment": "environment",
+    "fluid": "fluids",
+    "light": "lights",
+    "object": "objects",
+    "robot": "robots",
+    "sensor": "sensors",
+}
+_ENTITY_KINDS = frozenset(_ENTITY_GROUPS_BY_KIND)
+_IDENTIFIER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
+_SCOPE_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]*(?:[._:/-][A-Za-z0-9]+)*$")
+_PLUGIN_IDENTITY_RE = re.compile(r"^plugin://[a-z][a-z0-9_-]*(?:/[a-z][a-z0-9_-]*)+$")
+_ENTRY_POINT_RE = re.compile(r"^[A-Za-z](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")
+_ENTRY_POINT_VALUE_RE = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*:"
+    r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$"
+)
+_DISTRIBUTION_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")
+_DISTRIBUTION_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.!+_-]*$")
+_ARTIFACT_FORMAT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9+._-]*$")
+_PLUGIN_RUNTIME_API_VERSION = "fastsim-plugin-runtime/1"
+_SCENARIO_INPUT_SECTIONS = ("scene", "behavior", "evaluation")
+_SCENARIO_INPUT_MODES = frozenset({"required", "optional", "none"})
+_SCENARIO_READ_SERVICE_KEY = "scenario.read"
+_PLANNING_CAPTURE_CONTROL_SERVICES = frozenset({"control", "control.targets"})
+PLUGIN_PUBLIC_SERVICE_KEYS = frozenset(
+    {
+        "artifact.read",
+        "control",
+        "control.targets",
+        "event.publish",
+        "frame.query",
+        "observations",
+        "planning.capture",
+        "run.info",
+        "scenario.read",
+        "scene.geometry",
+        "scene.query",
+    }
+)
+_PUBLIC_PLUGIN_SERVICES = PLUGIN_PUBLIC_SERVICE_KEYS
+
+
+def _planning_capture_service_key() -> str:
+    # Keep the configuration module import-safe while fastsim.api is still
+    # initializing. The public constant remains the sole service-key source.
+    from fastsim.api.planning import PLANNING_CAPTURE_SERVICE_KEY
+
+    return PLANNING_CAPTURE_SERVICE_KEY
+
+
+def compile_plugin_runtime(
+    value: Any,
+    *,
+    present: bool,
+    path: str,
+    diagnostics: list[Diagnostic],
+) -> dict[str, str]:
+    """Validate the exact runtime-factory provenance locked by a Plugin Manifest."""
+
+    if not present:
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_RUNTIME_REQUIRED",
+                message="Plugin Manifest semantics.plugin.runtime is required",
+                path=path,
+            )
+        )
+        return {}
+    if not isinstance(value, dict):
+        diagnostics.append(
+            Diagnostic(
+                code="MAPPING_REQUIRED",
+                message="Plugin runtime provenance must be a mapping",
+                path=path,
+            )
+        )
+        return {}
+
+    for field in sorted(set(value) - _PLUGIN_RUNTIME_FIELDS):
+        diagnostics.append(
+            Diagnostic(
+                code="UNKNOWN_PLUGIN_RUNTIME_FIELD",
+                message="Plugin runtime provenance contains an unknown field",
+                path=f"{path}.{field}",
+            )
+        )
+    for field in sorted(_PLUGIN_RUNTIME_FIELDS - set(value)):
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_RUNTIME_FIELD_REQUIRED",
+                message="Plugin runtime provenance field is required",
+                path=f"{path}.{field}",
+            )
+        )
+
+    validators = {
+        "entry_point": (_ENTRY_POINT_RE, "a stable ASCII entry-point name"),
+        "value": (_ENTRY_POINT_VALUE_RE, "an exact module:attribute without extras"),
+        "distribution": (_DISTRIBUTION_RE, "a valid distribution name"),
+        "distribution_version": (_DISTRIBUTION_VERSION_RE, "a stable distribution version"),
+    }
+    result: dict[str, str] = {}
+    for field, (pattern, expected) in validators.items():
+        candidate = value.get(field)
+        if not isinstance(candidate, str) or len(candidate) > 512 or pattern.fullmatch(candidate) is None:
+            diagnostics.append(
+                Diagnostic(
+                    code="INVALID_PLUGIN_RUNTIME_FIELD",
+                    message=f"Plugin runtime {field} must be {expected}",
+                    path=f"{path}.{field}",
+                    actual=candidate,
+                )
+            )
+            continue
+        result[field] = candidate
+
+    api_version = value.get("api_version")
+    if api_version != _PLUGIN_RUNTIME_API_VERSION:
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_RUNTIME_API_VERSION_MISMATCH",
+                message=f"Plugin runtime api_version must be {_PLUGIN_RUNTIME_API_VERSION!r}",
+                path=f"{path}.api_version",
+                actual=api_version,
+            )
+        )
+    else:
+        result["api_version"] = api_version
+    return {field: result[field] for field in sorted(result)}
+
+
+def compile_plugin_scenario_inputs(
+    value: Any,
+    *,
+    present: bool,
+    path: str,
+    diagnostics: list[Diagnostic],
+) -> dict[str, str]:
+    """Normalize one exact Plugin Manifest Scenario-section declaration.
+
+    Omission is represented by an empty mapping so accepted manifests that do
+    not consume Scenario remain byte-for-byte compatible in compiled Plugin
+    requirements.  A present declaration is expanded to all three sections;
+    omitted section keys have the normative ``none`` value.
+    """
+
+    if not present:
+        return {}
+    if not isinstance(value, Mapping):
+        diagnostics.append(
+            Diagnostic(
+                code="MAPPING_REQUIRED",
+                message="semantics.plugin.scenario_inputs must map Scenario sections to access modes",
+                path=path,
+                actual=_safe_type_name(type(value)),
+            )
+        )
+        return {section: "none" for section in _SCENARIO_INPUT_SECTIONS}
+
+    for section in sorted(set(value) - set(_SCENARIO_INPUT_SECTIONS), key=str):
+        diagnostics.append(
+            Diagnostic(
+                code="UNKNOWN_PLUGIN_SCENARIO_INPUT",
+                message="Plugin Scenario inputs accept only scene, behavior, and evaluation",
+                path=path,
+                actual=section,
+                suggestions=_SCENARIO_INPUT_SECTIONS,
+            )
+        )
+
+    result: dict[str, str] = {}
+    for section in _SCENARIO_INPUT_SECTIONS:
+        mode = value.get(section, "none")
+        if type(mode) is not str or mode not in _SCENARIO_INPUT_MODES:
+            diagnostics.append(
+                Diagnostic(
+                    code="INVALID_PLUGIN_SCENARIO_INPUT_MODE",
+                    message="Plugin Scenario input mode must be required, optional, or none",
+                    path=path,
+                    actual={"section": section, "mode": mode},
+                    suggestions=tuple(sorted(_SCENARIO_INPUT_MODES)),
+                )
+            )
+            mode = "none"
+        result[section] = mode
+    return result
+
+
+def compile_plugin_access_limits(
+    value: Any,
+    *,
+    path: str,
+    diagnostics: list[Diagnostic],
+) -> dict[str, dict[str, Any]]:
+    """Validate and normalize an exact-identity deployment allowlist."""
+
+    if not isinstance(value, Mapping):
+        diagnostics.append(
+            Diagnostic(
+                code="MAPPING_REQUIRED",
+                message="plugin_access_limits must map exact Plugin identities to access ceilings",
+                path=path,
+            )
+        )
+        return {}
+    result: dict[str, dict[str, Any]] = {}
+    for identity, ceiling_value in sorted(value.items(), key=lambda item: str(item[0])):
+        identity_path = f"{path}.{identity}"
+        if not isinstance(identity, str) or _PLUGIN_IDENTITY_RE.fullmatch(identity) is None:
+            diagnostics.append(
+                Diagnostic(
+                    code="INVALID_PLUGIN_ACCESS_LIMIT_IDENTITY",
+                    message="access limit keys must be unversioned canonical plugin:// identities",
+                    path=identity_path,
+                    actual=identity,
+                )
+            )
+            continue
+        if not isinstance(ceiling_value, Mapping):
+            diagnostics.append(
+                Diagnostic(
+                    code="MAPPING_REQUIRED",
+                    message="a Plugin access ceiling must be a mapping",
+                    path=identity_path,
+                )
+            )
+            continue
+        ceiling = dict(ceiling_value)
+        for field in sorted(set(ceiling) - _ACCESS_FIELDS):
+            diagnostics.append(
+                Diagnostic(
+                    code="UNKNOWN_PLUGIN_ACCESS_LIMIT_FIELD",
+                    message="access ceiling only accepts services, control, and observe scopes",
+                    path=f"{identity_path}.{field}",
+                )
+            )
+        services = _access_limit_string_list(
+            ceiling.get("services", []),
+            path=f"{identity_path}.services",
+            diagnostics=diagnostics,
+        )
+        observe = _access_limit_string_list(
+            ceiling.get("observe", []),
+            path=f"{identity_path}.observe",
+            diagnostics=diagnostics,
+        )
+        control_value = ceiling.get("control", {})
+        control: dict[str, list[str]] = {}
+        if not isinstance(control_value, Mapping):
+            diagnostics.append(
+                Diagnostic(
+                    code="MAPPING_REQUIRED",
+                    message="access ceiling control must map binding roles to group lists",
+                    path=f"{identity_path}.control",
+                )
+            )
+        else:
+            for role, groups_value in sorted(control_value.items(), key=lambda item: str(item[0])):
+                role_path = f"{identity_path}.control.{role}"
+                if not isinstance(role, str) or _IDENTIFIER_RE.fullmatch(role) is None:
+                    diagnostics.append(
+                        Diagnostic(
+                            code="INVALID_PLUGIN_ACCESS_LIMIT_ROLE",
+                            message="access ceiling control roles must be valid binding-role identifiers",
+                            path=role_path,
+                            actual=role,
+                        )
+                    )
+                    continue
+                control[role] = _access_limit_string_list(
+                    groups_value,
+                    path=role_path,
+                    diagnostics=diagnostics,
+                )
+        result[identity] = {
+            "services": services,
+            "control": _sorted_role_lists(control),
+            "observe": observe,
+        }
+    return result
+
+
+def apply_plugin_access_limit(
+    requirements: dict[str, Any],
+    defaults: dict[str, Any],
+    *,
+    identity: str,
+    limits: dict[str, dict[str, Any]] | None,
+    path: str,
+    diagnostics: list[Diagnostic],
+    dynamic_control_roles: frozenset[str] = frozenset(),
+    dynamic_observe: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any], bool | None]:
+    """Intersect Manifest requirements/defaults with one deployment ceiling."""
+
+    if limits is None:
+        return copy.deepcopy(requirements), copy.deepcopy(defaults), None
+
+    listed = identity in limits
+    ceiling = limits.get(identity, {"services": [], "control": {}, "observe": []})
+    manifest_allowed = {
+        "services": list(requirements.get("services", [])),
+        "control": copy.deepcopy(requirements.get("control_groups", {})),
+        "observe": list(requirements.get("observation_channels", [])),
+    }
+    for service in sorted(set(ceiling["services"]) - set(manifest_allowed["services"])):
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_ACCESS_LIMIT_UNKNOWN_SERVICE",
+                message="deployment ceiling names a service absent from the exact Plugin Manifest",
+                path=f"plugin_access_limits.{identity}.services",
+                actual=service,
+                suggestions=tuple(manifest_allowed["services"]),
+            )
+        )
+    for channel in sorted(set(ceiling["observe"]) - set(manifest_allowed["observe"])):
+        if dynamic_observe:
+            continue
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_ACCESS_LIMIT_UNKNOWN_OBSERVATION",
+                message="deployment ceiling names an observation absent from the exact Plugin Manifest",
+                path=f"plugin_access_limits.{identity}.observe",
+                actual=channel,
+                suggestions=tuple(manifest_allowed["observe"]),
+            )
+        )
+    for role, groups in ceiling["control"].items():
+        allowed_groups = manifest_allowed["control"].get(role)
+        if allowed_groups is None:
+            if role in dynamic_control_roles:
+                continue
+            diagnostics.append(
+                Diagnostic(
+                    code="PLUGIN_ACCESS_LIMIT_UNKNOWN_CONTROL_ROLE",
+                    message="deployment ceiling names a control role absent from the exact Plugin Manifest",
+                    path=f"plugin_access_limits.{identity}.control.{role}",
+                    suggestions=tuple(sorted(manifest_allowed["control"])),
+                )
+            )
+            continue
+        for group in sorted(set(groups) - set(allowed_groups)):
+            if role in dynamic_control_roles:
+                continue
+            diagnostics.append(
+                Diagnostic(
+                    code="PLUGIN_ACCESS_LIMIT_UNKNOWN_CONTROL_GROUP",
+                    message="deployment ceiling names a control group absent from the exact Plugin Manifest",
+                    path=f"plugin_access_limits.{identity}.control.{role}",
+                    actual=group,
+                    suggestions=tuple(allowed_groups),
+                )
+            )
+
+    effective_allowed = _intersect_access(manifest_allowed, ceiling)
+    effective_defaults = _intersect_access(defaults, effective_allowed)
+    effective_requirements = copy.deepcopy(requirements)
+    effective_requirements["services"] = effective_allowed["services"]
+    effective_requirements["control_groups"] = effective_allowed["control"]
+    effective_requirements["observation_channels"] = effective_allowed["observe"]
+    return effective_requirements, effective_defaults, listed
+
+
+def _compile_plugin_semantics_v1(
+    component: ResolvedComponent,
+    path: str,
+    diagnostics: list[Diagnostic],
+) -> dict[str, Any]:
+    """Normalize and validate one Plugin manifest's static contract."""
+
+    component_semantics = thaw(component.semantics)
+    plugin_semantics = component_semantics.get("plugin", {}) if isinstance(component_semantics, dict) else {}
+    if not isinstance(plugin_semantics, dict):
+        diagnostics.append(
+            Diagnostic(
+                code="INVALID_PLUGIN_SEMANTICS",
+                message="component semantics.plugin must be a mapping",
+                path=f"{path}.use",
+            )
+        )
+        plugin_semantics = {}
+
+    for field in sorted(set(plugin_semantics) - _PLUGIN_SEMANTIC_FIELDS):
+        diagnostics.append(
+            Diagnostic(
+                code="UNKNOWN_PLUGIN_SEMANTIC_FIELD",
+                message="field is not part of the versioned Plugin manifest contract",
+                path=f"{path}.use",
+                actual=f"semantics.plugin.{field}",
+            )
+        )
+
+    compile_plugin_runtime(
+        plugin_semantics.get("runtime"),
+        present="runtime" in plugin_semantics,
+        path=f"{path}.use",
+        diagnostics=diagnostics,
+    )
+
+    role = plugin_semantics.get("role", "extension")
+    if role not in _PLUGIN_ROLES:
+        diagnostics.append(
+            Diagnostic(
+                code="INVALID_PLUGIN_ROLE",
+                message=f"plugin role must be one of {', '.join(sorted(_PLUGIN_ROLES))}",
+                path=f"{path}.use",
+                actual=role,
+            )
+        )
+        role = "extension"
+
+    has_control_capability = "plugin.control_producer" in component.capabilities
+    is_control_role = role == "control_producer"
+    if is_control_role and not has_control_capability:
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_ROLE_CAPABILITY_MISMATCH",
+                message="a control_producer role must declare capability plugin.control_producer",
+                path=f"{path}.use",
+            )
+        )
+
+    control_groups = _plugin_control_groups(plugin_semantics, path, diagnostics)
+    observation_channels = _plugin_semantic_list(
+        plugin_semantics,
+        "observation_channels",
+        path,
+        diagnostics,
+    )
+    scenario_inputs_present = "scenario_inputs" in plugin_semantics
+    scenario_inputs = compile_plugin_scenario_inputs(
+        plugin_semantics.get("scenario_inputs"),
+        present=scenario_inputs_present,
+        path=f"{path}.use.scenario_inputs",
+        diagnostics=diagnostics,
+    )
+    legacy_allowed = {
+        "services": [],
+        "control": copy.deepcopy(control_groups),
+        "observe": copy.deepcopy(observation_channels),
+    }
+    access_present = "access" in plugin_semantics
+    declaration = plugin_semantics.get("access")
+    access_selectors: dict[str, Any] = {"control": [], "observe": []}
+    if not access_present:
+        allowed_access = legacy_allowed
+        default_access = copy.deepcopy(legacy_allowed)
+    elif not isinstance(declaration, dict):
+        diagnostics.append(
+            Diagnostic(
+                code="MAPPING_REQUIRED",
+                message="semantics.plugin.access must be a mapping",
+                path=f"{path}.use",
+            )
+        )
+        allowed_access = legacy_allowed
+        default_access = {"services": [], "control": {}, "observe": []}
+    else:
+        _unknown_manifest_fields(
+            declaration,
+            _ACCESS_DECLARATION_FIELDS,
+            "semantics.plugin.access",
+            path,
+            diagnostics,
+        )
+        allowed_access = _compile_access_scope(
+            declaration.get("allowed", {}),
+            fallback=legacy_allowed,
+            path=f"{path}.use",
+            diagnostics=diagnostics,
+            manifest_path="semantics.plugin.access.allowed",
+        )
+        default_access = _compile_access_scope(
+            declaration.get("defaults", {}),
+            fallback={"services": [], "control": {}, "observe": []},
+            path=f"{path}.use",
+            diagnostics=diagnostics,
+            manifest_path="semantics.plugin.access.defaults",
+        )
+        _validate_access_subset(
+            default_access,
+            allowed_access,
+            path=f"{path}.use",
+            diagnostics=diagnostics,
+            code="PLUGIN_MANIFEST_ACCESS_DEFAULT_EXCEEDS_ALLOWED",
+            message="Plugin manifest access defaults must be a subset of access.allowed",
+        )
+        access_selectors = _compile_access_selectors(
+            declaration.get("selectors"),
+            present="selectors" in declaration,
+            path=path,
+            diagnostics=diagnostics,
+        )
+
+    if any(mode != "none" for mode in scenario_inputs.values()):
+        for scope in (allowed_access, default_access):
+            scope["services"] = sorted(set(scope["services"]) | {_SCENARIO_READ_SERVICE_KEY})
+
+    # The normalized requirements are the sole allowed-universe consumed by
+    # the runtime.  Legacy fields remain accepted as a compact manifest form;
+    # an explicit access.allowed scope may only narrow them when they exist.
+    if control_groups:
+        _validate_control_subset_of_groups(
+            allowed_access["control"],
+            control_groups,
+            path=f"{path}.use",
+            diagnostics=diagnostics,
+            code="PLUGIN_MANIFEST_CONTROL_EXCEEDS_REQUIREMENTS",
+        )
+    control_groups = copy.deepcopy(allowed_access["control"])
+    if observation_channels:
+        extra_observe = sorted(set(allowed_access["observe"]) - set(observation_channels))
+        if extra_observe:
+            diagnostics.append(
+                Diagnostic(
+                    code="PLUGIN_MANIFEST_OBSERVE_EXCEEDS_REQUIREMENTS",
+                    message="semantics.plugin.access.allowed.observe exceeds observation_channels",
+                    path=f"{path}.use",
+                    actual=extra_observe,
+                    suggestions=tuple(observation_channels),
+                )
+            )
+    observation_channels = list(allowed_access["observe"])
+    binding_requirements = _plugin_binding_requirements(
+        plugin_semantics.get("bindings"),
+        present="bindings" in plugin_semantics,
+        control_groups=control_groups,
+        dynamic_control=bool(access_selectors["control"]),
+        path=path,
+        diagnostics=diagnostics,
+    )
+
+    if is_control_role and not any(allowed_access["control"].values()) and not access_selectors["control"]:
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_CONTROL_REQUIREMENTS_REQUIRED",
+                message="a control-producing Plugin manifest must allow at least one control group",
+                path=f"{path}.use",
+            )
+        )
+    if allowed_access["control"] and not has_control_capability:
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_CONTROL_CAPABILITY_REQUIRED",
+                message="control access requires Manifest capability plugin.control_producer",
+                path=f"{path}.use",
+            )
+        )
+        allowed_access["control"] = {}
+        default_access["control"] = {}
+        control_groups = {}
+
+    session_defaults = compile_plugin_session(
+        None,
+        present=False,
+        defaults=_manifest_session_defaults(
+            plugin_semantics.get("session"),
+            present="session" in plugin_semantics,
+            path=path,
+            diagnostics=diagnostics,
+        ),
+        path=path,
+        diagnostics=diagnostics,
+    )
+    artifact_selectors = _compile_artifact_selectors(
+        plugin_semantics.get("artifacts"),
+        present="artifacts" in plugin_semantics,
+        path=path,
+        diagnostics=diagnostics,
+    )
+    requirements = {
+        "bindings": binding_requirements,
+        "control_groups": _sorted_role_lists(control_groups),
+        "observation_channels": sorted(observation_channels),
+        "services": sorted(allowed_access["services"]),
+    }
+    if scenario_inputs_present:
+        requirements["scenario_inputs"] = scenario_inputs
+    return {
+        "access_defaults": default_access,
+        "access_selectors": access_selectors,
+        "artifact_selectors": artifact_selectors,
+        "control_capable": has_control_capability,
+        "requirements": requirements,
+        "role": role,
+        "session_defaults": session_defaults,
+    }
+
+
+def _compile_plugin_bindings_v1(
+    value: Any,
+    *,
+    present: bool,
+    requirements: dict[str, Any],
+    default_robot: Any,
+    scene: dict[str, Any],
+    entity_aliases: dict[str, str],
+    path: str,
+    diagnostics: list[Diagnostic],
+) -> tuple[dict[str, str], set[str]]:
+    """Resolve logical binding roles to qualified, enabled scene entities."""
+
+    specs = requirements.get("bindings", {})
+    if not isinstance(specs, dict):
+        specs = {}
+    if not present:
+        author_bindings: dict[str, Any] = {}
+    elif not isinstance(value, dict):
+        diagnostics.append(
+            Diagnostic(code="MAPPING_REQUIRED", message="bindings must be a mapping", path=f"{path}.bindings")
+        )
+        author_bindings = {}
+    else:
+        author_bindings = value
+
+    normalized: dict[str, str] = {}
+    derived: set[str] = set()
+    for role, entity_ref in sorted(author_bindings.items(), key=lambda item: str(item[0])):
+        role_path = f"{path}.bindings.{role}"
+        if not isinstance(role, str) or _IDENTIFIER_RE.fullmatch(role) is None:
+            diagnostics.append(
+                Diagnostic(
+                    code="INVALID_PLUGIN_BINDING_ROLE",
+                    message="binding role names must be valid identifiers",
+                    path=role_path,
+                    actual=role,
+                )
+            )
+            continue
+        spec = specs.get(role)
+        if not isinstance(spec, dict):
+            diagnostics.append(
+                Diagnostic(
+                    code="UNKNOWN_PLUGIN_BINDING_ROLE",
+                    message="binding role is not declared by the Plugin manifest",
+                    path=role_path,
+                    suggestions=tuple(sorted(specs)),
+                )
+            )
+            continue
+        qualified = entity_aliases.get(entity_ref) if isinstance(entity_ref, str) else None
+        if qualified is None:
+            diagnostics.append(
+                Diagnostic(
+                    code="ENTITY_REFERENCE_NOT_FOUND",
+                    message="binding must name a configured scene entity",
+                    path=role_path,
+                    actual=entity_ref,
+                    suggestions=_available_entity_names(scene, frozenset(spec.get("kinds", ()))),
+                )
+            )
+            continue
+        if not _binding_entity_is_valid(qualified, spec, scene, role_path, entity_ref, diagnostics):
+            continue
+        normalized[role] = qualified
+
+    for role, spec_value in sorted(specs.items()):
+        if role in normalized or not isinstance(spec_value, dict):
+            continue
+        if spec_value.get("default") == "control":
+            inferred = _infer_control_binding(
+                spec_value,
+                default_robot=default_robot,
+                scene=scene,
+            )
+            if inferred is not None:
+                normalized[role] = inferred
+                derived.add(role)
+                continue
+        if spec_value.get("required", False):
+            diagnostics.append(
+                Diagnostic(
+                    code="PLUGIN_BINDING_REQUIRED",
+                    message="required Plugin binding cannot be inferred",
+                    path=f"{path}.bindings.{role}",
+                    suggestions=_available_entity_names(scene, frozenset(spec_value.get("kinds", ()))),
+                )
+            )
+    return {role: normalized[role] for role in sorted(normalized)}, derived
+
+
+def _compile_plugin_access_v1(
+    value: Any,
+    *,
+    present: bool,
+    policy_mode: str,
+    role: str,
+    control_capable: bool,
+    requirements: dict[str, Any],
+    defaults: dict[str, Any],
+    bindings: dict[str, str],
+    path: str,
+    diagnostics: list[Diagnostic],
+    mandatory: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compile a capability request and prove it is within Manifest limits."""
+
+    allowed = {
+        "services": list(requirements.get("services", [])),
+        "control": copy.deepcopy(requirements.get("control_groups", {})),
+        "observe": list(requirements.get("observation_channels", [])),
+    }
+    if not present:
+        requested = copy.deepcopy(defaults)
+    else:
+        requested = _compile_access_scope(
+            value,
+            fallback={"services": [], "control": {}, "observe": []},
+            path=f"{path}.access",
+            diagnostics=diagnostics,
+        )
+    if mandatory is not None:
+        requested = _union_access(requested, mandatory)
+
+    _validate_access_subset(
+        requested,
+        allowed,
+        path=f"{path}.access",
+        diagnostics=diagnostics,
+        code=(
+            "PLUGIN_ACCESS_EXCEEDS_DEPLOYMENT_LIMIT"
+            if policy_mode == "exact_identity_allowlist"
+            else "PLUGIN_ACCESS_EXCEEDS_MANIFEST"
+        ),
+        message=(
+            "requested Plugin access exceeds the Manifest/deployment policy intersection"
+            if policy_mode == "exact_identity_allowlist"
+            else "requested Plugin access exceeds the Manifest allowed scope"
+        ),
+    )
+    if not control_capable and requested["control"]:
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_CONTROL_CAPABILITY_REQUIRED",
+                message="control access requires Manifest capability plugin.control_producer",
+                path=f"{path}.access.control",
+            )
+        )
+        requested["control"] = {}
+
+    for binding_role in sorted(requested["control"]):
+        if binding_role not in bindings:
+            diagnostics.append(
+                Diagnostic(
+                    code="PLUGIN_ACCESS_BINDING_NOT_FOUND",
+                    message="control access references an unresolved binding role",
+                    path=f"{path}.access.control.{binding_role}",
+                    suggestions=tuple(sorted(bindings)),
+                )
+            )
+    binding_specs = requirements.get("bindings", {})
+    known_binding_roles = set(binding_specs) if isinstance(binding_specs, dict) else set()
+    for index, channel in enumerate(requested["observe"]):
+        prefix = channel.partition(".")[0]
+        if prefix in known_binding_roles and prefix not in bindings:
+            diagnostics.append(
+                Diagnostic(
+                    code="PLUGIN_ACCESS_BINDING_NOT_FOUND",
+                    message="observation access references an unresolved binding role",
+                    path=f"{path}.access.observe.{index}",
+                    actual=channel,
+                    suggestions=tuple(sorted(bindings)),
+                )
+            )
+    if role == "control_producer" and not any(requested["control"].values()):
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_CONTROL_ACCESS_REQUIRED",
+                message="a control-producing Plugin must receive at least one authorized control group",
+                path=f"{path}.access.control",
+            )
+        )
+    return _sorted_access(requested)
+
+
+def derive_plugin_config_access(
+    config: dict[str, Any],
+    selectors: dict[str, Any],
+    *,
+    bindings: dict[str, str],
+    scene: dict[str, Any],
+    path: str,
+    diagnostics: list[Diagnostic],
+) -> tuple[dict[str, Any], tuple[dict[str, Any], ...]]:
+    """Derive exact mandatory scope from trusted Manifest selectors.
+
+    Selectors only walk the already merged and schema-validated private config.
+    A ``*`` segment selects mapping keys; it never traverses lists or arbitrary
+    object attributes.  The returned scope is still subject to deployment
+    ceilings before it can reach the runtime.
+    """
+
+    observe: set[str] = set()
+    control: dict[str, set[str]] = {}
+    origins: list[dict[str, Any]] = []
+    for selector_index, selector in enumerate(selectors.get("observe", ())):
+        selected = _select_config_values(
+            config,
+            selector,
+            path=path,
+            selector_path=f"{path}.use:semantics.plugin.access.selectors.observe.{selector_index}",
+            diagnostics=diagnostics,
+        )
+        for _, (value, relative_path) in sorted(selected.items()):
+            if not isinstance(value, str) or _SCOPE_NAME_RE.fullmatch(value) is None:
+                diagnostics.append(
+                    Diagnostic(
+                        code="INVALID_PLUGIN_CONFIG_OBSERVATION_SCOPE",
+                        message="a selected observation channel must be a stable non-empty scope identifier",
+                        path=f"{path}.config.{relative_path}",
+                        actual=value,
+                    )
+                )
+                continue
+            observe.add(value)
+            origins.append(
+                {
+                    "config_path": f"{path}.config.{relative_path}",
+                    "kind": "observe",
+                    "selector": selector,
+                    "selector_index": selector_index,
+                    "value": value,
+                }
+            )
+
+    for selector_index, selector in enumerate(selectors.get("control", ())):
+        binding_selector = selector["binding"]
+        group_selector = selector["group"]
+        binding_values = _select_config_values(
+            config,
+            binding_selector,
+            path=path,
+            selector_path=f"{path}.use:semantics.plugin.access.selectors.control.{selector_index}.binding",
+            diagnostics=diagnostics,
+        )
+        group_values = _select_config_values(
+            config,
+            group_selector,
+            path=path,
+            selector_path=f"{path}.use:semantics.plugin.access.selectors.control.{selector_index}.group",
+            diagnostics=diagnostics,
+        )
+        binding_keys = set(binding_values)
+        group_keys = set(group_values)
+        if binding_keys != group_keys:
+            diagnostics.append(
+                Diagnostic(
+                    code="PLUGIN_CONFIG_CONTROL_SELECTOR_INCOMPLETE",
+                    message="binding and group selector paths must resolve for the same dynamic config entries",
+                    path=f"{path}.config",
+                    actual={
+                        "binding_only": [_selector_key(value) for value in sorted(binding_keys - group_keys)],
+                        "group_only": [_selector_key(value) for value in sorted(group_keys - binding_keys)],
+                    },
+                )
+            )
+        for key in sorted(binding_keys & group_keys):
+            binding, binding_path = binding_values[key]
+            group, group_path = group_values[key]
+            if not isinstance(binding, str) or _IDENTIFIER_RE.fullmatch(binding) is None:
+                diagnostics.append(
+                    Diagnostic(
+                        code="INVALID_PLUGIN_CONFIG_CONTROL_BINDING",
+                        message="a selected control binding must be a valid binding-role identifier",
+                        path=f"{path}.config.{binding_path}",
+                        actual=binding,
+                    )
+                )
+                continue
+            if binding not in bindings:
+                diagnostics.append(
+                    Diagnostic(
+                        code="PLUGIN_CONFIG_CONTROL_BINDING_NOT_FOUND",
+                        message="a selected control binding must resolve through the Plugin bindings block",
+                        path=f"{path}.config.{binding_path}",
+                        actual=binding,
+                        suggestions=tuple(sorted(bindings)),
+                    )
+                )
+                continue
+            if not isinstance(group, str) or _SCOPE_NAME_RE.fullmatch(group) is None:
+                diagnostics.append(
+                    Diagnostic(
+                        code="INVALID_PLUGIN_CONFIG_CONTROL_GROUP",
+                        message="a selected control group must be a stable non-empty scope identifier",
+                        path=f"{path}.config.{group_path}",
+                        actual=group,
+                    )
+                )
+                continue
+            entity_id = bindings[binding]
+            entity = _scene_entity(scene, entity_id)
+            groups = entity.get("semantics", {}).get("groups", {}) if isinstance(entity, dict) else {}
+            available = set(groups) if isinstance(groups, dict) else set()
+            if group not in available:
+                diagnostics.append(
+                    Diagnostic(
+                        code="ENTITY_CONTROL_GROUP_NOT_FOUND",
+                        message="selected config scope names a group absent from the bound entity",
+                        path=f"{path}.config.{group_path}",
+                        actual={"binding": binding, "entity": entity_id, "group": group},
+                        suggestions=tuple(sorted(available)),
+                    )
+                )
+                continue
+            control.setdefault(binding, set()).add(group)
+            origins.append(
+                {
+                    "binding": binding,
+                    "binding_config_path": f"{path}.config.{binding_path}",
+                    "binding_selector": binding_selector,
+                    "group": group,
+                    "group_config_path": f"{path}.config.{group_path}",
+                    "group_selector": group_selector,
+                    "kind": "control",
+                    "selector_index": selector_index,
+                }
+            )
+
+    scope = {
+        "services": [],
+        "control": {role: sorted(groups) for role, groups in sorted(control.items())},
+        "observe": sorted(observe),
+    }
+    ordered_origins = tuple(
+        sorted(
+            origins,
+            key=lambda item: (
+                str(item.get("kind")),
+                str(item.get("binding", "")),
+                str(item.get("group", item.get("value", ""))),
+                str(item.get("config_path", item.get("group_config_path", ""))),
+            ),
+        )
+    )
+    return scope, ordered_origins
+
+
+def merge_plugin_config_access(
+    requirements: dict[str, Any],
+    defaults: dict[str, Any],
+    derived: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Add trusted config-derived scope to the Manifest universe and defaults."""
+
+    merged_requirements = copy.deepcopy(requirements)
+    allowed = {
+        "services": list(merged_requirements.get("services", ())),
+        "control": copy.deepcopy(merged_requirements.get("control_groups", {})),
+        "observe": list(merged_requirements.get("observation_channels", ())),
+    }
+    allowed = _union_access(allowed, derived)
+    merged_requirements["services"] = allowed["services"]
+    merged_requirements["control_groups"] = allowed["control"]
+    merged_requirements["observation_channels"] = allowed["observe"]
+    return merged_requirements, _union_access(defaults, derived)
+
+
+def compile_plugin_session(
+    value: Any,
+    *,
+    present: bool,
+    defaults: dict[str, Any],
+    path: str,
+    diagnostics: list[Diagnostic],
+) -> dict[str, Any]:
+    """Compile only session policy that the current runtime actually enforces."""
+
+    if not present:
+        merged = copy.deepcopy(defaults)
+    elif not isinstance(value, dict):
+        diagnostics.append(
+            Diagnostic(code="MAPPING_REQUIRED", message="session must be a mapping", path=f"{path}.session")
+        )
+        merged = copy.deepcopy(defaults)
+    else:
+        merged = _deep_merge(defaults, value)
+
+    for field in sorted(set(merged) - _SESSION_FIELDS):
+        if field == "priority":
+            diagnostics.append(
+                Diagnostic(
+                    code="PLUGIN_SESSION_PRIORITY_FORBIDDEN",
+                    message="Plugin session priority is assigned by core control precedence and cannot be authored",
+                    path=f"{path}.session.priority",
+                )
+            )
+        else:
+            diagnostics.append(
+                Diagnostic(
+                    code="UNKNOWN_PLUGIN_SESSION_FIELD",
+                    message="session field is not implemented by the current core runtime",
+                    path=f"{path}.session.{field}",
+                )
+            )
+
+    result: dict[str, Any] = {}
+    freshness = _compile_session_group(
+        merged.get("freshness"),
+        present="freshness" in merged,
+        allowed=_FRESHNESS_FIELDS,
+        path=f"{path}.session.freshness",
+        diagnostics=diagnostics,
+    )
+    if "max_observation_age_sim_s" in freshness:
+        result["freshness"] = {
+            "max_observation_age_sim_s": _positive_finite(
+                freshness["max_observation_age_sim_s"],
+                f"{path}.session.freshness.max_observation_age_sim_s",
+                diagnostics,
+            )
+        }
+    lease = _compile_session_group(
+        merged.get("lease"),
+        present="lease" in merged,
+        allowed=_TIMEOUT_FIELDS,
+        path=f"{path}.session.lease",
+        diagnostics=diagnostics,
+    )
+    if "timeout_s" in lease:
+        result["lease"] = {
+            "timeout_s": _positive_finite(
+                lease["timeout_s"],
+                f"{path}.session.lease.timeout_s",
+                diagnostics,
+            )
+        }
+    heartbeat = _compile_session_group(
+        merged.get("heartbeat"),
+        present="heartbeat" in merged,
+        allowed=_TIMEOUT_FIELDS,
+        path=f"{path}.session.heartbeat",
+        diagnostics=diagnostics,
+    )
+    if "timeout_s" in heartbeat:
+        result["heartbeat"] = {
+            "timeout_s": _positive_finite(
+                heartbeat["timeout_s"],
+                f"{path}.session.heartbeat.timeout_s",
+                diagnostics,
+            )
+        }
+    return result
+
+
+def validate_plugin_control_groups(
+    bindings: dict[str, str],
+    control_groups: dict[str, list[str]],
+    scene: dict[str, Any],
+    path: str,
+    diagnostics: list[Diagnostic],
+) -> None:
+    """Close manifest role/group requirements against bound entity semantics."""
+
+    for role, required_groups in control_groups.items():
+        entity_id = bindings.get(role)
+        if entity_id is None:
+            diagnostics.append(
+                Diagnostic(
+                    code="PLUGIN_CONTROL_ROLE_NOT_BOUND",
+                    message="Plugin control_groups role has no matching binding",
+                    path=f"{path}.bindings.{role}",
+                    actual=role,
+                    suggestions=tuple(sorted(bindings)),
+                )
+            )
+            continue
+        entity = _scene_entity(scene, entity_id)
+        semantic_groups = entity.get("semantics", {}).get("groups", {}) if isinstance(entity, dict) else {}
+        available = set(semantic_groups) if isinstance(semantic_groups, dict) else set()
+        for group in required_groups:
+            if group not in available:
+                diagnostics.append(
+                    Diagnostic(
+                        code="ENTITY_CONTROL_GROUP_NOT_FOUND",
+                        message="Plugin requires a control group not declared by the bound entity",
+                        path=f"{path}.bindings.{role}",
+                        actual={"entity": entity_id, "group": group, "role": role},
+                        suggestions=tuple(sorted(available)),
+                    )
+                )
+
+
+def _plugin_binding_requirements(
+    value: Any,
+    *,
+    present: bool,
+    control_groups: dict[str, list[str]],
+    dynamic_control: bool,
+    path: str,
+    diagnostics: list[Diagnostic],
+) -> dict[str, dict[str, Any]]:
+    if not present:
+        raw: dict[str, Any] = {}
+    elif not isinstance(value, dict):
+        diagnostics.append(
+            Diagnostic(
+                code="MAPPING_REQUIRED",
+                message="semantics.plugin.bindings must be a role-to-spec mapping",
+                path=f"{path}.use",
+            )
+        )
+        raw = {}
+    else:
+        raw = value
+
+    result: dict[str, dict[str, Any]] = {}
+    default_roles: list[str] = []
+    for role, spec_value in sorted(raw.items(), key=lambda item: str(item[0])):
+        if not isinstance(role, str) or _IDENTIFIER_RE.fullmatch(role) is None:
+            diagnostics.append(
+                Diagnostic(
+                    code="INVALID_PLUGIN_SEMANTICS",
+                    message="binding requirement roles must be valid identifiers",
+                    path=f"{path}.use",
+                    actual=role,
+                )
+            )
+            continue
+        if not isinstance(spec_value, dict):
+            diagnostics.append(
+                Diagnostic(
+                    code="INVALID_PLUGIN_SEMANTICS",
+                    message="each binding requirement must be a mapping",
+                    path=f"{path}.use",
+                    actual=role,
+                )
+            )
+            continue
+        _unknown_manifest_fields(
+            spec_value,
+            _BINDING_SPEC_FIELDS,
+            f"semantics.plugin.bindings.{role}",
+            path,
+            diagnostics,
+        )
+        required = spec_value.get("required", True)
+        if not isinstance(required, bool):
+            diagnostics.append(
+                Diagnostic(
+                    code="INVALID_PLUGIN_SEMANTICS",
+                    message="binding required must be boolean",
+                    path=f"{path}.use",
+                    actual={"role": role, "required": required},
+                )
+            )
+            required = True
+        kinds_value = spec_value.get("kinds", sorted(_CONTROLLABLE_KINDS) if role in control_groups else [])
+        kinds = _validated_unique_strings(kinds_value)
+        if kinds is None or not kinds or not set(kinds) <= _ENTITY_KINDS:
+            diagnostics.append(
+                Diagnostic(
+                    code="INVALID_PLUGIN_SEMANTICS",
+                    message="binding kinds must be unique supported scene entity kinds",
+                    path=f"{path}.use",
+                    actual={"role": role, "kinds": kinds_value},
+                )
+            )
+            kinds = sorted(_CONTROLLABLE_KINDS) if role in control_groups else ["object"]
+        default = spec_value.get("default")
+        if default is not None and default != "control":
+            diagnostics.append(
+                Diagnostic(
+                    code="INVALID_PLUGIN_SEMANTICS",
+                    message="binding default currently supports only 'control'",
+                    path=f"{path}.use",
+                    actual={"role": role, "default": default},
+                )
+            )
+            default = None
+        if default == "control":
+            if (role not in control_groups and not dynamic_control) or not set(kinds) <= _CONTROLLABLE_KINDS:
+                diagnostics.append(
+                    Diagnostic(
+                        code="INVALID_PLUGIN_CONTROL_DEFAULT_BINDING",
+                        message=(
+                            "default: control is only valid on an actual control_groups role "
+                            "whose kinds are robot/articulation"
+                        ),
+                        path=f"{path}.use",
+                        actual={"role": role, "kinds": kinds},
+                    )
+                )
+                default = None
+            else:
+                default_roles.append(role)
+        result[role] = {"kinds": sorted(kinds), "required": required}
+        if default is not None:
+            result[role]["default"] = default
+
+    for role in sorted(control_groups):
+        spec = result.setdefault(
+            role,
+            {"kinds": sorted(_CONTROLLABLE_KINDS), "required": True},
+        )
+        spec["required"] = True
+        if not set(spec["kinds"]) <= _CONTROLLABLE_KINDS:
+            diagnostics.append(
+                Diagnostic(
+                    code="INVALID_PLUGIN_SEMANTICS",
+                    message="a control binding role may only accept robot or articulation entities",
+                    path=f"{path}.use",
+                    actual={"role": role, "kinds": spec["kinds"]},
+                )
+            )
+
+    if len(default_roles) > 1:
+        diagnostics.append(
+            Diagnostic(
+                code="INVALID_PLUGIN_SEMANTICS",
+                message="only one binding role may declare default: control",
+                path=f"{path}.use",
+                actual=sorted(default_roles),
+            )
+        )
+    elif not default_roles and len(control_groups) == 1:
+        only_role = next(iter(control_groups))
+        result[only_role]["default"] = "control"
+    elif not default_roles and dynamic_control:
+        controllable_roles = [
+            role for role, spec in result.items() if set(spec.get("kinds", ())) <= _CONTROLLABLE_KINDS
+        ]
+        if len(controllable_roles) == 1:
+            result[controllable_roles[0]]["default"] = "control"
+    return {role: result[role] for role in sorted(result)}
+
+
+def _plugin_control_groups(
+    semantics: dict[str, Any],
+    path: str,
+    diagnostics: list[Diagnostic],
+) -> dict[str, list[str]]:
+    value = semantics.get("control_groups", [])
+    if isinstance(value, list):
+        groups = _validated_unique_strings(value)
+        if groups is None or any(_SCOPE_NAME_RE.fullmatch(group) is None for group in groups):
+            diagnostics.append(
+                Diagnostic(
+                    code="INVALID_PLUGIN_SEMANTICS",
+                    message="semantics.plugin.control_groups must contain unique non-empty strings",
+                    path=f"{path}.use",
+                )
+            )
+            return {}
+        return {"robot": groups} if groups else {}
+    if isinstance(value, dict):
+        result: dict[str, list[str]] = {}
+        for role, groups_value in value.items():
+            if not isinstance(role, str) or _IDENTIFIER_RE.fullmatch(role) is None:
+                diagnostics.append(
+                    Diagnostic(
+                        code="INVALID_PLUGIN_SEMANTICS",
+                        message="control_groups role names must be valid identifiers",
+                        path=f"{path}.use",
+                        actual=role,
+                    )
+                )
+                continue
+            groups = _validated_unique_strings(groups_value)
+            if groups is None or not groups or any(_SCOPE_NAME_RE.fullmatch(group) is None for group in groups):
+                diagnostics.append(
+                    Diagnostic(
+                        code="INVALID_PLUGIN_SEMANTICS",
+                        message="each control_groups role requires unique non-empty group names",
+                        path=f"{path}.use",
+                        actual=role,
+                    )
+                )
+                continue
+            result[role] = groups
+        return _sorted_role_lists(result)
+    diagnostics.append(
+        Diagnostic(
+            code="INVALID_PLUGIN_SEMANTICS",
+            message="semantics.plugin.control_groups must be a list or role-to-list mapping",
+            path=f"{path}.use",
+        )
+    )
+    return {}
+
+
+def _plugin_semantic_list(
+    semantics: dict[str, Any],
+    key: str,
+    path: str,
+    diagnostics: list[Diagnostic],
+) -> list[str]:
+    value = semantics.get(key, [])
+    strings = _validated_unique_strings(value)
+    if strings is None or any(_SCOPE_NAME_RE.fullmatch(item) is None for item in strings):
+        diagnostics.append(
+            Diagnostic(
+                code="INVALID_PLUGIN_SEMANTICS",
+                message=f"semantics.plugin.{key} must be a list of unique non-empty strings",
+                path=f"{path}.use",
+            )
+        )
+        return []
+    return strings
+
+
+def _manifest_session_defaults(
+    value: Any,
+    *,
+    present: bool,
+    path: str,
+    diagnostics: list[Diagnostic],
+) -> dict[str, Any]:
+    if not present:
+        return {}
+    if not isinstance(value, dict):
+        diagnostics.append(
+            Diagnostic(
+                code="MAPPING_REQUIRED",
+                message="semantics.plugin.session must be a mapping",
+                path=f"{path}.use",
+            )
+        )
+        return {}
+    _unknown_manifest_fields(value, {"defaults"}, "semantics.plugin.session", path, diagnostics)
+    defaults = value.get("defaults", {})
+    if not isinstance(defaults, dict):
+        diagnostics.append(
+            Diagnostic(
+                code="MAPPING_REQUIRED",
+                message="semantics.plugin.session.defaults must be a mapping",
+                path=f"{path}.use",
+            )
+        )
+        return {}
+    return defaults
+
+
+def _compile_access_selectors(
+    value: Any,
+    *,
+    present: bool,
+    path: str,
+    diagnostics: list[Diagnostic],
+) -> dict[str, Any]:
+    if not present:
+        return {"control": [], "observe": []}
+    if not isinstance(value, dict):
+        diagnostics.append(
+            Diagnostic(
+                code="MAPPING_REQUIRED",
+                message="semantics.plugin.access.selectors must be a mapping",
+                path=f"{path}.use",
+                actual="semantics.plugin.access.selectors",
+            )
+        )
+        return {"control": [], "observe": []}
+    _unknown_manifest_fields(
+        value,
+        _ACCESS_SELECTOR_FIELDS,
+        "semantics.plugin.access.selectors",
+        path,
+        diagnostics,
+    )
+
+    observe_value = value.get("observe", [])
+    observe: list[str] = []
+    if not isinstance(observe_value, list):
+        diagnostics.append(
+            Diagnostic(
+                code="INVALID_PLUGIN_ACCESS_SELECTOR",
+                message="observation selectors must be a list of dotted config paths",
+                path=f"{path}.use",
+                actual="semantics.plugin.access.selectors.observe",
+            )
+        )
+    else:
+        for index, selector in enumerate(observe_value):
+            if not _valid_config_selector_path(selector):
+                diagnostics.append(
+                    Diagnostic(
+                        code="INVALID_PLUGIN_ACCESS_SELECTOR",
+                        message="selector paths accept identifiers and '*' mapping-key segments only",
+                        path=f"{path}.use",
+                        actual=f"semantics.plugin.access.selectors.observe.{index}",
+                    )
+                )
+                continue
+            if selector in observe:
+                diagnostics.append(
+                    Diagnostic(
+                        code="DUPLICATE_PLUGIN_ACCESS_SELECTOR",
+                        message="observation selector paths must be unique",
+                        path=f"{path}.use",
+                        actual=selector,
+                    )
+                )
+                continue
+            observe.append(selector)
+
+    control_value = value.get("control", [])
+    control: list[dict[str, str]] = []
+    if not isinstance(control_value, list):
+        diagnostics.append(
+            Diagnostic(
+                code="INVALID_PLUGIN_ACCESS_SELECTOR",
+                message="control selectors must be a list of binding/group path pairs",
+                path=f"{path}.use",
+                actual="semantics.plugin.access.selectors.control",
+            )
+        )
+    else:
+        seen: set[tuple[str, str]] = set()
+        for index, selector_value in enumerate(control_value):
+            semantic_path = f"semantics.plugin.access.selectors.control.{index}"
+            if not isinstance(selector_value, dict):
+                diagnostics.append(
+                    Diagnostic(
+                        code="INVALID_PLUGIN_ACCESS_SELECTOR",
+                        message="each control selector must map binding and group to dotted config paths",
+                        path=f"{path}.use",
+                        actual=semantic_path,
+                    )
+                )
+                continue
+            _unknown_manifest_fields(selector_value, _CONTROL_SELECTOR_FIELDS, semantic_path, path, diagnostics)
+            if set(selector_value) != _CONTROL_SELECTOR_FIELDS:
+                diagnostics.append(
+                    Diagnostic(
+                        code="PLUGIN_ACCESS_SELECTOR_FIELD_REQUIRED",
+                        message="each control selector requires exactly binding and group paths",
+                        path=f"{path}.use",
+                        actual=semantic_path,
+                    )
+                )
+                continue
+            binding = selector_value.get("binding")
+            group = selector_value.get("group")
+            if not _valid_config_selector_path(binding) or not _valid_config_selector_path(group):
+                diagnostics.append(
+                    Diagnostic(
+                        code="INVALID_PLUGIN_ACCESS_SELECTOR",
+                        message="selector paths accept identifiers and '*' mapping-key segments only",
+                        path=f"{path}.use",
+                        actual=semantic_path,
+                    )
+                )
+                continue
+            assert isinstance(binding, str) and isinstance(group, str)
+            binding_parts = binding.split(".")
+            group_parts = group.split(".")
+            if binding_parts[:-1] != group_parts[:-1] or binding_parts[-1] == group_parts[-1]:
+                diagnostics.append(
+                    Diagnostic(
+                        code="PLUGIN_CONTROL_SELECTOR_PAIR_MISMATCH",
+                        message="binding and group selectors must address sibling fields of the same config entry",
+                        path=f"{path}.use",
+                        actual=semantic_path,
+                    )
+                )
+                continue
+            pair = (binding, group)
+            if pair in seen:
+                diagnostics.append(
+                    Diagnostic(
+                        code="DUPLICATE_PLUGIN_ACCESS_SELECTOR",
+                        message="control selector path pairs must be unique",
+                        path=f"{path}.use",
+                        actual=semantic_path,
+                    )
+                )
+                continue
+            seen.add(pair)
+            control.append({"binding": binding, "group": group})
+    return {
+        "control": sorted(control, key=lambda item: (item["binding"], item["group"])),
+        "observe": sorted(observe),
+    }
+
+
+def _compile_artifact_selectors(
+    value: Any,
+    *,
+    present: bool,
+    path: str,
+    diagnostics: list[Diagnostic],
+) -> dict[str, dict[str, Any]]:
+    if not present:
+        return {}
+    if not isinstance(value, dict):
+        diagnostics.append(
+            Diagnostic(
+                code="MAPPING_REQUIRED",
+                message="semantics.plugin.artifacts must map artifact ids to selector records",
+                path=f"{path}.use",
+                actual="semantics.plugin.artifacts",
+            )
+        )
+        return {}
+    result: dict[str, dict[str, Any]] = {}
+    for artifact_id, selector_value in sorted(value.items(), key=lambda item: str(item[0])):
+        semantic_path = f"semantics.plugin.artifacts.{artifact_id}"
+        if not isinstance(artifact_id, str) or _IDENTIFIER_RE.fullmatch(artifact_id) is None:
+            diagnostics.append(
+                Diagnostic(
+                    code="INVALID_PLUGIN_ARTIFACT_ID",
+                    message="artifact ids must be valid stable identifiers",
+                    path=f"{path}.use",
+                    actual=semantic_path,
+                )
+            )
+            continue
+        if not isinstance(selector_value, dict):
+            diagnostics.append(
+                Diagnostic(
+                    code="INVALID_PLUGIN_ARTIFACT_SELECTOR",
+                    message="each artifact selector must be a mapping",
+                    path=f"{path}.use",
+                    actual=semantic_path,
+                )
+            )
+            continue
+        _unknown_manifest_fields(selector_value, _ARTIFACT_SELECTOR_FIELDS, semantic_path, path, diagnostics)
+        uri_path = selector_value.get("uri")
+        artifact_format = selector_value.get("format")
+        sha256_path = selector_value.get("sha256")
+        required = selector_value.get("required", True)
+        valid = True
+        if not _valid_config_value_path(uri_path):
+            diagnostics.append(
+                Diagnostic(
+                    code="INVALID_PLUGIN_ARTIFACT_SELECTOR",
+                    message="artifact uri must be a dotted config path without wildcards",
+                    path=f"{path}.use",
+                    actual=f"{semantic_path}.uri",
+                )
+            )
+            valid = False
+        if not _valid_config_value_path(sha256_path):
+            diagnostics.append(
+                Diagnostic(
+                    code="INVALID_PLUGIN_ARTIFACT_SELECTOR",
+                    message="artifact sha256 is required and must be a dotted config path without wildcards",
+                    path=f"{path}.use",
+                    actual=f"{semantic_path}.sha256",
+                )
+            )
+            valid = False
+        if (
+            not isinstance(artifact_format, str)
+            or not artifact_format
+            or len(artifact_format) > 64
+            or _ARTIFACT_FORMAT_RE.fullmatch(artifact_format) is None
+        ):
+            diagnostics.append(
+                Diagnostic(
+                    code="INVALID_PLUGIN_ARTIFACT_FORMAT",
+                    message="artifact format must be a stable non-empty literal",
+                    path=f"{path}.use",
+                    actual=f"{semantic_path}.format",
+                )
+            )
+            valid = False
+        if not isinstance(required, bool):
+            diagnostics.append(
+                Diagnostic(
+                    code="INVALID_PLUGIN_ARTIFACT_SELECTOR",
+                    message="artifact required must be boolean",
+                    path=f"{path}.use",
+                    actual=f"{semantic_path}.required",
+                )
+            )
+            valid = False
+        if valid:
+            assert isinstance(uri_path, str) and isinstance(artifact_format, str)
+            result[artifact_id] = {
+                "format": artifact_format,
+                "required": required,
+                "uri": uri_path,
+            }
+            assert isinstance(sha256_path, str)
+            result[artifact_id]["sha256"] = sha256_path
+    return result
+
+
+def _valid_config_selector_path(value: Any) -> bool:
+    if not isinstance(value, str) or not value or len(value) > 512:
+        return False
+    parts = value.split(".")
+    return (
+        1 < len(parts) <= 32
+        and parts[0] != "*"
+        and all(part == "*" or _IDENTIFIER_RE.fullmatch(part) is not None for part in parts)
+    )
+
+
+def _valid_config_value_path(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= 512
+        and 1 < len(value.split(".")) <= 32
+        and all(_IDENTIFIER_RE.fullmatch(part) is not None for part in value.split("."))
+    )
+
+
+def _select_config_values(
+    config: dict[str, Any],
+    selector: str,
+    *,
+    path: str,
+    selector_path: str,
+    diagnostics: list[Diagnostic],
+) -> dict[tuple[str, ...], tuple[Any, str]]:
+    parts = selector.split(".")
+    selected: dict[tuple[str, ...], tuple[Any, str]] = {}
+
+    def walk(value: Any, index: int, wildcard_keys: tuple[str, ...], concrete: tuple[str, ...]) -> None:
+        if index == len(parts):
+            selected[wildcard_keys] = (value, ".".join(concrete))
+            return
+        segment = parts[index]
+        if segment == "*":
+            if not isinstance(value, dict):
+                diagnostics.append(
+                    Diagnostic(
+                        code="PLUGIN_CONFIG_SELECTOR_MAPPING_REQUIRED",
+                        message="a '*' selector segment can only traverse a config mapping",
+                        path=f"{path}.config.{'.'.join(concrete)}".rstrip("."),
+                        actual={"selector": selector_path, "type": _safe_type_name(type(value))},
+                    )
+                )
+                return
+            for key, child in sorted(value.items(), key=lambda item: str(item[0])):
+                if not isinstance(key, str) or _IDENTIFIER_RE.fullmatch(key) is None:
+                    diagnostics.append(
+                        Diagnostic(
+                            code="INVALID_PLUGIN_CONFIG_DYNAMIC_KEY",
+                            message="selected config mapping keys must be valid stable identifiers",
+                            path=f"{path}.config.{'.'.join(concrete)}".rstrip("."),
+                            actual=key,
+                        )
+                    )
+                    continue
+                walk(child, index + 1, (*wildcard_keys, key), (*concrete, key))
+            return
+        if not isinstance(value, dict):
+            diagnostics.append(
+                Diagnostic(
+                    code="PLUGIN_CONFIG_SELECTOR_MAPPING_REQUIRED",
+                    message="a selector can only traverse config mappings",
+                    path=f"{path}.config.{'.'.join(concrete)}".rstrip("."),
+                    actual={"selector": selector_path, "type": _safe_type_name(type(value))},
+                )
+            )
+            return
+        if segment in value:
+            walk(value[segment], index + 1, wildcard_keys, (*concrete, segment))
+
+    walk(config, 0, (), ())
+    return selected
+
+
+def _selector_key(value: tuple[str, ...]) -> str:
+    return ".".join(value) if value else "<root>"
+
+
+def _compile_access_scope(
+    value: Any,
+    *,
+    fallback: dict[str, Any],
+    path: str,
+    diagnostics: list[Diagnostic],
+    manifest_path: str | None = None,
+) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        diagnostics.append(
+            Diagnostic(
+                code="MAPPING_REQUIRED",
+                message=f"{manifest_path or 'access'} must be a mapping",
+                path=path,
+            )
+        )
+        return _sorted_access(copy.deepcopy(fallback))
+    for field in sorted(set(value) - _ACCESS_FIELDS):
+        diagnostics.append(
+            Diagnostic(
+                code="UNKNOWN_PLUGIN_SEMANTIC_FIELD" if manifest_path else "UNKNOWN_PLUGIN_ACCESS_FIELD",
+                message=(
+                    "field is not part of the versioned Plugin manifest contract"
+                    if manifest_path
+                    else "access only accepts services, control, and observe scopes"
+                ),
+                path=path if manifest_path else f"{path}.{field}",
+                actual=f"{manifest_path}.{field}" if manifest_path else field,
+            )
+        )
+    result = copy.deepcopy(fallback)
+    for field in _ACCESS_FIELDS:
+        if field not in value:
+            continue
+        if field == "control":
+            result[field] = _role_string_lists(
+                value[field],
+                path=path if manifest_path else f"{path}.control",
+                diagnostics=diagnostics,
+                manifest_path=f"{manifest_path}.control" if manifest_path else None,
+            )
+        else:
+            strings = _validated_unique_strings(value[field])
+            if strings is None or any(_SCOPE_NAME_RE.fullmatch(item) is None for item in strings):
+                diagnostics.append(
+                    Diagnostic(
+                        code="INVALID_PLUGIN_SEMANTICS" if manifest_path else "INVALID_PLUGIN_ACCESS_SCOPE",
+                        message=f"{field} must contain unique, non-empty scope identifiers",
+                        path=path if manifest_path else f"{path}.{field}",
+                        actual=f"{manifest_path}.{field}" if manifest_path else value[field],
+                    )
+                )
+                result[field] = []
+            else:
+                result[field] = strings
+    return _sorted_access(result)
+
+
+def _role_string_lists(
+    value: Any,
+    *,
+    path: str,
+    diagnostics: list[Diagnostic],
+    manifest_path: str | None = None,
+) -> dict[str, list[str]]:
+    if not isinstance(value, dict):
+        diagnostics.append(
+            Diagnostic(
+                code="INVALID_PLUGIN_SEMANTICS" if manifest_path else "MAPPING_REQUIRED",
+                message="control access must map binding roles to control-group lists",
+                path=path,
+                actual=manifest_path or value,
+            )
+        )
+        return {}
+    result: dict[str, list[str]] = {}
+    for role, groups_value in sorted(value.items(), key=lambda item: str(item[0])):
+        if not isinstance(role, str) or _IDENTIFIER_RE.fullmatch(role) is None:
+            diagnostics.append(
+                Diagnostic(
+                    code="INVALID_PLUGIN_SEMANTICS" if manifest_path else "INVALID_PLUGIN_ACCESS_ROLE",
+                    message="control access roles must be valid binding-role identifiers",
+                    path=path if manifest_path else f"{path}.{role}",
+                    actual=role,
+                )
+            )
+            continue
+        groups = _validated_unique_strings(groups_value)
+        if groups is None or any(_SCOPE_NAME_RE.fullmatch(item) is None for item in groups):
+            diagnostics.append(
+                Diagnostic(
+                    code="INVALID_PLUGIN_SEMANTICS" if manifest_path else "INVALID_PLUGIN_ACCESS_SCOPE",
+                    message="control access groups must be unique, non-empty identifiers",
+                    path=path if manifest_path else f"{path}.{role}",
+                    actual=groups_value,
+                )
+            )
+            continue
+        result[role] = groups
+    return _sorted_role_lists(result)
+
+
+def _validate_access_subset(
+    requested: dict[str, Any],
+    allowed: dict[str, Any],
+    *,
+    path: str,
+    diagnostics: list[Diagnostic],
+    code: str,
+    message: str,
+) -> None:
+    extra_services = sorted(set(requested["services"]) - set(allowed["services"]))
+    extra_observe = sorted(set(requested["observe"]) - set(allowed["observe"]))
+    if extra_services:
+        diagnostics.append(Diagnostic(code=code, message=message, path=f"{path}.services", actual=extra_services))
+    if extra_observe:
+        diagnostics.append(Diagnostic(code=code, message=message, path=f"{path}.observe", actual=extra_observe))
+    _validate_control_subset_of_groups(
+        requested["control"],
+        allowed["control"],
+        path=path,
+        diagnostics=diagnostics,
+        code=code,
+        message=message,
+    )
+
+
+def _validate_control_subset_of_groups(
+    requested: dict[str, list[str]],
+    allowed: dict[str, list[str]],
+    *,
+    path: str,
+    diagnostics: list[Diagnostic],
+    code: str,
+    message: str = "manifest allowed control scope exceeds declared control_groups",
+) -> None:
+    for role, groups in requested.items():
+        if role not in allowed:
+            diagnostics.append(
+                Diagnostic(
+                    code=code,
+                    message=message,
+                    path=f"{path}.control.{role}",
+                    actual=groups,
+                    suggestions=tuple(sorted(allowed)),
+                )
+            )
+            continue
+        extra = sorted(set(groups) - set(allowed[role]))
+        if extra:
+            diagnostics.append(
+                Diagnostic(
+                    code=code,
+                    message=message,
+                    path=f"{path}.control.{role}",
+                    actual=extra,
+                    suggestions=tuple(sorted(allowed[role])),
+                )
+            )
+
+
+def _compile_session_group(
+    value: Any,
+    *,
+    present: bool,
+    allowed: set[str],
+    path: str,
+    diagnostics: list[Diagnostic],
+) -> dict[str, Any]:
+    if not present:
+        return {}
+    if not isinstance(value, dict):
+        diagnostics.append(
+            Diagnostic(
+                code="MAPPING_REQUIRED",
+                message="session policy group must be a mapping",
+                path=path,
+            )
+        )
+        return {}
+    for field in sorted(set(value) - allowed):
+        diagnostics.append(
+            Diagnostic(
+                code="UNKNOWN_PLUGIN_SESSION_FIELD",
+                message="session field is not implemented by the current core runtime",
+                path=f"{path}.{field}",
+            )
+        )
+    return value
+
+
+def _positive_finite(value: Any, path: str, diagnostics: list[Diagnostic]) -> float:
+    number: float | None = None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            number = float(value)
+        except (OverflowError, ValueError):
+            number = None
+    if number is None or not math.isfinite(number) or number <= 0.0:
+        diagnostics.append(
+            Diagnostic(
+                code="POSITIVE_FINITE_NUMBER_REQUIRED",
+                message="session timeout/freshness value must be a positive finite number",
+                path=path,
+                actual=value,
+            )
+        )
+        return 1.0
+    return number
+
+
+def _infer_control_binding(
+    spec: dict[str, Any],
+    *,
+    default_robot: Any,
+    scene: dict[str, Any],
+) -> str | None:
+    kinds = frozenset(spec.get("kinds", ()))
+    if isinstance(default_robot, str) and "robot" in kinds:
+        qualified = f"robots.{default_robot}"
+        entity = _scene_entity(scene, qualified)
+        if entity is not None and entity.get("enabled", True):
+            return qualified
+    candidates = _available_qualified_entities(scene, kinds)
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _binding_entity_is_valid(
+    qualified: str,
+    spec: dict[str, Any],
+    scene: dict[str, Any],
+    role_path: str,
+    entity_ref: Any,
+    diagnostics: list[Diagnostic],
+) -> bool:
+    entity = _scene_entity(scene, qualified)
+    if entity is None:
+        diagnostics.append(
+            Diagnostic(
+                code="ENTITY_REFERENCE_NOT_FOUND",
+                message="binding must name a configured scene entity",
+                path=role_path,
+                actual=entity_ref,
+            )
+        )
+        return False
+    if not entity.get("enabled", True):
+        diagnostics.append(
+            Diagnostic(
+                code="ENTITY_REFERENCE_DISABLED",
+                message="binding names a disabled scene entity",
+                path=role_path,
+                actual=entity_ref,
+            )
+        )
+        return False
+    kind = entity.get("kind")
+    allowed_kinds = set(spec.get("kinds", ()))
+    if kind not in allowed_kinds:
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_BINDING_KIND_MISMATCH",
+                message="bound scene entity kind is not accepted by the Plugin role",
+                path=role_path,
+                actual={"entity": entity_ref, "kind": kind},
+                suggestions=tuple(sorted(allowed_kinds)),
+            )
+        )
+        return False
+    return True
+
+
+def _scene_entity(scene: dict[str, Any], qualified: str) -> dict[str, Any] | None:
+    group, separator, name = qualified.partition(".")
+    if group == "environment" and not separator:
+        value = scene.get("environment")
+        return value if isinstance(value, dict) else None
+    if not separator:
+        return None
+    group_value = scene.get(group)
+    if not isinstance(group_value, dict):
+        return None
+    entity = group_value.get(name)
+    return entity if isinstance(entity, dict) else None
+
+
+def _available_qualified_entities(scene: dict[str, Any], kinds: frozenset[str]) -> list[str]:
+    result: list[str] = []
+    for kind in sorted(kinds):
+        group = _ENTITY_GROUPS_BY_KIND.get(kind)
+        if group is None:
+            continue
+        value = scene.get(group)
+        if group == "environment":
+            if isinstance(value, dict) and value and value.get("enabled", True):
+                result.append("environment")
+            continue
+        if isinstance(value, dict):
+            result.extend(
+                f"{group}.{name}"
+                for name, entity in sorted(value.items())
+                if isinstance(entity, dict) and entity.get("enabled", True)
+            )
+    return result
+
+
+def _available_entity_names(scene: dict[str, Any], kinds: frozenset[str]) -> tuple[str, ...]:
+    return tuple(qualified.partition(".")[2] or qualified for qualified in _available_qualified_entities(scene, kinds))
+
+
+def _unknown_manifest_fields(
+    value: dict[str, Any],
+    allowed: set[str],
+    semantic_path: str,
+    path: str,
+    diagnostics: list[Diagnostic],
+) -> None:
+    for field in sorted(set(value) - allowed):
+        diagnostics.append(
+            Diagnostic(
+                code="UNKNOWN_PLUGIN_SEMANTIC_FIELD",
+                message="field is not part of the versioned Plugin manifest contract",
+                path=f"{path}.use",
+                actual=f"{semantic_path}.{field}",
+            )
+        )
+
+
+def _validated_unique_strings(value: Any) -> list[str] | None:
+    if not isinstance(value, list):
+        return None
+    strings = [item for item in value if isinstance(item, str)]
+    if len(strings) != len(value) or any(not item for item in strings) or len(strings) != len(set(strings)):
+        return None
+    return sorted(strings)
+
+
+def _access_limit_string_list(value: Any, *, path: str, diagnostics: list[Diagnostic]) -> list[str]:
+    strings = _validated_unique_strings(value)
+    if strings is None or any(_SCOPE_NAME_RE.fullmatch(item) is None for item in strings):
+        diagnostics.append(
+            Diagnostic(
+                code="INVALID_PLUGIN_ACCESS_LIMIT_SCOPE",
+                message="access ceiling scopes must be unique stable identifiers",
+                path=path,
+                actual=value,
+            )
+        )
+        return []
+    return strings
+
+
+def _intersect_access(left: dict[str, Any], right: dict[str, Any]) -> dict[str, Any]:
+    control: dict[str, list[str]] = {}
+    for role in sorted(set(left.get("control", {})) & set(right.get("control", {}))):
+        groups = sorted(set(left["control"][role]) & set(right["control"][role]))
+        if groups:
+            control[role] = groups
+    return {
+        "services": sorted(set(left.get("services", ())) & set(right.get("services", ()))),
+        "control": control,
+        "observe": sorted(set(left.get("observe", ())) & set(right.get("observe", ()))),
+    }
+
+
+def _union_access(left: dict[str, Any], right: dict[str, Any]) -> dict[str, Any]:
+    control: dict[str, list[str]] = {}
+    left_control = left.get("control", {})
+    right_control = right.get("control", {})
+    for role in sorted(set(left_control) | set(right_control)):
+        groups = sorted(set(left_control.get(role, ())) | set(right_control.get(role, ())))
+        if groups:
+            control[role] = groups
+    return {
+        "services": sorted(set(left.get("services", ())) | set(right.get("services", ()))),
+        "control": control,
+        "observe": sorted(set(left.get("observe", ())) | set(right.get("observe", ()))),
+    }
+
+
+def _sorted_role_lists(value: dict[str, list[str]]) -> dict[str, list[str]]:
+    return {role: sorted(value[role]) for role in sorted(value)}
+
+
+def _sorted_access(value: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "services": sorted(value.get("services", [])),
+        "control": _sorted_role_lists(value.get("control", {})),
+        "observe": sorted(value.get("observe", [])),
+    }
+
+
+def _deep_merge(base: Any, override: Any) -> Any:
+    if isinstance(base, dict) and isinstance(override, dict):
+        result = copy.deepcopy(base)
+        for key, value in override.items():
+            result[key] = _deep_merge(result[key], value) if key in result else copy.deepcopy(value)
+        return result
+    return copy.deepcopy(override)
+
+
+def validate_plugin_manifest_v2_semantics(
+    value: Any,
+    *,
+    path: str,
+    diagnostics: list[Diagnostic],
+) -> dict[str, Any]:
+    """Validate the exact ``fastsim-component/2`` Plugin semantic contract."""
+
+    if not isinstance(value, Mapping):
+        diagnostics.append(
+            Diagnostic(
+                code="INVALID_PLUGIN_SEMANTICS",
+                message="semantics.plugin must be a mapping",
+                path=path,
+            )
+        )
+        plugin: dict[str, Any] = {}
+    else:
+        plugin = dict(value)
+    for field in sorted(set(plugin) - _PLUGIN_SEMANTIC_FIELDS, key=str):
+        diagnostics.append(
+            Diagnostic(
+                code="UNKNOWN_PLUGIN_SEMANTIC_FIELD",
+                message="field is not part of the fastsim-component/2 Plugin contract",
+                path=f"{path}.{field}",
+                actual=field,
+            )
+        )
+
+    runtime = compile_plugin_runtime(
+        plugin.get("runtime"),
+        present="runtime" in plugin,
+        path=f"{path}.runtime",
+        diagnostics=diagnostics,
+    )
+    role = plugin.get("role")
+    if role is None:
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_ROLE_REQUIRED",
+                message="fastsim-component/2 Plugin semantics require an explicit role",
+                path=f"{path}.role",
+            )
+        )
+        role = "extension"
+    elif not isinstance(role, str) or role not in _PLUGIN_ROLES:
+        diagnostics.append(
+            Diagnostic(
+                code="INVALID_PLUGIN_ROLE",
+                message=f"Plugin role must be one of {', '.join(sorted(_PLUGIN_ROLES))}",
+                path=f"{path}.role",
+                actual=role,
+            )
+        )
+        role = "extension"
+
+    scenario_inputs = compile_plugin_scenario_inputs(
+        plugin.get("scenario_inputs"),
+        present="scenario_inputs" in plugin,
+        path=f"{path}.scenario_inputs",
+        diagnostics=diagnostics,
+    )
+    bindings = _compile_dynamic_binding_policy(
+        plugin.get("bindings"),
+        present="bindings" in plugin,
+        path=f"{path}.bindings",
+        diagnostics=diagnostics,
+    )
+    services = _compile_service_dependencies(
+        plugin.get("services"),
+        present="services" in plugin,
+        path=f"{path}.services",
+        diagnostics=diagnostics,
+    )
+    control = _compile_control_discovery(
+        plugin.get("control"),
+        present="control" in plugin,
+        required=role == "control_producer",
+        path=f"{path}.control",
+        diagnostics=diagnostics,
+    )
+    declared_services = set(services["required"]) | set(services["optional"])
+    if any(mode != "none" for mode in scenario_inputs.values()) and _SCENARIO_READ_SERVICE_KEY not in declared_services:
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_SCENARIO_READ_SERVICE_REQUIRED",
+                message="accepted Scenario inputs require a declared scenario.read service dependency",
+                path=f"{path}.services",
+            )
+        )
+    if role == "control_producer":
+        missing_control = sorted({"control", "control.targets"} - set(services["required"]))
+        if missing_control:
+            diagnostics.append(
+                Diagnostic(
+                    code="PLUGIN_CONTROL_SERVICE_REQUIRED",
+                    message="a control_producer must require control and control.targets",
+                    path=f"{path}.services.required",
+                    actual=missing_control,
+                )
+            )
+
+    session_defaults = compile_plugin_session(
+        None,
+        present=False,
+        defaults=_manifest_session_defaults(
+            plugin.get("session"),
+            present="session" in plugin,
+            path=path,
+            diagnostics=diagnostics,
+        ),
+        path=path,
+        diagnostics=diagnostics,
+    )
+    artifacts = _compile_artifact_selectors(
+        plugin.get("artifacts"),
+        present="artifacts" in plugin,
+        path=path,
+        diagnostics=diagnostics,
+    )
+    return {
+        "artifact_selectors": artifacts,
+        "binding_policy": bindings,
+        "control": control,
+        "role": role,
+        "runtime": runtime,
+        "scenario_inputs": scenario_inputs,
+        "service_dependencies": services,
+        "session_defaults": session_defaults,
+    }
+
+
+def _compile_dynamic_binding_policy(
+    value: Any,
+    *,
+    present: bool,
+    path: str,
+    diagnostics: list[Diagnostic],
+) -> dict[str, Any]:
+    fallback = {
+        "allowed_entity_kinds": sorted(_CONTROLLABLE_KINDS),
+        "implicit": "scenario_aliases",
+        "mode": "dynamic",
+    }
+    if not present:
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_DYNAMIC_BINDINGS_REQUIRED",
+                message="fastsim-component/2 Plugin semantics require a dynamic bindings declaration",
+                path=path,
+            )
+        )
+        return fallback
+    if not isinstance(value, Mapping):
+        diagnostics.append(Diagnostic(code="MAPPING_REQUIRED", message="bindings must be a mapping", path=path))
+        return fallback
+    declaration = dict(value)
+    for field in sorted(set(declaration) - _DYNAMIC_BINDING_FIELDS, key=str):
+        diagnostics.append(
+            Diagnostic(
+                code="UNKNOWN_PLUGIN_BINDING_FIELD",
+                message="dynamic bindings accept only mode, implicit, and allowed_entity_kinds",
+                path=f"{path}.{field}",
+            )
+        )
+    for field in sorted(_DYNAMIC_BINDING_FIELDS - set(declaration)):
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_BINDING_FIELD_REQUIRED",
+                message="dynamic binding declaration field is required",
+                path=f"{path}.{field}",
+            )
+        )
+    if declaration.get("mode") != "dynamic":
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_BINDING_MODE_UNSUPPORTED",
+                message="fastsim-component/2 supports only bindings.mode: dynamic",
+                path=f"{path}.mode",
+                actual=declaration.get("mode"),
+            )
+        )
+    if declaration.get("implicit") != "scenario_aliases":
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_BINDING_IMPLICIT_UNSUPPORTED",
+                message="dynamic bindings require implicit: scenario_aliases",
+                path=f"{path}.implicit",
+                actual=declaration.get("implicit"),
+            )
+        )
+    kinds = _validated_unique_strings(declaration.get("allowed_entity_kinds"))
+    if kinds is None or not kinds or not set(kinds) <= _CONTROLLABLE_KINDS:
+        diagnostics.append(
+            Diagnostic(
+                code="INVALID_PLUGIN_BINDING_ENTITY_KIND",
+                message="allowed_entity_kinds must be a non-empty unique subset of articulation and robot",
+                path=f"{path}.allowed_entity_kinds",
+                actual=declaration.get("allowed_entity_kinds"),
+                suggestions=tuple(sorted(_CONTROLLABLE_KINDS)),
+            )
+        )
+        kinds = sorted(_CONTROLLABLE_KINDS)
+    return {
+        "allowed_entity_kinds": kinds,
+        "implicit": "scenario_aliases",
+        "mode": "dynamic",
+    }
+
+
+def _compile_service_dependencies(
+    value: Any,
+    *,
+    present: bool,
+    path: str,
+    diagnostics: list[Diagnostic],
+) -> dict[str, list[str]]:
+    if not present:
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_SERVICES_REQUIRED",
+                message="fastsim-component/2 Plugin semantics require services.required/optional",
+                path=path,
+            )
+        )
+        return {"optional": [], "required": []}
+    if not isinstance(value, Mapping):
+        diagnostics.append(Diagnostic(code="MAPPING_REQUIRED", message="services must be a mapping", path=path))
+        return {"optional": [], "required": []}
+    declaration = dict(value)
+    for field in sorted(set(declaration) - _SERVICE_DECLARATION_FIELDS, key=str):
+        diagnostics.append(
+            Diagnostic(
+                code="UNKNOWN_PLUGIN_SERVICE_FIELD",
+                message="services accept only required and optional dependency lists",
+                path=f"{path}.{field}",
+            )
+        )
+    for field in sorted(_SERVICE_DECLARATION_FIELDS - set(declaration)):
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_SERVICE_FIELD_REQUIRED",
+                message="service dependency list is required",
+                path=f"{path}.{field}",
+            )
+        )
+    result: dict[str, list[str]] = {}
+    for field in ("required", "optional"):
+        services = _validated_unique_strings(declaration.get(field, []))
+        if services is None or any(_SCOPE_NAME_RE.fullmatch(item) is None for item in services):
+            diagnostics.append(
+                Diagnostic(
+                    code="INVALID_PLUGIN_SERVICE_DEPENDENCY",
+                    message="service dependencies must be unique stable public service keys",
+                    path=f"{path}.{field}",
+                    actual=declaration.get(field),
+                )
+            )
+            services = []
+        unsupported = sorted(set(services) - set(_PUBLIC_PLUGIN_SERVICES))
+        if unsupported:
+            diagnostics.append(
+                Diagnostic(
+                    code="PLUGIN_SERVICE_UNSUPPORTED",
+                    message="service dependency is not in the exact public Plugin service catalog",
+                    path=f"{path}.{field}",
+                    actual=unsupported,
+                    suggestions=tuple(sorted(_PUBLIC_PLUGIN_SERVICES)),
+                )
+            )
+            services = sorted(set(services) - set(unsupported))
+        result[field] = services
+    duplicate = sorted(set(result["required"]) & set(result["optional"]))
+    if duplicate:
+        diagnostics.append(
+            Diagnostic(
+                code="DUPLICATE_PLUGIN_SERVICE_DEPENDENCY",
+                message="a service cannot be both required and optional",
+                path=path,
+                actual=duplicate,
+            )
+        )
+        result["optional"] = sorted(set(result["optional"]) - set(duplicate))
+    planning_capture_service = _planning_capture_service_key()
+    if planning_capture_service in result["required"]:
+        missing = sorted(_PLANNING_CAPTURE_CONTROL_SERVICES - set(result["required"]))
+        if missing:
+            diagnostics.append(
+                Diagnostic(
+                    code="PLUGIN_PLANNING_CAPTURE_REQUIRED_SERVICES_MISSING",
+                    message="required planning.capture needs required control and control.targets dependencies",
+                    path=f"{path}.required",
+                    actual=missing,
+                    suggestions=tuple(sorted(_PLANNING_CAPTURE_CONTROL_SERVICES)),
+                )
+            )
+    elif planning_capture_service in result["optional"]:
+        declared = set(result["required"]) | set(result["optional"])
+        missing = sorted(_PLANNING_CAPTURE_CONTROL_SERVICES - declared)
+        if missing:
+            diagnostics.append(
+                Diagnostic(
+                    code="PLUGIN_PLANNING_CAPTURE_REQUIRED_SERVICES_MISSING",
+                    message="optional planning.capture needs declared control and control.targets dependencies",
+                    path=f"{path}.optional",
+                    actual=missing,
+                    suggestions=tuple(sorted(_PLANNING_CAPTURE_CONTROL_SERVICES)),
+                )
+            )
+    return result
+
+
+def _compile_control_discovery(
+    value: Any,
+    *,
+    present: bool,
+    required: bool,
+    path: str,
+    diagnostics: list[Diagnostic],
+) -> dict[str, str]:
+    if not present:
+        if required:
+            diagnostics.append(
+                Diagnostic(
+                    code="PLUGIN_CONTROL_DISCOVERY_REQUIRED",
+                    message="a control_producer requires control.target_discovery",
+                    path=path,
+                )
+            )
+        return {}
+    if not isinstance(value, Mapping):
+        diagnostics.append(Diagnostic(code="MAPPING_REQUIRED", message="control must be a mapping", path=path))
+        return {}
+    declaration = dict(value)
+    for field in sorted(set(declaration) - _CONTROL_DECLARATION_FIELDS, key=str):
+        diagnostics.append(
+            Diagnostic(
+                code="UNKNOWN_PLUGIN_CONTROL_FIELD",
+                message="control accepts only target_discovery",
+                path=f"{path}.{field}",
+            )
+        )
+    if declaration.get("target_discovery") != "bound_entities":
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_CONTROL_DISCOVERY_UNSUPPORTED",
+                message="control.target_discovery must be bound_entities",
+                path=f"{path}.target_discovery",
+                actual=declaration.get("target_discovery"),
+            )
+        )
+        return {}
+    return {"target_discovery": "bound_entities"}
+
+
+def compile_plugin_semantics(
+    component: ResolvedComponent,
+    path: str,
+    diagnostics: list[Diagnostic],
+) -> dict[str, Any]:
+    """Compile one already-v2 Plugin Manifest without legacy access defaults."""
+
+    component_semantics = thaw(component.semantics)
+    plugin_semantics = component_semantics.get("plugin") if isinstance(component_semantics, dict) else None
+    compiled = validate_plugin_manifest_v2_semantics(
+        plugin_semantics,
+        path=f"{path}.use.semantics.plugin",
+        diagnostics=diagnostics,
+    )
+    has_control_capability = "plugin.control_producer" in component.capabilities
+    if compiled["role"] == "control_producer" and not has_control_capability:
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_ROLE_CAPABILITY_MISMATCH",
+                message="a control_producer role must declare capability plugin.control_producer",
+                path=f"{path}.use",
+            )
+        )
+    if compiled["control"] and not has_control_capability:
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_CONTROL_CAPABILITY_REQUIRED",
+                message="control target discovery requires capability plugin.control_producer",
+                path=f"{path}.use",
+            )
+        )
+    return {
+        "artifact_selectors": compiled["artifact_selectors"],
+        "binding_policy": compiled["binding_policy"],
+        "control_capable": has_control_capability,
+        "control": compiled["control"],
+        "role": compiled["role"],
+        "scenario_inputs": compiled["scenario_inputs"],
+        "service_dependencies": compiled["service_dependencies"],
+        "session_defaults": compiled["session_defaults"],
+    }
+
+
+def compile_plugin_bindings(
+    value: Any,
+    *,
+    present: bool,
+    requirements: dict[str, Any],
+    default_robot: Any,
+    scene: dict[str, Any],
+    entity_aliases: dict[str, str],
+    path: str,
+    diagnostics: list[Diagnostic],
+) -> tuple[dict[str, str], set[str]]:
+    """Resolve arbitrary author roles or derive stable Scenario-alias roles."""
+
+    del default_robot
+    allowed_kinds = frozenset(requirements.get("allowed_entity_kinds", ()))
+    if not present:
+        implicit_bindings = {
+            qualified.partition(".")[2] or qualified: qualified
+            for qualified in _available_qualified_entities(scene, allowed_kinds)
+        }
+        return (
+            {role: implicit_bindings[role] for role in sorted(implicit_bindings)},
+            set(implicit_bindings),
+        )
+    if not isinstance(value, Mapping):
+        diagnostics.append(
+            Diagnostic(code="MAPPING_REQUIRED", message="bindings must be a mapping", path=f"{path}.bindings")
+        )
+        return {}, set()
+
+    normalized: dict[str, str] = {}
+    spec = {"kinds": sorted(allowed_kinds)}
+    for role, entity_ref in sorted(value.items(), key=lambda item: str(item[0])):
+        role_path = f"{path}.bindings.{role}"
+        if not isinstance(role, str) or _IDENTIFIER_RE.fullmatch(role) is None:
+            diagnostics.append(
+                Diagnostic(
+                    code="INVALID_PLUGIN_BINDING_ROLE",
+                    message="binding role names must be valid identifiers",
+                    path=role_path,
+                    actual=role,
+                )
+            )
+            continue
+        qualified = entity_aliases.get(entity_ref) if isinstance(entity_ref, str) else None
+        if qualified is None:
+            diagnostics.append(
+                Diagnostic(
+                    code="ENTITY_REFERENCE_NOT_FOUND",
+                    message="binding must name a stable configured Scenario entity alias",
+                    path=role_path,
+                    actual=entity_ref,
+                    suggestions=_available_entity_names(scene, allowed_kinds),
+                )
+            )
+            continue
+        if _binding_entity_is_valid(qualified, spec, scene, role_path, entity_ref, diagnostics):
+            normalized[role] = qualified
+    return {role: normalized[role] for role in sorted(normalized)}, set()
+
+
+def materialize_plugin_requirements(
+    *,
+    binding_policy: dict[str, Any],
+    service_dependencies: dict[str, list[str]],
+    scenario_inputs: dict[str, str],
+    control_discovery: dict[str, str],
+    control_capable: bool,
+    bindings: dict[str, str],
+    scene: dict[str, Any],
+    scenario_sections: frozenset[str],
+    artifacts: dict[str, dict[str, Any]],
+    path: str,
+    diagnostics: list[Diagnostic],
+) -> dict[str, Any]:
+    """Expand v2 requirements against the exact current Run universe."""
+
+    del binding_policy
+    binding_requirements: dict[str, dict[str, Any]] = {}
+    control_groups: dict[str, list[str]] = {}
+    for role, qualified in sorted(bindings.items()):
+        entity = _scene_entity(scene, qualified)
+        if not isinstance(entity, dict):
+            continue
+        kind = entity.get("kind")
+        if isinstance(kind, str):
+            binding_requirements[role] = {"kinds": [kind], "required": True}
+        if control_capable and control_discovery.get("target_discovery") == "bound_entities":
+            groups = entity.get("semantics", {}).get("groups", {})
+            if isinstance(groups, dict) and groups:
+                control_groups[role] = sorted(str(group) for group in groups)
+
+    observation_channels = _discover_plugin_observation_channels(scene)
+    available_services = {
+        "event.publish",
+        "frame.query",
+        "run.info",
+        "scene.geometry",
+        "scene.query",
+    }
+    if any(mode != "none" and section in scenario_sections for section, mode in scenario_inputs.items()):
+        available_services.add(_SCENARIO_READ_SERVICE_KEY)
+    if any(control_groups.values()):
+        available_services.update({"control", "control.targets", _planning_capture_service_key()})
+    if observation_channels:
+        available_services.add("observations")
+    if artifacts:
+        available_services.add("artifact.read")
+    available_services &= set(_PUBLIC_PLUGIN_SERVICES)
+
+    required = set(service_dependencies.get("required", ()))
+    optional = set(service_dependencies.get("optional", ()))
+    missing = sorted(required - available_services)
+    for service in missing:
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_REQUIRED_SERVICE_UNAVAILABLE",
+                message="required Plugin service is unavailable in the exact current Run",
+                path=f"{path}.use",
+                actual=service,
+                suggestions=tuple(sorted(available_services)),
+            )
+        )
+    requirements: dict[str, Any] = {
+        "bindings": binding_requirements,
+        "control_groups": _sorted_role_lists(control_groups),
+        "observation_channels": observation_channels,
+        "services": sorted((required | optional) & available_services),
+    }
+    if scenario_inputs:
+        requirements["scenario_inputs"] = copy.deepcopy(scenario_inputs)
+    if artifacts:
+        requirements["artifacts"] = copy.deepcopy(artifacts)
+    return requirements
+
+
+def _discover_plugin_observation_channels(scene: dict[str, Any]) -> list[str]:
+    channels: set[str] = set()
+    for group in sorted(_ENTITY_GROUPS_BY_KIND.values()):
+        group_value = scene.get(group)
+        entities: tuple[tuple[str, Any], ...]
+        if group == "environment":
+            entities = (("environment", group_value),)
+        elif isinstance(group_value, dict):
+            entities = tuple(sorted(group_value.items()))
+        else:
+            entities = ()
+        for name, entity in entities:
+            if not isinstance(entity, dict) or not entity.get("enabled", True):
+                continue
+            semantics = entity.get("semantics")
+            declared = semantics.get("channels") if isinstance(semantics, dict) else None
+            if not isinstance(declared, dict):
+                continue
+            for channel in declared:
+                if isinstance(channel, str) and _SCOPE_NAME_RE.fullmatch(channel) is not None:
+                    channels.add(f"{name}.{channel}")
+    return sorted(channels)
+
+
+def compile_plugin_access(
+    value: Any,
+    *,
+    present: bool,
+    policy_mode: str,
+    role: str,
+    control_capable: bool,
+    requirements: dict[str, Any],
+    defaults: dict[str, Any],
+    bindings: dict[str, str],
+    path: str,
+    diagnostics: list[Diagnostic],
+    mandatory: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Expand omission/``all`` identically, or validate an exact restriction."""
+
+    del defaults, mandatory, role
+    allowed = {
+        "services": list(requirements.get("services", [])),
+        "control": copy.deepcopy(requirements.get("control_groups", {})),
+        "observe": list(requirements.get("observation_channels", [])),
+    }
+    if not present or value == "all":
+        requested = copy.deepcopy(allowed)
+    elif isinstance(value, str):
+        diagnostics.append(
+            Diagnostic(
+                code="INVALID_PLUGIN_ACCESS_SHORTHAND",
+                message="Plugin access string must be exactly 'all'",
+                path=f"{path}.access",
+                actual=value,
+                suggestions=("all",),
+            )
+        )
+        requested = {"services": [], "control": {}, "observe": []}
+    else:
+        requested = _compile_access_scope(
+            value,
+            fallback={"services": [], "control": {}, "observe": []},
+            path=f"{path}.access",
+            diagnostics=diagnostics,
+        )
+    _validate_access_subset(
+        requested,
+        allowed,
+        path=f"{path}.access",
+        diagnostics=diagnostics,
+        code=(
+            "PLUGIN_ACCESS_EXCEEDS_DEPLOYMENT_LIMIT"
+            if policy_mode == "exact_identity_allowlist"
+            else "PLUGIN_ACCESS_EXCEEDS_AVAILABLE_UNIVERSE"
+        ),
+        message="requested Plugin access exceeds the exact Manifest/Run/deployment intersection",
+    )
+    if not control_capable and requested["control"]:
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_CONTROL_CAPABILITY_REQUIRED",
+                message="control access requires Manifest capability plugin.control_producer",
+                path=f"{path}.access.control",
+            )
+        )
+        requested["control"] = {}
+    for binding_role in sorted(requested["control"]):
+        if binding_role not in bindings:
+            diagnostics.append(
+                Diagnostic(
+                    code="PLUGIN_ACCESS_BINDING_NOT_FOUND",
+                    message="control access references an unresolved binding role",
+                    path=f"{path}.access.control.{binding_role}",
+                    suggestions=tuple(sorted(bindings)),
+                )
+            )
+    if _planning_capture_service_key() in requested["services"]:
+        missing = sorted(_PLANNING_CAPTURE_CONTROL_SERVICES - set(requested["services"]))
+        if missing:
+            diagnostics.append(
+                Diagnostic(
+                    code="PLUGIN_PLANNING_CAPTURE_ACCESS_INCOMPLETE",
+                    message="planning.capture access requires explicit control and control.targets services",
+                    path=f"{path}.access.services",
+                    actual=missing,
+                    suggestions=tuple(sorted(_PLANNING_CAPTURE_CONTROL_SERVICES)),
+                )
+            )
+        if not any(requested["control"].values()):
+            diagnostics.append(
+                Diagnostic(
+                    code="PLUGIN_PLANNING_CAPTURE_CONTROL_SCOPE_REQUIRED",
+                    message="planning.capture access requires at least one authorized control target",
+                    path=f"{path}.access.control",
+                )
+            )
+    return _sorted_access(requested)
+
+
+__all__ = (
+    "PLUGIN_PUBLIC_SERVICE_KEYS",
+    "apply_plugin_access_limit",
+    "compile_plugin_access",
+    "compile_plugin_access_limits",
+    "compile_plugin_bindings",
+    "compile_plugin_runtime",
+    "compile_plugin_scenario_inputs",
+    "compile_plugin_semantics",
+    "compile_plugin_session",
+    "derive_plugin_config_access",
+    "materialize_plugin_requirements",
+    "merge_plugin_config_access",
+    "validate_plugin_control_groups",
+    "validate_plugin_manifest_v2_semantics",
+)

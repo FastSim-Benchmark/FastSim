@@ -1,0 +1,475 @@
+"""FastSim command-line interface over the public compiler API."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import platform
+import sys
+import time
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from fastsim.config.codecs import dump_config, load_config_file, write_config_file
+from fastsim.config.project import load_project
+from fastsim.diagnostics import ConfigCompileError, Diagnostic
+from fastsim.plan import ExecutionPlan, FrozenDict, PlanLookupError, PlanWriteError, thaw
+from fastsim.plan.documents import TextDocumentError, ensure_bounded_utf8_document
+from fastsim.plan.immutable import _safe_type_name
+from fastsim.plugins import InstalledPluginRegistry, PluginBinding, PluginContractError
+
+from ._version import __version__
+from .api import ApplicationState, open_plan
+
+
+def _doctor_payload() -> dict[str, Any]:
+    return {
+        "backend_integration": "unverified",
+        "legacy_compatibility": False,
+        "package_file": str(Path(__file__).resolve()),
+        "product": "FastSim",
+        "python": platform.python_version(),
+        "repository_generation": "clean",
+        "version": __version__,
+    }
+
+
+def _add_context_options(parser: argparse.ArgumentParser, *, backend: bool = True) -> None:
+    parser.add_argument("--project", type=Path, help="Explicit .fastsim/project.yaml")
+    parser.add_argument("--registry", action="append", default=[], type=Path, help="Additional registry index")
+    parser.add_argument("--offline", action="store_true", help="Forbid remote downloads")
+    if backend:
+        parser.add_argument("--backend", help="Override the Run backend for this compilation")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit stable JSON")
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="fastsim")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    commands = parser.add_subparsers(dest="command")
+    doctor = commands.add_parser("doctor", help="Inspect this FastSim installation")
+    doctor.add_argument("--json", action="store_true", dest="as_json")
+
+    config = commands.add_parser("config", help="Compile and inspect FastSim Run configuration")
+    config_commands = config.add_subparsers(dest="config_command", required=True)
+
+    validate = config_commands.add_parser("validate", help="Validate and resolve a Run")
+    validate.add_argument("run", type=Path)
+    _add_context_options(validate)
+
+    expand = config_commands.add_parser("expand", help="Print canonical effective configuration")
+    expand.add_argument("run", type=Path)
+    _add_context_options(expand)
+
+    materialize = config_commands.add_parser(
+        "materialize",
+        help="Write runnable authoring with an inline Scenario",
+    )
+    materialize.add_argument("run", type=Path)
+    materialize.add_argument("--output", type=Path, required=True)
+    _add_context_options(materialize)
+
+    explain = config_commands.add_parser("explain", help="Explain the origin of one effective field")
+    explain.add_argument("run", type=Path)
+    explain.add_argument("path")
+    _add_context_options(explain)
+
+    diff = config_commands.add_parser("diff", help="Compare two canonical effective configurations")
+    diff.add_argument("before", type=Path)
+    diff.add_argument("after", type=Path)
+    _add_context_options(diff)
+
+    lock = config_commands.add_parser("lock", help="Write a content-addressed Run lock")
+    lock.add_argument("run", type=Path)
+    lock.add_argument("--output", type=Path)
+    _add_context_options(lock)
+
+    verify = config_commands.add_parser("verify-lock", help="Verify lock and resource integrity")
+    verify.add_argument("lock", type=Path)
+    _add_context_options(verify, backend=False)
+
+    convert = config_commands.add_parser("convert", help="Convert portable authoring YAML, JSON, or TOML")
+    convert.add_argument("input", type=Path)
+    convert.add_argument("--to", choices=("yaml", "json", "toml"), required=True)
+    convert.add_argument("--output", type=Path)
+
+    plugins = commands.add_parser("plugins", help="Inspect the plugins selected by a Run")
+    plugin_commands = plugins.add_subparsers(dest="plugins_command", required=True)
+
+    plugin_list = plugin_commands.add_parser("list", help="List locked plugin metadata without importing code")
+    plugin_list.add_argument("run", type=Path)
+    _add_context_options(plugin_list)
+
+    plugin_inspect = plugin_commands.add_parser(
+        "inspect",
+        help="Inspect one compiled plugin instance without importing code",
+    )
+    plugin_inspect.add_argument("run", type=Path)
+    plugin_inspect.add_argument("instance")
+    _add_context_options(plugin_inspect)
+
+    plugin_diagnose = plugin_commands.add_parser(
+        "diagnose",
+        help="Explicitly load and verify only the factories selected by a Run",
+    )
+    plugin_diagnose.add_argument("run", type=Path)
+    _add_context_options(plugin_diagnose)
+
+    run = commands.add_parser("run", help="Compile and run one FastSim application")
+    run.add_argument("run", type=Path)
+    run.add_argument("--lock", type=Path, help="Verify and use this content-addressed Run lock")
+    run.add_argument(
+        "--duration",
+        type=_non_negative_finite_float,
+        help="Stop cleanly after this many wall-clock seconds; omit to run until interrupted",
+    )
+    run.add_argument(
+        "--timeout",
+        type=_positive_finite_float,
+        default=30.0,
+        help="Lifecycle operation timeout in seconds (default: 30)",
+    )
+    _add_context_options(run)
+    return parser
+
+
+def _compiler(args: argparse.Namespace, start: Path, *, require_project: bool = True):
+    context = load_project(
+        start,
+        project_file=args.project,
+        extra_indexes=tuple(args.registry),
+        offline_override=True if args.offline else None,
+        require_project=require_project,
+    )
+    return context.compiler()
+
+
+def _print_payload(payload: Any, *, as_json: bool) -> None:
+    if as_json:
+        output = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    else:
+        output = yaml.safe_dump(payload, allow_unicode=True, sort_keys=True).rstrip()
+    document_failure: TextDocumentError | None = None
+    try:
+        output = ensure_bounded_utf8_document(output)
+    except TextDocumentError as exc:
+        document_failure = exc
+    if document_failure is not None:
+        raise ConfigCompileError(
+            [Diagnostic(code=document_failure.code, message=document_failure.message, actual=document_failure.actual)]
+        )
+    print(output)
+
+
+def _run_config(args: argparse.Namespace) -> int:
+    command = args.config_command
+    if command == "convert":
+        parsed = load_config_file(args.input)
+        if args.output is None:
+            print(dump_config(parsed.data, config_format=args.to), end="")
+        else:
+            written = write_config_file(args.output, parsed.data, config_format=args.to)
+            print(written)
+        return 0
+    if command == "verify-lock":
+        compiler = _compiler(args, args.lock, require_project=False)
+        verification = compiler.verify_lock(args.lock)
+        _print_payload(verification.to_dict(), as_json=args.as_json)
+        return 0 if verification.valid else 2
+
+    start = args.before if command == "diff" else args.run
+    compiler = _compiler(args, start)
+    backend = getattr(args, "backend", None)
+    if command == "diff":
+        before = compiler.compile_file(args.before, backend_override=backend)
+        after = compiler.compile_file(args.after, backend_override=backend)
+        entries = [entry.to_dict() for entry in before.diff(after)]
+        _print_payload({"differences": entries, "ok": True}, as_json=args.as_json)
+        return 0
+
+    if command == "materialize":
+        materialized = compiler.materialize_file(args.run, backend_override=backend)
+        written = write_config_file(args.output, materialized)
+        _print_payload(
+            {
+                "ok": True,
+                "output": str(written),
+                "schema": materialized.get("schema"),
+            },
+            as_json=args.as_json,
+        )
+        return 0
+
+    compiled = compiler.compile_file(args.run, backend_override=backend)
+    if command == "validate":
+        _print_payload(
+            {
+                "backend": compiled.execution_plan.backend,
+                "ok": True,
+                "plan_digest": compiled.execution_plan.digest,
+                "source": compiled.source,
+            },
+            as_json=args.as_json,
+        )
+    elif command == "expand":
+        payload = thaw(compiled.effective)
+        _print_payload(payload, as_json=args.as_json)
+    elif command == "explain":
+        try:
+            payload = compiled.explain(args.path).to_dict()
+        except PlanLookupError as exc:
+            raise ConfigCompileError([Diagnostic(code=exc.code, message=exc.message, path=exc.path)]) from exc
+        except (KeyError, IndexError) as exc:
+            raise ConfigCompileError(
+                [Diagnostic(code="EXPLAIN_PATH_NOT_FOUND", message="effective path does not exist", path=args.path)]
+            ) from exc
+        _print_payload(payload, as_json=args.as_json)
+    elif command == "lock":
+        output = args.output or args.run.with_suffix(".lock")
+        try:
+            written = compiled.write_lock(output)
+        except PlanWriteError as exc:
+            raise ConfigCompileError([Diagnostic(code=exc.code, message=exc.message, path=exc.path)]) from exc
+        _print_payload(
+            {
+                "lock": str(written),
+                "lock_digest": compiled.lock_dict()["lock_digest"],
+                "ok": True,
+                "plan_digest": compiled.execution_plan.digest,
+            },
+            as_json=args.as_json,
+        )
+    else:  # pragma: no cover - argparse prevents this branch
+        raise AssertionError(command)
+    return 0
+
+
+def _compile_for_command(args: argparse.Namespace) -> ExecutionPlan:
+    backend = getattr(args, "backend", None)
+    lock = getattr(args, "lock", None)
+    if lock is not None:
+        if backend is not None:
+            raise ConfigCompileError(
+                [
+                    Diagnostic(
+                        code="LOCK_BACKEND_OVERRIDE_FORBIDDEN",
+                        message="--backend cannot override a locked Run",
+                        path="backend",
+                    )
+                ]
+            )
+        compiler = _compiler(args, args.run)
+        return compiler.compile_locked(args.run, lock).execution_plan
+    compiler = _compiler(args, args.run)
+    return compiler.compile_file(args.run, backend_override=backend).execution_plan
+
+
+def _run_plugins(args: argparse.Namespace) -> int:
+    plan = _compile_for_command(args)
+    records = tuple(_plugin_record(plan, instance) for instance in sorted(plan.plugins))
+    command = args.plugins_command
+    if command == "list":
+        payload: dict[str, Any] = {
+            "ok": True,
+            "plan_digest": plan.digest,
+            "plugins": records,
+        }
+    elif command == "inspect":
+        matching = tuple(record for record in records if record["instance"] == args.instance)
+        if not matching:
+            available = ", ".join(record["instance"] for record in records) or "<none>"
+            raise PluginContractError(f"unknown compiled plugin instance {args.instance!r}; available: {available}")
+        payload = {
+            "ok": True,
+            "plan_digest": plan.digest,
+            "plugin": matching[0],
+        }
+    elif command == "diagnose":
+        registry = InstalledPluginRegistry()
+        registry.load_selected(plan)
+        diagnosed: list[dict[str, Any]] = []
+        for record in records:
+            binding = PluginBinding.from_plan(plan, record["instance"])
+            installed = registry.resolve(binding)
+            diagnosed.append(
+                {
+                    **record,
+                    "installed": {
+                        "api_version": installed.api_version,
+                        "distribution": installed.distribution,
+                        "distribution_version": installed.distribution_version,
+                        "entry_point": installed.entry_point,
+                        "value": installed.entry_point_value,
+                    },
+                    "status": "pass",
+                }
+            )
+        payload = {
+            "ok": True,
+            "plan_digest": plan.digest,
+            "plugins": diagnosed,
+        }
+    else:  # pragma: no cover - argparse prevents this branch
+        raise AssertionError(command)
+    _print_payload(payload, as_json=args.as_json)
+    return 0
+
+
+def _plugin_record(plan: ExecutionPlan, instance: str) -> dict[str, Any]:
+    binding = PluginBinding.from_plan(plan, instance)
+    components = tuple(
+        component
+        for component in plan.components
+        if component.kind == "plugin"
+        and component.identity == binding.plugin_id
+        and component.version == binding.plugin_version
+        and component.variant == binding.variant
+        and component.manifest_sha256 == binding.manifest_sha256
+    )
+    if len(components) != 1:
+        raise PluginContractError(f"compiled plugin instance {instance!r} must join exactly one locked component")
+    plugin_semantics = components[0].semantics.get("plugin")
+    runtime = plugin_semantics.get("runtime") if isinstance(plugin_semantics, FrozenDict) else None
+    if not isinstance(runtime, FrozenDict):
+        raise PluginContractError(f"compiled plugin instance {instance!r} has no locked runtime provenance")
+    return {
+        "access": thaw(binding.access),
+        "bindings": thaw(binding.bindings),
+        "component": {
+            "identity": binding.plugin_id,
+            "manifest_sha256": binding.manifest_sha256,
+            "variant": binding.variant,
+            "version": binding.plugin_version,
+        },
+        "instance": binding.instance,
+        "role": binding.role,
+        "runtime": thaw(runtime),
+        "session": thaw(binding.session),
+    }
+
+
+def _run_application(args: argparse.Namespace) -> int:
+    plan = _compile_for_command(args)
+    timeout = args.timeout
+    duration = args.duration
+    interrupted = False
+    final_state = ApplicationState.NEW
+    terminal_state: ApplicationState | None = None
+    started_at = time.monotonic()
+    run = None
+    try:
+        with open_plan(plan, timeout=timeout) as run:
+            snapshot = run.start(timeout=timeout)
+            final_state = snapshot.state
+            started_at = time.monotonic()
+            while final_state not in {
+                ApplicationState.FAILED,
+                ApplicationState.STOPPED,
+                ApplicationState.CLOSED,
+            }:
+                if duration is not None and time.monotonic() - started_at >= duration:
+                    break
+                wait_seconds = 0.1
+                if duration is not None:
+                    wait_seconds = min(wait_seconds, max(0.0, duration - (time.monotonic() - started_at)))
+                if wait_seconds > 0.0:
+                    time.sleep(wait_seconds)
+                snapshot = run.snapshot()
+                final_state = snapshot.state
+    except KeyboardInterrupt:
+        interrupted = True
+    if run is not None:
+        terminal_state = run.snapshot().state
+    payload = {
+        "elapsed_wall_seconds": max(0.0, time.monotonic() - started_at),
+        "interrupted": interrupted,
+        "ok": not interrupted and final_state is not ApplicationState.FAILED,
+        "plan_digest": plan.digest,
+        "state": final_state.value,
+        "terminal_state": None if terminal_state is None else terminal_state.value,
+    }
+    _print_payload(payload, as_json=args.as_json)
+    if interrupted:
+        return 130
+    return 3 if final_state is ApplicationState.FAILED else 0
+
+
+def _non_negative_finite_float(value: str) -> float:
+    result = float(value)
+    if not math.isfinite(result) or result < 0.0:
+        raise argparse.ArgumentTypeError("value must be finite and non-negative")
+    return result
+
+
+def _positive_finite_float(value: str) -> float:
+    result = float(value)
+    if not math.isfinite(result) or result <= 0.0:
+        raise argparse.ArgumentTypeError("value must be finite and positive")
+    return result
+
+
+def _portable_cli_error(error: Exception) -> dict[str, object]:
+    actual_type = type(error)
+    error_type = _safe_type_name(actual_type)
+    for known_type, known_name in (
+        (PluginContractError, "PluginContractError"),
+        (PlanLookupError, "PlanLookupError"),
+        (PlanWriteError, "PlanWriteError"),
+    ):
+        if actual_type is known_type:
+            error_type = known_name
+            break
+    try:
+        message = str.__str__(str(error))
+    except BaseException:
+        message = "<unprintable exception>"
+    return {
+        "error_type": error_type[:128],
+        "message": message[:4096],
+        "ok": False,
+    }
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the CLI and return a process exit code."""
+
+    parser = _parser()
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "doctor":
+            payload = _doctor_payload()
+            if args.as_json:
+                print(json.dumps(payload, sort_keys=True))
+            else:
+                for key, value in sorted(payload.items()):
+                    print(f"{key}: {value}")
+            return 0
+        if args.command == "config":
+            return _run_config(args)
+        if args.command == "plugins":
+            return _run_plugins(args)
+        if args.command == "run":
+            return _run_application(args)
+        parser.print_help()
+        return 0
+    except ConfigCompileError as exc:
+        if getattr(args, "as_json", False):
+            print(json.dumps(exc.to_dict(), ensure_ascii=False, sort_keys=True))
+        else:
+            print(str(exc), file=sys.stderr)
+        return 2
+    except Exception as exc:
+        payload = _portable_cli_error(exc)
+        if getattr(args, "as_json", False):
+            print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+        else:
+            print(f"{payload['error_type']}: {payload['message']}", file=sys.stderr)
+        return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())

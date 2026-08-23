@@ -1,0 +1,1087 @@
+"""The single private composition root for one FastSim application run."""
+
+from __future__ import annotations
+
+import asyncio
+import contextvars
+import math
+import re
+import threading
+import uuid
+from collections import deque
+from collections.abc import Callable, Mapping
+from contextlib import suppress
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Protocol
+
+from fastsim.api.snapshots import (
+    ApplicationFailureRecord,
+    ApplicationSnapshot,
+    ApplicationState,
+)
+from fastsim.control import ControlService
+from fastsim.integrations.unirobosim.composition import compose_unirobosim_runtime
+from fastsim.plan import ExecutionPlan, content_digest
+from fastsim.plugins.discovery import InstalledPluginRegistry
+from fastsim.plugins.events import (
+    PluginFactoryProvenance,
+    PluginHostEvent,
+    PluginHostSnapshot,
+    PluginHostState,
+)
+from fastsim.plugins.host import PluginHost, PluginHostOptions, PluginHostRegistration
+from fastsim.plugins.spi import PluginBinding, PluginFactory, PluginServices, PluginStopReason
+from fastsim.runtime import (
+    RuntimeEvent,
+    RuntimeEventKind,
+    RuntimeEventSubscription,
+    RuntimeFailureRecord,
+    RuntimeService,
+    RuntimeSnapshot,
+    RuntimeState,
+)
+
+from ._planning_services import (
+    PlanningReadProvider,
+    planning_read_demand,
+    validate_planning_read_provider,
+)
+from .ownership import (
+    ApplicationLifecycleError,
+    CleanupOrder,
+    OwnershipLedger,
+)
+from .services import ServiceBroker
+
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_ROLE_ORDER = {
+    "data_consumer": 0,
+    "interface": 1,
+    "extension": 2,
+    "control_producer": 3,
+}
+_FAILURE_LIMIT = 128
+_RUNTIME_MONITOR_CLOSE_TIMEOUT_SECONDS = 5.0
+
+
+class CompositionStateError(RuntimeError):
+    """A private composition lifecycle operation is invalid in this state."""
+
+
+class CompositionThreadAffinityError(RuntimeError):
+    """A private composition operation left its application asyncio loop."""
+
+
+class _CompositionState(StrEnum):
+    PREFLIGHTED = "preflighted"
+    PREPARING = "preparing"
+    READY = "ready"
+    STARTING = "starting"
+    RUNNING = "running"
+    PAUSING = "pausing"
+    PAUSED = "paused"
+    RESUMING = "resuming"
+    RESETTING = "resetting"
+    SINGLE_STEPPING = "single_stepping"
+    DEGRADED = "degraded"
+    FAILED = "failed"
+    STOPPING = "stopping"
+    STOPPED = "stopped"
+    CLOSING = "closing"
+    CLOSED = "closed"
+
+
+class RuntimeBundle(Protocol):
+    """Narrow private boundary supplied by the UniRoboSim integration."""
+
+    runtime: RuntimeService
+    control: ControlService
+
+    @property
+    def planning_raw(self) -> object | None: ...
+
+    @property
+    def diagnostics(self) -> Mapping[str, object]: ...
+
+    def close(self, timeout: float | None = None) -> None: ...
+
+
+class RuntimeBundleFactory(Protocol):
+    def __call__(self, plan: ExecutionPlan, *, run_id: str) -> RuntimeBundle: ...
+
+
+class _SelectedRegistry(Protocol):
+    def load_selected(self, plan: ExecutionPlan) -> None: ...
+
+    def resolve(self, binding: PluginBinding) -> object: ...
+
+
+class _ServiceBroker(Protocol):
+    def grant(self, binding: PluginBinding) -> PluginServices: ...
+
+    async def revoke(self, instance: str, reason: str = "plugin stopped") -> None: ...
+
+    async def revoke_all(self, reason: str = "plugin host stopped") -> None: ...
+
+    def synchronize_planning_generation(
+        self,
+        generation: int,
+        timeout: float | None = None,
+    ) -> None: ...
+
+    async def close(self, reason: str = "service broker closed") -> None: ...
+
+
+class _ServiceBrokerFactory(Protocol):
+    def __call__(
+        self,
+        plan: ExecutionPlan,
+        runtime: RuntimeService,
+        control: ControlService,
+        *,
+        planning_reads: PlanningReadProvider | None,
+    ) -> _ServiceBroker: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _SelectedPlugin:
+    binding: PluginBinding
+    factory: PluginFactory
+    provenance: PluginFactoryProvenance
+
+
+class CompositionRoot:
+    """Own Runtime, Control, scoped grants and PluginHost on one app loop.
+
+    This class is deliberately absent from public package exports.  Callers use
+    :class:`fastsim.api.run.FastSimRun`, while plugins only see scoped services.
+    """
+
+    __slots__ = (
+        "_application_thread_id",
+        "_broker",
+        "_broker_factory",
+        "_bundle",
+        "_failures",
+        "_host",
+        "_host_factory",
+        "_host_options",
+        "_internal_state",
+        "_ledger",
+        "_lifecycle_lock",
+        "_loop",
+        "_plan",
+        "_public_state",
+        "_run_id",
+        "_runtime_event_subscription",
+        "_runtime_monitor_stopping",
+        "_runtime_monitor_task",
+        "_selected",
+        "_snapshot_cache",
+        "_stop_reason",
+        "_supervisor_tasks",
+        "_terminal_complete",
+        "_terminal_failures",
+        "_terminal_timeout",
+        "_terminal_timeout_ref",
+    )
+
+    def __init__(
+        self,
+        *,
+        plan: ExecutionPlan,
+        run_id: str,
+        bundle: RuntimeBundle,
+        broker_factory: _ServiceBrokerFactory,
+        selected: tuple[_SelectedPlugin, ...],
+        ledger: OwnershipLedger,
+        host_factory: Callable[..., PluginHost],
+        host_options: PluginHostOptions | None,
+        terminal_timeout_ref: list[float | None],
+    ) -> None:
+        self._loop = asyncio.get_running_loop()
+        self._application_thread_id = threading.get_ident()
+        self._plan = plan
+        self._run_id = run_id
+        self._runtime_event_subscription: RuntimeEventSubscription | None = None
+        self._runtime_monitor_stopping = False
+        self._runtime_monitor_task: asyncio.Task[None] | None = None
+        self._bundle = bundle
+        self._broker: _ServiceBroker | None = None
+        self._broker_factory = broker_factory
+        self._selected = selected
+        self._ledger = ledger
+        self._host_factory = host_factory
+        self._host_options = host_options
+        self._host: PluginHost | None = None
+        self._internal_state = _CompositionState.PREFLIGHTED
+        self._public_state = ApplicationState.NEW
+        self._failures: deque[ApplicationFailureRecord] = deque(maxlen=_FAILURE_LIMIT)
+        self._stop_reason = PluginStopReason.RUNTIME_STOPPED
+        self._terminal_timeout: float | None = None
+        self._terminal_timeout_ref = terminal_timeout_ref
+        self._terminal_failures: tuple[ApplicationFailureRecord, ...] = ()
+        self._terminal_complete = False
+        self._lifecycle_lock = asyncio.Lock()
+        self._supervisor_tasks: set[asyncio.Task[None]] = set()
+        self._snapshot_cache = self._build_snapshot()
+
+    @classmethod
+    async def open_plan(
+        cls,
+        plan: ExecutionPlan,
+        *,
+        run_id: str | None = None,
+        runtime_bundle_factory: RuntimeBundleFactory = compose_unirobosim_runtime,
+        registry_factory: Callable[[], _SelectedRegistry] = InstalledPluginRegistry,
+        broker_factory: _ServiceBrokerFactory = ServiceBroker,
+        host_factory: Callable[..., PluginHost] = PluginHost,
+        host_options: PluginHostOptions | None = None,
+    ) -> CompositionRoot:
+        """Preflight one immutable Plan without opening a native simulator."""
+
+        _validate_plan(plan)
+        canonical_run_id = _run_id(uuid.uuid4().hex if run_id is None else run_id)
+        if not callable(runtime_bundle_factory):
+            raise TypeError("runtime bundle factory must be callable")
+        if not callable(registry_factory) or not callable(broker_factory) or not callable(host_factory):
+            raise TypeError("composition factories must be callable")
+        if host_options is not None and type(host_options) is not PluginHostOptions:
+            raise TypeError("host_options must be PluginHostOptions or None")
+
+        ledger = OwnershipLedger()
+        bundle_error: BaseException | None = None
+        try:
+            bundle = runtime_bundle_factory(plan, run_id=canonical_run_id)
+        except BaseException as error:
+            bundle_error = error
+            bundle = None
+        if bundle_error is not None:
+            failure = ApplicationFailureRecord.from_exception(
+                bundle_error,
+                operation="compose.runtime_bundle",
+                fatal=True,
+            )
+            bundle_error = None
+            raise ApplicationLifecycleError("open_plan", (failure,)) from None
+        assert bundle is not None
+
+        terminal_timeout: list[float | None] = [None]
+        try:
+            bundle_close = bundle.close
+        except BaseException:
+            bundle_close = None
+        if callable(bundle_close):
+            ledger.register(
+                "runtime_bundle.close",
+                CleanupOrder.RUNTIME_BUNDLE_CLOSE,
+                lambda: bundle_close(timeout=terminal_timeout[0]),
+            )
+
+        try:
+            _bundle_services(bundle, canonical_run_id)
+            diagnostics = bundle.diagnostics
+            if not isinstance(diagnostics, Mapping):
+                raise TypeError("runtime bundle diagnostics must be a portable mapping")
+            registry = registry_factory()
+            registry.load_selected(plan)
+            selected = _select_plugins(plan, registry)
+            root = cls(
+                plan=plan,
+                run_id=canonical_run_id,
+                bundle=bundle,
+                broker_factory=broker_factory,
+                selected=selected,
+                ledger=ledger,
+                host_factory=host_factory,
+                host_options=host_options,
+                terminal_timeout_ref=terminal_timeout,
+            )
+            root._start_runtime_monitor()
+            return root
+        except BaseException as error:
+            primary = ApplicationFailureRecord.from_exception(
+                error,
+                operation="compose.preflight",
+                fatal=True,
+            )
+        cleanup = await ledger.close_all()
+        raise ApplicationLifecycleError("open_plan", (primary, *cleanup)) from None
+
+    @property
+    def run_id(self) -> str:
+        return self._run_id
+
+    @property
+    def plan_digest(self) -> str:
+        return self._plan.digest
+
+    @property
+    def snapshot(self) -> ApplicationSnapshot:
+        """Return the last atomically published immutable application snapshot."""
+
+        return self._snapshot_cache
+
+    @property
+    def plugin_snapshot(self) -> PluginHostSnapshot | None:
+        host = self._host
+        return None if host is None else host.snapshot
+
+    async def snapshot_async(self) -> ApplicationSnapshot:
+        self._require_owner_loop()
+        runtime_snapshot = self._bundle.runtime.snapshot
+        self._reconcile_stable_runtime_state(runtime_snapshot)
+        self._publish_snapshot(runtime_snapshot)
+        return self.snapshot
+
+    async def plugin_status_async(self) -> PluginHostSnapshot | None:
+        self._require_owner_loop()
+        return self.plugin_snapshot
+
+    async def prepare(self, timeout: float | None = None) -> ApplicationSnapshot:
+        self._require_owner_loop()
+        normalized_timeout = _timeout(timeout)
+        async with self._lifecycle_lock:
+            if self._internal_state in {
+                _CompositionState.READY,
+                _CompositionState.RUNNING,
+                _CompositionState.PAUSED,
+                _CompositionState.DEGRADED,
+            }:
+                return self.snapshot
+            if self._internal_state is not _CompositionState.PREFLIGHTED:
+                raise self._state_error("prepare")
+            return await self._prepare_locked(normalized_timeout)
+
+    async def start(self, timeout: float | None = None) -> ApplicationSnapshot:
+        self._require_owner_loop()
+        normalized_timeout = _timeout(timeout)
+        async with self._lifecycle_lock:
+            if self._internal_state in {_CompositionState.RUNNING, _CompositionState.DEGRADED}:
+                return self.snapshot
+            if self._internal_state is _CompositionState.PREFLIGHTED:
+                await self._prepare_locked(normalized_timeout)
+            if self._internal_state is not _CompositionState.READY:
+                raise self._state_error("start")
+            self._internal_state = _CompositionState.STARTING
+            lifecycle_error: BaseException | None = None
+            try:
+                host = self._require_host()
+                await host.start(timeout_seconds=normalized_timeout)
+                self._bundle.runtime.start(timeout=normalized_timeout)
+            except BaseException as error:
+                lifecycle_error = error
+            if lifecycle_error is not None:
+                primary = ApplicationFailureRecord.from_exception(
+                    lifecycle_error,
+                    operation="start",
+                    fatal=True,
+                )
+                lifecycle_error = None
+                return await self._fail_and_cleanup_locked("start", primary, normalized_timeout)
+            runtime_snapshot = self._bundle.runtime.snapshot
+            if host.snapshot.state is PluginHostState.DEGRADED:
+                self._internal_state = _CompositionState.DEGRADED
+                self._public_state = ApplicationState.DEGRADED
+            else:
+                self._internal_state, self._public_state = _stable_state_for_runtime(runtime_snapshot.state)
+            self._publish_snapshot(runtime_snapshot)
+            return self.snapshot
+
+    async def pause(self, timeout: float | None = None) -> ApplicationSnapshot:
+        return await self._runtime_lifecycle("pause", timeout)
+
+    async def resume(self, timeout: float | None = None) -> ApplicationSnapshot:
+        return await self._runtime_lifecycle("resume", timeout)
+
+    async def single_step(self, timeout: float | None = None) -> ApplicationSnapshot:
+        return await self._runtime_lifecycle("single_step", timeout)
+
+    async def reset(self, timeout: float | None = None) -> ApplicationSnapshot:
+        return await self._runtime_lifecycle("reset", timeout)
+
+    async def stop(self, timeout: float | None = None) -> ApplicationSnapshot:
+        """Perform the complete terminal cleanup while leaving the app loop alive."""
+
+        self._require_owner_loop()
+        normalized_timeout = _timeout(timeout)
+        async with self._lifecycle_lock:
+            if self._internal_state in {_CompositionState.STOPPED, _CompositionState.CLOSED}:
+                return self.snapshot
+            if self._terminal_complete:
+                return self.snapshot
+            self._internal_state = _CompositionState.STOPPING
+            self._stop_reason = PluginStopReason.RUNTIME_STOPPED
+            failures = await self._terminal_cleanup_locked(normalized_timeout)
+            if failures:
+                self._public_state = ApplicationState.FAILED
+                self._internal_state = _CompositionState.FAILED
+                self._publish_snapshot()
+                raise ApplicationLifecycleError("stop", failures) from None
+            if any(failure.fatal for failure in self._failures):
+                self._public_state = ApplicationState.FAILED
+                self._internal_state = _CompositionState.FAILED
+            else:
+                self._public_state = ApplicationState.STOPPED
+                self._internal_state = _CompositionState.STOPPED
+            self._publish_snapshot()
+            return self.snapshot
+
+    async def close(self, timeout: float | None = None) -> ApplicationSnapshot:
+        """Idempotently release every resource and publish the terminal state."""
+
+        self._require_owner_loop()
+        normalized_timeout = _timeout(timeout)
+        async with self._lifecycle_lock:
+            if self._internal_state is _CompositionState.CLOSED:
+                return self.snapshot
+            self._internal_state = _CompositionState.CLOSING
+            failures = await self._terminal_cleanup_locked(normalized_timeout)
+            if failures:
+                self._public_state = ApplicationState.FAILED
+                self._internal_state = _CompositionState.FAILED
+                self._publish_snapshot()
+                raise ApplicationLifecycleError("close", failures) from None
+            self._public_state = ApplicationState.CLOSED
+            self._internal_state = _CompositionState.CLOSED
+            self._publish_snapshot()
+            return self.snapshot
+
+    async def _prepare_locked(self, timeout: float | None) -> ApplicationSnapshot:
+        self._internal_state = _CompositionState.PREPARING
+        lifecycle_error: BaseException | None = None
+        try:
+            self._bundle.control.start(timeout=timeout)
+            self._bundle.runtime.prepare(timeout=timeout)
+            runtime_snapshot = self._bundle.runtime.snapshot
+            raw_root = _bundle_planning_raw(self._bundle)
+            demanded = planning_read_demand(self._plan)
+            if demanded != (raw_root is not None):
+                if demanded:
+                    raise ValueError(
+                        "planning-read services are demanded but the prepared runtime exposed no raw provider"
+                    )
+                raise ValueError("the prepared runtime exposed a planning raw provider without locked service demand")
+            planning_candidate: PlanningReadProvider | None = None
+            if raw_root is not None:
+                from ._planning_provider import create_planning_read_provider
+
+                planning_candidate = create_planning_read_provider(self._plan, raw_root)
+                self._ledger.register(
+                    "planning_mapper.close",
+                    CleanupOrder.BROKER_CLOSE,
+                    planning_candidate.close,
+                )
+            planning_reads = validate_planning_read_provider(
+                self._plan,
+                planning_candidate,
+                run_id=self._run_id,
+                generation=runtime_snapshot.generation,
+            )
+            broker = self._broker_factory(
+                self._plan,
+                self._bundle.runtime,
+                self._bundle.control,
+                planning_reads=planning_reads,
+            )
+            _validate_broker(broker, require_planning_sync=planning_reads is not None)
+            self._broker = broker
+            self._ledger.register(
+                "service_broker.close",
+                CleanupOrder.BROKER_CLOSE,
+                lambda: broker.close("application terminal cleanup"),
+            )
+            self._ledger.register(
+                "plugin_grants.revoke",
+                CleanupOrder.PLUGIN_GRANTS_REVOKE,
+                lambda: broker.revoke_all("application terminal cleanup"),
+            )
+            registrations: list[PluginHostRegistration] = []
+            for selected in self._selected:
+                services = broker.grant(selected.binding)
+                registrations.append(
+                    PluginHostRegistration(
+                        binding=selected.binding,
+                        services=services,
+                        factory=selected.factory,
+                        provenance=selected.provenance,
+                    )
+                )
+            host = self._host_factory(
+                tuple(registrations),
+                run_id=self._run_id,
+                plan_digest=self._plan.digest,
+                options=self._host_options,
+                fault_sink=self._on_plugin_fault,
+            )
+            self._host = host
+            self._ledger.register(
+                "plugin_host.close",
+                CleanupOrder.PLUGIN_HOST_CLOSE,
+                lambda: host.close(self._stop_reason),
+            )
+            self._ledger.register(
+                "plugin_host.stop",
+                CleanupOrder.PLUGIN_HOST_STOP,
+                lambda: host.stop(self._stop_reason),
+            )
+            await host.create()
+            await host.prepare(timeout_seconds=timeout)
+        except BaseException as error:
+            lifecycle_error = error
+        if lifecycle_error is not None:
+            primary = ApplicationFailureRecord.from_exception(
+                lifecycle_error,
+                operation="prepare",
+                fatal=True,
+            )
+            lifecycle_error = None
+            return await self._fail_and_cleanup_locked("prepare", primary, timeout)
+        runtime_snapshot = self._bundle.runtime.snapshot
+        self._internal_state = _CompositionState.READY
+        self._public_state = ApplicationState.READY
+        self._publish_snapshot(runtime_snapshot)
+        return self.snapshot
+
+    async def _runtime_lifecycle(
+        self,
+        operation: str,
+        timeout: float | None,
+    ) -> ApplicationSnapshot:
+        self._require_owner_loop()
+        normalized_timeout = _timeout(timeout)
+        async with self._lifecycle_lock:
+            if self._internal_state in {
+                _CompositionState.FAILED,
+                _CompositionState.STOPPING,
+                _CompositionState.STOPPED,
+                _CompositionState.CLOSING,
+                _CompositionState.CLOSED,
+            }:
+                raise self._state_error(operation)
+            runtime_state = self._bundle.runtime.state
+            degraded = self._public_state is ApplicationState.DEGRADED
+            allowed = {
+                "pause": {RuntimeState.RUNNING},
+                "resume": {RuntimeState.PAUSED},
+                "single_step": {RuntimeState.PAUSED},
+                "reset": {RuntimeState.READY, RuntimeState.RUNNING, RuntimeState.PAUSED},
+            }[operation]
+            if runtime_state not in allowed:
+                raise self._state_error(operation)
+            transition = {
+                "pause": _CompositionState.PAUSING,
+                "resume": _CompositionState.RESUMING,
+                "single_step": _CompositionState.SINGLE_STEPPING,
+                "reset": _CompositionState.RESETTING,
+            }[operation]
+            self._internal_state = transition
+            lifecycle_error: BaseException | None = None
+            try:
+                getattr(self._bundle.runtime, operation)(timeout=normalized_timeout)
+                if operation == "reset" and planning_read_demand(self._plan):
+                    broker = self._broker
+                    if broker is None:
+                        raise RuntimeError("service broker is unavailable during reset")
+                    broker.synchronize_planning_generation(
+                        self._bundle.runtime.snapshot.generation,
+                        normalized_timeout,
+                    )
+            except BaseException as error:
+                lifecycle_error = error
+            if lifecycle_error is not None:
+                primary = ApplicationFailureRecord.from_exception(
+                    lifecycle_error,
+                    operation=operation,
+                    fatal=True,
+                )
+                lifecycle_error = None
+                return await self._fail_and_cleanup_locked(operation, primary, normalized_timeout)
+            runtime_snapshot = self._bundle.runtime.snapshot
+            runtime_state = runtime_snapshot.state
+            if degraded:
+                self._internal_state = _CompositionState.DEGRADED
+                self._public_state = ApplicationState.DEGRADED
+            else:
+                self._internal_state, self._public_state = _stable_state_for_runtime(runtime_state)
+            self._publish_snapshot(runtime_snapshot)
+            return self.snapshot
+
+    async def _fail_and_cleanup_locked(
+        self,
+        operation: str,
+        primary: ApplicationFailureRecord,
+        timeout: float | None,
+    ) -> ApplicationSnapshot:
+        self._append_failures((primary,))
+        self._public_state = ApplicationState.FAILED
+        self._internal_state = _CompositionState.STOPPING
+        self._stop_reason = PluginStopReason.FAILED
+        cleanup = await self._terminal_cleanup_locked(timeout)
+        self._internal_state = _CompositionState.FAILED
+        self._publish_snapshot()
+        raise ApplicationLifecycleError(operation, (primary, *cleanup)) from None
+
+    async def _terminal_cleanup_locked(
+        self,
+        timeout: float | None,
+    ) -> tuple[ApplicationFailureRecord, ...]:
+        if self._terminal_complete:
+            return self._terminal_failures
+        self._terminal_timeout = timeout
+        self._terminal_timeout_ref[0] = timeout
+        failures = await self._ledger.close_all()
+        self._terminal_complete = True
+        self._terminal_failures = failures
+        self._append_failures(failures)
+        return failures
+
+    def _start_runtime_monitor(self) -> None:
+        """Subscribe without opening native state and start one reader task."""
+
+        subscription: RuntimeEventSubscription | None = None
+        coroutine = None
+        try:
+            subscription = self._bundle.runtime.subscribe_events(capacity=64)
+            if not isinstance(subscription, RuntimeEventSubscription):
+                raise TypeError("RuntimeService returned an invalid event subscription")
+            self._runtime_event_subscription = subscription
+            coroutine = self._monitor_runtime_events(subscription)
+            task = self._loop.create_task(
+                coroutine,
+                name=f"fastsim-runtime-monitor:{self._run_id}",
+                context=contextvars.Context(),
+            )
+            self._runtime_monitor_task = task
+            self._ledger.register(
+                "runtime_monitor.close",
+                CleanupOrder.RUNTIME_MONITOR_STOP,
+                self._close_runtime_monitor,
+            )
+        except BaseException:
+            if coroutine is not None:
+                coroutine.close()
+            if subscription is not None:
+                with suppress(BaseException):
+                    subscription.close()
+            self._runtime_event_subscription = None
+            self._runtime_monitor_task = None
+            raise
+
+    async def _monitor_runtime_events(self, subscription: RuntimeEventSubscription) -> None:
+        while not self._runtime_monitor_stopping:
+            event: RuntimeEvent | None = None
+            stream_error: BaseException | None = None
+            try:
+                event = await asyncio.to_thread(subscription.get)
+            except BaseException as error:
+                stream_error = error
+            if self._runtime_monitor_stopping:
+                return
+            if stream_error is not None:
+                failure = ApplicationFailureRecord.from_exception(
+                    stream_error,
+                    operation="runtime.event_stream",
+                    fatal=True,
+                )
+                stream_error = None
+                self._schedule_runtime_failure(failure)
+                return
+            assert event is not None
+            if event.kind is RuntimeEventKind.FAILED:
+                self._schedule_runtime_failure(_runtime_failure_record(self._bundle.runtime.failure))
+                return
+            if event.kind in {RuntimeEventKind.PAUSED, RuntimeEventKind.RESUMED}:
+                # PAUSED may originate inside an authority participant after a
+                # committed tick, outside an Application lifecycle call.  Always
+                # reconcile from the live Runtime snapshot: the queued event can
+                # be stale if resume() won before this monitor consumed it.
+                runtime_snapshot = self._bundle.runtime.snapshot
+                self._reconcile_stable_runtime_state(runtime_snapshot)
+                self._publish_snapshot(runtime_snapshot)
+                continue
+            if event.kind in {RuntimeEventKind.STOPPED, RuntimeEventKind.CLOSED}:
+                self._schedule_runtime_failure(
+                    ApplicationFailureRecord(
+                        operation="runtime.event_stream",
+                        error_type="UnexpectedRuntimeTermination",
+                        message=(
+                            f"Runtime emitted terminal event {event.kind.value!r} outside application terminal cleanup"
+                        ),
+                        fatal=True,
+                    )
+                )
+                return
+
+    def _schedule_runtime_failure(self, failure: ApplicationFailureRecord) -> None:
+        if self._runtime_monitor_stopping or self._terminal_complete:
+            return
+        coroutine = self._supervise_runtime_failure(failure)
+        try:
+            task = self._loop.create_task(
+                coroutine,
+                name=f"fastsim-runtime-fault:{self._run_id}",
+                context=contextvars.Context(),
+            )
+        except BaseException:
+            coroutine.close()
+            return
+        self._supervisor_tasks.add(task)
+        task.add_done_callback(self._supervisor_done)
+
+    async def _supervise_runtime_failure(self, failure: ApplicationFailureRecord) -> None:
+        async with self._lifecycle_lock:
+            if self._terminal_complete or self._internal_state in {
+                _CompositionState.STOPPING,
+                _CompositionState.STOPPED,
+                _CompositionState.CLOSING,
+                _CompositionState.CLOSED,
+            }:
+                return
+            self._append_failures((failure,))
+            self._public_state = ApplicationState.FAILED
+            self._internal_state = _CompositionState.STOPPING
+            self._stop_reason = PluginStopReason.FAILED
+            await self._terminal_cleanup_locked(None)
+            self._internal_state = _CompositionState.FAILED
+            self._public_state = ApplicationState.FAILED
+            self._publish_snapshot()
+
+    async def _close_runtime_monitor(self) -> None:
+        self._runtime_monitor_stopping = True
+        subscription = self._runtime_event_subscription
+        failures: list[Exception] = []
+        if subscription is not None:
+            try:
+                subscription.close()
+            except Exception as error:
+                failures.append(error)
+        self._runtime_event_subscription = None
+        task = self._runtime_monitor_task
+        if task is None or task is asyncio.current_task():
+            self._runtime_monitor_task = None
+            if failures:
+                raise ExceptionGroup("Runtime event monitor cleanup failed", failures)
+            return
+        try:
+            if not task.done():
+                done, _ = await asyncio.wait(
+                    (task,),
+                    timeout=_RUNTIME_MONITOR_CLOSE_TIMEOUT_SECONDS,
+                )
+                if not done:
+                    task.cancel()
+                    done, _ = await asyncio.wait(
+                        (task,),
+                        timeout=_RUNTIME_MONITOR_CLOSE_TIMEOUT_SECONDS,
+                    )
+                    if not done:
+                        failures.append(
+                            TimeoutError("Runtime event monitor did not stop within its bounded cleanup budget")
+                        )
+            if task.done() and not task.cancelled():
+                try:
+                    task.result()
+                except Exception as error:
+                    failures.append(error)
+        finally:
+            self._runtime_monitor_task = None
+        if failures:
+            raise ExceptionGroup("Runtime event monitor cleanup failed", failures)
+
+    def _on_plugin_fault(self, event: PluginHostEvent) -> None:
+        """Non-blocking Host sink; clear plugin ContextVar inheritance."""
+
+        if type(event) is not PluginHostEvent or event.failure is None:
+            return
+        if self._internal_state in {
+            _CompositionState.STOPPING,
+            _CompositionState.STOPPED,
+            _CompositionState.CLOSING,
+            _CompositionState.CLOSED,
+        }:
+            return
+        coroutine = self._supervise_plugin_fault(event)
+        try:
+            task = self._loop.create_task(
+                coroutine,
+                name=f"fastsim-plugin-fault:{event.instance or 'host'}",
+                context=contextvars.Context(),
+            )
+        except BaseException:
+            coroutine.close()
+            return
+        self._supervisor_tasks.add(task)
+        task.add_done_callback(self._supervisor_done)
+
+    async def _supervise_plugin_fault(self, event: PluginHostEvent) -> None:
+        async with self._lifecycle_lock:
+            if self._terminal_complete or self._internal_state in {
+                _CompositionState.STOPPING,
+                _CompositionState.STOPPED,
+                _CompositionState.CLOSING,
+                _CompositionState.CLOSED,
+            }:
+                return
+            assert event.failure is not None
+            failure = ApplicationFailureRecord(
+                operation=f"plugin.{event.failure.phase.value}",
+                error_type=event.failure.error_type,
+                message=event.failure.message,
+                fatal=event.failure.fatal,
+            )
+            self._append_failures((failure,))
+            fatal = event.failure.fatal
+            if event.instance is not None:
+                try:
+                    await self._require_broker().revoke(
+                        event.instance,
+                        "plugin background task failed",
+                    )
+                except BaseException as error:
+                    revoke_failure = ApplicationFailureRecord.from_exception(
+                        error,
+                        operation="plugin_grant.revoke",
+                        fatal=True,
+                    )
+                    self._append_failures((revoke_failure,))
+                    fatal = True
+            if fatal:
+                if self._bundle.runtime.state is RuntimeState.RUNNING:
+                    try:
+                        self._bundle.runtime.pause(timeout=None)
+                    except BaseException as error:
+                        self._append_failures(
+                            (
+                                ApplicationFailureRecord.from_exception(
+                                    error,
+                                    operation="runtime.pause_after_plugin_fault",
+                                    fatal=True,
+                                ),
+                            )
+                        )
+                self._internal_state = _CompositionState.FAILED
+                self._public_state = ApplicationState.FAILED
+            else:
+                self._internal_state = _CompositionState.DEGRADED
+                self._public_state = ApplicationState.DEGRADED
+            self._publish_snapshot()
+
+    def _supervisor_done(self, task: asyncio.Task[None]) -> None:
+        self._supervisor_tasks.discard(task)
+        if task.cancelled():
+            return
+        try:
+            error = task.exception()
+        except BaseException:
+            return
+        if error is None:
+            return
+        failure = ApplicationFailureRecord.from_exception(
+            error,
+            operation="plugin_fault_supervisor",
+            fatal=True,
+        )
+        self._append_failures((failure,))
+        self._internal_state = _CompositionState.FAILED
+        self._public_state = ApplicationState.FAILED
+        self._publish_snapshot()
+
+    def _build_snapshot(self, runtime_snapshot: RuntimeSnapshot | None = None) -> ApplicationSnapshot:
+        return ApplicationSnapshot(
+            run_id=self._run_id,
+            plan_digest=self._plan.digest,
+            state=self._public_state,
+            runtime=self._bundle.runtime.snapshot if runtime_snapshot is None else runtime_snapshot,
+            plugins=self.plugin_snapshot,
+            failures=tuple(self._failures),
+            application_thread_id=self._application_thread_id,
+        )
+
+    def _publish_snapshot(self, runtime_snapshot: RuntimeSnapshot | None = None) -> None:
+        self._snapshot_cache = self._build_snapshot(runtime_snapshot)
+
+    def _reconcile_stable_runtime_state(self, runtime_snapshot: RuntimeSnapshot) -> None:
+        """Mirror an out-of-band stable Runtime transition into Application.
+
+        Application lifecycle mutations and this method are all confined to the
+        owned asyncio loop.  The Runtime snapshot itself is immutable, so the
+        state decision and the subsequently published snapshot share one exact
+        point-in-time value without another cross-thread read.
+        """
+
+        if runtime_snapshot.run_id != self._run_id:
+            raise CompositionStateError("runtime state reconciliation changed run ID")
+        if self._public_state in {
+            ApplicationState.DEGRADED,
+            ApplicationState.FAILED,
+            ApplicationState.STOPPED,
+            ApplicationState.CLOSED,
+        }:
+            return
+        if self._internal_state not in {
+            _CompositionState.READY,
+            _CompositionState.RUNNING,
+            _CompositionState.PAUSED,
+        }:
+            return
+        if runtime_snapshot.state not in {
+            RuntimeState.READY,
+            RuntimeState.RUNNING,
+            RuntimeState.PAUSED,
+        }:
+            return
+        self._internal_state, self._public_state = _stable_state_for_runtime(runtime_snapshot.state)
+
+    def _append_failures(self, failures: tuple[ApplicationFailureRecord, ...]) -> None:
+        self._failures.extend(failures)
+
+    def _require_host(self) -> PluginHost:
+        host = self._host
+        if host is None:
+            raise CompositionStateError("PluginHost has not been composed")
+        return host
+
+    def _require_broker(self) -> _ServiceBroker:
+        broker = self._broker
+        if broker is None:
+            raise CompositionStateError("ServiceBroker has not been composed")
+        return broker
+
+    def _require_owner_loop(self) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is not self._loop or threading.get_ident() != self._application_thread_id:
+            raise CompositionThreadAffinityError(
+                "CompositionRoot lifecycle methods must run on the application asyncio loop"
+            )
+
+    def _state_error(self, operation: str) -> CompositionStateError:
+        return CompositionStateError(
+            f"application {operation} is invalid while composition state is {self._internal_state.value}"
+        )
+
+
+def _validate_plan(plan: object) -> None:
+    if type(plan) is not ExecutionPlan:
+        raise TypeError("open_plan requires an exact immutable ExecutionPlan")
+    if plan.schema != "fastsim-execution-plan/2":
+        raise ValueError("ExecutionPlan schema is unsupported")
+    if type(plan.digest) is not str or _SHA256.fullmatch(plan.digest) is None:
+        raise ValueError("ExecutionPlan digest must be a lowercase SHA-256 string")
+    actual = content_digest(plan.to_dict(include_digest=False, portable=True))
+    if actual != plan.digest:
+        raise ValueError("ExecutionPlan digest does not match its portable content")
+
+
+def _run_id(value: object) -> str:
+    if type(value) is not str or not value or len(value) > 256 or "\x00" in value:
+        raise TypeError("run_id must be an exact non-empty bounded string")
+    return value
+
+
+def _bundle_services(bundle: object, run_id: str) -> tuple[RuntimeService, ControlService]:
+    try:
+        runtime = bundle.runtime
+        control = bundle.control
+        close = bundle.close
+    except BaseException as error:
+        raise TypeError("runtime bundle does not expose its narrow public services") from error
+    if not isinstance(runtime, RuntimeService) or not isinstance(control, ControlService):
+        raise TypeError("runtime bundle must expose RuntimeService and root ControlService")
+    if not callable(close):
+        raise TypeError("runtime bundle close must be callable")
+    if runtime.snapshot.run_id != run_id or control.run_id != run_id:
+        raise ValueError("runtime bundle services do not share the composition run_id")
+    return runtime, control
+
+
+def _bundle_planning_raw(bundle: object) -> object | None:
+    try:
+        return getattr(bundle, "planning_raw", None)
+    except BaseException as error:
+        raise TypeError("runtime bundle planning_raw property cannot be inspected") from error
+
+
+def _validate_broker(broker: object, *, require_planning_sync: bool) -> None:
+    names = ["grant", "revoke", "revoke_all", "close"]
+    if require_planning_sync:
+        names.append("synchronize_planning_generation")
+    for name in names:
+        try:
+            value = getattr(broker, name)
+        except BaseException as error:
+            raise TypeError("service broker does not implement the private grant protocol") from error
+        if not callable(value):
+            raise TypeError("service broker does not implement the private grant protocol")
+
+
+def _select_plugins(plan: ExecutionPlan, registry: _SelectedRegistry) -> tuple[_SelectedPlugin, ...]:
+    bindings = tuple(
+        sorted(
+            (PluginBinding.from_plan(plan, instance) for instance in plan.plugins),
+            key=lambda binding: (_ROLE_ORDER[binding.role], binding.instance),
+        )
+    )
+    selected: list[_SelectedPlugin] = []
+    for binding in bindings:
+        installed = registry.resolve(binding)
+        try:
+            factory = installed.factory
+            provenance = installed.provenance
+        except BaseException as error:
+            raise TypeError("selected plugin registry returned an invalid factory record") from error
+        if not isinstance(factory, PluginFactory) or type(provenance) is not PluginFactoryProvenance:
+            raise TypeError("selected plugin registry returned an invalid factory record")
+        selected.append(_SelectedPlugin(binding, factory, provenance))
+    return tuple(selected)
+
+
+def _stable_state_for_runtime(runtime_state: RuntimeState) -> tuple[_CompositionState, ApplicationState]:
+    if runtime_state is RuntimeState.READY:
+        return _CompositionState.READY, ApplicationState.READY
+    if runtime_state is RuntimeState.RUNNING:
+        return _CompositionState.RUNNING, ApplicationState.RUNNING
+    if runtime_state is RuntimeState.PAUSED:
+        return _CompositionState.PAUSED, ApplicationState.PAUSED
+    raise CompositionStateError(f"runtime did not return a stable application state: {runtime_state.value}")
+
+
+def _runtime_failure_record(failure: RuntimeFailureRecord | None) -> ApplicationFailureRecord:
+    if failure is None or not failure.chain:
+        return ApplicationFailureRecord(
+            operation="runtime.authority",
+            error_type="RuntimeAuthorityFailure",
+            message="Runtime authority entered FAILED without a portable failure cause",
+            fatal=True,
+        )
+    primary = failure.chain[0]
+    return ApplicationFailureRecord(
+        operation=f"runtime.{failure.operation}",
+        error_type=primary.error_type,
+        message=primary.message,
+        fatal=True,
+    )
+
+
+def _timeout(value: object | None) -> float | None:
+    if value is None:
+        return None
+    if type(value) not in {int, float}:
+        raise TypeError("application lifecycle timeout must be finite and non-negative")
+    result = float(value)
+    if not math.isfinite(result) or result < 0.0:
+        raise ValueError("application lifecycle timeout must be finite and non-negative")
+    return result
+
+
+__all__ = (
+    "CompositionRoot",
+    "CompositionStateError",
+    "CompositionThreadAffinityError",
+    "RuntimeBundle",
+    "RuntimeBundleFactory",
+)

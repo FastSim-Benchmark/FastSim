@@ -1,0 +1,573 @@
+# FastSim
+
+[English](README.md) | 简体中文
+
+FastSim 是面向可复现机器人仿真的配置驱动应用运行时。它把人编写的 Run
+配置编译成不可变执行计划，通过 UniRoboSim 启动一个仿真器，并向独立安装的
+插件授予范围明确的观测、场景查询、规划几何与异步控制接口。
+
+FastSim `0.1.0a1` 目前是 Alpha 版本。本仓库是全新的 vNext 实现：不读取旧版
+FastSim 配置，也不提供旧运行时的兼容导入。
+
+## 为什么需要 FastSim？
+
+Isaac Lab、MuJoCo 和 PyBullet 是仿真引擎或仿真框架。UniRoboSim 负责统一它们的
+场景、实体、传感器、调试与控制能力。FastSim 解决的是另一层问题：把资产、运行
+策略、Scenario 和已安装插件组织成一次可检查、可复现的仿真应用。
+
+| 层级 | 职责 |
+| --- | --- |
+| 仿真后端 | 原生物理、渲染、设备与后端特有能力 |
+| UniRoboSim | 后端发现与可移植仿真器契约 |
+| FastSim Core | 配置、Registry 解析、执行计划、Lock、生命周期、范围化服务与控制仲裁 |
+| FastSim 插件 | Rule-based、模型、遥操作、Agent、录制、回放、调试、TUI、Web 或服务化逻辑 |
+
+如果应用只需要一层轻量、可移植的仿真器 API，可以直接使用 UniRoboSim。如果一次
+运行需要由配置描述、启动前可检查、锁定到确定资源、无需修改运行时即可扩展，并且
+需要接入多类控制源，则适合使用 FastSim。
+
+FastSim 不拥有任务语义。`pick`、`place`、抓取位姿、Action 列表、规划器、模型
+推理和遥操作设备都属于插件。Core 只提供这些插件共同使用的生命周期、数据、规划
+读取和控制边界。
+
+## 架构
+
+```mermaid
+flowchart TB
+    AUTHOR["Run 配置\nYAML · JSON · TOML"] --> COMPILER["配置编译器\n与 Registry"]
+    COMPILER --> PLAN["不可变 ExecutionPlan\n与内容锁"]
+    PLAN --> SCENARIO["Scenario\nscene · behavior · evaluation"]
+    PLAN --> APP["Application Runtime\n与 PluginHost"]
+    SCENARIO --> APP
+
+    SOURCES["可安装控制源插件\nRule-based · Model · Teleop · Agent"] --> APP
+    FEATURES["可安装功能插件\nRecord · Replay · Debug · TUI · Web · Server"] --> APP
+
+    APP --> SERVICES["范围化服务\nquery · observe · capture · control"]
+    SERVICES --> EXECUTOR["ControlChunkExecutor"]
+    EXECUTOR --> URS["UniRoboSim Runtime API"]
+    URS --> ISAAC["Isaac Lab"]
+    URS --> MUJOCO["MuJoCo"]
+    URS --> PYBULLET["PyBullet"]
+```
+
+CLI 属于 FastSim Core，不是插件。TUI、浏览器控制台、交互调试器、HTTP Server 等
+功能接口采用插件形式，因此未安装、未启用时不会引入对应代码和运行开销。
+
+## 安装
+
+### 版本矩阵
+
+FastSim 本身支持 Python 3.11 和 3.12。实际环境应选择后端 Provider 所要求的
+Python 版本。
+
+| 包 | 当前兼容版本 | Python | 说明 |
+| --- | ---: | ---: | --- |
+| `fastsim` | `0.1.0a1` | 3.11、3.12 | 固定依赖 `unirobosim==0.9.1` |
+| `unirobosim` | `0.9.1` | 3.11、3.12 | 可移植核心，不内置任何仿真器 |
+| `unirobosim-isaaclab` | `0.9.3` | 3.12 | 需要兼容的 Isaac Lab 3.0 / Isaac Sim 6.0 环境 |
+| `unirobosim-mujoco` | `0.9.0` | 3.12 | Provider 当前固定 MuJoCo 3.11.0 |
+| `unirobosim-pybullet` | `0.9.0` | 3.11 | Provider 当前固定 PyBullet 3.2.7 |
+
+当前从源码仓库安装，不假定这些包已经发布到 PyPI。以下是 PyBullet 开发环境的
+安装方式：
+
+```bash
+git clone https://github.com/GitHofee/UniRoboSim.git
+git clone https://github.com/GitHofee/UniRoboSim-pybullet.git
+git clone https://github.com/FastSim-Benchmark/FastSim.git
+
+python3.11 -m venv fastsim-dev
+source fastsim-dev/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -e ./UniRoboSim
+python -m pip install -e ./UniRoboSim-pybullet
+python -m pip install -e './FastSim[dev]'
+```
+
+MuJoCo 环境使用 Python 3.12，并改为安装
+[`UniRoboSim-mujoco`](https://github.com/GitHofee/UniRoboSim-mujoco)。Isaac Lab
+环境应使用承载兼容 Isaac Lab 的同一个 Python 执行 `pip`，然后把
+[`UniRoboSim-isaaclab`](https://github.com/GitHofee/UniRoboSim-isaaclab) 和
+FastSim 安装到该环境中。不要仅为 FastSim 重复安装一套 Isaac。
+
+确认当前实际调用的是哪个 FastSim：
+
+```bash
+fastsim --version
+fastsim doctor --json
+```
+
+`doctor` 当前报告包和 Python 信息。其 `backend_integration` 字段仍保守地显示
+`unverified`，不能把它当成原生后端健康检查。
+
+## 快速开始
+
+仓库内提供了最小生命周期配置
+[`examples/quickstart/run.yaml`](examples/quickstart/run.yaml)。它从本地 Registry
+解析一个小型红色方块，无需下载机器人或安装插件即可检查配置、资源完整性和后端启动。
+
+```yaml
+schema: fastsim/2
+name: quickstart
+backend: pybullet
+
+runtime:
+  physics_hz: 60
+  control_hz: 30
+  seed: 7
+
+scenario:
+  scene:
+    objects:
+      cube:
+        use: object://fastsim/quickstart-cube
+        pose:
+          xyz_m: [0.0, 0.0, 0.5]
+          quat_xyzw: [0.0, 0.0, 0.0, 1.0]
+```
+
+不启动仿真器即可完成校验和检查：
+
+```bash
+fastsim config validate examples/quickstart/run.yaml --json
+fastsim config expand examples/quickstart/run.yaml
+fastsim config explain examples/quickstart/run.yaml runtime.physics_hz
+```
+
+生成并验证内容寻址 Lock：
+
+```bash
+fastsim config lock examples/quickstart/run.yaml --output quickstart.lock --json
+fastsim config verify-lock quickstart.lock --json
+```
+
+安装 PyBullet Provider 后，让应用运行两秒钟：
+
+```bash
+fastsim run examples/quickstart/run.yaml --duration 2 --json
+```
+
+顶层字段刻意保持精简：
+
+| 字段 | 含义 |
+| --- | --- |
+| `schema` | 全新配置契约，当前为 `fastsim/2` |
+| `name` | 稳定且对人可读的 Run 名称 |
+| `backend` | 本次编译选择的 UniRoboSim Provider ID |
+| `runtime` | 物理、控制、传感器频率与随机种子策略 |
+| `scenario` | 必选 scene 与插件拥有的可选 behavior/evaluation 数据 |
+| `control` | 默认控制对象和控制源插件实例之间的优先级 |
+| `plugins` | 本次 Run 选择的已安装插件实例 |
+| `overrides` | 带来源记录的显式配置覆盖 |
+
+## 配置模型
+
+### 文件格式与项目发现
+
+Run 和 Project 文档均支持 YAML、JSON、TOML。FastSim 从 Run 文件所在位置逐级
+向上查找唯一一个 `.fastsim/project.yaml`、`.json` 或 `.toml`。Project 负责声明
+Registry 索引、可信资源根目录、缓存策略、离线模式，以及可选的插件部署权限上限。
+
+快速开始使用的 Project 指向随示例一起提供的组件索引：
+
+```yaml
+schema: fastsim-project/1
+installed_packages: false
+registries:
+  - name: quickstart
+    path: components/index.yaml
+```
+
+更大的 Project 可以发现已安装组件 Catalog，并按确定顺序叠加其他索引：
+
+```yaml
+schema: fastsim-project/1
+installed_packages: true
+registries:
+  - name: project-assets
+    path: assets/index.yaml
+```
+
+`robot://franka`、`object://kitchen/cup`、`scenario://house/heat-food`、
+`plugin://example/controller` 等 `use` 值由 Project 的 Registry 解析。不写版本时
+选择 Registry 的 `stable` 版本；也可以用 `@` 指定精确版本，例如
+`robot://franka@1.4.0`。编译会记录精确 Manifest 和资源摘要，Lock 则把它们固定
+下来供之后运行。
+
+FastSim 刻意不提供递归 `include`、`$ref` 或配置继承语言。可复用内容应成为
+Registry 中的版本化组件，而 Run 只描述选择了什么和明确覆盖了什么。
+
+### Scenario
+
+每个独立 Run 必须有一个 Scenario，其中 `scene` 必选。`behavior` 和 `evaluation`
+是可选的、不透明 Mapping：FastSim 会原样保留，只把它们授予 Manifest 明确请求
+相应部分的插件。
+
+```yaml
+scenario:
+  scene:
+    environment:
+      use: scene://example/apartment
+    robots:
+      mobile_manipulator:
+        use: robot://example/mobile-manipulator
+        pose:
+          xyz_m: [0.0, 0.0, 0.0]
+          quat_xyzw: [0.0, 0.0, 0.0, 1.0]
+        scale: [1.0, 1.0, 1.0]
+    objects:
+      cup:
+        use: object://example/cup
+        pose:
+          xyz_m: [0.7, -0.2, 0.85]
+          quat_xyzw: [0.0, 0.0, 0.0, 1.0]
+  behavior:
+    program: heat-and-deliver
+  evaluation:
+    profile: household-success
+```
+
+配置 Schema 为环境、刚体、普通铰接体、机器人、柔性体、流体、传感器和灯光都保留
+了分组；但当前 UniRoboSim Runtime Lowering 更窄，只能运行启用的 Environment、
+Object、Articulation 和 Robot。启用柔性体、流体、传感器或灯光时，在相应 Lowering
+契约实现前会在 Runtime Composition 阶段 Fail Closed；仅有 Provider 支持还不够。
+
+场景布局必须是物理数据。不能用 `inside: refrigerator` 这样的语义关系代替位姿；
+食物和冰箱都需要确定的变换。任务插件可以自行解释 `behavior` 中的语义标注，但
+Core 不会把这种语义变成场景状态。
+
+Run 也可以不展开 Scenario，而是选择一个 Registry 组件：
+
+```yaml
+scenario:
+  use: scenario://example/heat-food
+```
+
+`fastsim config materialize` 可以把引用的 Scenario 展开回可移植、可直接运行的配置。
+
+### 运行频率与后端选择
+
+```yaml
+backend: isaaclab
+runtime:
+  physics_hz: 60
+  control_hz: 30
+  sensor_hz: {}
+  rate_policy: exact
+  seed: 7
+```
+
+默认值是物理 60 Hz、控制 30 Hz、`exact` 频率策略和随机种子 `0`。使用 `exact`
+时，物理频率必须是每个控制或传感器频率的整数倍；`accumulate` 允许非整数比例。
+
+配置编译器可以接受有名称的 `sensor_hz` 条目，但当前 UniRoboSim Runtime Lowering
+要求该 Mapping 为空。类似地，Scene 中的正数 `scale` 可以通过配置编译，而当前物理
+Lowering 只接受单位缩放 `[1.0, 1.0, 1.0]`。这两类不支持值都会在启动原生仿真器前
+被拒绝。
+
+用户在 Run 中选择后端。未锁定时，也可在检查或启动时临时覆盖而不修改文件：
+
+```bash
+fastsim config validate examples/quickstart/run.yaml --backend mujoco --json
+fastsim run examples/quickstart/run.yaml --backend mujoco --duration 2 --json
+```
+
+`--backend` 不能和 `--lock` 一起使用，因为更换后端会改变执行计划，必须重新生成
+Lock。
+
+后端切换本身并不等于资产格式转换。只有所有组件都提供兼容 Variant 或资源，且
+Provider 声明所需能力时，同一份 Run 才能移植。不同引擎的原生渲染、接触、柔性体、
+流体、传感器输出和控制器行为可能不同；FastSim 不会因为只修改了 Provider ID 就
+宣称数值结果完全一致。
+
+在当前物理运行切片中，PyBullet 或 MuJoCo 实体必须解析到唯一一个
+`model/vnd.urdf+xml` 类型的 `simulation` 资源；Isaac Lab 实体必须解析到唯一一个
+`model/vnd.usd` 类型的 `simulation` 资源。MuJoCo 原生 Provider 可以暴露更多格式，
+但 FastSim 当前锁定的 Profile 仍只接收 URDF。资产转换是显式预处理步骤，不是修改
+`backend` 后自动发生的副作用。
+
+### 插件：默认简单，需要时再精细配置
+
+一个插件实例有五个配置块：
+
+```yaml
+plugins:
+  controller:
+    use: plugin://example/controller
+    bindings:
+      robot: mobile_manipulator
+    access: all
+    session:
+      freshness:
+        max_observation_age_sim_s: 0.25
+      lease:
+        timeout_s: 5.0
+      heartbeat:
+        timeout_s: 2.0
+    config:
+      model_endpoint: http://model.example.test/v1/action
+```
+
+| 配置块 | 归属和用途 | 能否省略 |
+| --- | --- | --- |
+| `use` | 已安装插件在 Registry 中的身份 | 不能 |
+| `bindings` | 把插件内部角色名映射到 Scenario 实体 | 可以；兼容实体会被确定性推导 |
+| `access` | 收窄服务、观测和控制组范围 | 可以；省略与 `all` 都表示 Manifest/Run/部署上限的精确交集 |
+| `session` | Core 强制执行的新鲜度、Lease 与心跳超时 | 可以；使用 Manifest 默认值 |
+| `config` | 由插件 Manifest 校验的插件私有配置 | 插件 Schema/默认值允许时可以 |
+
+插件 Manifest 是完整声明，包含角色、运行入口、Scenario 输入、服务依赖、绑定策略、
+控制能力、Session 默认值与私有配置 Schema。因此普通用户通常只需写 `use` 和
+`config`。部署负责人可在 Project 中增加 `plugin_access_limits` Allowlist；这是编译期
+能力上限，不是操作系统沙箱。
+
+四种插件角色是 `control_producer`、`data_consumer`、`extension` 和 `interface`。
+Rule-based、模型、遥操作和 Agent 控制器都是普通 `control_producer` 插件。录制与
+回放属于数据消费者，调试和外部接口按职责选择 Extension 或 Interface 角色。这些角色
+名称不会给 Core 自动增加功能——仍需安装并选中相应插件包。
+
+控制优先级填写的是插件“实例名”，不是插件包身份：
+
+```yaml
+control:
+  default_robot: mobile_manipulator
+  precedence: [teleop, model]
+```
+
+优先级只解决重叠控制资源的 Authority，不会执行任务，也不会决定下一个 Action。
+Scenario 只有一个启用机器人时会推导 `default_robot`，多机器人时也可以显式配置；
+但插件 Actor 仍由 `bindings` 选择，不会被该默认值暗中重定向。
+
+## 控制与规划数据流
+
+无论控制命令来自哪里，都使用同一条路径：
+
+```text
+插件 capture/query -> 插件计算 -> ControlChunk
+    -> Control service -> ControlChunkExecutor -> UniRoboSim -> 仿真器
+```
+
+- Rule-based 插件读取自己的 behavior 程序，捕获一致的机器人状态和世界几何，在自身
+  线程或进程中运行 IK/规划器，再提交关节轨迹。
+- 模型插件读取观测，在本地或远端推理，再提交下一段关节或由 EE 结果转换的 Chunk。
+- 遥操作插件采样设备或网络信号，提交短小且可替换的 Chunk。
+- Agent 插件使用完全相同的范围化查询与控制服务，不拥有隐式仿真器权限。
+
+面向插件初学者的统一门面是 `fastsim.plugins.easy.PluginClient`。它不是第二套仿真器
+EasyAPI，而是把公开的范围化服务组合为一致规划快照和关节路径提交：
+
+```python
+import asyncio
+
+from fastsim.plugins.easy import PluginClient
+
+
+async def run_rulebased_step(context, planner):
+    async with PluginClient(context) as client:
+        source = await client.capture(
+            actor="robot",
+            group="arm",
+            ee="tool0",
+            geometry=True,
+            timeout=5.0,
+        )
+
+        # 规划器属于插件。CPU/GPU 计算不能阻塞 FastSim 应用事件循环。
+        joint_path = await asyncio.to_thread(planner.solve, source.view)
+
+        result = await client.control.joints(
+            joint_path,
+            source=source,
+            dt=1.0 / 30.0,
+            timeout=30.0,
+        )
+        if not result.ok:
+            raise RuntimeError(f"control failed: {result.status}: {result.message}")
+```
+
+Capture 包含所选控制目标、有序 Joint ID、位置、速度、单位、限位、可选末端变换、
+scene/frame 快照，以及可选几何 Catalog。Mesh/SDF 等资源在有界 Lease 内按需解析，
+不会被复制到每一帧 Observation。控制进入队列前，FastSim 会根据当前 World Generation
+与声明的预期运动重新校验该 Capture。
+
+`PluginControlClient.joints()` 会等到当前 Chunk 进入终态才返回。Rule-based 控制源只需
+等待本段结果后再提交下一段，就能形成顺序执行。底层 `ChunkExecutionPolicy` 默认要求
+全部帧已应用、终点保持，并允许抢占。伺服控制源可通过底层控制服务提交新的重叠
+Chunk；Executor 会把被替代的旧 Chunk 标记为 `PREEMPTED`，并在 Control Tick 边界启动
+新 Chunk。需要更精细行为的插件可以使用 `fastsim.control` 中公开的底层契约。
+
+规划或模型计算耗时不会隐式阻塞物理。插件需自行决定计算期间的策略：通过操作员
+工作流暂停 Run、保持上一有效目标，或按 Idle Policy 让世界继续。录制插件应根据控制
+和生命周期事件跳过或标注空闲区间，而不是假定每个物理 Tick 都是有效训练数据。
+
+## 公开 Python API
+
+### 应用生命周期
+
+稳定的同步应用门面由 `fastsim` 和 `fastsim.api` 导出：
+
+```python
+import fastsim
+
+with fastsim.open("examples/quickstart/run.yaml") as run:
+    running = run.start(timeout=30.0)
+    paused = run.pause(timeout=30.0)
+    stepped = run.single_step(timeout=30.0)
+    resumed = run.resume(timeout=30.0)
+    status = run.snapshot()
+    plugins = run.plugin_status()
+    run.stop(timeout=30.0)
+```
+
+`FastSimRun` 还提供 `prepare`、`reset` 和幂等 `close`。一个 Run 拥有一个应用事件循环
+线程与一个 UniRoboSim Runtime。插件不能调用这个同步门面；它们通过
+`PluginRuntimeContext` 接收异步范围化服务。
+
+### 配置编译与执行计划
+
+```python
+from fastsim.config import load_project
+
+context = load_project("examples/quickstart/run.yaml")
+compiled = context.compiler().compile_file("examples/quickstart/run.yaml")
+plan = compiled.execution_plan
+print(plan.backend, plan.digest)
+```
+
+`fastsim.config` 导出严格 Codec、Project/Registry/Compiler 契约与结构化诊断；
+`fastsim.plan` 导出不可变 `ExecutionPlan`、`ScenarioPlan`、Lock 校验、Diff/Explain 与
+Freeze/Thaw 工具。
+
+### 插件 SPI 与范围化运行时服务
+
+`fastsim.plugins` 导出插件 Factory/Runtime 协议、不可变 Binding、生命周期状态、已安装
+插件发现和 Conformance Runner。插件只能看到已在编译 Binding 中授予的服务。当前
+公开服务键如下：
+
+| 服务键 | 用途 |
+| --- | --- |
+| `run.info` | Run 身份与不可变运行元数据 |
+| `scenario.read` | Manifest 声明需要的 Scenario 部分 |
+| `scene.query` | 实体 Catalog 与一致场景状态 |
+| `frame.query` | Frame Catalog、Transform 与 Delta |
+| `scene.geometry` | 规划几何 Catalog、Transform、Delta 与 Lease 资源 |
+| `planning.capture` | 一致的 scene/frame/geometry/control-target 捕获与重新校验 |
+| `observations` | 已授权 Observation 快照与订阅 |
+| `control.targets` | 已授权 Actor、Resource Group、Axis、Command Space 与 Controller |
+| `control` | Session、Chunk 提交、取消与状态 |
+| `artifact.read` | 对 Manifest 声明插件制品的有界读取 |
+| `event.publish` | 有界插件事件 |
+
+后端原生 Handle、Runtime Authority 对象及其他插件的私有配置不会直接暴露。
+
+## CLI 参考
+
+不存在 `fastsim config compile` 命令。下面需要编译的命令会自行完成编译。
+
+| 命令 | 用途 |
+| --- | --- |
+| `fastsim doctor [--json]` | 检查当前 FastSim 安装 |
+| `fastsim config validate RUN` | 解析并校验 Run |
+| `fastsim config expand RUN` | 输出规范化有效配置 |
+| `fastsim config materialize RUN --output PATH` | 写出 Scenario 已展开的可运行配置 |
+| `fastsim config explain RUN PATH` | 解释某个有效字段的来源 |
+| `fastsim config diff BEFORE AFTER` | 比较两份有效配置 |
+| `fastsim config lock RUN [--output PATH]` | 写出内容寻址 Lock |
+| `fastsim config verify-lock LOCK` | 校验 Lock 结构及每个本地资源摘要 |
+| `fastsim config convert INPUT --to yaml\|json\|toml [--output PATH]` | 转换可移植配置语法 |
+| `fastsim plugins list RUN` | 不导入代码，列出编译后的插件元数据 |
+| `fastsim plugins inspect RUN INSTANCE` | 不导入代码，检查一个插件实例 |
+| `fastsim plugins diagnose RUN` | 只导入并校验该 Run 实际选择的 Factory |
+| `fastsim run RUN` | 编译并运行一个应用 |
+
+所有需要编译的命令都支持 `--project PATH`、可重复的 `--registry PATH`、`--offline`、
+`--backend ID` 和 `--json`；但 `verify-lock` 没有后端覆盖，`convert` 仅转换语法。
+`run` 另外支持：
+
+- `--lock PATH`：校验并使用已经生成的 Lock；
+- `--duration SECONDS`：经过非负的 Wall-clock 时间后停止；
+- `--timeout SECONDS`：正数生命周期操作超时，默认 30 秒。
+
+示例：
+
+```bash
+fastsim config convert run.yaml --to json --output run.json
+fastsim plugins list run.yaml --json
+fastsim plugins inspect run.yaml controller --json
+fastsim plugins diagnose run.yaml --json
+fastsim run run.yaml --lock run.lock --duration 60 --timeout 30 --json
+```
+
+## 开发插件
+
+官方与共享插件包位于独立的
+[`FastSim-Plugins`](https://github.com/FastSim-Benchmark/FastSim-Plugins) 仓库，其中
+包含打包约定、最小插件模板、Producer 工具和 Conformance 工具。一个插件是普通
+Python Distribution，并包含：
+
+1. `fastsim-component/2` Manifest 与 Registry Index；
+2. 注册在 `fastsim.plugins` Entry-point Group 中、名称与 `module:attribute` Value
+   和 Manifest 声明精确一致的 Factory；
+3. 实现 `fastsim-plugin-runtime/1` SPI 的生命周期 Hook；
+4. 聚焦测试与 FastSim Conformance 测试。
+
+建议先阅读仓库中的
+[`添加一个插件`](https://github.com/FastSim-Benchmark/FastSim-Plugins/blob/main/docs/adding-a-plugin.zh-CN.md)
+指南并复制最小模板，而不是手工重建打包元数据。
+
+独立的
+[`FastSim-RuleBased-TestRepo`](https://github.com/FastSim-Benchmark/FastSim-RuleBased-TestRepo)
+包含面向三个水平层次的中文开发指南、通用插件开发 Agent Skill、真实可安装参考插件和
+Rule-based 验收代码。它展示一致的几何/Joint 捕获、插件自有规划与 Joint Chunk 提交，
+但不是生产版 Rule-based 任务实现。
+
+- [面向三个层次的 Rule-based 插件开发指南](https://github.com/FastSim-Benchmark/FastSim-RuleBased-TestRepo/tree/main/docs/plugin-developer-guide)
+- [通用 FastSim 插件开发 Agent Skill](https://github.com/FastSim-Benchmark/FastSim-RuleBased-TestRepo/blob/main/docs/develop-fastsim-plugin/SKILL.md)
+
+## 开发与验证
+
+```bash
+python -m pip install -e '.[dev]'
+python -m pytest
+python -m ruff check src tests
+python -m ruff format --check src tests
+python -m build
+```
+
+修改配置或文档时可优先运行：
+
+```bash
+python -m pytest tests/unit/config tests/unit/test_cli.py tests/architecture/test_readme.py
+fastsim config validate examples/quickstart/run.yaml --json
+```
+
+真实后端测试与纯 SDK 测试分离，需要对应 Provider、原生仿真器、必要时的 GPU/Display，
+并要求显式启用。单元测试通过不表示每个后端能力都已经运行过。
+
+## 发布检查
+
+发布 Alpha 修订前：
+
+1. 在支持的 Python 版本运行完整源码测试。
+2. 构建 Wheel 和 Sdist，在干净环境安装 Wheel，并重新运行包与 CLI Smoke Test。
+3. 运行相关真实后端 Gate；除非明确是 Headless 性能 Gate，否则保留可见窗口。
+4. 校验 Lock/资源完整性及候选插件的 Conformance。
+5. 在证据中记录精确的 FastSim、UniRoboSim Core、Provider、仿真器、驱动、资产与 Seed
+   版本。
+
+## 当前限制
+
+- 这是 Alpha 契约，不是稳定的 1.0 API。
+- 刻意不支持旧版 FastSim 配置与导入。
+- FastSim Core 不包含 Task/Action 语义、规划器、模型推理、遥操作设备驱动、录制/回放、
+  TUI、Web、Debug、HTTP 或 MCP 实现。它们都需要独立安装插件；应以对应插件自身的
+  发布状态为准，不能从 Core 的扩展能力推断功能已经完成。
+- 当前应用门面采用一进程一世界，不提供环境级 Vectorization。
+- 后端选择已统一，但资产支持、物理精度、渲染、传感器、流体、柔性体与性能仍属于
+  Provider 能力。
+- 当前 Runtime Lowering 只接收单位缩放的 Environment、Rigid Object、Articulation
+  与 Robot；FastSim Composition 尚未实现 Sensor/Light/Soft-matter Lowering 和命名
+  Sensor Rate。
+- `fastsim doctor` 尚未检查原生后端健康状态。
+- License 元数据当前为 `LicenseRef-Pending`；源码公开可读不代表已经声明开源许可证。

@@ -1,0 +1,8 @@
+schema: fastsim-registry-index/1
+components:
+  object://fastsim/quickstart-cube:
+    stable: 1.0.0
+    releases:
+      1.0.0:
+        manifest: cube.yaml
+        sha256: 97ad65f0a045ae0d6bf8b3d70e370f65b738c394078ccd178f32ce8f23a6932f

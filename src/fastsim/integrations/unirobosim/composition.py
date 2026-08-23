@@ -1,0 +1,299 @@
+"""Composition root for one FastSim-owned UniRoboSim lifecycle."""
+
+from __future__ import annotations
+
+import copy
+import threading
+from collections.abc import Mapping
+from types import MappingProxyType
+from typing import Any, cast
+
+from fastsim.control import (
+    CommandSpaceId,
+    CommandSpaceRegistry,
+    ControlAuthorityDriver,
+    ControlChunkExecutor,
+    ControlChunkExecutorOptions,
+    ControllerDescriptor,
+    ControllerId,
+    ControllerRegistry,
+    ControlService,
+    PassthroughController,
+    ScheduleRatePolicy,
+    TerminalPolicy,
+)
+from fastsim.plan import ExecutionPlan
+from fastsim.runtime import RuntimeKernel, RuntimeOptions, RuntimeService
+
+from .adapter import _UniRoboSimAdapter
+from .discovery import ProviderEntryPointSource
+from .projection import UniRoboSimProjection, observation_providers, project_execution_plan
+from .services import PlanControlCapabilities, PlanWorldDependencies
+
+
+class UniRoboSimRuntimeBundle:
+    """Public Runtime and Control services for one composed simulation Run."""
+
+    __slots__ = (
+        "__adapter",
+        "__close_lock",
+        "__executor",
+        "__kernel",
+        "__planning_raw",
+        "__projection_evidence",
+        "control",
+        "runtime",
+    )
+
+    def __init__(
+        self,
+        *,
+        runtime: RuntimeKernel,
+        control: ControlService,
+        projection: UniRoboSimProjection,
+        adapter: _UniRoboSimAdapter,
+        executor: ControlChunkExecutor,
+        planning_raw: object | None,
+    ) -> None:
+        self.__kernel = runtime
+        self.runtime = RuntimeService(runtime)
+        self.control = control
+        self.__adapter = adapter
+        self.__executor = executor
+        self.__planning_raw = planning_raw
+        self.__projection_evidence = _portable_projection_evidence(projection)
+        self.__close_lock = threading.Lock()
+
+    @property
+    def planning_raw(self) -> object | None:
+        """Return the private detached Uni planning root for CompositionRoot."""
+
+        return self.__planning_raw
+
+    @property
+    def diagnostics(self) -> Mapping[str, object]:
+        """Return a portable snapshot without exposing lifecycle-owned objects."""
+
+        return MappingProxyType(
+            {
+                "run_id": self.runtime.snapshot.run_id,
+                "runtime_state": self.runtime.state.value,
+                "projection": copy.deepcopy(self.__projection_evidence),
+                "adapter": dict(self.__adapter.diagnostics),
+                "control_closed": self.__executor.closed,
+                "control_events": tuple(
+                    {
+                        "sequence": event.sequence,
+                        "kind": event.kind.value,
+                        "generation": event.generation,
+                        "sim_tick": event.sim_tick,
+                        "sim_time_s": event.sim_time_s,
+                        "session_id": event.session_id,
+                        "chunk_id": event.chunk_id,
+                        "details": dict(event.details),
+                    }
+                    for event in self.__executor.events
+                ),
+            }
+        )
+
+    def close(self, timeout: float | None = None) -> None:
+        """Attempt Runtime cleanup before stopping the control coordinator."""
+
+        with self.__close_lock:
+            failures: list[BaseException] = []
+            try:
+                self.runtime.close(timeout=timeout)
+            except BaseException as error:
+                failures.append(error)
+            try:
+                self.control.close(timeout=timeout)
+            except BaseException as error:
+                failures.append(error)
+            if failures:
+                first = failures[0]
+                for extra in failures[1:]:
+                    try:
+                        first.add_note(f"additional close failure: {_safe_exception_summary(extra)}")
+                    except BaseException:
+                        continue
+                raise first
+
+    def __enter__(self) -> UniRoboSimRuntimeBundle:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+
+def compose_unirobosim_runtime(
+    plan: ExecutionPlan,
+    *,
+    run_id: str,
+    seed: int | None = None,
+    runtime_options: RuntimeOptions | None = None,
+    executor_options: ControlChunkExecutorOptions | None = None,
+    provider_entry_point_source: ProviderEntryPointSource | None = None,
+) -> UniRoboSimRuntimeBundle:
+    """Compose public FastSim services without opening a native simulator.
+
+    ``provider_entry_point_source`` is an optional startup-only discovery seam
+    for embedding applications and acceptance harnesses.  It is called during
+    :meth:`RuntimeService.prepare`, exactly where installed backend discovery
+    normally occurs.  ``None`` preserves normal discovery through the
+    ``unirobosim.backends`` package entry-point group.
+
+    Each injected item may be an :class:`importlib.metadata.EntryPoint` or a
+    structurally equivalent :class:`ProviderEntryPoint`. It must have the exact
+    group ``unirobosim.backends`` and still match the alias, distribution,
+    value and version pinned in ``plan``. Enumeration, metadata, provenance,
+    load and factory failures therefore fail before ``Provider.open``. The
+    source is never consulted by reset, control submission or simulation ticks.
+    """
+
+    if provider_entry_point_source is not None and not callable(provider_entry_point_source):
+        raise TypeError("provider_entry_point_source must be callable or None")
+
+    return _compose_unirobosim_runtime(
+        plan,
+        run_id=run_id,
+        seed=seed,
+        runtime_options=runtime_options,
+        executor_options=executor_options,
+        entry_points=provider_entry_point_source,
+    )
+
+
+def _compose_unirobosim_runtime(
+    plan: ExecutionPlan,
+    *,
+    run_id: str,
+    seed: int | None,
+    runtime_options: RuntimeOptions | None,
+    executor_options: ControlChunkExecutorOptions | None,
+    entry_points: ProviderEntryPointSource | None,
+) -> UniRoboSimRuntimeBundle:
+    projection = project_execution_plan(plan, base_seed=seed)
+    expected_rate_policy = ScheduleRatePolicy(projection.rate_policy)
+    if executor_options is None:
+        executor_options = ControlChunkExecutorOptions(rate_policy=expected_rate_policy)
+    elif executor_options.rate_policy is not expected_rate_policy:
+        raise ValueError("executor_options.rate_policy must equal ExecutionPlan.runtime.rate_policy")
+
+    adapter = _UniRoboSimAdapter(projection, entry_points=entry_points)
+    capabilities = PlanControlCapabilities(projection)
+    dependencies = PlanWorldDependencies(projection, generation=lambda: adapter.generation)
+    executor = ControlChunkExecutor(
+        run_id,
+        controller_registry=_controller_registry(),
+        dependency_provider=dependencies,
+        plan_digest=projection.plan_digest,
+        capability_provider=capabilities,
+        options=executor_options,
+    )
+    driver = ControlAuthorityDriver(executor, adapter)
+    planning_raw: object | None = None
+    participants = [driver.participant_spec()]
+    if projection.planning_reads_demanded:
+        from ._planning_raw import _RawPlanningBridge, _RawPlanningRoot
+
+        planning_raw = _RawPlanningRoot(run_id=run_id, plan_digest=projection.plan_digest)
+        planning_bridge = _RawPlanningBridge(
+            adapter._planning_capture,
+            adapter._planning_delta,
+            adapter._planning_revoke_resources,
+            planning_raw,
+            provider_id=projection.backend.provider_id,
+            world_id=projection.world_spec.world_id,
+        )
+        participants.append(planning_bridge.participant_spec())
+    runtime = RuntimeKernel(
+        plan,
+        adapter,
+        run_id=run_id,
+        seed=seed,
+        options=runtime_options,
+        authority_participants=tuple(participants),
+    )
+    if planning_raw is not None:
+        cast(Any, planning_raw)._bind_authority_reads(runtime.submit_authority_read, lambda: runtime.snapshot)
+    executor.bind_authority_submitter(runtime.submit_authority)
+    for provider in observation_providers(projection):
+        runtime.observations.register(provider)
+    return UniRoboSimRuntimeBundle(
+        runtime=runtime,
+        control=ControlService(executor),
+        projection=projection,
+        adapter=adapter,
+        executor=executor,
+        planning_raw=planning_raw,
+    )
+
+
+def _controller_registry() -> ControllerRegistry:
+    spaces = CommandSpaceRegistry.with_builtins()
+    controller = PassthroughController(
+        ControllerDescriptor(
+            controller_id=ControllerId("joint.passthrough@1"),
+            command_spaces=frozenset({CommandSpaceId("joint.position@1")}),
+            terminal_policies=frozenset({TerminalPolicy.HOLD, TerminalPolicy.ZERO}),
+            supports_convergence=False,
+        )
+    )
+    registry = ControllerRegistry(spaces, (controller,))
+    registry.seal()
+    return registry
+
+
+def _portable_projection_evidence(projection: UniRoboSimProjection) -> dict[str, object]:
+    return {
+        "plan_digest": projection.plan_digest,
+        "plan_content_digest": projection.plan_content_digest,
+        "physics_dt_seconds": projection.physics_dt_seconds,
+        "control_hz": projection.control_hz,
+        "max_command_rate_hz": projection.control_hz,
+        "rate_policy": projection.rate_policy,
+        "planning_reads_demanded": projection.planning_reads_demanded,
+        "backend": {
+            "alias": projection.backend.alias,
+            "distribution": projection.backend.distribution,
+            "entry_point_value": projection.backend.entry_point_value,
+            "provider_id": projection.backend.provider_id,
+            "provider_version": projection.backend.provider_version,
+            "contract_version": projection.backend.contract_version,
+            "required_capabilities": projection.backend.required_capabilities,
+            "runtime_connection_mode": projection.backend.runtime_connection_mode,
+            "native_clients_per_environment": projection.backend.native_clients_per_environment,
+        },
+        "world_spec": copy.deepcopy(projection.world_spec.to_dict()),
+        "articulations": tuple(
+            {
+                "entity_id": articulation.entity_id,
+                "path": articulation.path.value,
+                "joints": tuple(articulation.joint_names),
+                "groups": tuple(
+                    {"name": group_name, "joints": tuple(joints)} for group_name, joints in articulation.groups
+                ),
+                "component_digest": articulation.component_digest,
+                "resource_digest": articulation.asset_sha256,
+            }
+            for articulation in projection.articulations
+        ),
+    }
+
+
+def _safe_exception_summary(error: BaseException, *, limit: int = 1024) -> str:
+    try:
+        message = str.__str__(str(error))
+    except BaseException:
+        message = "<unprintable exception>"
+    if len(message) > limit:
+        message = f"{message[:limit]}…"
+    return f"{type(error).__name__}: {message}"
+
+
+__all__ = (
+    "ProviderEntryPointSource",
+    "UniRoboSimRuntimeBundle",
+    "compose_unirobosim_runtime",
+)
