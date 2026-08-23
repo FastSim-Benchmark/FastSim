@@ -1,0 +1,485 @@
+from __future__ import annotations
+
+import math
+from dataclasses import replace
+
+import pytest
+
+import fastsim.integrations.unirobosim.projection as projection_module
+from fastsim.integrations.unirobosim.projection import project_execution_plan
+from fastsim.plan import ExecutionPlan, ResolvedComponent, content_digest, freeze, thaw
+from fastsim.plan.immutable import PortableValueError
+from fastsim.runtime import RuntimeInvariantError
+
+
+def _seal(plan: ExecutionPlan) -> ExecutionPlan:
+    return replace(plan, digest=content_digest(plan.to_dict(include_digest=False, portable=True)))
+
+
+def _fluid_params() -> dict[str, object]:
+    return {
+        "source": {
+            "type": "box_grid",
+            "min_xyz_m": [0.0, 0.0, 0.0],
+            "max_xyz_m": [0.02, 0.01, 0.01],
+            "spacing_m": 0.01,
+        },
+        "material": {
+            "density_kg_m3": 1000.0,
+            "dynamic_viscosity_pa_s": 0.001,
+            "surface_tension_n_m": 0.072,
+        },
+    }
+
+
+def _camera_params() -> dict[str, object]:
+    return {
+        "width_px": 1280,
+        "height_px": 720,
+        "modalities": ["rgb"],
+        "horizontal_fov_degrees": 58.0,
+        "near_plane_m": 0.05,
+        "far_plane_m": 20.0,
+    }
+
+
+def _camera_semantics() -> dict[str, object]:
+    return {
+        "sensor_type": "camera",
+        "channels": {
+            "rgb": {
+                "dtype": "uint8",
+                "shape": [1, 720, 1280, 3],
+                "unit": "pixel",
+                "frame": "sensor",
+            }
+        },
+    }
+
+
+def _component(
+    plan: ExecutionPlan,
+    *,
+    identity: str,
+    kind: str,
+    digest_character: str,
+    params: dict[str, object],
+    semantics: dict[str, object],
+) -> ResolvedComponent:
+    return ResolvedComponent(
+        requested=identity,
+        identity=identity,
+        version="1.0.0",
+        kind=kind,
+        manifest_sha256=digest_character * 64,
+        manifest_source=f"/components/{kind}.yaml",
+        variant=plan.backend,
+        capabilities=(),
+        requires=(),
+        semantics=freeze(semantics),
+        defaults=freeze({"params": params}),
+        config_schema=freeze({}),
+        resources=(),
+    )
+
+
+def _entity(
+    component: ResolvedComponent,
+    *,
+    entity_id: str,
+    params: dict[str, object],
+    semantics: dict[str, object],
+    xyz_m: tuple[float, float, float],
+) -> dict[str, object]:
+    return {
+        "capabilities": [],
+        "component": {
+            "identity": component.identity,
+            "manifest_sha256": component.manifest_sha256,
+            "variant": component.variant,
+            "version": component.version,
+        },
+        "enabled": True,
+        "id": entity_id,
+        "initial_state": {},
+        "kind": component.kind,
+        "mount": None,
+        "params": params,
+        "pose": {"quat_xyzw": [0.0, 0.0, 0.0, 1.0], "xyz_m": list(xyz_m)},
+        "resources": [],
+        "scale": [1.0, 1.0, 1.0],
+        "semantics": semantics,
+    }
+
+
+def _with_procedural_entities(plan: ExecutionPlan) -> ExecutionPlan:
+    fluid_params = _fluid_params()
+    fluid_semantics = {"model": "particle_fluid"}
+    camera_params = _camera_params()
+    camera_semantics = _camera_semantics()
+    fluid_component = _component(
+        plan,
+        identity="fluid://fastsim/water-box",
+        kind="fluid",
+        digest_character="d",
+        params=fluid_params,
+        semantics=fluid_semantics,
+    )
+    camera_component = _component(
+        plan,
+        identity="sensor://fastsim/scene-camera-rgb-720p",
+        kind="sensor",
+        digest_character="e",
+        params=camera_params,
+        semantics=camera_semantics,
+    )
+    entities = thaw(plan.entities)
+    entities["fluids.water"] = _entity(
+        fluid_component,
+        entity_id="fluids.water",
+        params=fluid_params,
+        semantics=fluid_semantics,
+        xyz_m=(0.0, 0.0, 1.3),
+    )
+    entities["sensors.scene_camera"] = _entity(
+        camera_component,
+        entity_id="sensors.scene_camera",
+        params=camera_params,
+        semantics=camera_semantics,
+        xyz_m=(2.4, -3.6, 1.8),
+    )
+    scene = thaw(plan.scenario.scene)
+    scene["fluids"] = {"water": entities["fluids.water"]}
+    scene["sensors"] = {"scene_camera": entities["sensors.scene_camera"]}
+    scenario = replace(
+        plan.scenario,
+        scene=freeze(scene),
+        digest=content_digest(
+            {
+                "behavior": None,
+                "evaluation": None,
+                "scene": scene,
+                "schema": plan.scenario.schema,
+            }
+        ),
+    )
+    return _seal(
+        replace(
+            plan,
+            scenario=scenario,
+            entities=freeze(entities),
+            components=(*plan.components, fluid_component, camera_component),
+        )
+    )
+
+
+def _replace_entity_data(
+    plan: ExecutionPlan,
+    entity_id: str,
+    *,
+    params: dict[str, object] | None = None,
+    semantics: dict[str, object] | None = None,
+    resources: tuple[object, ...] | None = None,
+) -> ExecutionPlan:
+    entities = thaw(plan.entities)
+    group, name = entity_id.split(".", maxsplit=1)
+    if params is not None:
+        entities[entity_id]["params"] = params
+    if semantics is not None:
+        entities[entity_id]["semantics"] = semantics
+    if resources is not None:
+        entities[entity_id]["resources"] = [item.to_scenario_dict() for item in resources]
+    scene = thaw(plan.scenario.scene)
+    scene[group][name] = entities[entity_id]
+    components = list(plan.components)
+    identity = entities[entity_id]["component"]["identity"]
+    for index, component in enumerate(components):
+        if component.identity != identity:
+            continue
+        updates: dict[str, object] = {}
+        if semantics is not None:
+            updates["semantics"] = freeze(semantics)
+        if resources is not None:
+            updates["resources"] = resources
+        components[index] = replace(component, **updates)
+    scenario = replace(
+        plan.scenario,
+        scene=freeze(scene),
+        digest=content_digest(
+            {
+                "behavior": None,
+                "evaluation": None,
+                "scene": scene,
+                "schema": plan.scenario.schema,
+            }
+        ),
+    )
+    return _seal(replace(plan, scenario=scenario, entities=freeze(entities), components=tuple(components)))
+
+
+def test_fluid_and_camera_lower_to_zero_asset_world_entities_without_polluting_asset_projection(plan_factory) -> None:
+    projection = project_execution_plan(_with_procedural_entities(plan_factory()))
+
+    assert tuple(item.entity_id for item in projection.entities) == ("robots.franka",)
+    assert tuple(item.entity_id for item in projection.fluids) == ("fluids.water",)
+    assert tuple(item.entity_id for item in projection.cameras) == ("sensors.scene_camera",)
+    assert projection.fluid("fluids.water").path.value == "/fluids/water"
+    assert projection.camera("sensors.scene_camera").path.value == "/sensors/scene_camera"
+    with pytest.raises(KeyError):
+        projection.entity("fluids.water")
+
+    world_entities = {item.path.value: item for item in projection.world_spec.entities}
+    assert set(world_entities) == {"/robots/franka", "/fluids/water", "/sensors/scene_camera"}
+    assert len(world_entities) == len(projection.world_spec.entities)
+    fluid_entity = world_entities["/fluids/water"]
+    assert fluid_entity.kind.value == "particle_fluid"
+    assert fluid_entity.asset_uri is None
+    camera_entity = world_entities["/sensors/scene_camera"]
+    assert camera_entity.kind.value == "camera_sensor"
+    assert camera_entity.asset_uri is None
+
+    requirements = {item.capability.value for item in projection.world_spec.requirements}
+    assert {"state.fluid.particles@1", "sensor.camera@1", "sensor.camera.rgb@1"} <= requirements
+
+
+def test_box_grid_order_radius_mass_and_zero_velocity_are_exact_and_repeatable(plan_factory) -> None:
+    plan = _with_procedural_entities(plan_factory())
+    first = project_execution_plan(plan)
+    second = project_execution_plan(plan)
+    fluid = first.fluid("fluids.water")
+
+    assert fluid.particle_count == 12
+    assert fluid.initial_positions_m.shape == (12, 3)
+    assert fluid.initial_positions_m.nested() == (
+        (0.0, 0.0, 0.0),
+        (0.01, 0.0, 0.0),
+        (0.02, 0.0, 0.0),
+        (0.0, 0.01, 0.0),
+        (0.01, 0.01, 0.0),
+        (0.02, 0.01, 0.0),
+        (0.0, 0.0, 0.01),
+        (0.01, 0.0, 0.01),
+        (0.02, 0.0, 0.01),
+        (0.0, 0.01, 0.01),
+        (0.01, 0.01, 0.01),
+        (0.02, 0.01, 0.01),
+    )
+    assert fluid.initial_velocities_m_s.values == (0.0,) * 36
+    assert fluid.particle_radius_m == 0.01 * 6.0 / 7.0
+    assert fluid.particle_mass_kg == 1000.0 * 0.01**3
+    assert first.world_spec.canonical_json == second.world_spec.canonical_json
+    assert first.fluid("fluids.water").initial_positions_m == second.fluid("fluids.water").initial_positions_m
+
+
+def test_camera_projection_is_exact_720p_rgb_world_pose(plan_factory) -> None:
+    projection = project_execution_plan(_with_procedural_entities(plan_factory()))
+    camera = projection.camera("sensors.scene_camera")
+    spec = next(item for item in projection.world_spec.entities if item.path.value == "/sensors/scene_camera")
+
+    assert camera.pose.position == (2.4, -3.6, 1.8)
+    assert camera.width_px == 1280
+    assert camera.height_px == 720
+    assert camera.modalities == ("rgb",)
+    assert camera.horizontal_fov_degrees == 58.0
+    assert camera.near_plane_m == 0.05
+    assert camera.far_plane_m == 20.0
+    assert spec.camera is not None
+    assert spec.camera.to_dict() == {
+        "width_px": 1280,
+        "height_px": 720,
+        "modalities": ["rgb"],
+        "horizontal_fov_degrees": 58.0,
+        "near_plane_m": 0.05,
+        "far_plane_m": 20.0,
+    }
+
+
+@pytest.mark.parametrize(
+    ("mutate", "message"),
+    [
+        (lambda value: value["source"].update({"min_xyz_m": [0.0, 0.0]}), "min_xyz_m"),
+        (lambda value: value["source"].update({"max_xyz_m": [0.0, 0.01, 0.01]}), "greater than"),
+        (lambda value: value["source"].update({"spacing_m": 0.0}), "spacing_m"),
+        (lambda value: value["source"].update({"spacing_m": True}), "spacing_m"),
+        (lambda value: value["source"].update({"type": "sphere"}), "source.type"),
+        (lambda value: value["source"].update({"unknown": 1}), "source must contain exactly"),
+        (
+            lambda value: value["source"].update(
+                {"min_xyz_m": [0.0, 0.0, 0.0], "max_xyz_m": [1.0, 1.0, 1.0], "spacing_m": 0.001}
+            ),
+            "generated particle count",
+        ),
+        (lambda value: value["material"].update({"density_kg_m3": 0.0}), "density_kg_m3"),
+        (lambda value: value["material"].update({"dynamic_viscosity_pa_s": -1.0}), "dynamic_viscosity"),
+        (lambda value: value.update({"unknown": {}}), "exactly source and material"),
+    ],
+)
+def test_fluid_params_fail_closed_before_allocation(plan_factory, mutate, message: str) -> None:
+    plan = _with_procedural_entities(plan_factory())
+    params = _fluid_params()
+    mutate(params)
+
+    with pytest.raises(RuntimeInvariantError, match=message):
+        project_execution_plan(_replace_entity_data(plan, "fluids.water", params=params))
+
+
+@pytest.mark.parametrize(
+    ("entity_id", "params", "message"),
+    [
+        (
+            "fluids.water",
+            {
+                **_fluid_params(),
+                "source": {**_fluid_params()["source"], "max_xyz_m": [math.inf, 1.0, 1.0]},
+            },
+            "finite",
+        ),
+        (
+            "fluids.water",
+            {
+                **_fluid_params(),
+                "material": {**_fluid_params()["material"], "surface_tension_n_m": math.nan},
+            },
+            "finite",
+        ),
+        (
+            "sensors.scene_camera",
+            {**_camera_params(), "horizontal_fov_degrees": math.nan},
+            "finite",
+        ),
+    ],
+)
+def test_nonfinite_procedural_values_are_rejected_by_immutable_plan_boundary(
+    plan_factory, entity_id: str, params: dict[str, object], message: str
+) -> None:
+    plan = _with_procedural_entities(plan_factory())
+    with pytest.raises(PortableValueError, match=message):
+        _replace_entity_data(plan, entity_id, params=params)
+
+
+def test_fluid_derived_underflow_and_unresolvable_grid_precision_fail_closed(plan_factory) -> None:
+    plan = _with_procedural_entities(plan_factory())
+    underflow = _fluid_params()
+    underflow["source"] = {
+        "type": "box_grid",
+        "min_xyz_m": [0.0, 0.0, 0.0],
+        "max_xyz_m": [2e-200, 2e-200, 2e-200],
+        "spacing_m": 1e-200,
+    }
+    with pytest.raises(RuntimeInvariantError, match="derived particle properties"):
+        project_execution_plan(_replace_entity_data(plan, "fluids.water", params=underflow))
+
+    precision = _fluid_params()
+    precision["source"] = {
+        "type": "box_grid",
+        "min_xyz_m": [1e16, 0.0, 0.0],
+        "max_xyz_m": [1e16 + 2.0, 0.02, 0.02],
+        "spacing_m": 1.0,
+    }
+    with pytest.raises(RuntimeInvariantError, match="too small for axis 0"):
+        project_execution_plan(_replace_entity_data(plan, "fluids.water", params=precision))
+
+
+@pytest.mark.parametrize(
+    ("mutate", "message"),
+    [
+        (lambda value: value.update({"width_px": True}), "width_px"),
+        (lambda value: value.update({"height_px": 0}), "height_px"),
+        (lambda value: value.update({"modalities": ["depth"]}), "modalities"),
+        (lambda value: value.update({"horizontal_fov_degrees": 180.0}), "horizontal_fov_degrees"),
+        (lambda value: value.update({"near_plane_m": 0.0}), "near_plane_m"),
+        (lambda value: value.update({"far_plane_m": 0.01}), "far_plane_m"),
+        (lambda value: value.update({"width_px": 100_000, "height_px": 100_000}), "payload exceeds"),
+        (lambda value: value.update({"unknown": 1}), "camera params must contain exactly"),
+    ],
+)
+def test_camera_params_fail_closed(plan_factory, mutate, message: str) -> None:
+    plan = _with_procedural_entities(plan_factory())
+    params = _camera_params()
+    mutate(params)
+
+    with pytest.raises(RuntimeInvariantError, match=message):
+        project_execution_plan(_replace_entity_data(plan, "sensors.scene_camera", params=params))
+
+
+@pytest.mark.parametrize(
+    ("semantics", "message"),
+    [
+        ({"sensor_type": "lidar", "channels": _camera_semantics()["channels"]}, "sensor_type"),
+        ({"sensor_type": "camera", "channels": {}}, "channels must contain exactly rgb"),
+        (
+            {
+                "sensor_type": "camera",
+                "channels": {
+                    "rgb": {"dtype": "float32", "shape": [1, 720, 1280, 3], "unit": "pixel", "frame": "sensor"}
+                },
+            },
+            "must use dtype uint8",
+        ),
+        (
+            {
+                "sensor_type": "camera",
+                "channels": {"rgb": {"dtype": "uint8", "shape": [720, 1280, 3], "unit": "pixel", "frame": "sensor"}},
+            },
+            "shape must equal",
+        ),
+    ],
+)
+def test_camera_semantics_fail_closed(plan_factory, semantics: dict[str, object], message: str) -> None:
+    plan = _with_procedural_entities(plan_factory())
+    with pytest.raises(RuntimeInvariantError, match=message):
+        project_execution_plan(_replace_entity_data(plan, "sensors.scene_camera", semantics=semantics))
+
+
+def test_procedural_entities_reject_resources_and_invalid_params_before_api_import(plan_factory, monkeypatch) -> None:
+    plan = _with_procedural_entities(plan_factory())
+    robot_resource = plan.components[0].resources[0]
+    with pytest.raises(RuntimeInvariantError, match="procedural component must have zero resources"):
+        project_execution_plan(_replace_entity_data(plan, "fluids.water", resources=(robot_resource,)))
+
+    params = _fluid_params()
+    params["source"]["spacing_m"] = 0.0
+    imported = False
+
+    def fail_import(name: str):
+        nonlocal imported
+        imported = True
+        raise AssertionError(name)
+
+    monkeypatch.setattr(projection_module, "import_module", fail_import)
+    with pytest.raises(RuntimeInvariantError, match="spacing_m"):
+        project_execution_plan(_replace_entity_data(plan, "fluids.water", params=params))
+    assert imported is False
+
+
+def test_disabled_procedural_entities_do_not_allocate_or_enter_projection(plan_factory, monkeypatch) -> None:
+    plan = _with_procedural_entities(plan_factory())
+    entities = thaw(plan.entities)
+    entities["fluids.water"]["enabled"] = False
+    entities["sensors.scene_camera"]["enabled"] = False
+    scene = thaw(plan.scenario.scene)
+    scene["fluids"]["water"] = entities["fluids.water"]
+    scene["sensors"]["scene_camera"] = entities["sensors.scene_camera"]
+    scenario = replace(
+        plan.scenario,
+        scene=freeze(scene),
+        digest=content_digest(
+            {
+                "behavior": None,
+                "evaluation": None,
+                "scene": scene,
+                "schema": plan.scenario.schema,
+            }
+        ),
+    )
+    plan = _seal(replace(plan, entities=freeze(entities), scenario=scenario))
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError((args, kwargs))
+
+    monkeypatch.setattr(projection_module, "_project_particle_fluid", unexpected)
+    monkeypatch.setattr(projection_module, "_project_camera", unexpected)
+    projection = project_execution_plan(plan)
+    assert projection.fluids == ()
+    assert projection.cameras == ()
+    assert tuple(item.path.value for item in projection.world_spec.entities) == ("/robots/franka",)

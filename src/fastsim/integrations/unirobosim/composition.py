@@ -23,8 +23,9 @@ from fastsim.control import (
     TerminalPolicy,
 )
 from fastsim.plan import ExecutionPlan
-from fastsim.runtime import RuntimeKernel, RuntimeOptions, RuntimeService
+from fastsim.runtime import RuntimeKernel, RuntimeOptions, RuntimeService, SimulationQueryService
 
+from ._simulation_query import _SimulationQueryRoot
 from .adapter import _UniRoboSimAdapter
 from .discovery import ProviderEntryPointSource
 from .projection import UniRoboSimProjection, observation_providers, project_execution_plan
@@ -41,8 +42,10 @@ class UniRoboSimRuntimeBundle:
         "__kernel",
         "__planning_raw",
         "__projection_evidence",
+        "__simulation_root",
         "control",
         "runtime",
+        "simulation",
     )
 
     def __init__(
@@ -54,6 +57,7 @@ class UniRoboSimRuntimeBundle:
         adapter: _UniRoboSimAdapter,
         executor: ControlChunkExecutor,
         planning_raw: object | None,
+        simulation_root: _SimulationQueryRoot,
     ) -> None:
         self.__kernel = runtime
         self.runtime = RuntimeService(runtime)
@@ -61,6 +65,8 @@ class UniRoboSimRuntimeBundle:
         self.__adapter = adapter
         self.__executor = executor
         self.__planning_raw = planning_raw
+        self.__simulation_root = simulation_root
+        self.simulation: SimulationQueryService = simulation_root.service
         self.__projection_evidence = _portable_projection_evidence(projection)
         self.__close_lock = threading.Lock()
 
@@ -106,6 +112,9 @@ class UniRoboSimRuntimeBundle:
                 self.runtime.close(timeout=timeout)
             except BaseException as error:
                 failures.append(error)
+            simulation_root = getattr(self, "_UniRoboSimRuntimeBundle__simulation_root", None)
+            if simulation_root is not None:
+                simulation_root._close()
             try:
                 self.control.close(timeout=timeout)
             except BaseException as error:
@@ -181,6 +190,7 @@ def _compose_unirobosim_runtime(
         raise ValueError("executor_options.rate_policy must equal ExecutionPlan.runtime.rate_policy")
 
     adapter = _UniRoboSimAdapter(projection, entry_points=entry_points)
+    simulation_root = _SimulationQueryRoot(run_id=run_id, projection=projection)
     capabilities = PlanControlCapabilities(projection)
     dependencies = PlanWorldDependencies(projection, generation=lambda: adapter.generation)
     executor = ControlChunkExecutor(
@@ -217,6 +227,7 @@ def _compose_unirobosim_runtime(
     )
     if planning_raw is not None:
         cast(Any, planning_raw)._bind_authority_reads(runtime.submit_authority_read, lambda: runtime.snapshot)
+    simulation_root._bind_authority_reads(runtime.submit_authority_read, lambda: runtime.snapshot)
     executor.bind_authority_submitter(runtime.submit_authority)
     for provider in observation_providers(projection):
         runtime.observations.register(provider)
@@ -227,6 +238,7 @@ def _compose_unirobosim_runtime(
         adapter=adapter,
         executor=executor,
         planning_raw=planning_raw,
+        simulation_root=simulation_root,
     )
 
 

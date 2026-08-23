@@ -95,6 +95,16 @@ from .service import (
     RuntimeServiceError,
     WorldStateService,
 )
+from .simulation_query import (
+    SIMULATION_QUERY_PAYLOAD_LIMIT_BYTES,
+    SIMULATION_QUERY_SERVICE_ID,
+    SIMULATION_QUERY_SERVICE_KEY,
+    CameraRgbFrame,
+    ParticleFluidSnapshot,
+    SimulationQueryError,
+    SimulationQueryErrorCode,
+    SimulationQueryService,
+)
 from .tickets import RuntimeTicket
 from .world_state import (
     WORLD_STATE_SCHEMA_VERSION,
@@ -106,6 +116,9 @@ from .world_state import (
 )
 
 __all__ = [
+    "SIMULATION_QUERY_PAYLOAD_LIMIT_BYTES",
+    "SIMULATION_QUERY_SERVICE_ID",
+    "SIMULATION_QUERY_SERVICE_KEY",
     "WORLD_STATE_SCHEMA_VERSION",
     "AuthorityCloseReason",
     "AuthorityCommand",
@@ -129,6 +142,7 @@ __all__ = [
     "BackendTick",
     "CallbackExecutionError",
     "CallbackFailurePolicy",
+    "CameraRgbFrame",
     "CancellationRequestedError",
     "CancellationToken",
     "CollectionResult",
@@ -157,6 +171,7 @@ __all__ = [
     "ObservationStaleError",
     "ObservationStreamItem",
     "ObservationSubscription",
+    "ParticleFluidSnapshot",
     "ProviderFailure",
     "ProviderFailurePolicy",
     "ProviderLifecycleContext",
@@ -179,6 +194,9 @@ __all__ = [
     "RuntimeSnapshot",
     "RuntimeState",
     "RuntimeTicket",
+    "SimulationQueryError",
+    "SimulationQueryErrorCode",
+    "SimulationQueryService",
     "SubscriptionOverflowPolicy",
     "TerminalOperationSupersededError",
     "ThreadAffinityError",

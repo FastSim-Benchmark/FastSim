@@ -144,7 +144,9 @@ class _AuthorityReadFailureKind(StrEnum):
     REPRESENTATION = "representation"
     UNAVAILABLE = "unavailable"
     INTEGRITY = "integrity"
+    PAYLOAD_TOO_LARGE = "payload_too_large"
     STALE_GENERATION = "stale_generation"
+    UNSUPPORTED = "unsupported"
 
 
 @dataclass(frozen=True, slots=True, init=False)

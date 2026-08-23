@@ -27,10 +27,14 @@ from fastsim.control import (
 from fastsim.control.errors import ControlBackendError
 from fastsim.plan import ExecutionPlan, content_digest
 from fastsim.runtime import (
+    SIMULATION_QUERY_PAYLOAD_LIMIT_BYTES,
     AuthorityGuard,
     BackendTick,
+    CameraRgbFrame,
     ObservationMissingError,
+    ParticleFluidSnapshot,
     RuntimeInvariantError,
+    RuntimeSnapshot,
     ThreadAffinityError,
     WorldStateFieldSchema,
     WorldStateValue,
@@ -45,7 +49,7 @@ from fastsim.runtime._validation import (
 
 from .asset_validation import LocalArticulationAssetError, validate_local_articulation_asset
 from .discovery import PROVIDER_ENTRY_POINT_GROUP, ProviderEntryPoint, ProviderEntryPointSource
-from .projection import ProjectedArticulation, UniRoboSimProjection
+from .projection import ProjectedArticulation, ProjectedCamera, ProjectedParticleFluid, UniRoboSimProjection
 
 _POSITION_CONTROLLER = "joint.passthrough@1"
 _POSITION_SPACE = "joint.position@1"
@@ -83,6 +87,18 @@ _PUBLIC_DIAGNOSTICS_MAX_NODES = (
 @dataclass(frozen=True, slots=True)
 class _LiveArticulation:
     projected: ProjectedArticulation
+    handle: object
+
+
+@dataclass(frozen=True, slots=True)
+class _LiveParticleFluid:
+    projected: ProjectedParticleFluid
+    handle: object
+
+
+@dataclass(frozen=True, slots=True)
+class _LiveCamera:
+    projected: ProjectedCamera
     handle: object
 
 
@@ -158,6 +174,16 @@ class _PlanningDeltaContinuityFault(RuntimeError):
     """Stable signal requesting a full planning-scene recapture."""
 
 
+class _SimulationQueryFault(RuntimeError):
+    """Bounded expected simulator-query failure without native references."""
+
+    __slots__ = ("kind",)
+
+    def __init__(self, kind: str, message: str) -> None:
+        self.kind = kind
+        super().__init__(message)
+
+
 class _UniRoboSimAdapter(AuthorityActuationPort):
     """Own exactly one Provider, Session and World on one authority thread."""
 
@@ -180,6 +206,8 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._session: object | None = None
         self._world: object | None = None
         self._live: dict[str, _LiveArticulation] = {}
+        self._live_fluids: dict[str, _LiveParticleFluid] = {}
+        self._live_cameras: dict[str, _LiveCamera] = {}
         self._generation = 0
         self._local_tick = 0
         self._native_origin_step = 0
@@ -202,6 +230,8 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._runtime_diagnostics_trace: deque[dict[str, object]] = deque(maxlen=_RUNTIME_DIAGNOSTICS_TRACE_CAPACITY)
         self._runtime_diagnostics_trace_dropped = 0
         self._native_state_reads = 0
+        self._native_fluid_reads = 0
+        self._native_camera_reads = 0
         self._native_commands = 0
         self._world_close_attempts = 0
         self._session_close_attempts = 0
@@ -686,8 +716,12 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                     "native_origin_step": self._native_origin_step,
                     "native_origin_time_s": self._native_origin_time,
                     "native_state_reads": self._native_state_reads,
+                    "native_fluid_reads": self._native_fluid_reads,
+                    "native_camera_reads": self._native_camera_reads,
                     "native_commands": self._native_commands,
                     "live_entity_count": len(self._live),
+                    "live_fluid_count": len(self._live_fluids),
+                    "live_camera_count": len(self._live_cameras),
                     "state_cache_entry_count": len(self._state_cache),
                     "persistent_target_count": len(self._persistent_targets),
                     "world_close_attempts": self._world_close_attempts,
@@ -908,6 +942,8 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                 "reset", self._projection.backend.alias, "FastSim reset seed must be an integer"
             ) from error
         self._live.clear()
+        self._live_fluids.clear()
+        self._live_cameras.clear()
         self._invalidate_caches()
         self._persistent_targets.clear()
         try:
@@ -932,6 +968,8 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         except BaseException:
             self._state = "failed"
             self._live.clear()
+            self._live_fluids.clear()
+            self._live_cameras.clear()
             self._invalidate_caches()
             self._persistent_targets.clear()
             raise
@@ -1032,6 +1070,167 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         if axis_index is None:
             return values.copy()
         return values[axis_index : axis_index + 1].copy()
+
+    def _simulation_camera_rgb(self, entity_id: str, context: RuntimeSnapshot) -> CameraRgbFrame:
+        """Read one packed RGB frame on authority without advancing physics."""
+
+        self._validate_simulation_query_context(entity_id, context, group="sensors")
+        live = self._live_cameras.get(entity_id)
+        if live is None:
+            raise _SimulationQueryFault("lookup", "camera entity is not represented by the active Plan") from None
+        api = _api()
+        world = cast(Any, self._required_world())
+        before = self._simulation_query_native_tick("simulation.camera_rgb")
+        try:
+            sample = world.read_sensor(live.handle)
+        except BaseException as error:
+            _scrub_exception(error)
+            raise _SimulationQueryFault("unavailable", "camera read failed") from None
+        self._native_camera_reads += 1
+        after = self._simulation_query_native_tick("simulation.camera_rgb")
+        try:
+            if (
+                not isinstance(sample, api.SensorSample)
+                or sample.handle != live.handle
+                or sample.tick != before
+                or after != before
+                or len(sample.channels) != 1
+            ):
+                raise _SimulationQueryFault("integrity", "camera sample envelope is invalid")
+            channel = sample.channels[0]
+            data = channel.data
+            expected_shape = (1, live.projected.height_px, live.projected.width_px, 3)
+            if (
+                channel.modality is not api.CameraModality.RGB
+                or not isinstance(data, api.ArrayValue)
+                or data.shape != expected_shape
+                or data.dtype != "uint8"
+                or data.device != "cpu"
+                or data.is_packed is not True
+            ):
+                raise _SimulationQueryFault("integrity", "camera RGB channel is invalid or unpacked")
+            expected_bytes = live.projected.width_px * live.projected.height_px * 3
+            if expected_bytes > SIMULATION_QUERY_PAYLOAD_LIMIT_BYTES:
+                raise _SimulationQueryFault("payload_too_large", "camera RGB payload exceeds 64 MiB")
+            payload = data.to_bytes()
+            if type(payload) is not bytes or len(payload) != expected_bytes:
+                raise _SimulationQueryFault("integrity", "camera RGB byte payload is invalid")
+            return CameraRgbFrame(
+                run_id=context.run_id,
+                generation=context.generation,
+                sim_tick=context.tick,
+                sim_time_s=context.sim_time_seconds,
+                entity_id=entity_id,
+                width_px=live.projected.width_px,
+                height_px=live.projected.height_px,
+                data=payload,
+            )
+        except _SimulationQueryFault:
+            raise
+        except BaseException as error:
+            _scrub_exception(error)
+            raise _SimulationQueryFault("integrity", "camera sample validation failed") from None
+
+    def _simulation_particle_fluid(
+        self,
+        entity_id: str,
+        context: RuntimeSnapshot,
+    ) -> ParticleFluidSnapshot:
+        """Read one detached fluid snapshot on authority without advancing physics."""
+
+        self._validate_simulation_query_context(entity_id, context, group="fluids")
+        live = self._live_fluids.get(entity_id)
+        if live is None:
+            raise _SimulationQueryFault(
+                "lookup", "particle-fluid entity is not represented by the active Plan"
+            ) from None
+        api = _api()
+        world = cast(Any, self._required_world())
+        before = self._simulation_query_native_tick("simulation.particle_fluid")
+        try:
+            state = world.read_particle_fluid(live.handle)
+        except BaseException as error:
+            _scrub_exception(error)
+            raise _SimulationQueryFault("unavailable", "particle-fluid read failed") from None
+        self._native_fluid_reads += 1
+        after = self._simulation_query_native_tick("simulation.particle_fluid")
+        try:
+            if not isinstance(state, api.ParticleFluidState):
+                raise _SimulationQueryFault("integrity", "particle-fluid state envelope is invalid")
+            particle_count = live.projected.particle_count
+            expected_shape = (1, particle_count, 3)
+            positions = state.particle_positions_m
+            velocities = state.particle_velocities_m_s
+            if (
+                state.tick != before
+                or after != before
+                or not isinstance(positions, api.ArrayValue)
+                or not isinstance(velocities, api.ArrayValue)
+                or positions.shape != expected_shape
+                or velocities.shape != expected_shape
+                or positions.dtype not in {"float32", "float64"}
+                or velocities.dtype not in {"float32", "float64"}
+                or positions.device != "cpu"
+                or velocities.device != "cpu"
+            ):
+                raise _SimulationQueryFault("integrity", "particle-fluid state envelope is invalid")
+            byte_count = particle_count * 3 * 8 * 2
+            if byte_count > SIMULATION_QUERY_PAYLOAD_LIMIT_BYTES:
+                raise _SimulationQueryFault("payload_too_large", "particle-fluid payload exceeds 64 MiB")
+            position_array = np.asarray(positions.values, dtype=np.float64).reshape(expected_shape)[0]
+            velocity_array = np.asarray(velocities.values, dtype=np.float64).reshape(expected_shape)[0]
+            return ParticleFluidSnapshot(
+                run_id=context.run_id,
+                generation=context.generation,
+                sim_tick=context.tick,
+                sim_time_s=context.sim_time_seconds,
+                entity_id=entity_id,
+                particle_count=particle_count,
+                positions_m=position_array,
+                velocities_m_s=velocity_array,
+            )
+        except _SimulationQueryFault:
+            raise
+        except BaseException as error:
+            _scrub_exception(error)
+            raise _SimulationQueryFault("integrity", "particle-fluid state validation failed") from None
+
+    def _validate_simulation_query_context(
+        self,
+        entity_id: str,
+        context: RuntimeSnapshot,
+        *,
+        group: str,
+    ) -> None:
+        self._require_prepared(f"simulation.{group}")
+        if type(entity_id) is not str or not entity_id.startswith(f"{group}."):
+            raise _SimulationQueryFault("lookup", "simulation query entity identifier is invalid") from None
+        if type(context) is not RuntimeSnapshot or context.generation != self._generation:
+            raise _SimulationQueryFault("stale_generation", "simulation query generation is stale") from None
+        expected_time = self._local_tick * self._projection.physics_dt_seconds
+        if context.tick != self._local_tick or not math.isclose(
+            context.sim_time_seconds, expected_time, rel_tol=1e-12, abs_tol=1e-12
+        ):
+            raise _SimulationQueryFault("integrity", "simulation query Runtime tick is inconsistent") from None
+
+    def _simulation_query_native_tick(self, operation: str) -> object:
+        try:
+            tick = self._native_tick(operation)
+            expected_step = self._native_origin_step + self._local_tick
+            expected_time = self._native_origin_time + self._local_tick * self._projection.physics_dt_seconds
+            if tick.step_index != expected_step or not math.isclose(
+                tick.sim_time_seconds,
+                expected_time,
+                rel_tol=1e-12,
+                abs_tol=1e-12,
+            ):
+                raise _SimulationQueryFault("integrity", "native query tick is outside the FastSim envelope")
+            return tick
+        except _SimulationQueryFault:
+            raise
+        except BaseException as error:
+            _scrub_exception(error)
+            raise _SimulationQueryFault("unavailable", "native query tick is unavailable") from None
 
     def apply_control(self, frame: AppliedControlFrame) -> None:
         self._require_control_ready("apply_control")
@@ -1344,44 +1543,59 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
 
     def _resolve_all(self) -> None:
         api = _api()
-        world = self._required_world()
         resolved: dict[str, _LiveArticulation] = {}
         for projected in self._projection.articulations:
-            handle = _invoke(
-                "resolve", self._projection.backend.alias, lambda projected=projected: world.resolve(projected.path)
-            )
-            if not isinstance(handle, api.EntityHandle):
-                raise _runtime_error("resolve", self._projection.backend.alias, "World returned an invalid handle")
-            identity = _invoke(
-                "resolve.identity",
-                self._projection.backend.alias,
-                lambda handle=handle, world=world, session=self._session: (
-                    handle.provider_id,
-                    handle.world_id,
-                    handle.generation,
-                    handle.path,
-                    handle.entity_kind,
-                    handle.session_id,
-                    world.world_id,
-                    world.generation,
-                    session.session_id,
-                ),
-            )
-            handle_identity = identity[:6]
-            world_id, world_generation, session_id = identity[6:]
-            expected = (
-                self._provider_id,
-                world_id,
-                world_generation,
-                projected.path,
-                api.EntityKind.ARTICULATION,
-                session_id,
-            )
-            if handle_identity != expected:
-                raise _runtime_error("resolve", self._projection.backend.alias, "resolved handle has foreign identity")
+            handle = self._resolve_one(projected.path, api.EntityKind.ARTICULATION)
             resolved[projected.entity_id] = _LiveArticulation(projected, handle)
             self._record(f"entity.resolved:{projected.entity_id}")
+        resolved_fluids: dict[str, _LiveParticleFluid] = {}
+        for projected in self._projection.fluids:
+            handle = self._resolve_one(projected.path, api.EntityKind.PARTICLE_FLUID)
+            resolved_fluids[projected.entity_id] = _LiveParticleFluid(projected, handle)
+            self._record(f"entity.resolved:{projected.entity_id}")
+        resolved_cameras: dict[str, _LiveCamera] = {}
+        for projected in self._projection.cameras:
+            handle = self._resolve_one(projected.path, api.EntityKind.CAMERA_SENSOR)
+            resolved_cameras[projected.entity_id] = _LiveCamera(projected, handle)
+            self._record(f"entity.resolved:{projected.entity_id}")
         self._live = resolved
+        self._live_fluids = resolved_fluids
+        self._live_cameras = resolved_cameras
+
+    def _resolve_one(self, path: object, expected_kind: object) -> object:
+        api = _api()
+        world = self._required_world()
+        handle = _invoke("resolve", self._projection.backend.alias, lambda: world.resolve(path))
+        if not isinstance(handle, api.EntityHandle):
+            raise _runtime_error("resolve", self._projection.backend.alias, "World returned an invalid handle")
+        identity = _invoke(
+            "resolve.identity",
+            self._projection.backend.alias,
+            lambda handle=handle, world=world, session=self._session: (
+                handle.provider_id,
+                handle.world_id,
+                handle.generation,
+                handle.path,
+                handle.entity_kind,
+                handle.session_id,
+                world.world_id,
+                world.generation,
+                session.session_id,
+            ),
+        )
+        handle_identity = identity[:6]
+        world_id, world_generation, session_id = identity[6:]
+        expected = (
+            self._provider_id,
+            world_id,
+            world_generation,
+            path,
+            expected_kind,
+            session_id,
+        )
+        if handle_identity != expected:
+            raise _runtime_error("resolve", self._projection.backend.alias, "resolved handle has foreign identity")
+        return handle
 
     def _capture_state(self) -> None:
         key = (self._generation, self._local_tick)
@@ -1592,6 +1806,8 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                 if hasattr(self, name):
                     delattr(self, name)
         self._live.clear()
+        self._live_fluids.clear()
+        self._live_cameras.clear()
         self._invalidate_caches()
         self._persistent_targets.clear()
         return tuple(errors)
