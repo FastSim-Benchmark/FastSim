@@ -522,35 +522,38 @@ class ScopedPlanningCaptureGrant:
                 target_catalog_digest=target_digest,
                 expected_motion_entities=expected_motion_entities,
             )
-            submission = None
-            if planned.profile == "collision-aware":
-                expires = time.monotonic_ns() + _CAPTURE_TTL_NS
-                submission = PlanningSubmissionHandle(
-                    schema_version="fastsim-planning-submission/1",
-                    handle_id=f"planning-submit-{ordinal:08d}",
-                    run_id=planned.run_id,
-                    generation=planned.generation,
-                    plugin_instance_id=planned.plugin_instance_id,
-                    session_id=planned.session_id,
-                    expires_at_monotonic_ns=expires,
-                )
+            # Both profiles originate from the coherent planning publication
+            # plane, whose observation identity is intentionally separate from
+            # Runtime's ordinary observation registry.  A one-shot authority
+            # handle therefore seals static and collision-aware submissions;
+            # geometry presence remains governed by the profile itself.
+            expires = time.monotonic_ns() + _CAPTURE_TTL_NS
+            submission = PlanningSubmissionHandle(
+                schema_version="fastsim-planning-submission/1",
+                handle_id=f"planning-submit-{ordinal:08d}",
+                run_id=planned.run_id,
+                generation=planned.generation,
+                plugin_instance_id=planned.plugin_instance_id,
+                session_id=planned.session_id,
+                expires_at_monotonic_ns=expires,
+            )
 
-                def validate_chunk(chunk: ControlChunk) -> None:
-                    details = chunk.provenance.details.get("fastsim.planning_dependency")
-                    if not isinstance(details, Mapping) or dict(details) != dict(result.provenance_details):
-                        raise PlanningCaptureError(
-                            "PLANNING_SUBMISSION_MISMATCH",
-                            "control chunk planning provenance does not match revalidation",
-                        ) from None
-                    if chunk.dependency != result.dependency or chunk.observation != result.validated_observation_ref:
-                        raise PlanningCaptureError(
-                            "PLANNING_SUBMISSION_MISMATCH",
-                            "control chunk planning facts do not match revalidation",
-                        ) from None
+            def validate_chunk(chunk: ControlChunk) -> None:
+                details = chunk.provenance.details.get("fastsim.planning_dependency")
+                if not isinstance(details, Mapping) or dict(details) != dict(result.provenance_details):
+                    raise PlanningCaptureError(
+                        "PLANNING_SUBMISSION_MISMATCH",
+                        "control chunk planning provenance does not match revalidation",
+                    ) from None
+                if chunk.dependency != result.dependency or chunk.observation != result.validated_observation_ref:
+                    raise PlanningCaptureError(
+                        "PLANNING_SUBMISSION_MISMATCH",
+                        "control chunk planning facts do not match revalidation",
+                    ) from None
 
-                register_planning_submission(submission, planned.plan_digest, validate_chunk)
-                with self._lock:
-                    self._counters.submissions_issued += 1
+            register_planning_submission(submission, planned.plan_digest, validate_chunk)
+            with self._lock:
+                self._counters.submissions_issued += 1
             result_lease = _PlanningRevalidationLease(self, lease, validated, result, submission)
             try:
                 lease._retain_revalidation(result_lease)
@@ -588,7 +591,7 @@ class ScopedPlanningCaptureGrant:
             self._active = False
             captures = tuple(self._captures)
         for capture in captures:
-            await capture.close()
+            await capture._revoke()
 
 
 class _PlanningCaptureLease:
@@ -599,6 +602,7 @@ class _PlanningCaptureLease:
         "_lock",
         "_resources",
         "_revalidations",
+        "_revoked",
         "_view",
     )
 
@@ -608,6 +612,7 @@ class _PlanningCaptureLease:
         self._expires = time.monotonic_ns() + _CAPTURE_TTL_NS
         self._closed = False
         self._lock = threading.RLock()
+        self._revoked = False
         self._resources: list[ResolvedGeometryResource] = []
         self._revalidations: set[_PlanningRevalidationLease] = set()
 
@@ -615,7 +620,8 @@ class _PlanningCaptureLease:
     def view(self) -> PlanningCaptureView:
         with self._lock:
             if self._closed:
-                raise PlanningCaptureError("CAPTURE_CLOSED", "planning capture lease is closed") from None
+                code = "CAPTURE_REVOKED" if self._revoked else "CAPTURE_CLOSED"
+                raise PlanningCaptureError(code, "planning capture lease is closed") from None
         return self._view
 
     @property
@@ -625,7 +631,8 @@ class _PlanningCaptureLease:
     async def heartbeat(self) -> int:
         with self._lock:
             if self._closed:
-                raise PlanningCaptureError("CAPTURE_CLOSED", "planning capture lease is closed") from None
+                code = "CAPTURE_REVOKED" if self._revoked else "CAPTURE_CLOSED"
+                raise PlanningCaptureError(code, "planning capture lease is closed") from None
         self._grant._token.require_active(self._grant.service_id)
         self._expires = time.monotonic_ns() + _CAPTURE_TTL_NS
         return self._expires
@@ -646,8 +653,14 @@ class _PlanningCaptureLease:
     ) -> _PlanningRevalidationLease:
         with self._lock:
             if self._closed:
-                raise PlanningCaptureError("CAPTURE_CLOSED", "planning capture lease is closed") from None
+                code = "CAPTURE_REVOKED" if self._revoked else "CAPTURE_CLOSED"
+                raise PlanningCaptureError(code, "planning capture lease is closed") from None
         return await self._grant._revalidate(self, expected_motion_entities, timeout)
+
+    async def _revoke(self) -> None:
+        with self._lock:
+            self._revoked = True
+        await self.close()
 
     def _retain_resource(self, resource: ResolvedGeometryResource) -> None:
         with self._lock:
@@ -675,13 +688,24 @@ class _PlanningCaptureLease:
             self._resources.clear()
             revalidations = tuple(self._revalidations)
             self._revalidations.clear()
+        failure: BaseException | None = None
         for revalidation in revalidations:
-            await revalidation.close()
+            try:
+                await revalidation.close()
+            except BaseException as error:
+                if failure is None:
+                    failure = error
         for resource in resources:
-            if not resource.closed:
-                resource.close()
-                self._grant._resource_closed()
+            try:
+                if not resource.closed:
+                    resource.close()
+                    self._grant._resource_closed()
+            except BaseException as error:
+                if failure is None:
+                    failure = error
         self._grant._discard_capture(self)
+        if failure is not None:
+            raise failure
 
 
 class _PlanningRevalidationLease:
@@ -770,14 +794,25 @@ class _PlanningRevalidationLease:
             resources = tuple(self._resources)
             self._resources.clear()
             submission = self._submission
+        failure: BaseException | None = None
         for resource in resources:
-            if not resource.closed:
-                resource.close()
-                self._grant._resource_closed()
-        if submission is not None:
-            revoke_planning_submission(submission)
+            try:
+                if not resource.closed:
+                    resource.close()
+                    self._grant._resource_closed()
+            except BaseException as error:
+                if failure is None:
+                    failure = error
+        try:
+            if submission is not None:
+                revoke_planning_submission(submission)
+        except BaseException as error:
+            if failure is None:
+                failure = error
         self._owner._discard_revalidation(self)
         self._grant._revalidation_closed()
+        if failure is not None:
+            raise failure
 
 
 __all__ = ("ScopedPlanningCaptureGrant",)

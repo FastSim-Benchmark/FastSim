@@ -1207,6 +1207,47 @@ def test_thirteen_axis_virtual_base_robot_and_multi_resources_preserve_per_axis_
     assert len(projection.build_input.sources) == 3
 
 
+def test_embedded_base_manifest_projects_into_only_its_exact_control_group(plan_factory) -> None:
+    declaration = {
+        "declaration_id": "mobile-base-physical-v1",
+        "group": "base",
+        "supported_models": ["holonomic"],
+    }
+    plan = plan_factory(
+        joint_names=_MIXED_JOINT_NAMES,
+        joint_units=_MIXED_JOINT_UNITS,
+        groups=_MIXED_GROUPS,
+        embedded_base_joints=declaration,
+    )
+
+    projection = project_execution_plan(plan)
+    articulation = projection.articulation("robots.franka")
+    assert articulation.embedded_base_joints is not None
+    assert articulation.embedded_base_joints.declaration_id == "mobile-base-physical-v1"
+    assert articulation.embedded_base_joints.physical_joint_names == _MIXED_JOINT_NAMES[:3]
+    capabilities = PlanControlCapabilities(projection)
+    by_group = {resource.group.value: capabilities.resolve(resource) for resource in capabilities.resources}
+    assert by_group["base"].embedded_base_joints is not None
+    assert by_group["base"].embedded_base_joints.supported_models == ("holonomic",)
+    assert by_group["whole"].embedded_base_joints is None
+
+
+def test_projection_rejects_noncanonical_embedded_base_manifest(plan_factory) -> None:
+    plan = plan_factory(
+        joint_names=_MIXED_JOINT_NAMES,
+        joint_units=_MIXED_JOINT_UNITS,
+        groups=_MIXED_GROUPS,
+        embedded_base_joints={
+            "declaration_id": "mobile-base-physical-v1",
+            "group": "base",
+            "supported_models": ["holonomic", "ackermann"],
+        },
+    )
+
+    with pytest.raises(RuntimeInvariantError, match="embedded base supported_models are invalid"):
+        project_execution_plan(plan)
+
+
 @pytest.mark.parametrize(
     ("joint_units", "message"),
     [

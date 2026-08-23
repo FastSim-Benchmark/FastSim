@@ -35,17 +35,20 @@ from fastsim.control import (
     ControlService,
     ControlTrack,
     EmbeddedBaseJointBinding,
+    EmbeddedBaseJointCapability,
     InterpolationMode,
     PlanningJointTrajectory,
     PlanningTrajectoryPoint,
     ProjectionBinding,
     ProjectionCapability,
     ResourceCapability,
+    UnsupportedControlError,
     VirtualBaseAxes,
     VirtualJointProjection,
     WorldDependencyStamp,
     default_passthrough_registry,
 )
+from fastsim.control.service import ControlSubmission
 from fastsim.plan import content_digest, freeze, thaw
 from fastsim.plugins import PluginBinding, PluginRuntimeContext
 from fastsim.plugins.easy import (
@@ -355,6 +358,9 @@ def _with_helper_robot_publication(publication):
 
 
 class _AuthoredAxisCapabilities:
+    def __init__(self, *, include_embedded_base: bool = True) -> None:
+        self._include_embedded_base = include_embedded_base
+
     def resolve(self, resource):
         axes, units = {
             ("articulations.fridge", "door"): (("door_hinge",), ("rad",)),
@@ -369,6 +375,18 @@ class _AuthoredAxisCapabilities:
             ),
         }[(resource.entity_id.value, resource.group.value)]
         spaces = frozenset({"joint.position@1", "joint.trajectory_point@1"})
+        embedded = (
+            EmbeddedBaseJointCapability(
+                declaration_id="helper-mobile-base-v1",
+                physical_joint_names=("helper_base_x", "helper_base_y", "helper_base_yaw"),
+                units=("m", "m", "rad"),
+                supported_models=("holonomic",),
+                controller=ControllerId("joint.passthrough@1"),
+            )
+            if self._include_embedded_base
+            and (resource.entity_id.value, resource.group.value) == ("robots.helper", "base")
+            else None
+        )
         return ResourceCapability(
             resource,
             spaces,
@@ -378,6 +396,7 @@ class _AuthoredAxisCapabilities:
                 space: {axis: frozenset({unit}) for axis, unit in zip(axes, units, strict=True)} for space in spaces
             },
             ordered_axes={space: axes for space in spaces},
+            embedded_base_joints=embedded,
         )
 
 
@@ -415,7 +434,7 @@ class _LegacyPlanDependency:
         )
 
 
-def _vertical(*, dependency_provider=None):
+def _vertical(*, dependency_provider=None, capability_provider=None):
     plan = _two_robot_plan()
     publication = _with_helper_robot_publication(_multi_entity_publication(plan_digest=plan.digest, attached=False))
     raw = _LiveRawRoot(publication)
@@ -428,7 +447,7 @@ def _vertical(*, dependency_provider=None):
         controller_registry=default_passthrough_registry(),
         dependency_provider=(_PlanningDependency(provider) if dependency_provider is None else dependency_provider),
         plan_digest=plan.digest,
-        capability_provider=_AuthoredAxisCapabilities(),
+        capability_provider=(_AuthoredAxisCapabilities() if capability_provider is None else capability_provider),
         authority_submitter=lambda command, **kwargs: holder["kernel"].submit_authority(command, **kwargs),
     )
     kernel = RuntimeKernel(
@@ -772,16 +791,6 @@ def test_embedded_virtual_base_projection_submits_only_manifest_backed_physical_
             embedded_base_joints=embedded,
         )
 
-        class Capabilities:
-            def resolve_projection(self, resource):
-                assert resource == binding.base_resource
-                return ProjectionCapability(
-                    binding.base_resource,
-                    frozenset({BaseKinematicModel.HOLONOMIC}),
-                    supports_pose_path=False,
-                    embedded_base_joints=(embedded,),
-                )
-
         planner_trajectory = PlanningJointTrajectory(
             (*virtual.names, "arm_joint"),
             (
@@ -790,8 +799,6 @@ def test_embedded_virtual_base_projection_submits_only_manifest_backed_physical_
                 PlanningTrajectoryPoint(0.02, (0.22, -0.04, 0.35, -0.17)),
             ),
         )
-        projected = VirtualJointProjection(binding, capabilities=Capabilities()).project(planner_trajectory)
-        tracks = (projected.base_track, projected.arm_track)
         try:
             capture = await vertical["client"].capture(
                 "robot_a",
@@ -800,6 +807,13 @@ def test_embedded_virtual_base_projection_submits_only_manifest_backed_physical_
                 geometry=True,
                 timeout=0.5,
             )
+            capability = capture.projection_capabilities.resolve_projection(binding.base_resource)
+            assert capability.embedded_base_joints == (embedded,)
+            projected = VirtualJointProjection(
+                binding,
+                capabilities=capture.projection_capabilities,
+            ).project(planner_trajectory)
+            tracks = (projected.base_track, projected.arm_track)
             task = asyncio.create_task(
                 vertical["client"].control.physical_tracks(
                     tracks,
@@ -835,6 +849,277 @@ def test_embedded_virtual_base_projection_submits_only_manifest_backed_physical_
         assert planning_submission_record_count() == 0
 
     asyncio.run(asyncio.wait_for(scenario(), 4.0))
+
+
+def test_capture_projection_capabilities_fail_closed_when_manifest_has_no_mapping() -> None:
+    async def scenario() -> None:
+        vertical = _vertical(capability_provider=_AuthoredAxisCapabilities(include_embedded_base=False))
+        capture = None
+        try:
+            capture = await vertical["client"].capture("robot_a", "arm", geometry=False, timeout=0.5)
+            with pytest.raises(UnsupportedControlError, match="does not advertise projection support"):
+                capture.projection_capabilities.resolve_projection(ActuatorResource("robots.helper", "base"))
+            assert capture.closed is False
+        finally:
+            if capture is not None:
+                await capture.close()
+            await _close_vertical(vertical)
+        assert planning_submission_record_count() == 0
+
+    asyncio.run(asyncio.wait_for(scenario(), 4.0))
+
+
+def test_forged_projection_provider_cannot_bypass_capture_manifest_gate() -> None:
+    async def scenario() -> None:
+        vertical = _vertical(capability_provider=_AuthoredAxisCapabilities(include_embedded_base=False))
+        capture = None
+        virtual = VirtualBaseAxes("plan_base_x", "plan_base_y", "plan_base_yaw")
+        embedded = EmbeddedBaseJointBinding(
+            "helper-mobile-base-v1",
+            ("helper_base_x", "helper_base_y", "helper_base_yaw"),
+        )
+        base_resource = ActuatorResource("robots.helper", "base")
+        binding = ProjectionBinding(
+            virtual_base=virtual,
+            arm_joint_names=("arm_joint",),
+            arm_joint_units=("rad",),
+            base_resource=base_resource,
+            arm_resource=ActuatorResource("robots.arm", "arm"),
+            embedded_base_joints=embedded,
+        )
+
+        class ForgedCapabilities:
+            def resolve_projection(self, resource):
+                assert resource == base_resource
+                return ProjectionCapability(
+                    base_resource,
+                    frozenset({BaseKinematicModel.HOLONOMIC}),
+                    supports_pose_path=False,
+                    embedded_base_joints=(embedded,),
+                )
+
+        trajectory = PlanningJointTrajectory(
+            (*virtual.names, "arm_joint"),
+            (
+                PlanningTrajectoryPoint(0.0, (0.0, 0.0, 0.0, 0.0)),
+                PlanningTrajectoryPoint(0.01, (0.1, -0.1, 0.2, 0.3)),
+            ),
+        )
+        projected = VirtualJointProjection(binding, capabilities=ForgedCapabilities()).project(trajectory)
+        try:
+            capture = await vertical["client"].capture("robot_a", "arm", geometry=False, timeout=0.5)
+            with pytest.raises(PluginClientError) as caught:
+                await vertical["client"].control.physical_tracks(
+                    (projected.base_track,),
+                    source=capture,
+                    timeout=0.5,
+                )
+            assert caught.value.code == "PROJECTION_NOT_AUTHORIZED"
+            assert capture.closed is False
+            assert vertical["actuation"].frames == []
+        finally:
+            if capture is not None:
+                await capture.close()
+            await _close_vertical(vertical)
+        assert planning_submission_record_count() == 0
+
+    asyncio.run(asyncio.wait_for(scenario(), 4.0))
+
+
+@pytest.mark.parametrize(
+    ("mutation", "code"),
+    (
+        ("declaration", "PROJECTION_NOT_AUTHORIZED"),
+        ("model", "PROJECTION_NOT_AUTHORIZED"),
+        ("axes", "AXIS_MISMATCH"),
+        ("units", "UNIT_MISMATCH"),
+    ),
+)
+def test_embedded_projection_mismatch_is_rejected_before_capture_consumption(mutation, code) -> None:
+    async def scenario() -> None:
+        vertical = _vertical()
+        capture = None
+        virtual = VirtualBaseAxes("plan_base_x", "plan_base_y", "plan_base_yaw")
+        base_resource = ActuatorResource("robots.helper", "base")
+        embedded = EmbeddedBaseJointBinding(
+            "helper-mobile-base-v1",
+            ("helper_base_x", "helper_base_y", "helper_base_yaw"),
+        )
+        binding = ProjectionBinding(
+            virtual_base=virtual,
+            arm_joint_names=("arm_joint",),
+            arm_joint_units=("rad",),
+            base_resource=base_resource,
+            arm_resource=ActuatorResource("robots.arm", "arm"),
+            embedded_base_joints=embedded,
+        )
+        trajectory = PlanningJointTrajectory(
+            (*virtual.names, "arm_joint"),
+            (
+                PlanningTrajectoryPoint(0.0, (0.0, 0.0, 0.0, 0.0)),
+                PlanningTrajectoryPoint(0.01, (0.1, -0.1, 0.2, 0.3)),
+            ),
+        )
+        try:
+            capture = await vertical["client"].capture("robot_a", "arm", geometry=False, timeout=0.5)
+            projected = VirtualJointProjection(
+                binding,
+                capabilities=capture.projection_capabilities,
+            ).project(trajectory)
+            track = projected.base_track
+            if mutation == "declaration":
+                track = replace(
+                    track,
+                    semantics={**track.semantics, "manifest_declaration": "forged-declaration-v1"},
+                )
+            elif mutation == "model":
+                track = replace(track, semantics={**track.semantics, "projection_model": "ackermann"})
+            elif mutation == "axes":
+                track = replace(
+                    track,
+                    frames=tuple(replace(frame, axes=("wrong_x", "wrong_y", "wrong_yaw")) for frame in track.frames),
+                )
+            else:
+                track = replace(
+                    track,
+                    frames=tuple(replace(frame, units=("rad", "m", "rad")) for frame in track.frames),
+                )
+            with pytest.raises(PluginClientError) as caught:
+                await vertical["client"].control.physical_tracks((track,), source=capture, timeout=0.5)
+            assert caught.value.code == code
+            assert capture.closed is False
+        finally:
+            if capture is not None:
+                await capture.close()
+            await _close_vertical(vertical)
+        assert vertical["actuation"].frames == []
+        assert planning_submission_record_count() == 0
+
+    asyncio.run(asyncio.wait_for(scenario(), 4.0))
+
+
+def test_nonembedded_base_pose_projection_fails_closed_without_advertised_command_space() -> None:
+    async def scenario() -> None:
+        vertical = _vertical()
+        capture = None
+        virtual = VirtualBaseAxes("plan_base_x", "plan_base_y", "plan_base_yaw")
+        base_resource = ActuatorResource("robots.helper", "base")
+        binding = ProjectionBinding(
+            virtual_base=virtual,
+            arm_joint_names=("arm_joint",),
+            arm_joint_units=("rad",),
+            base_resource=base_resource,
+            arm_resource=ActuatorResource("robots.arm", "arm"),
+            base_controller=ControllerId("joint.passthrough@1"),
+        )
+
+        class PosePathCapabilities:
+            def resolve_projection(self, resource):
+                assert resource == base_resource
+                return ProjectionCapability(
+                    base_resource,
+                    frozenset({BaseKinematicModel.HOLONOMIC}),
+                    supports_pose_path=True,
+                )
+
+        trajectory = PlanningJointTrajectory(
+            (*virtual.names, "arm_joint"),
+            (
+                PlanningTrajectoryPoint(0.0, (0.0, 0.0, 0.0, 0.0)),
+                PlanningTrajectoryPoint(0.01, (0.1, -0.1, 0.2, 0.3)),
+            ),
+        )
+        projected = VirtualJointProjection(binding, capabilities=PosePathCapabilities()).project(trajectory)
+        try:
+            capture = await vertical["client"].capture("robot_a", "arm", geometry=False, timeout=0.5)
+            with pytest.raises(PluginClientError) as caught:
+                await vertical["client"].control.physical_tracks(
+                    (projected.base_track,),
+                    source=capture,
+                    timeout=0.5,
+                )
+            assert caught.value.code == "COMMAND_SPACE_NOT_AUTHORIZED"
+            assert capture.closed is False
+        finally:
+            if capture is not None:
+                await capture.close()
+            await _close_vertical(vertical)
+        assert vertical["actuation"].frames == []
+        assert planning_submission_record_count() == 0
+
+    asyncio.run(asyncio.wait_for(scenario(), 4.0))
+
+
+def test_concurrent_physical_rule_commands_run_fifo_without_interleaving() -> None:
+    async def scenario() -> None:
+        vertical = _vertical()
+        first_capture = second_capture = None
+        resource = ActuatorResource("robots.arm", "arm")
+        first_values = ((0.0,), (0.25,), (0.5,))
+        second_values = ((-0.1,), (-0.3,), (-0.6,))
+        first_track = _physical_track(
+            "rule-first",
+            resource.entity_id.value,
+            resource.group.value,
+            ("arm_joint",),
+            first_values,
+        )
+        second_track = _physical_track(
+            "rule-second",
+            resource.entity_id.value,
+            resource.group.value,
+            ("arm_joint",),
+            second_values,
+        )
+        try:
+            first_capture = await vertical["client"].capture("robot_a", "arm", geometry=False, timeout=0.5)
+            second_capture = await vertical["client"].capture("robot_a", "arm", geometry=False, timeout=0.5)
+            first = asyncio.create_task(
+                vertical["client"].control.physical_tracks(
+                    (first_track,),
+                    source=first_capture,
+                    timeout=2.0,
+                )
+            )
+            first_capture = None
+            await _wait_for_queued(vertical["executor"])
+            second = asyncio.create_task(
+                vertical["client"].control.physical_tracks(
+                    (second_track,),
+                    source=second_capture,
+                    timeout=2.0,
+                )
+            )
+            second_capture = None
+            await _wait_for_queued(vertical["executor"], 2)
+            assert second.done() is False
+
+            for _ in range(3):
+                vertical["runtime"].single_step(timeout=1.0)
+            first_result = await asyncio.wait_for(first, 1.0)
+            await _wait_for_queued(vertical["executor"])
+            for _ in range(3):
+                vertical["runtime"].single_step(timeout=1.0)
+            second_result = await asyncio.wait_for(second, 1.0)
+
+            assert first_result.status is PluginControlStatus.SUCCEEDED
+            assert second_result.status is PluginControlStatus.SUCCEEDED
+            applied = tuple(
+                command.values
+                for frame in vertical["actuation"].frames
+                for command in frame.commands
+                if command.resource == resource
+            )
+            assert applied == (*first_values, *second_values)
+        finally:
+            if first_capture is not None:
+                await first_capture.close()
+            if second_capture is not None:
+                await second_capture.close()
+            await _close_vertical(vertical)
+        assert planning_submission_record_count() == 0
+
+    asyncio.run(asyncio.wait_for(scenario(), 5.0))
 
 
 def test_physical_track_local_rejections_leave_capture_reusable() -> None:
@@ -1044,12 +1329,15 @@ def test_physical_tracks_timeout_or_caller_cancel_reconciles_without_leaks(mode)
                     (_three_physical_tracks()[-1],),
                     source=capture,
                     expected_motion_entities=("robots.arm",),
-                    timeout=0.05 if mode == "timeout" else 2.0,
+                    timeout=0.05 if mode == "timeout" else 30.0,
                 )
             )
             capture = None
             await _wait_for_queued(vertical["executor"])
             if mode == "cancel":
+                # queued_chunk_count proves admission completed; the long API
+                # deadline makes caller cancellation the only terminal trigger.
+                assert task.done() is False
                 task.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await task
@@ -1064,6 +1352,207 @@ def test_physical_tracks_timeout_or_caller_cancel_reconciles_without_leaks(mode)
                 await capture.close()
             await _close_vertical(vertical)
         assert vertical["executor"].live_session_count == 0
+        assert planning_submission_record_count() == 0
+
+    asyncio.run(asyncio.wait_for(scenario(), 4.0))
+
+
+def test_admission_wait_failure_cancels_after_admission_race_and_never_moves_late(monkeypatch) -> None:
+    async def scenario() -> None:
+        vertical = _vertical()
+        capture = None
+        wait_calls = 0
+        cancel_calls = 0
+        original_wait = ControlSubmission.wait_admitted_async
+        try:
+            capture = await vertical["client"].capture(
+                "robot_a",
+                "arm",
+                geometry=True,
+                timeout=0.5,
+            )
+            session = vertical["client"]._session_value
+            assert session is not None
+            original_cancel = type(session).cancel
+
+            async def fail_first_admission_wait(self, timeout=None):
+                nonlocal wait_calls
+                wait_calls += 1
+                if wait_calls == 1:
+                    raise TimeoutError("injected admission wait timeout")
+                return await original_wait(self, timeout)
+
+            class NotYetAdmitted:
+                async def async_result(self, timeout=None):
+                    del timeout
+                    return False
+
+            async def race_first_cancel(self, chunk_id, timeout=None):
+                nonlocal cancel_calls
+                cancel_calls += 1
+                if cancel_calls == 1:
+                    return NotYetAdmitted()
+                return await original_cancel(self, chunk_id, timeout)
+
+            monkeypatch.setattr(ControlSubmission, "wait_admitted_async", fail_first_admission_wait)
+            monkeypatch.setattr(type(session), "cancel", race_first_cancel)
+
+            result = await vertical["client"].control.physical_tracks(
+                (_three_physical_tracks()[-1],),
+                source=capture,
+                expected_motion_entities=("robots.arm",),
+                timeout=2.0,
+            )
+            capture = None
+
+            assert result.status is PluginControlStatus.CONTROL_TIMEOUT
+            assert wait_calls == 2
+            assert cancel_calls == 2
+            assert vertical["executor"].queued_chunk_count == 0
+            assert vertical["executor"].active_chunk_count == 0
+
+            # This is the late-motion regression: after the public API has
+            # returned, later physics ticks must not apply any frame from the
+            # abandoned Chunk.
+            for _ in range(5):
+                vertical["runtime"].single_step(timeout=1.0)
+            assert vertical["actuation"].frames == []
+        finally:
+            if capture is not None:
+                await capture.close()
+            await _close_vertical(vertical)
+        assert planning_submission_record_count() == 0
+
+    asyncio.run(asyncio.wait_for(scenario(), 4.0))
+
+
+def test_revalidation_close_failure_still_finishes_capture_and_releases_authority(monkeypatch) -> None:
+    async def scenario() -> None:
+        vertical = _vertical()
+        capture = None
+        try:
+            capture = await vertical["client"].capture(
+                "robot_a",
+                "arm",
+                geometry=True,
+                timeout=0.5,
+            )
+            capture_ref = capture
+            lease_type = type(capture._lease)
+            original_revalidate = lease_type.revalidate
+
+            class FailingClose:
+                def __init__(self, inner) -> None:
+                    self._inner = inner
+
+                def __getattr__(self, name):
+                    return getattr(self._inner, name)
+
+                async def close(self) -> None:
+                    await self._inner.close()
+                    raise RuntimeError("injected revalidation close failure")
+
+            async def faulty_revalidate(self, *, expected_motion_entities=(), timeout=None):
+                inner = await original_revalidate(
+                    self,
+                    expected_motion_entities=expected_motion_entities,
+                    timeout=timeout,
+                )
+                return FailingClose(inner)
+
+            monkeypatch.setattr(lease_type, "revalidate", faulty_revalidate)
+            result = await vertical["client"].control.physical_tracks(
+                (_three_physical_tracks()[-1],),
+                source=capture,
+                expected_motion_entities=("robots.arm",),
+                timeout=0.05,
+            )
+            capture = None
+
+            assert result.status is PluginControlStatus.CONTROL_TIMEOUT
+            assert capture_ref.closed is True
+            assert vertical["client"]._captures == set()
+            assert vertical["executor"].queued_chunk_count == 0
+            assert vertical["executor"].active_chunk_count == 0
+            assert planning_submission_record_count() == 0
+            with pytest.raises(PluginClientError) as caught:
+                await vertical["client"].close()
+            assert caught.value.code == "CLEANUP_FAILED"
+        finally:
+            if capture is not None:
+                await capture.close()
+            await _close_vertical(vertical)
+        assert vertical["executor"].live_session_count == 0
+        assert planning_submission_record_count() == 0
+
+    asyncio.run(asyncio.wait_for(scenario(), 4.0))
+
+
+def test_broker_revoke_maps_capture_revocation_to_service_revoked() -> None:
+    async def scenario() -> None:
+        vertical = _vertical()
+        capture = None
+        try:
+            capture = await vertical["client"].capture(
+                "robot_a",
+                "arm",
+                geometry=True,
+                timeout=0.5,
+            )
+            await vertical["broker"].revoke("rulebased", "test service revoke")
+            result = await vertical["client"].control.physical_tracks(
+                (_three_physical_tracks()[-1],),
+                source=capture,
+                expected_motion_entities=("robots.arm",),
+                timeout=0.5,
+            )
+            capture = None
+
+            assert result.status is PluginControlStatus.SERVICE_REVOKED
+            assert result.ok is False
+            assert vertical["actuation"].frames == []
+        finally:
+            if capture is not None:
+                await capture.close()
+            await _close_vertical(vertical)
+        assert planning_submission_record_count() == 0
+
+    asyncio.run(asyncio.wait_for(scenario(), 4.0))
+
+
+def test_static_capture_submits_physical_tracks_without_geometry() -> None:
+    async def scenario() -> None:
+        vertical = _vertical()
+        capture = None
+        try:
+            capture = await vertical["client"].capture(
+                "robot_a",
+                "arm",
+                geometry=False,
+                timeout=0.5,
+            )
+            assert capture.view.planning.profile == "static"
+            assert capture.view.planning.geometry_catalog is None
+            task = asyncio.create_task(
+                vertical["client"].control.physical_tracks(
+                    (_three_physical_tracks()[-1],),
+                    source=capture,
+                    expected_motion_entities=("robots.arm",),
+                    timeout=2.0,
+                )
+            )
+            capture = None
+            await _wait_for_queued(vertical["executor"])
+            for _ in range(3):
+                vertical["runtime"].single_step(timeout=1.0)
+            result = await task
+
+            assert result.status is PluginControlStatus.SUCCEEDED
+            assert len(vertical["actuation"].frames) == 3
+        finally:
+            if capture is not None:
+                await capture.close()
+            await _close_vertical(vertical)
         assert planning_submission_record_count() == 0
 
     asyncio.run(asyncio.wait_for(scenario(), 4.0))

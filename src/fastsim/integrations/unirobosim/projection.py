@@ -56,7 +56,9 @@ _RESOURCE_SEMANTIC_FIELDS = frozenset({"format", "name", "role", "sha256"})
 _RUNTIME_FIELDS = frozenset({"control_hz", "physics_hz", "rate_policy", "seed", "sensor_hz"})
 _CONTROL_FIELDS = frozenset({"default_robot", "precedence"})
 _ARTICULATION_REQUIRED_SEMANTIC_FIELDS = frozenset({"groups", "joint_units", "joints"})
+_ARTICULATION_OPTIONAL_SEMANTIC_FIELDS = frozenset({"embedded_base_joints"})
 _PHYSICAL_DECLARATION_SEMANTIC_FIELDS = frozenset({"frames", "links", "planning_frames"})
+_BASE_KINEMATIC_MODELS = frozenset({"ackermann", "differential_drive", "holonomic"})
 _SUPPORTED_PHYSICAL_KINDS = frozenset({"articulation", "environment", "fluid", "object", "robot", "sensor"})
 _ENTITY_GROUP_BY_KIND = {
     "articulation": "articulations",
@@ -179,6 +181,17 @@ class ProjectedCamera:
 
 
 @dataclass(frozen=True, slots=True)
+class ProjectedEmbeddedBaseJoints:
+    """Locked manifest declaration projected onto one physical control group."""
+
+    declaration_id: str
+    group: str
+    physical_joint_names: tuple[str, str, str]
+    units: tuple[str, str, str]
+    supported_models: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class ProjectedArticulation:
     """Portable Plan identity and named-axis table for one private handle."""
 
@@ -188,6 +201,7 @@ class ProjectedArticulation:
     joint_names: tuple[str, ...]
     joint_position_units: tuple[str, ...]
     groups: tuple[tuple[str, tuple[str, ...]], ...]
+    embedded_base_joints: ProjectedEmbeddedBaseJoints | None
     component_identity: str
     component_version: str
     component_variant: str
@@ -1149,7 +1163,10 @@ def _project_articulation(
     if (
         not isinstance(semantics, FrozenDict)
         or not _ARTICULATION_REQUIRED_SEMANTIC_FIELDS.issubset(semantics)
-        or set(semantics) - _ARTICULATION_REQUIRED_SEMANTIC_FIELDS - _PHYSICAL_DECLARATION_SEMANTIC_FIELDS
+        or set(semantics)
+        - _ARTICULATION_REQUIRED_SEMANTIC_FIELDS
+        - _ARTICULATION_OPTIONAL_SEMANTIC_FIELDS
+        - _PHYSICAL_DECLARATION_SEMANTIC_FIELDS
     ):
         raise _lowering_error(
             f"entity {entity_id!r} semantics must contain joints/groups/joint_units and only physical declarations"
@@ -1181,6 +1198,12 @@ def _project_articulation(
     position_units = tuple(units[joint] for joint in joints)
     if any(type(unit) is not str or unit not in _JOINT_POSITION_UNITS for unit in position_units):
         raise _lowering_error(f"entity {entity_id!r} joint_units must use m or rad")
+    embedded_base_joints = _embedded_base_joint_declaration(
+        semantics,
+        groups=tuple(groups),
+        joint_units=units,
+        entity_id=entity_id,
+    )
 
     initial_state = entity["initial_state"]
     if not isinstance(initial_state, FrozenDict) or set(initial_state) - {"joints"}:
@@ -1197,6 +1220,7 @@ def _project_articulation(
         joint_names=joints,
         joint_position_units=position_units,
         groups=tuple(groups),
+        embedded_base_joints=embedded_base_joints,
         component_identity=component.identity,
         component_version=component.version,
         component_variant=component.variant,
@@ -1224,6 +1248,51 @@ def _project_articulation(
     except Exception as error:
         raise _lowering_error(f"entity {entity_id!r} UniRoboSim EntitySpec construction failed") from error
     return projected, spec
+
+
+def _embedded_base_joint_declaration(
+    semantics: FrozenDict[str, Any],
+    *,
+    groups: tuple[tuple[str, tuple[str, ...]], ...],
+    joint_units: FrozenDict[str, Any],
+    entity_id: str,
+) -> ProjectedEmbeddedBaseJoints | None:
+    raw = semantics.get("embedded_base_joints")
+    if raw is None:
+        return None
+    if type(raw) is not FrozenDict or set(raw) != {"declaration_id", "group", "supported_models"}:
+        raise _lowering_error(f"entity {entity_id!r} embedded_base_joints has an invalid locked shape")
+    declaration_id = raw["declaration_id"]
+    group = raw["group"]
+    models = raw["supported_models"]
+    if type(declaration_id) is not str or _PLANNING_FRAME_NAME_RE.fullmatch(declaration_id) is None:
+        raise _lowering_error(f"entity {entity_id!r} embedded base declaration_id is invalid")
+    if type(group) is not str or _PLANNING_FRAME_NAME_RE.fullmatch(group) is None:
+        raise _lowering_error(f"entity {entity_id!r} embedded base group is invalid")
+    group_map = dict(groups)
+    names = group_map.get(group)
+    if names is None:
+        raise _lowering_error(f"entity {entity_id!r} embedded base group is not declared")
+    if len(names) != 3:
+        raise _lowering_error(f"entity {entity_id!r} embedded base group must contain exactly three joints")
+    units = tuple(joint_units[name] for name in names)
+    if units != ("m", "m", "rad"):
+        raise _lowering_error(f"entity {entity_id!r} embedded base group must use units (m, m, rad)")
+    if (
+        type(models) is not tuple
+        or not models
+        or any(type(model) is not str or model not in _BASE_KINEMATIC_MODELS for model in models)
+        or len(set(models)) != len(models)
+        or models != tuple(sorted(models))
+    ):
+        raise _lowering_error(f"entity {entity_id!r} embedded base supported_models are invalid")
+    return ProjectedEmbeddedBaseJoints(
+        declaration_id=declaration_id,
+        group=group,
+        physical_joint_names=cast(tuple[str, str, str], names),
+        units=cast(tuple[str, str, str], units),
+        supported_models=cast(tuple[str, ...], models),
+    )
 
 
 def _planning_frame_declarations(
@@ -1643,6 +1712,7 @@ def _lowering_error(message: str) -> RuntimeInvariantError:
 __all__ = (
     "ProjectedArticulation",
     "ProjectedCamera",
+    "ProjectedEmbeddedBaseJoints",
     "ProjectedParticleFluid",
     "ProjectedPhysicalEntity",
     "ProjectedResource",

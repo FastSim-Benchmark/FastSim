@@ -3,7 +3,9 @@
 The public handle is intentionally path-free and contains no secret.  This
 module binds its object identity to one in-process authority record and
 consumes that record before the executor creates queue/controller/backend
-side effects.  The lookup is entirely absent from legacy/static submission.
+side effects.  The lookup is absent only from legacy submissions; both
+planning-capture profiles use it because they share a separate observation
+publication plane.
 """
 
 from __future__ import annotations

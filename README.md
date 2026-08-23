@@ -8,7 +8,7 @@ starts one simulator through UniRoboSim, and gives independently installed plugi
 scoped access to observations, scene queries, planning geometry, and asynchronous
 control.
 
-FastSim `0.1.0a1` is an alpha release. This repository is the clean vNext
+FastSim `0.1.0a2` is an alpha release. This repository is the clean vNext
 implementation: it intentionally does not accept legacy FastSim configuration or
 provide legacy import aliases.
 
@@ -70,7 +70,7 @@ backend provider.
 
 | Package | Current compatible version | Python | Notes |
 | --- | ---: | ---: | --- |
-| `fastsim` | `0.1.0a1` | 3.11, 3.12 | Pins `unirobosim==0.9.1` |
+| `fastsim` | `0.1.0a2` | 3.11, 3.12 | Pins `unirobosim==0.9.1` |
 | `unirobosim` | `0.9.1` | 3.11, 3.12 | Portable core; no simulator is bundled |
 | `unirobosim-isaaclab` | `0.9.3` | 3.12 | Requires a compatible Isaac Lab 3.0 / Isaac Sim 6.0 installation |
 | `unirobosim-mujoco` | `0.9.0` | 3.12 | Provider currently pins MuJoCo 3.11.0 |
@@ -428,6 +428,41 @@ a bounded lease. Heavy world geometry is not copied into every observation frame
 Before control admission, FastSim revalidates the capture against the current world
 generation and declared expected motion.
 
+Advanced rule-based planners may submit already projected physical tracks without
+constructing a `ControlChunk`:
+
+```python
+async def submit_projected_trajectory(client, source, planner_trajectory):
+    base_capability = source.projection_capabilities.resolve_projection(base_resource)
+    embedded_base = base_capability.embedded_base_joints[0]
+
+    projection = VirtualJointProjection(
+        ProjectionBinding(
+            virtual_base=virtual_axes,
+            arm_joint_names=arm_joint_names,
+            arm_joint_units=arm_joint_units,
+            base_resource=base_resource,
+            arm_resource=arm_resource,
+            embedded_base_joints=embedded_base,
+        ),
+        capabilities=source.projection_capabilities,
+    )
+    tracks = projection.project(planner_trajectory)
+    return await client.control.physical_tracks(
+        (tracks.base_track, tracks.arm_track),
+        source=source,
+        timeout=30.0,
+    )
+```
+
+The capability comes from the capture's immutable, authorized target catalog. An
+embedded base is available only when its component manifest declares the exact
+physical x/y/yaw joints, `(m, m, rad)` units, controller and supported kinematic
+models. `physical_tracks()` rejects caller-only capability claims and unadvertised
+base-pose command spaces before consuming the capture.
+The exact manifest and admission contract is recorded in
+[Embedded base-joint capabilities](docs/decisions/embedded-base-joint-capabilities.md).
+
 `PluginControlClient.joints()` waits until its chunk reaches a terminal state. A
 rule-based producer gets sequential behavior by awaiting each result before
 submitting the next chunk. The underlying `ChunkExecutionPolicy` defaults to
@@ -436,6 +471,10 @@ producer can submit a newer overlapping chunk through the low-level control serv
 the executor terminates the displaced chunk as `PREEMPTED` and starts the admitted
 successor at a control-tick boundary. Plugins that need stricter behavior can use the
 public low-level contracts in `fastsim.control`.
+
+`physical_tracks()` is the sequential rule-based path: concurrent calls are admitted
+in FIFO order and overlapping physical resources cannot preempt the earlier call.
+The simpler `joints()`/`joints_many()` path retains preemptive servo behavior.
 
 Planner or model latency does not implicitly block physics. The plugin decides what
 to do while computing—pause the Run through an operator workflow, hold the previous

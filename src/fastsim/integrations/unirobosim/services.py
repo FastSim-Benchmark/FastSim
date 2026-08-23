@@ -9,6 +9,7 @@ from fastsim.control import (
     ActuatorResource,
     CommandSpaceId,
     ControllerId,
+    EmbeddedBaseJointCapability,
     ResourceCapability,
     ResourceGroupId,
     UnsupportedControlError,
@@ -47,6 +48,18 @@ class PlanControlCapabilities:
                         _POSITION_SPACE: axes,
                         _TRAJECTORY_POINT_SPACE: axes,
                     },
+                    embedded_base_joints=(
+                        None
+                        if articulation.embedded_base_joints is None
+                        or articulation.embedded_base_joints.group != group_name
+                        else EmbeddedBaseJointCapability(
+                            declaration_id=articulation.embedded_base_joints.declaration_id,
+                            physical_joint_names=articulation.embedded_base_joints.physical_joint_names,
+                            units=articulation.embedded_base_joints.units,
+                            supported_models=articulation.embedded_base_joints.supported_models,
+                            controller=_POSITION_CONTROLLER,
+                        )
+                    ),
                 )
         self._capabilities: Mapping[ActuatorResource, ResourceCapability] = MappingProxyType(capabilities)
 

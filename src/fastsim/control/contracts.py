@@ -1080,6 +1080,44 @@ class ControlLimits:
 
 
 @dataclass(frozen=True, slots=True)
+class EmbeddedBaseJointCapability:
+    """Manifest-locked physical realization of planner SE(2) base axes."""
+
+    declaration_id: str
+    physical_joint_names: tuple[str, str, str]
+    units: tuple[str, str, str]
+    supported_models: tuple[str, ...]
+    controller: ControllerId
+
+    def __post_init__(self) -> None:
+        _identifier(self.declaration_id, "embedded base declaration ID")
+        names = _sequence(self.physical_joint_names, "embedded base physical joint names")
+        if len(names) != 3 or len(set(names)) != 3:
+            raise ControlValidationError("embedded base capability requires three unique physical joint names")
+        for name in names:
+            _identifier(name, "embedded base physical joint name")
+        units = _sequence(self.units, "embedded base units")
+        if units != ("m", "m", "rad"):
+            raise ControlValidationError("embedded base x/y/yaw units must be exactly (m, m, rad)")
+        models = _sequence(self.supported_models, "embedded base supported models")
+        allowed_models = frozenset({"ackermann", "differential_drive", "holonomic"})
+        if (
+            not models
+            or any(type(model) is not str or model not in allowed_models for model in models)
+            or len(set(models)) != len(models)
+            or models != tuple(sorted(models))
+        ):
+            raise ControlValidationError("embedded base supported models must be canonical known model names")
+        controller = ControllerId(self.controller) if isinstance(self.controller, str) else self.controller
+        if not isinstance(controller, ControllerId):
+            raise ControlValidationError("embedded base capability requires a controller ID")
+        object.__setattr__(self, "physical_joint_names", names)
+        object.__setattr__(self, "units", units)
+        object.__setattr__(self, "supported_models", models)
+        object.__setattr__(self, "controller", controller)
+
+
+@dataclass(frozen=True, slots=True)
 class ResourceCapability:
     resource: ActuatorResource
     command_spaces: frozenset[CommandSpaceId]
@@ -1089,6 +1127,7 @@ class ResourceCapability:
     ordered_axes: Mapping[CommandSpaceId, tuple[str, ...]] = field(default_factory=dict)
     allowed_frames: Mapping[CommandSpaceId, tuple[str, ...]] = field(default_factory=dict)
     default_frames: Mapping[CommandSpaceId, str] = field(default_factory=dict)
+    embedded_base_joints: EmbeddedBaseJointCapability | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.resource, ActuatorResource):
@@ -1192,6 +1231,27 @@ class ResourceCapability:
                     "resource capability default frame must belong to its declared allowed frames"
                 )
             normalized_default_frames[space] = frame
+        embedded = self.embedded_base_joints
+        if embedded is not None:
+            if not isinstance(embedded, EmbeddedBaseJointCapability):
+                raise ControlValidationError("embedded base declaration must be a typed capability")
+            trajectory_space = CommandSpaceId("joint.trajectory_point@1")
+            if trajectory_space not in spaces or embedded.controller not in controllers:
+                raise ControlValidationError(
+                    "embedded base declaration requires its trajectory command space and controller"
+                )
+            if normalized_ordered_axes.get(trajectory_space) != embedded.physical_joint_names:
+                raise ControlValidationError(
+                    "embedded base declaration must exactly match the trajectory resource axes"
+                )
+            trajectory_units = normalized_units.get(trajectory_space)
+            if trajectory_units is None or any(
+                trajectory_units[name] != frozenset({unit})
+                for name, unit in zip(embedded.physical_joint_names, embedded.units, strict=True)
+            ):
+                raise ControlValidationError(
+                    "embedded base declaration must exactly match the trajectory resource units"
+                )
         object.__setattr__(self, "command_spaces", spaces)
         object.__setattr__(self, "controllers", controllers)
         object.__setattr__(self, "max_command_rate_hz", maximum_rate)
@@ -1264,6 +1324,7 @@ __all__ = (
     "ControlProvenance",
     "ControlTrack",
     "ControllerId",
+    "EmbeddedBaseJointCapability",
     "IdlePolicy",
     "IdlePolicyKind",
     "InterpolationMode",

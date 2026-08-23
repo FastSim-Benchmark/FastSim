@@ -19,6 +19,7 @@ from .contracts import (
     CommandSpaceId,
     ControllerId,
     ControlTrack,
+    EmbeddedBaseJointCapability,
     ResourceCapability,
     TerminalPolicy,
 )
@@ -175,6 +176,7 @@ class ControlTargetCapability:
     controller_executions: tuple[ControlControllerExecutionCapability, ...]
     command_spaces: tuple[ControlCommandSpaceCapability, ...]
     max_command_rate_hz: float
+    embedded_base_joints: EmbeddedBaseJointCapability | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.resource, ActuatorResource):
@@ -217,6 +219,11 @@ class ControlTargetCapability:
         }
         if declared_controllers != set(self.controller_ids):
             raise ControlValidationError("control target controllers and command spaces are inconsistent")
+        if self.embedded_base_joints is not None and not isinstance(
+            self.embedded_base_joints,
+            EmbeddedBaseJointCapability,
+        ):
+            raise ControlValidationError("control target embedded base declaration must be typed")
         object.__setattr__(self, "max_command_rate_hz", float(self.max_command_rate_hz))
 
 
@@ -267,6 +274,7 @@ def describe_control_target(
         controller_executions=tuple(execution_capabilities),
         command_spaces=command_spaces,
         max_command_rate_hz=capability.max_command_rate_hz,
+        embedded_base_joints=capability.embedded_base_joints,
     )
 
 

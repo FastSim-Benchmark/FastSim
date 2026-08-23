@@ -210,6 +210,41 @@ class ControlControllerExecutionDescriptor:
 
 
 @dataclass(frozen=True, slots=True)
+class ControlEmbeddedBaseJointDescriptor:
+    """Capture-safe manifest declaration for an embedded physical SE(2) base."""
+
+    declaration_id: str
+    physical_joint_names: tuple[str, str, str]
+    units: tuple[str, str, str]
+    supported_models: tuple[str, ...]
+    controller_id: str
+
+    def __post_init__(self) -> None:
+        _stable_identifier(self.declaration_id, "embedded base declaration ID")
+        if (
+            type(self.physical_joint_names) is not tuple
+            or len(self.physical_joint_names) != 3
+            or len(set(self.physical_joint_names)) != 3
+        ):
+            raise TypeError("embedded base descriptor requires three unique physical joint names")
+        for name in self.physical_joint_names:
+            _stable_identifier(name, "embedded base physical joint name")
+        if self.units != ("m", "m", "rad"):
+            raise ValueError("embedded base x/y/yaw units must be exactly (m, m, rad)")
+        allowed_models = frozenset({"ackermann", "differential_drive", "holonomic"})
+        if (
+            type(self.supported_models) is not tuple
+            or not self.supported_models
+            or any(type(model) is not str or model not in allowed_models for model in self.supported_models)
+            or len(set(self.supported_models)) != len(self.supported_models)
+            or self.supported_models != tuple(sorted(self.supported_models))
+        ):
+            raise TypeError("embedded base supported models must be canonical known model names")
+        if type(self.controller_id) is not str or _VERSIONED_IDENTIFIER.fullmatch(self.controller_id) is None:
+            raise TypeError("embedded base controller_id must be a versioned identifier")
+
+
+@dataclass(frozen=True, slots=True)
 class ControlTargetDescriptor:
     """One immutable target visible through a plugin's exact control grant."""
 
@@ -221,6 +256,7 @@ class ControlTargetDescriptor:
     command_space_ids: tuple[str, ...]
     command_spaces: tuple[ControlCommandSpaceDescriptor, ...]
     max_command_rate_hz: float
+    embedded_base_joints: ControlEmbeddedBaseJointDescriptor | None = None
 
     def __post_init__(self) -> None:
         _stable_identifier(self.binding_role, "control target binding role")
@@ -265,6 +301,20 @@ class ControlTargetDescriptor:
             or float(self.max_command_rate_hz) <= 0.0
         ):
             raise ValueError("control target max_command_rate_hz must be finite and positive")
+        embedded = self.embedded_base_joints
+        if embedded is not None:
+            if type(embedded) is not ControlEmbeddedBaseJointDescriptor:
+                raise TypeError("control target embedded base declaration must be exact")
+            spaces = tuple(item for item in self.command_spaces if item.command_space_id == "joint.trajectory_point@1")
+            if len(spaces) != 1:
+                raise ValueError("embedded base descriptor requires a trajectory command space")
+            space = spaces[0]
+            if (
+                embedded.controller_id not in space.controller_ids
+                or tuple(axis.name for axis in space.axes) != embedded.physical_joint_names
+                or tuple(axis.units for axis in space.axes) != tuple((unit,) for unit in embedded.units)
+            ):
+                raise ValueError("embedded base descriptor differs from its physical target contract")
         object.__setattr__(self, "max_command_rate_hz", float(self.max_command_rate_hz))
 
 
@@ -518,6 +568,7 @@ __all__ = (
     "ControlAxisDescriptor",
     "ControlCommandSpaceDescriptor",
     "ControlControllerExecutionDescriptor",
+    "ControlEmbeddedBaseJointDescriptor",
     "ControlTargetDescriptor",
     "EventPublishService",
     "PublishedPluginEvent",

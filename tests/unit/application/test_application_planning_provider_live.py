@@ -1936,7 +1936,7 @@ def test_collision_aware_grant_can_downgrade_one_capture_to_static() -> None:
             assert revalidation.validated_at.geometry_catalog is None
             assert revalidation.validated_at.geometry_transforms is None
             assert revalidation.validated_at.geometry_resources == ()
-            assert revalidation.submission is None
+            assert revalidation.submission is not None
         finally:
             if revalidation is not None:
                 await revalidation.close()

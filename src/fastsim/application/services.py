@@ -35,6 +35,7 @@ from fastsim.api.services import (
     ControlAxisDescriptor,
     ControlCommandSpaceDescriptor,
     ControlControllerExecutionDescriptor,
+    ControlEmbeddedBaseJointDescriptor,
     ControlTargetDescriptor,
     PublishedPluginEvent,
     RunInfoSnapshot,
@@ -1291,6 +1292,17 @@ def _control_target_descriptors(
                     command_space_ids=tuple(item.command_space_id for item in command_spaces),
                     command_spaces=command_spaces,
                     max_command_rate_hz=capability.max_command_rate_hz,
+                    embedded_base_joints=(
+                        None
+                        if capability.embedded_base_joints is None
+                        else ControlEmbeddedBaseJointDescriptor(
+                            declaration_id=capability.embedded_base_joints.declaration_id,
+                            physical_joint_names=capability.embedded_base_joints.physical_joint_names,
+                            units=capability.embedded_base_joints.units,
+                            supported_models=capability.embedded_base_joints.supported_models,
+                            controller_id=capability.embedded_base_joints.controller.value,
+                        )
+                    ),
                 )
             )
     return tuple(descriptors)

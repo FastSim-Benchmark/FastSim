@@ -69,6 +69,7 @@ def plan_factory(tmp_path: Path):
         plugins: dict[str, object] | None = None,
         precedence: tuple[str, ...] = (),
         groups: dict[str, list[str]] | None = None,
+        embedded_base_joints: dict[str, object] | None = None,
     ) -> ExecutionPlan:
         selected_joint_names = default_joint_names if joint_names is None else joint_names
         if backend == "isaaclab":
@@ -78,11 +79,13 @@ def plan_factory(tmp_path: Path):
             asset = urdf_asset
             media_type = "model/vnd.urdf+xml"
         asset_digest = hashlib.sha256(asset.read_bytes()).hexdigest()
-        semantics = {
+        semantics: dict[str, object] = {
             "groups": {"arm": list(selected_joint_names)} if groups is None else groups,
             "joint_units": ({name: "rad" for name in selected_joint_names} if joint_units is None else joint_units),
             "joints": list(selected_joint_names),
         }
+        if embedded_base_joints is not None:
+            semantics["embedded_base_joints"] = embedded_base_joints
         resource = ResourceRecord(
             name="model",
             role="simulation",

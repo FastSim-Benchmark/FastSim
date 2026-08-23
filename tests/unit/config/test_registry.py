@@ -163,6 +163,70 @@ def test_articulated_component_semantics_validate_groups_and_duplicates(componen
     } <= _codes(caught.value)
 
 
+def test_embedded_base_joint_manifest_declaration_is_strict_and_resolvable(component_world) -> None:
+    component_world.register(
+        "robot://mobile-arm",
+        "robot",
+        semantics={
+            "joints": ["base_x", "base_y", "base_yaw", "arm_joint"],
+            "joint_units": {"base_x": "m", "base_y": "m", "base_yaw": "rad", "arm_joint": "rad"},
+            "groups": {"arm": ["arm_joint"], "base": ["base_x", "base_y", "base_yaw"]},
+            "embedded_base_joints": {
+                "declaration_id": "mobile-base-physical-v1",
+                "group": "base",
+                "supported_models": ["holonomic"],
+            },
+        },
+    )
+    selected = component_world.registry.resolve("robot://mobile-arm", "pybullet")
+    declaration = selected.manifest.semantics["embedded_base_joints"]
+    assert declaration["declaration_id"] == "mobile-base-physical-v1"
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    (
+        {"declaration_id": "mobile-base-physical-v1", "group": "base"},
+        {
+            "declaration_id": "mobile-base-physical-v1",
+            "group": "missing",
+            "supported_models": ["holonomic"],
+        },
+        {
+            "declaration_id": "mobile-base-physical-v1",
+            "group": "base",
+            "supported_models": ["holonomic", "ackermann"],
+        },
+        {
+            "declaration_id": "mobile-base-physical-v1",
+            "group": "base",
+            "supported_models": ["flying"],
+        },
+    ),
+)
+def test_embedded_base_joint_manifest_rejects_missing_or_noncanonical_declarations(
+    component_world,
+    declaration,
+) -> None:
+    with pytest.raises(ConfigCompileError) as caught:
+        component_world.register(
+            "robot://invalid-mobile-arm",
+            "robot",
+            semantics={
+                "joints": ["base_x", "base_y", "base_yaw", "arm_joint"],
+                "joint_units": {
+                    "base_x": "m",
+                    "base_y": "m",
+                    "base_yaw": "rad",
+                    "arm_joint": "rad",
+                },
+                "groups": {"arm": ["arm_joint"], "base": ["base_x", "base_y", "base_yaw"]},
+                "embedded_base_joints": declaration,
+            },
+        )
+    assert "INVALID_EMBEDDED_BASE_JOINTS" in _codes(caught.value)
+
+
 def test_sensor_channel_semantics_require_dtype_shape_unit_and_frame(component_world) -> None:
     with pytest.raises(ConfigCompileError) as caught:
         component_world.register(

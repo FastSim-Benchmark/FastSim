@@ -31,6 +31,7 @@ from fastsim.api.services import (
 )
 from fastsim.control import (
     ActuatorResource,
+    BaseKinematicModel,
     ChunkAdmission,
     ChunkExecutionPolicy,
     ChunkResult,
@@ -43,8 +44,13 @@ from fastsim.control import (
     ControlSubmission,
     ControlTicketTimeoutError,
     ControlTrack,
+    EmbeddedBaseJointBinding,
     InterpolationMode,
+    PreemptionPolicy,
+    ProjectionCapability,
+    ProjectionCapabilityProvider,
     ResourceGroupId,
+    UnsupportedControlError,
 )
 from fastsim.plugins.errors import PluginServiceRevokedError
 from fastsim.plugins.spi import PluginRuntimeContext
@@ -103,8 +109,59 @@ def _choices(values: Sequence[str]) -> tuple[str, ...]:
     return tuple(sorted(set(values), key=str.encode))[:32]
 
 
+class _CaptureProjectionCapabilities:
+    """Projection capabilities resolved only from one immutable capture."""
+
+    __slots__ = ("_capture",)
+
+    def __init__(self, capture: _PluginCapture) -> None:
+        self._capture = capture
+
+    def resolve_projection(self, resource: ActuatorResource) -> ProjectionCapability:
+        if not isinstance(resource, ActuatorResource):
+            raise UnsupportedControlError("projection resource must be an ActuatorResource")
+        descriptors = tuple(
+            descriptor
+            for descriptor in self._capture.view.planning.targets
+            if (descriptor.entity_id, descriptor.resource_group) == (resource.entity_id.value, resource.group.value)
+        )
+        if len(descriptors) != 1:
+            raise UnsupportedControlError("capture has no unique projection capability for this resource")
+        descriptor = descriptors[0]
+        embedded = descriptor.embedded_base_joints
+        pose_spaces = tuple(
+            space for space in descriptor.command_spaces if space.command_space_id == "base.path_point@1"
+        )
+        model_names: set[str] = set()
+        for space in pose_spaces:
+            model_names.update(space.required_semantics.get("projection_model", ()))
+        bindings: tuple[EmbeddedBaseJointBinding, ...] = ()
+        if embedded is not None:
+            model_names.update(embedded.supported_models)
+            bindings = (
+                EmbeddedBaseJointBinding(
+                    declaration_id=embedded.declaration_id,
+                    physical_joint_names=embedded.physical_joint_names,
+                    units=embedded.units,
+                    controller=ControllerId(embedded.controller_id),
+                ),
+            )
+        try:
+            models = frozenset(BaseKinematicModel(name) for name in model_names)
+        except ValueError as error:
+            raise UnsupportedControlError("capture advertises an unknown base kinematic model") from error
+        if not models:
+            raise UnsupportedControlError("capture target does not advertise projection support")
+        return ProjectionCapability(
+            base_resource=resource,
+            supported_models=models,
+            supports_pose_path=bool(pose_spaces),
+            embedded_base_joints=bindings,
+        )
+
+
 class _PluginCapture:
-    __slots__ = ("_client", "_lease", "_lock", "_state", "_view")
+    __slots__ = ("_client", "_lease", "_lock", "_projection_capabilities", "_state", "_view")
 
     def __init__(self, client: PluginClient, lease: PlanningCaptureLease, view: PluginCaptureView) -> None:
         self._client = client
@@ -112,6 +169,7 @@ class _PluginCapture:
         self._view = view
         self._state = "OPEN"
         self._lock = threading.Lock()
+        self._projection_capabilities = _CaptureProjectionCapabilities(self)
 
     @property
     def view(self) -> PluginCaptureView:
@@ -125,6 +183,10 @@ class _PluginCapture:
     @property
     def expires_at_monotonic_ns(self) -> int:
         return self._lease.expires_at_monotonic_ns
+
+    @property
+    def projection_capabilities(self) -> ProjectionCapabilityProvider:
+        return self._projection_capabilities
 
     async def resolve(
         self,
@@ -203,10 +265,11 @@ class _PluginCapture:
 class PluginControlClient:
     """Physical-control facade; planners and task semantics remain in the plugin."""
 
-    __slots__ = ("_client",)
+    __slots__ = ("_client", "_physical_lock")
 
     def __init__(self, client: PluginClient) -> None:
         self._client = client
+        self._physical_lock = asyncio.Lock()
 
     async def joints(
         self,
@@ -309,6 +372,7 @@ class PluginControlClient:
                 revalidation,
             ),
             result_targets=result_targets,
+            admission_lock=self._physical_lock,
         )
 
     async def _execute(
@@ -319,10 +383,29 @@ class PluginControlClient:
         deadline: float | None,
         encode: Callable[[PlanningRevalidationLease], ControlChunk],
         result_targets: Mapping[ActuatorResource, tuple[str, str]],
+        admission_lock: asyncio.Lock | None = None,
     ) -> ControlResult:
         """Run the shared revalidate/submit/wait/reconcile transaction."""
 
-        lease = source._begin_control(self._client)
+        lock_acquired = False
+        if admission_lock is not None:
+            try:
+                if deadline is None:
+                    await admission_lock.acquire()
+                else:
+                    await asyncio.wait_for(admission_lock.acquire(), _remaining(deadline))
+                lock_acquired = True
+            except TimeoutError:
+                # The source remains OPEN because no planning or authority
+                # operation began while this call waited for admission order.
+                return _control_timeout(None, None)
+        try:
+            lease = source._begin_control(self._client)
+        except BaseException:
+            if lock_acquired:
+                assert admission_lock is not None
+                admission_lock.release()
+            raise
         revalidation: PlanningRevalidationLease | None = None
         session: ScopedControlSession | None = None
         submission: ControlSubmission | None = None
@@ -355,11 +438,15 @@ class PluginControlClient:
                     timeout=_remaining(deadline),
                 )
                 admission = await submission.wait_admitted_async(_remaining(deadline))
+                if lock_acquired:
+                    assert admission_lock is not None
+                    admission_lock.release()
+                    lock_acquired = False
                 terminal = await submission.wait_result_async(_remaining(deadline))
             except (TimeoutError, ControlTicketTimeoutError):
                 if submission is not None:
                     assert session is not None
-                    self._client._retain_cleanup(
+                    cleanup = self._client._retain_cleanup(
                         self._reconcile(
                             session,
                             submission,
@@ -369,6 +456,12 @@ class PluginControlClient:
                         )
                     )
                     cleanup_delegated = True
+                    # Cancellation is a safety barrier, not merely eventual
+                    # housekeeping.  Await the bounded reconciler so a timed
+                    # out call cannot return while its Chunk is still able to
+                    # reach a later authority tick.
+                    with suppress(Exception):
+                        await asyncio.shield(cleanup)
                 return _control_timeout(chunk, admission)
             except PluginServiceRevokedError:
                 return _empty_result(PluginControlStatus.SERVICE_REVOKED, "control service was revoked", chunk)
@@ -376,7 +469,7 @@ class PluginControlClient:
                 terminal = await _terminal_if_ready(submission)
                 if submission is not None and terminal is None:
                     assert session is not None
-                    self._client._retain_cleanup(
+                    cleanup = self._client._retain_cleanup(
                         self._reconcile(
                             session,
                             submission,
@@ -386,6 +479,9 @@ class PluginControlClient:
                         )
                     )
                     cleanup_delegated = True
+                    with suppress(Exception):
+                        await asyncio.shield(cleanup)
+                    terminal = await _terminal_if_ready(submission)
                 return _result_from_terminal(
                     chunk,
                     result_targets,
@@ -405,7 +501,7 @@ class PluginControlClient:
         except asyncio.CancelledError:
             if submission is not None:
                 assert session is not None and revalidation is not None
-                self._client._retain_cleanup(
+                cleanup = self._client._retain_cleanup(
                     self._reconcile(
                         session,
                         submission,
@@ -415,8 +511,13 @@ class PluginControlClient:
                     )
                 )
                 cleanup_delegated = True
+                with suppress(asyncio.CancelledError, Exception):
+                    await asyncio.shield(cleanup)
             raise
         finally:
+            if lock_acquired:
+                assert admission_lock is not None
+                admission_lock.release()
             if not cleanup_delegated:
                 try:
                     if revalidation is not None:
@@ -442,20 +543,32 @@ class PluginControlClient:
         admission: ChunkAdmission | None,
     ) -> None:
         try:
-            if admission is None:
-                try:
-                    admission = await submission.wait_admitted_async(_CLEANUP_TIMEOUT_S)
-                except Exception:
-                    return
+            # The Chunk identity exists before admission completes.  Cancel by
+            # that identity first: waiting for an admission result is neither
+            # necessary nor safe because the wait itself may be the failure.
+            cancelled = False
             if not submission.execution.done:
+                with suppress(Exception):
+                    cancellation = await session.cancel(submission.execution.chunk_id, _CLEANUP_TIMEOUT_S)
+                    cancelled = await cancellation.async_result(_CLEANUP_TIMEOUT_S)
+            if admission is None:
+                with suppress(Exception):
+                    admission = await submission.wait_admitted_async(_CLEANUP_TIMEOUT_S)
+            # A cancellation request can legitimately race ahead of admission
+            # and report that the Chunk is not present yet.  Once the admission
+            # barrier has been observed (or its wait has returned an error),
+            # retry by the same immutable Chunk identity before draining.
+            if not cancelled and not submission.execution.done:
                 with suppress(Exception):
                     cancellation = await session.cancel(submission.execution.chunk_id, _CLEANUP_TIMEOUT_S)
                     await cancellation.async_result(_CLEANUP_TIMEOUT_S)
             with suppress(Exception):
                 await submission.wait_result_async(_CLEANUP_TIMEOUT_S)
         finally:
-            await revalidation.close()
-            await source._finish_control()
+            try:
+                await revalidation.close()
+            finally:
+                await source._finish_control()
 
 
 class PluginClient:
@@ -705,6 +818,7 @@ class PluginClient:
             revalidation,
             counter=counter,
             schema_version="fastsim-plugin-physical-tracks/1",
+            execution=ChunkExecutionPolicy(preemption=PreemptionPolicy.DENY),
         )
 
     # Retained for internal tamper tests that exercise the planning-submission
@@ -725,6 +839,7 @@ class PluginClient:
         *,
         counter: int,
         schema_version: str,
+        execution: ChunkExecutionPolicy | None = None,
     ) -> ControlChunk:
         return ControlChunk(
             run_id=source.planning.run_id,
@@ -734,7 +849,7 @@ class PluginClient:
             dependency=revalidation.result.dependency,
             observation=revalidation.result.validated_observation_ref,
             tracks=tracks,
-            execution=ChunkExecutionPolicy(),
+            execution=ChunkExecutionPolicy() if execution is None else execution,
             provenance=ControlProvenance(
                 producer=self._context.binding.plugin_id,
                 producer_version=self._context.binding.plugin_version,
@@ -746,10 +861,11 @@ class PluginClient:
             ),
         )
 
-    def _retain_cleanup(self, coroutine) -> None:
+    def _retain_cleanup(self, coroutine) -> asyncio.Task[None]:
         task = asyncio.create_task(coroutine, name=f"fastsim-plugin-cleanup:{self._context.binding.instance}")
         self._retained.add(task)
         task.add_done_callback(self._cleanup_done)
+        return task
 
     def _cleanup_done(self, task: asyncio.Task[None]) -> None:
         self._retained.discard(task)
@@ -1180,6 +1296,49 @@ def _validate_physical_track_descriptor(track: ControlTrack, descriptor: Control
                 "SEMANTICS_MISMATCH",
                 f"physical track semantics.{key} is not authorized",
             ) from None
+    _validate_projection_claim(track, descriptor)
+
+
+def _validate_projection_claim(track: ControlTrack, descriptor: ControlTargetDescriptor) -> None:
+    projection_keys = frozenset({"manifest_declaration", "projection_model", "source_axes"})
+    claimed = projection_keys.intersection(track.semantics)
+    if not claimed:
+        return
+    # A pose-path projection is governed by its explicitly advertised command
+    # space. Embedded SE(2) projections arrive as physical joint trajectories
+    # and require the exact declaration frozen into this capture.
+    if track.command_space.value != "joint.trajectory_point@1":
+        return
+    embedded = descriptor.embedded_base_joints
+    if claimed != projection_keys or embedded is None:
+        raise PluginClientError(
+            "PROJECTION_NOT_AUTHORIZED",
+            "embedded projection is not declared by the captured target manifest",
+        ) from None
+    if (
+        type(track.semantics["manifest_declaration"]) is not str
+        or track.semantics["manifest_declaration"] != embedded.declaration_id
+        or type(track.semantics["projection_model"]) is not str
+        or track.semantics["projection_model"] not in embedded.supported_models
+        or track.controller.value != embedded.controller_id
+        or track.frames[0].axes != embedded.physical_joint_names
+        or track.frames[0].units != embedded.units
+    ):
+        raise PluginClientError(
+            "PROJECTION_NOT_AUTHORIZED",
+            "embedded projection differs from the captured target manifest",
+        ) from None
+    source_axes = track.semantics["source_axes"]
+    if (
+        type(source_axes) is not tuple
+        or len(source_axes) != 3
+        or len(set(source_axes)) != 3
+        or any(type(axis) is not str for axis in source_axes)
+    ):
+        raise PluginClientError(
+            "PROJECTION_NOT_AUTHORIZED",
+            "embedded projection source axes are malformed",
+        ) from None
 
 
 def _control_timeout(chunk: ControlChunk | None, admission: ChunkAdmission | None) -> ControlResult:

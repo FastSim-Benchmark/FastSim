@@ -1642,6 +1642,82 @@ def _validate_component_semantics(kind: str, semantics: dict[str, Any], diagnost
                     suggestions=tuple(sorted(declared["joints"])),
                 )
             )
+    _validate_embedded_base_joints(semantics, groups, diagnostics)
+
+
+def _validate_embedded_base_joints(
+    semantics: dict[str, Any],
+    groups: dict[str, Any],
+    diagnostics: list[Diagnostic],
+) -> None:
+    raw = semantics.get("embedded_base_joints")
+    if raw is None:
+        return
+    path = "semantics.embedded_base_joints"
+    if not isinstance(raw, dict) or set(raw) != {"declaration_id", "group", "supported_models"}:
+        diagnostics.append(
+            Diagnostic(
+                code="INVALID_EMBEDDED_BASE_JOINTS",
+                message="embedded_base_joints must contain declaration_id, group, and supported_models",
+                path=path,
+            )
+        )
+        return
+    declaration_id = raw["declaration_id"]
+    group = raw["group"]
+    models = raw["supported_models"]
+    if not isinstance(declaration_id, str) or _PLANNING_FRAME_NAME_RE.fullmatch(declaration_id) is None:
+        diagnostics.append(
+            Diagnostic(
+                code="INVALID_EMBEDDED_BASE_JOINTS",
+                message="embedded base declaration_id must be a stable identifier",
+                path=f"{path}.declaration_id",
+            )
+        )
+    members = groups.get(group) if isinstance(group, str) else None
+    if not isinstance(group, str) or _PLANNING_FRAME_NAME_RE.fullmatch(group) is None or not isinstance(members, list):
+        diagnostics.append(
+            Diagnostic(
+                code="INVALID_EMBEDDED_BASE_JOINTS",
+                message="embedded base group must name a declared control group",
+                path=f"{path}.group",
+            )
+        )
+        members = None
+    elif len(members) != 3:
+        diagnostics.append(
+            Diagnostic(
+                code="INVALID_EMBEDDED_BASE_JOINTS",
+                message="embedded base group must contain exactly three physical joints",
+                path=f"semantics.groups.{group}",
+            )
+        )
+    units = semantics.get("joint_units")
+    if isinstance(members, list) and (
+        not isinstance(units, dict) or tuple(units.get(member) for member in members) != ("m", "m", "rad")
+    ):
+        diagnostics.append(
+            Diagnostic(
+                code="INVALID_EMBEDDED_BASE_JOINTS",
+                message="embedded base group joint units must be exactly m, m, rad in group order",
+                path="semantics.joint_units",
+            )
+        )
+    allowed_models = {"ackermann", "differential_drive", "holonomic"}
+    if (
+        not isinstance(models, list)
+        or not models
+        or any(not isinstance(model, str) or model not in allowed_models for model in models)
+        or len(set(models)) != len(models)
+        or models != sorted(models)
+    ):
+        diagnostics.append(
+            Diagnostic(
+                code="INVALID_EMBEDDED_BASE_JOINTS",
+                message="supported_models must be a sorted unique list of known base kinematic models",
+                path=f"{path}.supported_models",
+            )
+        )
 
 
 def _validate_planning_frames(

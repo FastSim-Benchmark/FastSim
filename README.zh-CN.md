@@ -6,7 +6,7 @@ FastSim 是面向可复现机器人仿真的配置驱动应用运行时。它把
 配置编译成不可变执行计划，通过 UniRoboSim 启动一个仿真器，并向独立安装的
 插件授予范围明确的观测、场景查询、规划几何与异步控制接口。
 
-FastSim `0.1.0a1` 目前是 Alpha 版本。本仓库是全新的 vNext 实现：不读取旧版
+FastSim `0.1.0a2` 目前是 Alpha 版本。本仓库是全新的 vNext 实现：不读取旧版
 FastSim 配置，也不提供旧运行时的兼容导入。
 
 ## 为什么需要 FastSim？
@@ -63,7 +63,7 @@ Python 版本。
 
 | 包 | 当前兼容版本 | Python | 说明 |
 | --- | ---: | ---: | --- |
-| `fastsim` | `0.1.0a1` | 3.11、3.12 | 固定依赖 `unirobosim==0.9.1` |
+| `fastsim` | `0.1.0a2` | 3.11、3.12 | 固定依赖 `unirobosim==0.9.1` |
 | `unirobosim` | `0.9.1` | 3.11、3.12 | 可移植核心，不内置任何仿真器 |
 | `unirobosim-isaaclab` | `0.9.3` | 3.12 | 需要兼容的 Isaac Lab 3.0 / Isaac Sim 6.0 环境 |
 | `unirobosim-mujoco` | `0.9.0` | 3.12 | Provider 当前固定 MuJoCo 3.11.0 |
@@ -391,11 +391,47 @@ scene/frame 快照，以及可选几何 Catalog。Mesh/SDF 等资源在有界 Le
 不会被复制到每一帧 Observation。控制进入队列前，FastSim 会根据当前 World Generation
 与声明的预期运动重新校验该 Capture。
 
+高级 Rule-based 规划器可以提交已投影的物理 Track，无需自行构造 `ControlChunk`：
+
+```python
+async def submit_projected_trajectory(client, source, planner_trajectory):
+    base_capability = source.projection_capabilities.resolve_projection(base_resource)
+    embedded_base = base_capability.embedded_base_joints[0]
+
+    projection = VirtualJointProjection(
+        ProjectionBinding(
+            virtual_base=virtual_axes,
+            arm_joint_names=arm_joint_names,
+            arm_joint_units=arm_joint_units,
+            base_resource=base_resource,
+            arm_resource=arm_resource,
+            embedded_base_joints=embedded_base,
+        ),
+        capabilities=source.projection_capabilities,
+    )
+    tracks = projection.project(planner_trajectory)
+    return await client.control.physical_tracks(
+        (tracks.base_track, tracks.arm_track),
+        source=source,
+        timeout=30.0,
+    )
+```
+
+该能力来自 Capture 内不可变且已授权的 Target Catalog。只有组件 Manifest 声明了精确的
+x/y/yaw 物理 Joint、`(m, m, rad)` 单位、Controller 与支持的运动学模型时，内嵌底盘
+能力才会出现。`physical_tracks()` 会在消费 Capture 前拒绝调用方自行伪造的能力声明，
+以及后端未声明的 base-pose Command Space。
+完整 Manifest 与准入约束见
+[Embedded base-joint capabilities](docs/decisions/embedded-base-joint-capabilities.md)。
+
 `PluginControlClient.joints()` 会等到当前 Chunk 进入终态才返回。Rule-based 控制源只需
 等待本段结果后再提交下一段，就能形成顺序执行。底层 `ChunkExecutionPolicy` 默认要求
 全部帧已应用、终点保持，并允许抢占。伺服控制源可通过底层控制服务提交新的重叠
 Chunk；Executor 会把被替代的旧 Chunk 标记为 `PREEMPTED`，并在 Control Tick 边界启动
 新 Chunk。需要更精细行为的插件可以使用 `fastsim.control` 中公开的底层契约。
+
+`physical_tracks()` 是顺序 Rule-based 路径：并发调用按 FIFO 顺序进入执行，同一物理资源
+上的后续调用不能抢占前一调用。更简单的 `joints()`/`joints_many()` 仍保留伺服抢占语义。
 
 规划或模型计算耗时不会隐式阻塞物理。插件需自行决定计算期间的策略：通过操作员
 工作流暂停 Run、保持上一有效目标，或按 Idle Policy 让世界继续。录制插件应根据控制

@@ -13,7 +13,7 @@ from typing import Literal, Protocol, Self, runtime_checkable
 from fastsim.api import ControlTargetDescriptor, TransformStamped
 from fastsim.api.geometry import ResolvedGeometryResource
 from fastsim.api.planning import PlanningCaptureView, PlanningGeometryResourceRef
-from fastsim.control import ChunkAdmission, ChunkResult
+from fastsim.control import ChunkAdmission, ChunkResult, ProjectionCapabilityProvider
 
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/@-]*$")
 _ERROR_CODE = re.compile(r"^[A-Z][A-Z0-9_]*$")
@@ -264,6 +264,9 @@ class PluginCapture(Protocol):
 
     @property
     def expires_at_monotonic_ns(self) -> int: ...
+
+    @property
+    def projection_capabilities(self) -> ProjectionCapabilityProvider: ...
 
     async def resolve(
         self,
