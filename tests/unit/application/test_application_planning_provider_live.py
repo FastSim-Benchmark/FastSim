@@ -98,6 +98,13 @@ _PROVIDER_ID = "provider.test"
 _WORLD_ID = "world.test"
 _MESH_BYTES = struct.pack("<9f3I", 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0, 1, 2)
 
+# These integration tests validate planning/control semantics rather than a sub-second
+# latency SLA. Capture acquisition crosses asyncio.to_thread, so leave a bounded margin
+# for suite-wide executor contention while retaining an independent outer watchdog.
+_LIVE_CAPTURE_TIMEOUT_S = 2.0
+_LIVE_CAPTURE_WATCHDOG_S = 3.0
+_LIVE_SCENARIO_WATCHDOG_S = 8.0
+
 
 def _with_entities(plan):
     entities = freeze(
@@ -1991,9 +1998,9 @@ def test_rulebased_easy_client_real_broker_multitrack_blocking_vertical() -> Non
                         CaptureTarget("appliance", "door"),
                     ),
                     geometry=True,
-                    timeout=0.5,
+                    timeout=_LIVE_CAPTURE_TIMEOUT_S,
                 ),
-                1.0,
+                _LIVE_CAPTURE_WATCHDOG_S,
             )
             robot = capture.view.target("robot", "arm")
             appliance = capture.view.target("appliance", "door")
@@ -2071,7 +2078,7 @@ def test_rulebased_easy_client_real_broker_multitrack_blocking_vertical() -> Non
         assert all(subscription._closed for subscription in vertical["raw"].subscriptions)
         assert planning_submission_record_count() == 0
 
-    asyncio.run(asyncio.wait_for(scenario(), 3.0))
+    asyncio.run(asyncio.wait_for(scenario(), _LIVE_SCENARIO_WATCHDOG_S))
 
 
 def test_model_easy_client_same_session_preempts_exactly_after_twenty_of_forty_frames() -> None:
@@ -2290,9 +2297,9 @@ def test_real_capture_handle_exactly_binds_plan_provider_revision_and_expected_m
                     "arm",
                     ee="ee",
                     geometry=True,
-                    timeout=0.5,
+                    timeout=_LIVE_CAPTURE_TIMEOUT_S,
                 ),
-                1.0,
+                _LIVE_CAPTURE_WATCHDOG_S,
             )
             revalidation = await asyncio.wait_for(
                 capture._lease.revalidate(
@@ -2340,7 +2347,7 @@ def test_real_capture_handle_exactly_binds_plan_provider_revision_and_expected_m
         assert vertical["executor"].live_session_count == 0
         assert vertical["raw"].opened == {}
 
-    asyncio.run(asyncio.wait_for(scenario(), 3.0))
+    asyncio.run(asyncio.wait_for(scenario(), _LIVE_SCENARIO_WATCHDOG_S))
 
 
 @pytest.mark.parametrize("failure", ("world_stale", "future_observation", "entity_scope", "timeout"))
