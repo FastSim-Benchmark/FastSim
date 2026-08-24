@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import sys
 import time
 from pathlib import Path
 
@@ -148,6 +149,35 @@ def test_scoped_artifact_resolve_revalidates_digest_and_revokes(tmp_path: Path) 
             _ = grant.descriptors
         with pytest.raises(PluginServiceRevokedError):
             await grant.resolve("model")
+
+    asyncio.run(scenario())
+
+
+def test_hash_worker_launches_isolated_with_bytecode_disabled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        model = tmp_path / "model.onnx"
+        model.write_bytes(b"bytecode-policy")
+        digest = hashlib.sha256(model.read_bytes()).hexdigest()
+        observed_commands: list[tuple[object, ...]] = []
+        original_create_subprocess_exec = asyncio.create_subprocess_exec
+
+        async def capture_command(*args: object, **kwargs: object) -> asyncio.subprocess.Process:
+            observed_commands.append(args)
+            return await original_create_subprocess_exec(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(artifact_module.asyncio, "create_subprocess_exec", capture_command)
+        grant = ScopedArtifactReadGrant(artifact_records(_plan(model, digest), "policy"), _Token(), "policy")
+
+        resolved = await grant.resolve("model")
+
+        assert resolved.sha256 == digest
+        assert len(observed_commands) == 1
+        command = observed_commands[0]
+        assert command[:5] == (sys.executable, "-I", "-B", "-S", "-c")
+        assert command[5] == artifact_module._HASH_WORKER_SOURCE
 
     asyncio.run(scenario())
 

@@ -36,6 +36,8 @@ import hashlib
 import json
 import sys
 
+assert sys.dont_write_bytecode
+
 try:
     path = json.loads(sys.stdin.buffer.readline().decode("utf-8"))
     if type(path) is not str or not path:
@@ -264,6 +266,7 @@ class ScopedArtifactReadGrant:
             process = await asyncio.create_subprocess_exec(
                 sys.executable,
                 "-I",
+                "-B",
                 "-S",
                 "-c",
                 _HASH_WORKER_SOURCE,

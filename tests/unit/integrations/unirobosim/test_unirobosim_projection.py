@@ -39,6 +39,8 @@ _FRESH_PROJECTION_SCRIPT = r"""
 import json
 import sys
 
+assert sys.dont_write_bytecode
+
 from fastsim.integrations.unirobosim.projection import project_execution_plan
 from fastsim.plan import ExecutionPlan, ResolvedComponent, ResourceRecord, ScenarioPlan, freeze
 
@@ -2011,8 +2013,10 @@ def test_projection_is_byte_equivalent_in_two_fresh_processes(plan_factory) -> N
     payload = json.dumps(plan.to_dict(portable=False), sort_keys=True)
     outputs: list[bytes] = []
     for _ in range(2):
+        command = (sys.executable, "-B", "-c", _FRESH_PROJECTION_SCRIPT)
+        assert command[:3] == (sys.executable, "-B", "-c")
         completed = subprocess.run(
-            [sys.executable, "-c", _FRESH_PROJECTION_SCRIPT],
+            command,
             input=payload,
             capture_output=True,
             text=True,

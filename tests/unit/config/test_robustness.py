@@ -14,7 +14,11 @@ from fastsim.diagnostics import ConfigCompileError
 def test_two_fresh_processes_emit_the_same_plan_digest(tmp_path: Path) -> None:
     script = """
 import json
+import sys
 from pathlib import Path
+
+assert sys.dont_write_bytecode
+
 from fastsim.assets import ResourceResolver
 from fastsim.config import ComponentRegistry, ConfigCompiler
 
@@ -42,8 +46,10 @@ print(json.dumps(compiled.execution_plan.to_dict(portable=True), sort_keys=True)
         working.mkdir()
         environment = os.environ.copy()
         environment["PYTHONHASHSEED"] = hash_seed
+        command = (sys.executable, "-B", "-c", script)
+        assert command[:3] == (sys.executable, "-B", "-c")
         completed = subprocess.run(
-            [sys.executable, "-c", script],
+            command,
             cwd=working,
             env=environment,
             text=True,

@@ -404,6 +404,9 @@ import json
 import random
 import sys
 import threading
+
+assert sys.dont_write_bytecode
+
 import numpy as np
 from fastsim.runtime import BackendTick, EntityId, ObservationDescriptor, ObservationKey, RuntimeKernel, RuntimeOptions
 
@@ -469,8 +472,10 @@ def _run_determinism_process(seed: int) -> dict[str, object]:
     environment = os.environ.copy()
     environment["PYTHONDONTWRITEBYTECODE"] = "1"
     environment["PYTHONPATH"] = str(source)
+    command = (sys.executable, "-B", "-c", _DETERMINISM_PROGRAM, str(seed))
+    assert command[:3] == (sys.executable, "-B", "-c")
     output = subprocess.check_output(
-        [sys.executable, "-c", _DETERMINISM_PROGRAM, str(seed)],
+        command,
         cwd=source,
         env=environment,
         text=True,
