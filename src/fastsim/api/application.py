@@ -18,7 +18,12 @@ from fastsim.api.authority import ApplicationAuthority, normalize_application_au
 from fastsim.api.frames import FrameQuery, FrameQueryError
 from fastsim.api.geometry import GeometryQuery, GeometryRepresentation, SceneGeometryError
 from fastsim.api.scene import SceneQuery, SceneQueryError
-from fastsim.api.services import ControlCommandSpaceDescriptor, ControlTargetDescriptor, RunInfoSnapshot
+from fastsim.api.services import (
+    ControlCommandSpaceDescriptor,
+    ControlTargetDescriptor,
+    PublishedPluginEvent,
+    RunInfoSnapshot,
+)
 from fastsim.api.simulation import (
     CameraRgbFrame,
     ParticleFluidSnapshot,
@@ -49,6 +54,8 @@ from fastsim.control import (
 from fastsim.plan import ExecutionPlan, FrozenDict, ScenarioPlan
 from fastsim.plugins.events import PluginHostSnapshot
 from fastsim.runtime import ObservationSnapshot, WorldStateSnapshot
+
+from ._path_compilation import reject_locked_launch_profile_override
 
 _MAX_PATH_FRAMES = 4096
 _MAX_TRACKS = 64
@@ -906,6 +913,15 @@ class FastSimApplication:
         await self.open()
         return await self._invoke(self._root_required().plugin_status_async())
 
+    async def plugin_events(self) -> tuple[PublishedPluginEvent, ...]:
+        """Return the bounded immutable history of events published by plugins."""
+
+        await self.open()
+        return cast(
+            tuple[PublishedPluginEvent, ...],
+            await self._invoke(self._root_required().plugin_events_async()),
+        )
+
     async def run_info(self) -> RunInfoSnapshot:
         """Return immutable public identity for this direct Run."""
 
@@ -1303,21 +1319,28 @@ def application(
     lock: str | Path | None = None,
     *,
     authority: ApplicationAuthority | str = ApplicationAuthority.EXCLUSIVE,
+    launch_profile: str | None = None,
     timeout: float | None = None,
     planning_reads: bool = False,
 ) -> FastSimApplication:
     """Compile a project Run and return its lazy asynchronous application.
 
     ``planning_reads`` has the same opt-in semantics as
-    :func:`application_plan`.
+    :func:`application_plan`. ``launch_profile`` is an unlocked compilation
+    override and cannot modify an existing lock.
     """
 
     if type(planning_reads) is not bool:
         raise TypeError("planning_reads must be boolean")
 
+    reject_locked_launch_profile_override(lock, launch_profile)
     context = load_project(path)
     compiler = context.compiler()
-    compiled = compiler.compile_file(path) if lock is None else compiler.compile_locked(path, lock)
+    compiled = (
+        compiler.compile_file(path, launch_profile_override=launch_profile)
+        if lock is None
+        else compiler.compile_locked(path, lock)
+    )
     return application_plan(
         compiled.execution_plan,
         authority=authority,

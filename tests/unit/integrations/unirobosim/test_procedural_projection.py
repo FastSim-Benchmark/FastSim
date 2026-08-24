@@ -238,9 +238,7 @@ def _with_camera_mount(
     frames: tuple[str, ...] = (),
 ) -> ExecutionPlan:
     entities = thaw(plan.entities)
-    robot_entity_id = next(
-        entity_id for entity_id, entity in entities.items() if entity["kind"] == "robot"
-    )
+    robot_entity_id = next(entity_id for entity_id, entity in entities.items() if entity["kind"] == "robot")
     _, robot_name = robot_entity_id.split(".", maxsplit=1)
     entities["sensors.scene_camera"]["mount"] = mount
     robot_semantics = entities[robot_entity_id]["semantics"]

@@ -88,7 +88,7 @@ def _descriptor() -> ProviderDescriptor:
     return ProviderDescriptor(
         provider_id="bulletphysics.pybullet",
         display_name="Raw-planning integration Provider",
-        version="0.9.0",
+        version="0.9.1",
         contract_version="v0alpha5",
         capabilities=CapabilitySet((*FAKE_CAPABILITIES, CapabilityDeclaration(CapabilityId("runtime.diagnostics@1")))),
         supported_world_schema_versions=("unirobosim.world/v0alpha4", "unirobosim.world/v0alpha5"),
@@ -203,7 +203,7 @@ class _Provider:
 @dataclass(frozen=True)
 class _Distribution:
     name: str = "unirobosim-pybullet"
-    version: str = "0.9.0"
+    version: str = "0.9.1"
 
 
 @dataclass
@@ -215,7 +215,7 @@ class _EntryPoint:
     dist: _Distribution = field(default_factory=_Distribution)
 
     def load(self):
-        return lambda: self.provider
+        return lambda *, launch_profile=None: self.provider
 
 
 def _plugin(*, required: tuple[str, ...], accessible: tuple[str, ...]) -> dict[str, object]:

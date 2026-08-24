@@ -53,9 +53,7 @@ class _SimulationQueryRoot:
         if type(projection) is not UniRoboSimProjection:
             raise TypeError("simulation query root requires UniRoboSimProjection")
         self.__run_id = run_id
-        self.__camera_ids = frozenset(
-            camera.entity_id for camera in projection.cameras if "rgb" in camera.modalities
-        )
+        self.__camera_ids = frozenset(camera.entity_id for camera in projection.cameras if "rgb" in camera.modalities)
         self.__fluid_ids = frozenset(fluid.entity_id for fluid in projection.fluids)
         self.__submit_read: Callable[[object], object] | None = None
         self.__runtime_snapshot: Callable[[], RuntimeSnapshot] | None = None

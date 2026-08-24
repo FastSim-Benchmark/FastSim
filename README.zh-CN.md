@@ -63,11 +63,11 @@ Python 版本。
 
 | 包 | 当前兼容版本 | Python | 说明 |
 | --- | ---: | ---: | --- |
-| `fastsim` | `0.1.0a3` | 3.11、3.12 | 固定依赖 `unirobosim==0.9.2` |
-| `unirobosim` | `0.9.2` | 3.11、3.12 | 可移植核心，不内置任何仿真器 |
-| `unirobosim-isaaclab` | `0.9.5` | 3.12 | 需要兼容的 Isaac Lab 3.0 / Isaac Sim 6.0 环境 |
-| `unirobosim-mujoco` | `0.9.0` | 3.12 | Provider 当前固定 MuJoCo 3.11.0 |
-| `unirobosim-pybullet` | `0.9.0` | 3.11 | Provider 当前固定 PyBullet 3.2.7 |
+| `fastsim` | `0.1.0a3` | 3.11、3.12 | 固定依赖 `unirobosim==0.10.0` |
+| `unirobosim` | `0.10.0` | 3.11、3.12 | 可移植核心，不内置任何仿真器 |
+| `unirobosim-isaaclab` | `0.10.1` | 3.12 | 需要兼容的 Isaac Lab 3.0 / Isaac Sim 6.0 环境 |
+| `unirobosim-mujoco` | `0.9.1` | 3.12 | Provider 当前固定 MuJoCo 3.11.0 |
+| `unirobosim-pybullet` | `0.9.1` | 3.11 | Provider 当前固定 PyBullet 3.2.7 |
 
 当前从源码仓库安装，不假定这些包已经发布到 PyPI。以下是 PyBullet 开发环境的
 安装方式：
@@ -113,6 +113,7 @@ name: quickstart
 backend: pybullet
 
 runtime:
+  launch_profile: headless
   physics_hz: 60
   control_hz: 30
   seed: 7
@@ -307,6 +308,7 @@ scenario:
 ```yaml
 backend: isaaclab
 runtime:
+  launch_profile: headless
   physics_hz: 60
   control_hz: 30
   sensor_hz: {}
@@ -314,7 +316,16 @@ runtime:
   seed: 7
 ```
 
-默认值是物理 60 Hz、控制 30 Hz、`exact` 频率策略和随机种子 `0`。使用 `exact`
+启动档位支持 `visible`、`headless` 与 `headless-physics`：
+
+| 启动档位 | 原生窗口 | 相机传感器渲染 |
+| --- | --- | --- |
+| `visible` | 开启 | 开启 |
+| `headless` | 关闭 | 按需可用 |
+| `headless-physics` | 关闭 | 关闭 |
+
+默认值是 `headless`，因此既有 Run 配置仍保持无窗口、可按需使用相机的行为。其他默认值
+是物理 60 Hz、控制 30 Hz、`exact` 频率策略和随机种子 `0`。使用 `exact`
 时，物理频率必须是每个控制或传感器频率的整数倍；`accumulate` 允许非整数比例。
 
 配置编译器可以接受有名称的 `sensor_hz` 条目，但当前 UniRoboSim Runtime Lowering
@@ -326,11 +337,11 @@ Lowering 只接受单位缩放 `[1.0, 1.0, 1.0]`。这两类不支持值都会�
 
 ```bash
 fastsim config validate examples/quickstart/run.yaml --backend mujoco --json
-fastsim run examples/quickstart/run.yaml --backend mujoco --duration 2 --json
+fastsim run examples/quickstart/run.yaml --backend mujoco --launch-profile visible --duration 2 --json
 ```
 
-`--backend` 不能和 `--lock` 一起使用，因为更换后端会改变执行计划，必须重新生成
-Lock。
+`--backend` 与 `--launch-profile` 都是编译覆盖项。两者都不能和 `--lock` 一起使用，
+因为修改任意一项都会改变执行计划，必须重新生成 Lock。
 
 后端切换本身并不等于资产格式转换。只有所有组件都提供兼容 Variant 或资源，且
 Provider 声明所需能力时，同一份 Run 才能移植。不同引擎的原生渲染、接触、柔性体、
@@ -502,7 +513,7 @@ Chunk；Executor 会把被替代的旧 Chunk 标记为 `PREEMPTED`，并在 Cont
 ```python
 import fastsim
 
-with fastsim.open("examples/quickstart/run.yaml") as run:
+with fastsim.open("examples/quickstart/run.yaml", launch_profile="visible") as run:
     running = run.start(timeout=30.0)
     paused = run.pause(timeout=30.0)
     stepped = run.single_step(timeout=30.0)
@@ -515,6 +526,21 @@ with fastsim.open("examples/quickstart/run.yaml") as run:
 `FastSimRun` 还提供 `prepare`、`reset` 和幂等 `close`。一个 Run 拥有一个应用事件循环
 线程与一个 UniRoboSim Runtime。插件不能调用这个同步门面；它们通过
 `PluginRuntimeContext` 接收异步范围化服务。
+
+异步路径 API 接受相同的编译覆盖参数：
+
+```python
+import fastsim
+
+app = fastsim.app(
+    "examples/quickstart/run.yaml",
+    launch_profile="headless-physics",
+)
+```
+
+`fastsim.open_plan(plan)` 与 `fastsim.application_plan(plan)` 刻意不提供启动档位参数；在
+该边界上，不可变 `ExecutionPlan` 是唯一权威。使用 Lock 时，应先在配置或编译覆盖中
+确定档位再生成 Lock；路径 API 会拒绝对已锁定 Run 再传入 `launch_profile`。
 
 ### 配置编译与执行计划
 
@@ -574,8 +600,8 @@ Freeze/Thaw 工具。
 | `fastsim run RUN` | 编译并运行一个应用 |
 
 所有需要编译的命令都支持 `--project PATH`、可重复的 `--registry PATH`、`--offline`、
-`--backend ID` 和 `--json`；但 `verify-lock` 没有后端覆盖，`convert` 仅转换语法。
-`run` 另外支持：
+`--backend ID`、`--launch-profile {visible,headless,headless-physics}` 和 `--json`；但
+`verify-lock` 没有编译覆盖参数，`convert` 仅转换语法。`run` 另外支持：
 
 - `--lock PATH`：校验并使用已经生成的 Lock；
 - `--duration SECONDS`：经过非负的 Wall-clock 时间后停止；
@@ -588,6 +614,7 @@ fastsim config convert run.yaml --to json --output run.json
 fastsim plugins list run.yaml --json
 fastsim plugins inspect run.yaml controller --json
 fastsim plugins diagnose run.yaml --json
+fastsim run run.yaml --launch-profile headless-physics --duration 60 --timeout 30 --json
 fastsim run run.yaml --lock run.lock --duration 60 --timeout 30 --json
 ```
 

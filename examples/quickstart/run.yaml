@@ -3,6 +3,7 @@ name: quickstart
 backend: pybullet
 
 runtime:
+  launch_profile: headless
   physics_hz: 60
   control_hz: 30
   seed: 7

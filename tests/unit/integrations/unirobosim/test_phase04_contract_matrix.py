@@ -210,7 +210,7 @@ def _descriptor() -> ProviderDescriptor:
     return ProviderDescriptor(
         provider_id="bulletphysics.pybullet",
         display_name="Phase 04 contract Provider",
-        version="0.9.0",
+        version="0.9.1",
         contract_version="v0alpha5",
         capabilities=CapabilitySet((*FAKE_CAPABILITIES, CapabilityDeclaration(CapabilityId("runtime.diagnostics@1")))),
         supported_world_schema_versions=("unirobosim.world/v0alpha4", "unirobosim.world/v0alpha5"),
@@ -247,7 +247,7 @@ class _TracingProvider:
 @dataclass(frozen=True, slots=True)
 class _Distribution:
     name: str = "unirobosim-pybullet"
-    version: str = "0.9.0"
+    version: str = "0.9.1"
 
 
 class _SelectedEntryPoint:
@@ -265,8 +265,9 @@ class _SelectedEntryPoint:
         self.trace.record("entry.load")
         self.load_calls += 1
 
-        def factory() -> _TracingProvider:
+        def factory(*, launch_profile: str | None = None) -> _TracingProvider:
             self.trace.record("factory")
+            self.trace.record("factory_launch_profile", launch_profile)
             assert self.provider is None, "Provider factory must be called exactly once"
             self.provider = _TracingProvider(self.trace)
             return self.provider
@@ -422,6 +423,7 @@ def test_disc_005_static_and_runtime_boundary_never_constructs_easyapi_sim(plan_
 
     assert "unirobosim.easy" not in import_guard.attempts
     assert trace.count("factory") == trace.count("open") == trace.count("build") == 1
+    assert [call.detail for call in trace.calls if call.operation == "factory_launch_profile"] == ["headless"]
     assert trace.count("world.close") == trace.count("session.close") == 1
 
 
@@ -446,6 +448,7 @@ def test_plan_001_world_fields_requirements_and_metadata_are_exact(plan_factory)
         "fastsim_backend": "pybullet",
         "fastsim_effective_sha256": plan.effective_sha256,
         "fastsim_initial_generation_seed": projection.initial_generation_seed,
+        "fastsim_launch_profile": "headless",
         "fastsim_plan_digest": plan.digest,
     }
 

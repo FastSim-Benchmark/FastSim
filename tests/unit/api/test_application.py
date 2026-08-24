@@ -47,6 +47,7 @@ from fastsim.control import (
     TrackResult,
     WorldDependencyStamp,
 )
+from fastsim.diagnostics import ConfigCompileError
 from fastsim.plan import ExecutionPlan
 from fastsim.runtime import EntityId, ObservationSnapshot, RuntimeSnapshot, RuntimeState, WorldStateSnapshot
 
@@ -724,6 +725,8 @@ def test_application_planning_reads_is_an_exact_bool_and_explicitly_reaches_comp
         application_plan(plan, planning_reads=1)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="planning_reads must be boolean"):
         FastSimApplication(plan, planning_reads=None)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="unexpected keyword argument 'launch_profile'"):
+        application_plan(plan, launch_profile="visible")  # type: ignore[call-arg]
 
     async def scenario() -> None:
         app = application_plan(plan, planning_reads=True)
@@ -739,10 +742,12 @@ def test_application_planning_reads_is_an_exact_bool_and_explicitly_reaches_comp
 def test_application_path_forwards_planning_opt_in_and_validates_before_loading(monkeypatch) -> None:
     plan = _plan({})
     loaded = []
+    compile_calls = []
 
     class _Compiler:
-        def compile_file(self, path):
+        def compile_file(self, path, *, launch_profile_override=None):
             assert str(path) == "run.yaml"
+            compile_calls.append(launch_profile_override)
             return SimpleNamespace(execution_plan=plan)
 
     class _Context:
@@ -758,9 +763,30 @@ def test_application_path_forwards_planning_opt_in_and_validates_before_loading(
         application_path("run.yaml", planning_reads="yes")  # type: ignore[arg-type]
     assert loaded == []
 
-    app = application_path("run.yaml", planning_reads=True)
+    app = application_path("run.yaml", planning_reads=True, launch_profile="headless-physics")
     assert app._planning_reads is True
     assert loaded == ["run.yaml"]
+    assert compile_calls == ["headless-physics"]
+
+
+def test_application_path_rejects_launch_profile_override_for_lock_before_project_loading(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "fastsim.api.application.load_project",
+        lambda _path: pytest.fail("locked override must fail before project loading"),
+    )
+
+    with pytest.raises(ConfigCompileError) as caught:
+        application_path("run.yaml", "run.lock.yaml", launch_profile="headless")
+
+    diagnostics = caught.value.to_dict()["diagnostics"]
+    assert diagnostics == [
+        {
+            "code": "LOCK_LAUNCH_PROFILE_OVERRIDE_FORBIDDEN",
+            "message": "launch_profile cannot override a locked Run",
+            "path": "runtime.launch_profile",
+            "severity": "error",
+        }
+    ]
 
 
 def test_frame_transform_uses_explicit_source_target_order() -> None:

@@ -44,6 +44,11 @@ def _add_context_options(parser: argparse.ArgumentParser, *, backend: bool = Tru
     parser.add_argument("--offline", action="store_true", help="Forbid remote downloads")
     if backend:
         parser.add_argument("--backend", help="Override the Run backend for this compilation")
+        parser.add_argument(
+            "--launch-profile",
+            choices=("visible", "headless", "headless-physics"),
+            help="Override the Run launch profile for this compilation",
+        )
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit stable JSON")
 
 
@@ -184,15 +189,28 @@ def _run_config(args: argparse.Namespace) -> int:
     start = args.before if command == "diff" else args.run
     compiler = _compiler(args, start)
     backend = getattr(args, "backend", None)
+    launch_profile = getattr(args, "launch_profile", None)
     if command == "diff":
-        before = compiler.compile_file(args.before, backend_override=backend)
-        after = compiler.compile_file(args.after, backend_override=backend)
+        before = compiler.compile_file(
+            args.before,
+            backend_override=backend,
+            launch_profile_override=launch_profile,
+        )
+        after = compiler.compile_file(
+            args.after,
+            backend_override=backend,
+            launch_profile_override=launch_profile,
+        )
         entries = [entry.to_dict() for entry in before.diff(after)]
         _print_payload({"differences": entries, "ok": True}, as_json=args.as_json)
         return 0
 
     if command == "materialize":
-        materialized = compiler.materialize_file(args.run, backend_override=backend)
+        materialized = compiler.materialize_file(
+            args.run,
+            backend_override=backend,
+            launch_profile_override=launch_profile,
+        )
         written = write_config_file(args.output, materialized)
         _print_payload(
             {
@@ -204,7 +222,11 @@ def _run_config(args: argparse.Namespace) -> int:
         )
         return 0
 
-    compiled = compiler.compile_file(args.run, backend_override=backend)
+    compiled = compiler.compile_file(
+        args.run,
+        backend_override=backend,
+        launch_profile_override=launch_profile,
+    )
     if command == "validate":
         _print_payload(
             {
@@ -250,22 +272,36 @@ def _run_config(args: argparse.Namespace) -> int:
 
 def _compile_for_command(args: argparse.Namespace) -> ExecutionPlan:
     backend = getattr(args, "backend", None)
+    launch_profile = getattr(args, "launch_profile", None)
     lock = getattr(args, "lock", None)
     if lock is not None:
+        diagnostics: list[Diagnostic] = []
         if backend is not None:
-            raise ConfigCompileError(
-                [
-                    Diagnostic(
-                        code="LOCK_BACKEND_OVERRIDE_FORBIDDEN",
-                        message="--backend cannot override a locked Run",
-                        path="backend",
-                    )
-                ]
+            diagnostics.append(
+                Diagnostic(
+                    code="LOCK_BACKEND_OVERRIDE_FORBIDDEN",
+                    message="--backend cannot override a locked Run",
+                    path="backend",
+                )
             )
+        if launch_profile is not None:
+            diagnostics.append(
+                Diagnostic(
+                    code="LOCK_LAUNCH_PROFILE_OVERRIDE_FORBIDDEN",
+                    message="--launch-profile cannot override a locked Run",
+                    path="runtime.launch_profile",
+                )
+            )
+        if diagnostics:
+            raise ConfigCompileError(diagnostics)
         compiler = _compiler(args, args.run)
         return compiler.compile_locked(args.run, lock).execution_plan
     compiler = _compiler(args, args.run)
-    return compiler.compile_file(args.run, backend_override=backend).execution_plan
+    return compiler.compile_file(
+        args.run,
+        backend_override=backend,
+        launch_profile_override=launch_profile,
+    ).execution_plan
 
 
 def _run_plugins(args: argparse.Namespace) -> int:

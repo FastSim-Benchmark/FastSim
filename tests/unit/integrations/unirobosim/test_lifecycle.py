@@ -123,7 +123,7 @@ def descriptor(*, provider_id: str = "bulletphysics.pybullet") -> ProviderDescri
     return ProviderDescriptor(
         provider_id=provider_id,
         display_name="SDK-free unit Provider",
-        version="0.9.0",
+        version="0.9.1",
         contract_version="v0alpha5",
         capabilities=capabilities,
         supported_world_schema_versions=("unirobosim.world/v0alpha4", "unirobosim.world/v0alpha5"),
@@ -206,6 +206,12 @@ class InvalidRuntimeDiagnosticsProvider(Provider):
 class UnexpectedConnectionModeProvider(Provider):
     def runtime_diagnostics(self) -> RuntimeDiagnostics:
         return RuntimeDiagnostics(self.descriptor.provider_id, "gui", 0, 0)
+
+
+class GuiProvider(Provider):
+    def runtime_diagnostics(self) -> RuntimeDiagnostics:
+        live_worlds = sum(session.state.value == "ready" for session in self.sessions)
+        return RuntimeDiagnostics(self.descriptor.provider_id, "gui", live_worlds, live_worlds)
 
 
 class LeakingProbeProvider(Provider):
@@ -394,6 +400,25 @@ class RecordingCommandWorld(WorldProxy):
         self.inner.apply_articulation_command(command)
 
 
+class ConvergenceStateWorld(RecordingCommandWorld):
+    def __init__(self, inner) -> None:
+        super().__init__(inner)
+        self.position_offsets: dict[int, float] = {}
+        self.velocity_values: dict[int, float] = {}
+
+    def read_articulation(self, handle):
+        state = self.inner.read_articulation(handle)
+        positions = list(state.joint_positions.values)
+        velocities = list(state.joint_velocities.values)
+        for index, offset in self.position_offsets.items():
+            positions[index] += offset
+        for index, value in self.velocity_values.items():
+            velocities[index] = value
+        object.__setattr__(state.joint_positions, "values", tuple(positions))
+        object.__setattr__(state.joint_velocities, "values", tuple(velocities))
+        return state
+
+
 class FailingCommandWorld(WorldProxy):
     def __init__(self, inner) -> None:
         super().__init__(inner)
@@ -556,7 +581,7 @@ class RetryingHostileSessionProvider(Provider):
 @dataclass
 class Distribution:
     name: str = "unirobosim-pybullet"
-    version: str = "0.9.0"
+    version: str = "0.9.1"
 
 
 @dataclass
@@ -567,10 +592,16 @@ class EntryPoint:
     group: str = "unirobosim.backends"
     dist: Distribution = dataclass_field(default_factory=Distribution)
     load_calls: int = 0
+    factory_launch_profiles: list[str | None] = dataclass_field(default_factory=list)
 
     def load(self):
         self.load_calls += 1
-        return lambda: self.provider
+
+        def factory(*, launch_profile: str | None = None):
+            self.factory_launch_profiles.append(launch_profile)
+            return self.provider
+
+        return factory
 
 
 @dataclass
@@ -587,7 +618,7 @@ class FaultingEntryPoint:
             raise RuntimeError("injected entry-point load failure")
         if self.failure_stage == "factory":
 
-            def fail_factory():
+            def fail_factory(*, launch_profile: str | None = None):
                 raise RuntimeError("injected provider factory failure")
 
             return fail_factory
@@ -602,17 +633,21 @@ def _isaaclab_adapter(projection):
     provider_descriptor = ProviderDescriptor(
         provider_id="nvidia.isaaclab",
         display_name="SDK-free Isaac Lab profile Provider",
-        version="0.9.5",
-        contract_version="v0alpha5",
+        version="0.10.1",
+        contract_version="v0alpha6",
         capabilities=CapabilitySet(FAKE_CAPABILITIES),
-        supported_world_schema_versions=("unirobosim.world/v0alpha4", "unirobosim.world/v0alpha5"),
+        supported_world_schema_versions=(
+            "unirobosim.world/v0alpha4",
+            "unirobosim.world/v0alpha5",
+            "unirobosim.world/v0alpha6",
+        ),
     )
     provider = CountingProvider(provider_descriptor=provider_descriptor)
     entry = EntryPoint(
         provider,
         name="isaaclab",
         value="unirobosim_isaaclab:create_easy_provider",
-        dist=Distribution(name="unirobosim-isaaclab", version="0.9.5"),
+        dist=Distribution(name="unirobosim-isaaclab", version="0.10.1"),
     )
     adapter = _UniRoboSimAdapter(projection, entry_points=lambda: (entry,))
     return adapter, provider
@@ -728,13 +763,15 @@ def test_runtime_lifecycle_state_cache_step_reset_and_cleanup(plan_factory) -> N
         prepared = runtime.prepare(timeout=2)
         assert (prepared.generation, prepared.tick, prepared.sim_time_seconds) == (1, 0, 0.0)
         assert entry.load_calls == provider.probe_calls == 1
+        assert entry.factory_launch_profiles == ["headless"]
         diagnostics = adapter.diagnostics
+        assert diagnostics["launch_profile"] == "headless"
         assert diagnostics["selected_entry_point"] == {
             "name": "pybullet",
             "group": "unirobosim.backends",
             "value": "unirobosim_pybullet:create_provider",
             "distribution": "unirobosim-pybullet",
-            "version": "0.9.0",
+            "version": "0.9.1",
         }
         assert diagnostics["provider_descriptor"]["contract_version"] == "v0alpha5"
         assert diagnostics["provider_descriptor"]["capabilities"]
@@ -808,16 +845,20 @@ def test_mixed_axis_virtual_base_closes_planning_state_observation_and_control_u
         provider._descriptor = ProviderDescriptor(
             provider_id="nvidia.isaaclab",
             display_name="SDK-free Isaac Lab profile Provider",
-            version="0.9.5",
-            contract_version="v0alpha5",
+            version="0.10.1",
+            contract_version="v0alpha6",
             capabilities=CapabilitySet(FAKE_CAPABILITIES),
-            supported_world_schema_versions=("unirobosim.world/v0alpha4", "unirobosim.world/v0alpha5"),
+            supported_world_schema_versions=(
+                "unirobosim.world/v0alpha4",
+                "unirobosim.world/v0alpha5",
+                "unirobosim.world/v0alpha6",
+            ),
         )
         entry = EntryPoint(
             provider,
             name="isaaclab",
             value="unirobosim_isaaclab:create_easy_provider",
-            dist=Distribution(name="unirobosim-isaaclab", version="0.9.5"),
+            dist=Distribution(name="unirobosim-isaaclab", version="0.10.1"),
         )
     else:
         entry = EntryPoint(provider)
@@ -1039,7 +1080,7 @@ def test_provider_origin_diagnostics_are_lowered_to_exact_portable_builtins(plan
     entry.value = _NativeString("unirobosim_pybullet:create_provider", native)
     entry.dist = Distribution(
         name=_NativeString("unirobosim-pybullet", native),
-        version=_NativeString("0.9.0", native),
+        version=_NativeString("0.9.1", native),
     )
     adapter = _UniRoboSimAdapter(projection, entry_points=lambda: (entry,))
     try:
@@ -1164,6 +1205,55 @@ def test_missing_and_duplicate_alias_fail_before_load(plan_factory) -> None:
     assert first.load_calls == second.load_calls == 0
 
 
+def test_legacy_zero_argument_factory_has_explicit_upgrade_error(plan_factory) -> None:
+    class LegacyEntryPoint:
+        name = "pybullet"
+        value = "unirobosim_pybullet:create_provider"
+        group = "unirobosim.backends"
+        dist = Distribution()
+
+        def __init__(self, provider: Provider) -> None:
+            self.provider = provider
+
+        def load(self):
+            return lambda: self.provider
+
+    plan = plan_factory()
+    projection = project_execution_plan(plan)
+    provider = Provider()
+    adapter = _UniRoboSimAdapter(projection, entry_points=lambda: (LegacyEntryPoint(provider),))
+
+    with pytest.raises(RuntimeInvariantError, match="must accept the keyword argument 'launch_profile'") as caught:
+        adapter.prepare(plan, seed=projection.initial_generation_seed)
+
+    assert caught.value.__cause__ is None
+    assert provider.probe_calls == 0
+    assert provider.sessions == []
+
+
+def test_visible_pybullet_projection_and_runtime_diagnostics_use_gui_mode(plan_factory) -> None:
+    plan = plan_factory(launch_profile="visible")
+    projection = project_execution_plan(plan)
+    provider = GuiProvider()
+    entry = EntryPoint(provider)
+    adapter = _UniRoboSimAdapter(projection, entry_points=lambda: (entry,))
+
+    assert projection.backend.runtime_connection_mode == "gui"
+    adapter.prepare(plan, seed=projection.initial_generation_seed)
+    try:
+        assert entry.factory_launch_profiles == ["visible"]
+        assert adapter.diagnostics["launch_profile"] == "visible"
+        assert adapter.diagnostics["runtime_diagnostics_last"] == {
+            "stage": "world.built",
+            "provider_id": "bulletphysics.pybullet",
+            "connection_mode": "gui",
+            "live_worlds": 1,
+            "native_clients": 1,
+        }
+    finally:
+        adapter.close()
+
+
 @pytest.mark.parametrize(
     ("entity_id", "provider_key"),
     [
@@ -1187,8 +1277,8 @@ def test_unknown_observation_pair_is_typed_without_native_read(plan_factory, ent
 @pytest.mark.parametrize(
     ("value", "distribution", "version"),
     [
-        ("attacker:create_provider", "unirobosim-pybullet", "0.9.0"),
-        ("unirobosim_pybullet:create_provider", "other-distribution", "0.9.0"),
+        ("attacker:create_provider", "unirobosim-pybullet", "0.9.1"),
+        ("unirobosim_pybullet:create_provider", "other-distribution", "0.9.1"),
         ("unirobosim_pybullet:create_provider", "unirobosim-pybullet", "9.9.9"),
     ],
 )
@@ -1855,7 +1945,7 @@ def test_prepare_partial_acquisition_cleanup_failure_is_retried(plan_factory) ->
     assert session.close_calls == 2
 
 
-def test_unsupported_terminal_and_convergence_are_explicit_backend_errors(plan_factory) -> None:
+def test_unsupported_terminal_and_missing_target_convergence_are_explicit(plan_factory) -> None:
     plan = plan_factory()
     projection = project_execution_plan(plan)
     provider = WrappedWorldProvider(RecordingCommandWorld)
@@ -1867,12 +1957,234 @@ def test_unsupported_terminal_and_convergence_are_explicit_backend_errors(plan_f
     try:
         with pytest.raises(ControlBackendError, match="controller_default is unsupported"):
             adapter.apply_terminal(ResourceSet((resource,)), TerminalPolicy.CONTROLLER_DEFAULT)
-        with pytest.raises(ControlBackendError, match="convergence is unsupported"):
-            adapter.controller_converged(ControllerId("joint.passthrough@1"), resource)
+        assert adapter.controller_converged(ControllerId("joint.passthrough@1"), resource) is False
+        with pytest.raises(ControlBackendError, match="controller is unsupported"):
+            adapter.controller_converged(ControllerId("joint.other@1"), resource)
         assert world.commands == []
         assert adapter.diagnostics["native_commands"] == 0
     finally:
         adapter.close()
+
+
+@pytest.mark.parametrize("backend", ["pybullet", "isaaclab"])
+def test_position_controller_convergence_uses_position_deltas_units_and_merged_partial_targets(
+    plan_factory,
+    backend: str,
+) -> None:
+    plan = plan_factory(
+        backend=backend,
+        joint_names=_MIXED_JOINT_NAMES,
+        joint_units=dict(zip(_MIXED_JOINT_NAMES, _MIXED_JOINT_UNITS, strict=True)),
+        groups=_MIXED_GROUPS,
+    )
+    projection = project_execution_plan(plan)
+    provider = WrappedWorldProvider(ConvergenceStateWorld)
+    if backend == "isaaclab":
+        provider._descriptor = ProviderDescriptor(
+            provider_id="nvidia.isaaclab",
+            display_name="SDK-free Isaac Lab profile Provider",
+            version="0.10.1",
+            contract_version="v0alpha6",
+            capabilities=CapabilitySet(FAKE_CAPABILITIES),
+            supported_world_schema_versions=(
+                "unirobosim.world/v0alpha4",
+                "unirobosim.world/v0alpha5",
+                "unirobosim.world/v0alpha6",
+            ),
+        )
+        entry = EntryPoint(
+            provider,
+            name="isaaclab",
+            value="unirobosim_isaaclab:create_easy_provider",
+            dist=Distribution(name="unirobosim-isaaclab", version="0.10.1"),
+        )
+    else:
+        entry = EntryPoint(provider)
+    adapter = _UniRoboSimAdapter(projection, entry_points=lambda: (entry,))
+    adapter.prepare(plan, seed=projection.initial_generation_seed)
+    world = provider.sessions[0].returned_world
+    assert isinstance(world, ConvergenceStateWorld)
+    resource = ActuatorResource(EntityId("robots.franka"), ResourceGroupId("base"))
+    controller = ControllerId("joint.passthrough@1")
+    try:
+        first = AppliedTrackCommand(
+            track_id="base-x",
+            resource=resource,
+            controller=controller,
+            command_space=CommandSpaceId("joint.position@1"),
+            axes=("virtual_base_x",),
+            values=(0.2,),
+            units=("m",),
+            frame=None,
+        )
+        adapter.apply_control(_applied_frame((first,)))
+        # Native velocity is intentionally contradictory.  PhysX/TGS can
+        # report this while the sampled position remains exactly stationary.
+        world.velocity_values[0] = 123.0
+        adapter.step()
+        assert adapter.controller_converged(controller, resource) is False
+
+        # 0.03 mm in one 1/240 s tick is 0.0072 m/s: inside the 1 mm target
+        # band but above the 0.005 m/s finite-difference velocity threshold.
+        world.position_offsets[0] = 3.0e-5
+        adapter.step()
+        assert adapter.controller_converged(controller, resource) is False
+        for expected in (False, False, True):
+            adapter.step()
+            assert adapter.controller_converged(controller, resource) is expected
+
+        second = AppliedTrackCommand(
+            track_id="base-yaw",
+            resource=resource,
+            controller=controller,
+            command_space=CommandSpaceId("joint.position@1"),
+            axes=("virtual_base_yaw",),
+            values=(0.3,),
+            units=("rad",),
+            frame=None,
+        )
+        adapter.apply_control(
+            _applied_frame(
+                (second,),
+                apply_tick=adapter._local_tick + 1,
+                apply_sim_time_s=(adapter._local_tick + 1) * projection.physics_dt_seconds,
+            )
+        )
+        world.position_offsets[2] = 4.9e-2
+        world.velocity_values[2] = 456.0
+        adapter.step()
+        assert adapter.controller_converged(controller, resource) is False
+
+        # 0.1 mrad in one 1/240 s tick is 0.024 rad/s: inside the 0.05 rad
+        # target band but above the 0.02 rad/s angular velocity threshold.
+        world.position_offsets[2] += 1.0e-4
+        adapter.step()
+        assert adapter.controller_converged(controller, resource) is False
+        for expected in (False, False, True):
+            adapter.step()
+            assert adapter.controller_converged(controller, resource) is expected
+
+        # The second partial command must not discard the first axis target.
+        world.position_offsets[0] = 1.01e-3
+        adapter.step()
+        assert adapter.controller_converged(controller, resource) is False
+
+        world.position_offsets[0] = 0.0
+        world.position_offsets[2] = 5.001e-2
+        adapter.step()
+        assert adapter.controller_converged(controller, resource) is False
+    finally:
+        adapter.close()
+
+
+def test_position_controller_convergence_resets_only_when_target_changes(plan_factory) -> None:
+    plan = plan_factory(
+        joint_names=_MIXED_JOINT_NAMES,
+        joint_units=dict(zip(_MIXED_JOINT_NAMES, _MIXED_JOINT_UNITS, strict=True)),
+        groups=_MIXED_GROUPS,
+    )
+    projection = project_execution_plan(plan)
+    provider = WrappedWorldProvider(ConvergenceStateWorld)
+    adapter = _UniRoboSimAdapter(projection, entry_points=lambda: (EntryPoint(provider),))
+    adapter.prepare(plan, seed=projection.initial_generation_seed)
+    resource = ActuatorResource(EntityId("robots.franka"), ResourceGroupId("base"))
+    controller = ControllerId("joint.passthrough@1")
+
+    def command(value: float) -> AppliedTrackCommand:
+        return AppliedTrackCommand(
+            track_id="base-x",
+            resource=resource,
+            controller=controller,
+            command_space=CommandSpaceId("joint.position@1"),
+            axes=("virtual_base_x",),
+            values=(value,),
+            units=("m",),
+            frame=None,
+        )
+
+    def apply_next(value: float) -> None:
+        apply_tick = adapter._local_tick + 1
+        adapter.apply_control(
+            _applied_frame(
+                (command(value),),
+                apply_tick=apply_tick,
+                apply_sim_time_s=apply_tick * projection.physics_dt_seconds,
+            )
+        )
+
+    try:
+        apply_next(0.2)
+        for expected in (False, False, False):
+            adapter.step()
+            assert adapter.controller_converged(controller, resource) is expected
+
+        # Re-applying an identical persistent target preserves the streak.
+        apply_next(0.2)
+        adapter.step()
+        assert adapter.controller_converged(controller, resource) is True
+
+        # A genuinely different target discards all evidence from the former
+        # target and must collect a fresh three consecutive stable deltas.
+        apply_next(0.25)
+        for expected in (False, False, False, True):
+            adapter.step()
+            assert adapter.controller_converged(controller, resource) is expected
+    finally:
+        adapter.close()
+
+
+def test_position_controller_convergence_requires_adjacent_authority_ticks_and_clears_on_lifecycle(
+    plan_factory,
+) -> None:
+    plan = plan_factory(
+        joint_names=_MIXED_JOINT_NAMES,
+        joint_units=dict(zip(_MIXED_JOINT_NAMES, _MIXED_JOINT_UNITS, strict=True)),
+        groups=_MIXED_GROUPS,
+    )
+    projection = project_execution_plan(plan)
+    provider = WrappedWorldProvider(ConvergenceStateWorld)
+    adapter = _UniRoboSimAdapter(projection, entry_points=lambda: (EntryPoint(provider),))
+    adapter.prepare(plan, seed=projection.initial_generation_seed)
+    resource = ActuatorResource(EntityId("robots.franka"), ResourceGroupId("base"))
+    controller = ControllerId("joint.passthrough@1")
+    command = AppliedTrackCommand(
+        track_id="base-x",
+        resource=resource,
+        controller=controller,
+        command_space=CommandSpaceId("joint.position@1"),
+        axes=("virtual_base_x",),
+        values=(0.2,),
+        units=("m",),
+        frame=None,
+    )
+    try:
+        adapter.apply_control(_applied_frame((command,)))
+        adapter.step()
+        assert adapter.controller_converged(controller, resource) is False
+
+        # Skipping one authority tick breaks continuity, and repeated reads in
+        # one tick are idempotent rather than additional stability evidence.
+        adapter.step()
+        adapter.step()
+        assert adapter.controller_converged(controller, resource) is False
+        assert adapter.controller_converged(controller, resource) is False
+        for expected in (False, False, True):
+            adapter.step()
+            assert adapter.controller_converged(controller, resource) is expected
+            assert adapter.controller_converged(controller, resource) is expected
+
+        adapter.apply_terminal(ResourceSet((resource,)), TerminalPolicy.ZERO)
+        assert adapter.diagnostics["position_convergence_sample_count"] == 0
+        assert adapter.controller_converged(controller, resource) is False
+        assert adapter.diagnostics["position_convergence_sample_count"] == 0
+
+        adapter.reset(seed=2)
+        assert adapter.controller_converged(controller, resource) is False
+        assert adapter.diagnostics["persistent_target_count"] == 0
+        assert adapter.diagnostics["position_convergence_sample_count"] == 0
+    finally:
+        adapter.close()
+    assert adapter.diagnostics["position_convergence_sample_count"] == 0
 
 
 def test_adapter_invalid_control_matrix_rejects_before_native_application(plan_factory) -> None:

@@ -86,7 +86,7 @@ _SCENARIO_READ_SERVICE_KEY = "scenario.read"
 _PLUGIN_INFERRED_BINDING_SOURCE = "scenario_aliases"
 
 _TOP_LEVEL_FIELDS = {"schema", "name", "backend", "runtime", "scenario", "control", "plugins", "overrides"}
-_RUNTIME_FIELDS = {"physics_hz", "control_hz", "sensor_hz", "seed", "rate_policy"}
+_RUNTIME_FIELDS = {"physics_hz", "control_hz", "sensor_hz", "seed", "rate_policy", "launch_profile"}
 _SCENE_FIELDS = {
     "environment",
     "objects",
@@ -114,6 +114,8 @@ _GROUP_KIND = {
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
 _BACKEND_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
 _MAX_BACKEND_ID_LENGTH = 64
+_LAUNCH_PROFILES = frozenset({"visible", "headless", "headless-physics"})
+_MAX_LAUNCH_PROFILE_LENGTH = max(map(len, _LAUNCH_PROFILES))
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _ARTIFACT_FORMAT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9+._-]*$")
 _PLUGIN_IDENTITY_RE = re.compile(r"^plugin://[a-z][a-z0-9_-]*(?:/[a-z][a-z0-9_-]*)+$")
@@ -170,6 +172,7 @@ _PLAN_COMPONENT_FIELDS = {
     "version",
 }
 _PLAN_RESOURCE_FIELDS = {"format", "name", "requested_uri", "role", "sha256"}
+_PLAN_RESOURCE_OPTIONAL_FIELDS = {"dependencies"}
 _PLAN_ENTITY_FIELDS = {
     "capabilities",
     "component",
@@ -273,7 +276,13 @@ class ConfigCompiler:
             self._plugin_access_policy_mode = "exact_identity_allowlist"
             self._plugin_access_policy_source = canonical_policy_source
 
-    def compile_file(self, path: str | Path, *, backend_override: str | None = None) -> CompiledRun:
+    def compile_file(
+        self,
+        path: str | Path,
+        *,
+        backend_override: str | None = None,
+        launch_profile_override: str | None = None,
+    ) -> CompiledRun:
         source_path, path_failure = _resolve_config_path(path)
         path = ""
         if path_failure is not None or source_path is None:
@@ -296,12 +305,14 @@ class ConfigCompiler:
                 source=str(source_path),
                 source_base=source_path.parent,
                 backend_override=backend_override,
+                launch_profile_override=launch_profile_override,
                 _parsed=parsed,
             )
         except ConfigCompileError as exc:
             compile_failure = _detached_config_diagnostics(exc)
             compiled = None
         backend_override = None
+        launch_profile_override = None
         if compile_failure is not None:
             raise ConfigCompileError(compile_failure) from None
         assert compiled is not None
@@ -314,6 +325,7 @@ class ConfigCompiler:
         source: str = "<memory>",
         source_base: str | Path | None = None,
         backend_override: str | None = None,
+        launch_profile_override: str | None = None,
         _parsed: ParsedYaml | None = None,
     ) -> CompiledRun:
         if backend_override is not None:
@@ -338,6 +350,31 @@ class ConfigCompiler:
                 ]
             ) from None
         backend_override = canonical_backend_override
+        if launch_profile_override is not None:
+            canonical_launch_profile_override, launch_profile_failure = _detach_portable_launch_profile_override(
+                launch_profile_override
+            )
+        else:
+            canonical_launch_profile_override = None
+            launch_profile_failure = None
+        launch_profile_override = None
+        if launch_profile_failure is not None:
+            data = None
+            source = ""
+            source_base = None
+            backend_override = None
+            _parsed = None
+            raise ConfigCompileError(
+                [
+                    Diagnostic(
+                        code=launch_profile_failure[0],
+                        message=launch_profile_failure[1],
+                        path="runtime.launch_profile",
+                        actual=launch_profile_failure[2],
+                    )
+                ]
+            ) from None
+        launch_profile_override = canonical_launch_profile_override
         if source_base is not None:
             canonical_source_base, source_base_failure = _resolve_config_path(source_base)
         else:
@@ -348,6 +385,7 @@ class ConfigCompiler:
             data = None
             source = ""
             backend_override = None
+            launch_profile_override = None
             _parsed = None
             raise ConfigCompileError(
                 [
@@ -512,8 +550,20 @@ class ConfigCompiler:
                 "source": "backend_override",
                 "value": backend_override,
             }
+        if launch_profile_override is not None:
+            provenance["runtime.launch_profile"] = {
+                "kind": "api_override",
+                "source": "launch_profile_override",
+                "value": launch_profile_override,
+            }
 
-        runtime = _compile_runtime(runtime_raw, diagnostics, locations, source)
+        runtime = _compile_runtime(
+            runtime_raw,
+            diagnostics,
+            locations,
+            source,
+            launch_profile_override=launch_profile_override,
+        )
         resolved_components: dict[tuple[str, str, str], ResolvedComponent] = {}
         run_source_base = source_base_from(
             source=source,
@@ -558,6 +608,7 @@ class ConfigCompiler:
             source=scenario_diagnostic_source,
         )
         _attach_missing_diagnostic_source(diagnostics, scene_diagnostic_start, scenario_diagnostic_source)
+        _validate_composite_scene_bindings(scene, diagnostics)
         control = self._compile_control(
             control_raw,
             scene=scene,
@@ -581,6 +632,8 @@ class ConfigCompiler:
         )
         self._finalize_control(control, plugins, provenance, diagnostics)
         for override_path, override_origin in override_origins.items():
+            if override_path == "runtime.launch_profile" and launch_profile_override is not None:
+                continue
             existing_origin = provenance.get(override_path)
             if (
                 override_path.startswith("plugins.")
@@ -710,17 +763,28 @@ class ConfigCompiler:
             execution_plan=plan,
         )
 
-    def materialize_file(self, path: str | Path, *, backend_override: str | None = None) -> dict[str, Any]:
+    def materialize_file(
+        self,
+        path: str | Path,
+        *,
+        backend_override: str | None = None,
+        launch_profile_override: str | None = None,
+    ) -> dict[str, Any]:
         """Compile and emit runnable expanded ``fastsim/2`` authoring."""
 
         compile_failure: tuple[Diagnostic, ...] | None = None
         try:
-            compiled = self.compile_file(path, backend_override=backend_override)
+            compiled = self.compile_file(
+                path,
+                backend_override=backend_override,
+                launch_profile_override=launch_profile_override,
+            )
         except ConfigCompileError as exc:
             compile_failure = _detached_config_diagnostics(exc)
             compiled = None
         path = ""
         backend_override = None
+        launch_profile_override = None
         if compile_failure is not None:
             raise ConfigCompileError(compile_failure) from None
         assert compiled is not None
@@ -733,6 +797,7 @@ class ConfigCompiler:
         source: str = "<memory>",
         source_base: str | Path | None = None,
         backend_override: str | None = None,
+        launch_profile_override: str | None = None,
     ) -> dict[str, Any]:
         """Compile a mapping and emit runnable expanded ``fastsim/2`` authoring."""
 
@@ -743,6 +808,7 @@ class ConfigCompiler:
                 source=source,
                 source_base=source_base,
                 backend_override=backend_override,
+                launch_profile_override=launch_profile_override,
             )
         except ConfigCompileError as exc:
             compile_failure = _detached_config_diagnostics(exc)
@@ -751,12 +817,32 @@ class ConfigCompiler:
         source = ""
         source_base = None
         backend_override = None
+        launch_profile_override = None
         if compile_failure is not None:
             raise ConfigCompileError(compile_failure) from None
         assert compiled is not None
         return materialize_run(compiled)
 
-    def compile_locked(self, path: str | Path, lock_path: str | Path) -> CompiledRun:
+    def compile_locked(
+        self,
+        path: str | Path,
+        lock_path: str | Path,
+        *,
+        launch_profile_override: str | None = None,
+    ) -> CompiledRun:
+        if launch_profile_override is not None:
+            launch_profile_override = None
+            path = ""
+            lock_path = ""
+            raise ConfigCompileError(
+                [
+                    Diagnostic(
+                        code="LOCK_LAUNCH_PROFILE_OVERRIDE_FORBIDDEN",
+                        message="launch_profile cannot override a locked Run",
+                        path="runtime.launch_profile",
+                    )
+                ]
+            ) from None
         resolved_lock_path, lock_path_failure = _resolve_config_path(lock_path)
         lock_path = ""
         if lock_path_failure is not None or resolved_lock_path is None:
@@ -1604,6 +1690,7 @@ class ConfigCompiler:
                     local_path=str(resolved.local_path),
                     sha256=resolved.sha256,
                     cache_hit=resolved.cache_hit,
+                    dependencies=tuple(resource.get("dependencies", ())),
                 )
             )
         if any(item.path.startswith(f"{path}.resources.") for item in diagnostics):
@@ -2100,6 +2187,7 @@ def _component_acquisition_key(component: ResolvedComponent) -> str:
                     "resolved_uri": resource.resolved_uri,
                     "role": resource.role,
                     "sha256": resource.sha256,
+                    "dependencies": list(resource.dependencies),
                 }
                 for resource in component.resources
             ],
@@ -2128,6 +2216,8 @@ def _compile_runtime(
     diagnostics: list[Diagnostic],
     locations: Mapping[str, SourceLocation],
     source: str,
+    *,
+    launch_profile_override: str | None = None,
 ) -> dict[str, Any]:
     _unknown_fields(raw, _RUNTIME_FIELDS, "runtime", diagnostics, locations, source)
     physics_hz = _positive_number(raw.get("physics_hz", 60), "runtime.physics_hz", diagnostics)
@@ -2148,6 +2238,19 @@ def _compile_runtime(
             )
         )
         rate_policy = "exact"
+    launch_profile = (
+        launch_profile_override if launch_profile_override is not None else raw.get("launch_profile", "headless")
+    )
+    if not isinstance(launch_profile, str) or launch_profile not in _LAUNCH_PROFILES:
+        diagnostics.append(
+            Diagnostic(
+                code="INVALID_LAUNCH_PROFILE",
+                message="launch_profile must be visible, headless, or headless-physics",
+                path="runtime.launch_profile",
+                actual=launch_profile,
+            )
+        )
+        launch_profile = "headless"
     sensor_hz = raw.get("sensor_hz", {})
     if not isinstance(sensor_hz, dict):
         diagnostics.append(
@@ -2176,6 +2279,7 @@ def _compile_runtime(
             )
     return {
         "control_hz": control_hz,
+        "launch_profile": launch_profile,
         "physics_hz": physics_hz,
         "rate_policy": rate_policy,
         "seed": seed,
@@ -2196,7 +2300,10 @@ def _compile_pose(value: Any, path: str, diagnostics: list[Diagnostic]) -> dict[
         )
     xyz = _vector(value.get("xyz_m", [0.0, 0.0, 0.0]), 3, f"{path}.xyz_m", diagnostics)
     quat = _vector(value.get("quat_xyzw", [0.0, 0.0, 0.0, 1.0]), 4, f"{path}.quat_xyzw", diagnostics)
-    norm = math.sqrt(sum(item * item for item in quat)) if quat else 0.0
+    # ``sum(float)`` changed implementation in Python 3.12.  ``math.fsum`` has
+    # stable IEEE-754 accumulation semantics, so the normalized quaternion and
+    # therefore the lock digest remain identical across supported interpreters.
+    norm = math.sqrt(math.fsum(item * item for item in quat)) if quat else 0.0
     if norm < 1e-12:
         diagnostics.append(
             Diagnostic(code="INVALID_QUATERNION", message="quaternion norm must be non-zero", path=f"{path}.quat_xyzw")
@@ -2223,6 +2330,65 @@ def _compile_scale(value: Any, path: str, diagnostics: list[Diagnostic]) -> list
     if any(item <= 0 for item in vector):
         diagnostics.append(Diagnostic(code="INVALID_SCALE", message="scale values must be positive", path=path))
     return vector
+
+
+def _validate_composite_scene_bindings(scene: dict[str, Any], diagnostics: list[Diagnostic]) -> None:
+    environment = scene.get("environment")
+    composite_environment = False
+    environment_enabled = False
+    if isinstance(environment, dict):
+        environment_enabled = environment.get("enabled") is True
+        semantics = environment.get("semantics")
+        marker = semantics.get("composite") if isinstance(semantics, dict) else None
+        composite_environment = (
+            isinstance(marker, dict)
+            and marker.get("schema") == "fastsim-composite-scene/1"
+            and set(marker) <= {"schema", "unbound_rigid_mode"}
+            and marker.get("unbound_rigid_mode", "authored") in {"authored", "kinematic"}
+        )
+        if composite_environment and environment.get("scale") != [1.0, 1.0, 1.0]:
+            diagnostics.append(
+                Diagnostic(
+                    code="COMPOSITE_SCENE_SCALE_UNSUPPORTED",
+                    message="fastsim-composite-scene/1 requires unit scale",
+                    path="scenario.scene.environment.scale",
+                )
+            )
+    for group in ("articulations", "robots"):
+        entities = scene.get(group, {})
+        if not isinstance(entities, dict):
+            continue
+        for name, entity in entities.items():
+            if not isinstance(entity, dict):
+                continue
+            semantics = entity.get("semantics")
+            binding = semantics.get("embedded_binding") if isinstance(semantics, dict) else None
+            if binding is None:
+                continue
+            path = f"scenario.scene.{group}.{name}"
+            if entity.get("enabled") is not True:
+                continue
+            container_id = binding.get("container_entity_id") if isinstance(binding, dict) else None
+            if container_id != "environment" or not environment_enabled or not composite_environment:
+                diagnostics.append(
+                    Diagnostic(
+                        code="EMBEDDED_CONTAINER_NOT_FOUND",
+                        message="enabled embedded articulation must name the enabled composite environment",
+                        path=f"{path}.semantics.embedded_binding.container_entity_id",
+                        actual=container_id,
+                    )
+                )
+            resources = entity.get("resources")
+            if resources != []:
+                diagnostics.append(
+                    Diagnostic(
+                        code="EMBEDDED_ENTITY_ASSET_FORBIDDEN",
+                        message=(
+                            "embedded articulation component must be asset-free; its physics comes from the container"
+                        ),
+                        path=f"{path}.resources",
+                    )
+                )
 
 
 def _validate_sensor_mounts(
@@ -3905,6 +4071,12 @@ def _validate_execution_plan_structure(plan: dict[str, Any], problems: list[str]
     for field in ("runtime", "entities", "control", "plugins", "provenance"):
         if not isinstance(plan.get(field), dict):
             problems.append(f"lock.plan.{field} must be a mapping")
+    runtime = plan.get("runtime")
+    if isinstance(runtime, dict):
+        _validate_exact_lock_fields(runtime, _RUNTIME_FIELDS, "lock.plan.runtime", problems)
+        launch_profile = runtime.get("launch_profile")
+        if not isinstance(launch_profile, str) or launch_profile not in _LAUNCH_PROFILES:
+            problems.append("lock.plan.runtime.launch_profile must be visible, headless, or headless-physics")
     scenario = plan.get("scenario")
     if not isinstance(scenario, dict):
         problems.append("lock.plan.scenario must be a mapping")
@@ -3937,6 +4109,7 @@ def _validate_execution_plan_structure(plan: dict[str, Any], problems: list[str]
         _validate_plan_provenance(
             provenance,
             backend=plan.get("backend"),
+            runtime=plan.get("runtime"),
             scenario=scenario,
             plugins=plan.get("plugins"),
             component_index=component_index,
@@ -3959,6 +4132,7 @@ def _validate_plan_provenance(
     provenance: dict[str, Any],
     *,
     backend: Any,
+    runtime: Any,
     scenario: Any,
     plugins: Any,
     component_index: dict[tuple[str, str, str], dict[str, Any]],
@@ -4006,6 +4180,7 @@ def _validate_plan_provenance(
             path_parts=path_parts,
             origin_path=origin_path,
             backend=backend,
+            runtime=runtime,
             scenario=scenario,
             plugins=plugins,
             component_index=component_index,
@@ -4160,6 +4335,7 @@ def _validate_provenance_origin_shape(
     path_parts: tuple[str, ...],
     origin_path: str,
     backend: Any,
+    runtime: Any,
     scenario: Any,
     plugins: Any,
     component_index: dict[tuple[str, str, str], dict[str, Any]],
@@ -4193,8 +4369,19 @@ def _validate_provenance_origin_shape(
         return
     if kind == "api_override":
         _validate_origin_fields(origin, {"kind", "source", "value"}, {"kind", "source", "value"}, origin_path, problems)
-        if effective_path != "backend" or origin.get("source") != "backend_override" or origin.get("value") != backend:
-            problems.append(f"{origin_path} must describe the locked backend API override")
+        backend_override = (
+            effective_path == "backend"
+            and origin.get("source") == "backend_override"
+            and origin.get("value") == backend
+        )
+        launch_profile_override = (
+            effective_path == "runtime.launch_profile"
+            and origin.get("source") == "launch_profile_override"
+            and isinstance(runtime, dict)
+            and origin.get("value") == runtime.get("launch_profile")
+        )
+        if not backend_override and not launch_profile_override:
+            problems.append(f"{origin_path} must describe its locked API override")
         return
     if kind == "explicit_override":
         policy_override = _is_plugin_access_origin_path(path_parts)
@@ -5302,16 +5489,7 @@ def _validate_locked_scene_entity(
         return
     component_resources = resolved.get("resources")
     expected_resources = (
-        [
-            {
-                "format": resource.get("format"),
-                "name": resource.get("name"),
-                "role": resource.get("role"),
-                "sha256": resource.get("sha256"),
-            }
-            for resource in component_resources
-            if isinstance(resource, dict)
-        ]
+        [_locked_semantic_resource(resource) for resource in component_resources if isinstance(resource, dict)]
         if isinstance(component_resources, list)
         else None
     )
@@ -5321,6 +5499,19 @@ def _validate_locked_scene_entity(
         problems.append(f"{path}.capabilities must equal the resolved component capabilities")
     if entity.get("semantics") != resolved.get("semantics"):
         problems.append(f"{path}.semantics must equal the resolved component semantics")
+
+
+def _locked_semantic_resource(resource: dict[str, Any]) -> dict[str, Any]:
+    projected: dict[str, Any] = {
+        "format": resource.get("format"),
+        "name": resource.get("name"),
+        "role": resource.get("role"),
+        "sha256": resource.get("sha256"),
+    }
+    dependencies = resource.get("dependencies")
+    if dependencies:
+        projected["dependencies"] = dependencies
+    return projected
 
 
 def _is_scenario_component_reference(value: Any, *, unversioned: bool) -> bool:
@@ -5395,12 +5586,19 @@ def _validate_plan_component_structure(component: dict[str, Any], path: str, pro
         problems.append(f"{path}.resources must be a list")
         return
     resource_names: dict[str, int] = {}
+    resource_dependencies: dict[str, tuple[str, ...]] = {}
     for index, resource in enumerate(resources):
         resource_path = f"{path}.resources.{index}"
         if not isinstance(resource, dict):
             problems.append(f"{resource_path} must be a mapping")
             continue
-        _validate_exact_lock_fields(resource, _PLAN_RESOURCE_FIELDS, resource_path, problems)
+        actual_fields = set(resource)
+        missing_fields = sorted(_PLAN_RESOURCE_FIELDS - actual_fields)
+        unknown_fields = sorted(actual_fields - _PLAN_RESOURCE_FIELDS - _PLAN_RESOURCE_OPTIONAL_FIELDS)
+        if missing_fields:
+            problems.append(f"{resource_path} is missing fields: {', '.join(missing_fields)}")
+        if unknown_fields:
+            problems.append(f"{resource_path} has unknown fields: {', '.join(unknown_fields)}")
         for field in _PLAN_RESOURCE_FIELDS - {"sha256"}:
             if not isinstance(resource.get(field), str) or not resource.get(field):
                 problems.append(f"{resource_path}.{field} must be a non-empty string")
@@ -5416,7 +5614,25 @@ def _validate_plan_component_structure(component: dict[str, Any], path: str, pro
                 )
             else:
                 resource_names[resource_name] = index
+        dependencies = resource.get("dependencies", [])
+        if (
+            not isinstance(dependencies, list)
+            or any(not isinstance(item, str) or not item for item in dependencies)
+            or len(dependencies) != len(set(dependencies))
+            or dependencies != sorted(dependencies)
+        ):
+            problems.append(f"{resource_path}.dependencies must be a sorted unique list of resource names")
+        elif isinstance(resource_name, str) and resource_name:
+            resource_dependencies[resource_name] = tuple(dependencies)
         _validate_sha256(resource.get("sha256"), f"{resource_path}.sha256", problems)
+    for resource_name, dependencies in resource_dependencies.items():
+        missing = sorted(set(dependencies) - set(resource_names))
+        if missing:
+            problems.append(
+                f"{path}.resources.{resource_names[resource_name]}.dependencies names missing resources: "
+                f"{', '.join(missing)}"
+            )
+    _validate_locked_resource_dependency_cycles(resource_dependencies, resource_names, path, problems)
     identity = component.get("identity")
     version = component.get("version")
     if isinstance(identity, str) and identity.startswith("inline://"):
@@ -5460,6 +5676,9 @@ def _validate_inline_plan_component(component: dict[str, Any], path: str, proble
             "role": role,
             "sha256": sha256,
         }
+        dependencies = resource.get("dependencies")
+        if dependencies:
+            definition_resources[name]["dependencies"] = dependencies
     definition = {
         "capabilities": capabilities,
         "config_schema": config_schema,
@@ -5482,6 +5701,33 @@ def _validate_inline_plan_component(component: dict[str, Any], path: str, proble
         problems.append(f"{path} inline component must use version '1.0.0' and variant '*'")
     if component.get("defaults") != {}:
         problems.append(f"{path}.defaults must be empty for an inline component")
+
+
+def _validate_locked_resource_dependency_cycles(
+    graph: dict[str, tuple[str, ...]],
+    indices: dict[str, int],
+    path: str,
+    problems: list[str],
+) -> None:
+    state: dict[str, int] = {}
+
+    def visit(name: str) -> None:
+        marker = state.get(name, 0)
+        if marker == 2:
+            return
+        if marker == 1:
+            problems.append(
+                f"{path}.resources.{indices.get(name, 0)}.dependencies participates in a resource dependency cycle"
+            )
+            return
+        state[name] = 1
+        for dependency in graph.get(name, ()):
+            if dependency in graph:
+                visit(dependency)
+        state[name] = 2
+
+    for resource_name in sorted(graph):
+        visit(resource_name)
 
 
 def _validate_plan_plugin_structure(
@@ -6176,6 +6422,107 @@ def _detach_portable_backend_override(
                 "INVALID_BACKEND",
                 "backend override must be a lowercase provider id of at most 64 characters",
                 "invalid-backend-id",
+            ),
+        )
+    return canonical, None
+
+
+def _detach_portable_launch_profile_override(
+    value: Any,
+) -> tuple[str | None, tuple[str, str, str | None] | None]:
+    """Bound and detach one direct launch-profile override before compilation."""
+
+    actual_type = type(value)
+    if actual_type is str:
+        nominal_string = True
+        inspection_failure = None
+    else:
+        type_mro, inspection_failure = _static_type_mro(actual_type)
+        nominal_string = inspection_failure is None and any(candidate is str for candidate in type_mro)
+    if inspection_failure is not None or not nominal_string:
+        value = None
+        return (
+            None,
+            (
+                "INVALID_LAUNCH_PROFILE",
+                "launch_profile override must be a portable string",
+                inspection_failure or _safe_type_name(actual_type),
+            ),
+        )
+    try:
+        character_length = str.__len__(value)
+    except Exception as exc:
+        inspection_failure = _safe_type_name(type(exc))
+        character_length = 0
+    if inspection_failure is not None:
+        value = None
+        return (
+            None,
+            (
+                "PORTABLE_VALUE_INSPECTION_FAILED",
+                "launch_profile override could not be inspected safely",
+                inspection_failure,
+            ),
+        )
+    if character_length > _MAX_LAUNCH_PROFILE_LENGTH:
+        value = None
+        return (
+            None,
+            (
+                "INVALID_LAUNCH_PROFILE",
+                "launch_profile override must be visible, headless, or headless-physics",
+                "invalid-launch-profile",
+            ),
+        )
+    canonical: str | None = None
+    failure: tuple[str, str, str | None] | None = None
+    text_budget = _TextBudget()
+    try:
+        canonical = text_budget.canonicalize_and_admit(
+            value,
+            path="runtime.launch_profile",
+            mapping_key=False,
+        )
+    except PortableValueError as exc:
+        if (
+            type(exc) is PortableValueError
+            and type(exc.code) is str
+            and type(exc.message) is str
+            and (exc.actual is None or type(exc.actual) is str)
+        ):
+            failure = (exc.code, exc.message, exc.actual)
+        else:  # pragma: no cover - exact PortableValueError owns these fields
+            failure = (
+                "PORTABLE_VALUE_INSPECTION_FAILED",
+                "launch_profile override could not be inspected safely",
+                "unavailable",
+            )
+        try:
+            exc.__traceback__ = None
+            exc.__cause__ = None
+            exc.__context__ = None
+        except BaseException:  # pragma: no cover - exact exception attributes
+            pass
+    except Exception as exc:
+        failure = (
+            "PORTABLE_VALUE_INSPECTION_FAILED",
+            "launch_profile override could not be inspected safely",
+            _safe_type_name(type(exc)),
+        )
+    finally:
+        text_budget.clear()
+        value = None
+    if failure is not None:
+        canonical = None
+        return None, failure
+    if canonical not in _LAUNCH_PROFILES:
+        canonical = None
+        return (
+            None,
+            (
+                "INVALID_LAUNCH_PROFILE",
+                "launch_profile override must be visible, headless, or headless-physics",
+                "invalid-launch-profile",
             ),
         )
     return canonical, None

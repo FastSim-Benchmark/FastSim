@@ -1522,9 +1522,36 @@ def test_observation_descriptors_use_only_pinned_alias_metadata(plan_factory) ->
     assert [item.key.value for item in descriptors] == ["robot.joint_position", "robot.joint_velocity"]
     assert {item.entity_id.value for item in descriptors} == {"robots.franka"}
     assert {item.provider for item in descriptors} == {"bulletphysics.pybullet"}
-    assert {item.provider_version for item in descriptors} == {"0.9.0"}
+    assert {item.provider_version for item in descriptors} == {"0.9.1"}
     assert {item.shape for item in descriptors} == {(7,)}
     assert all(item.required and item.max_age_ticks == 0 for item in descriptors)
+
+
+@pytest.mark.parametrize(
+    ("launch_profile", "connection_mode"),
+    [
+        ("visible", "gui"),
+        ("headless", "direct"),
+        ("headless-physics", "direct"),
+    ],
+)
+def test_launch_profile_is_projected_with_profile_aware_pybullet_diagnostics(
+    plan_factory, launch_profile: str, connection_mode: str
+) -> None:
+    projection = project_execution_plan(plan_factory(launch_profile=launch_profile))
+
+    assert projection.launch_profile == launch_profile
+    assert projection.world_spec.metadata["fastsim_launch_profile"] == launch_profile
+    assert projection.backend.runtime_connection_mode == connection_mode
+    assert backend_alias("pybullet").runtime_connection_mode == "direct"
+
+
+@pytest.mark.parametrize("launch_profile", [None, True, "unknown"])
+def test_projection_rejects_noncanonical_launch_profile(plan_factory, launch_profile: object) -> None:
+    plan = _with_runtime(plan_factory(), launch_profile=launch_profile)
+
+    with pytest.raises(RuntimeInvariantError, match=r"runtime\.launch_profile is unsupported"):
+        project_execution_plan(plan)
 
 
 @pytest.mark.parametrize("physics_hz", [60.0, 120.0, 240.0])
@@ -1647,7 +1674,7 @@ def test_unknown_backend_fails_without_importing_an_adapter(plan_factory) -> Non
 
 def test_alias_separates_provider_asset_formats_from_fastsim_execution_profile() -> None:
     pybullet = backend_alias("pybullet")
-    assert pybullet.provider_version == "0.9.0"
+    assert pybullet.provider_version == "0.9.1"
     assert pybullet.contract_version == "v0alpha5"
     assert pybullet.required_capabilities == ("runtime.diagnostics@1",)
     assert pybullet.provider_articulation_asset_formats == ("model/vnd.urdf+xml",)
@@ -1671,10 +1698,10 @@ def test_alias_separates_provider_asset_formats_from_fastsim_execution_profile()
         ("model/vnd.usd", (".usd", ".usda", ".usdc")),
     )
 
-    for name, provider_version in (("mujoco", "0.9.0"), ("isaaclab", "0.9.5")):
+    for name, provider_version in (("mujoco", "0.9.1"), ("isaaclab", "0.10.1")):
         alias = backend_alias(name)
         assert alias.provider_version == provider_version
-        assert alias.contract_version == "v0alpha5"
+        assert alias.contract_version == ("v0alpha6" if name == "isaaclab" else "v0alpha5")
         assert alias.required_capabilities == ()
         assert alias.runtime_connection_mode is None
         assert alias.native_clients_per_environment is None

@@ -605,27 +605,32 @@ class SceneCatalogSnapshot:
         _validate_unique_link_relationship_owners(links, "scene catalog")
         entity_by_id = {entity.entity_id: entity for entity in entities}
         link_by_id = {link.link_id: link for link in links}
+        entity_link_ids = {entity.entity_id: frozenset(entity.link_ids) for entity in entities}
+        entity_frame_ids = {entity.entity_id: frozenset(entity.frame_ids) for entity in entities}
+        entity_geometry_ids = {entity.entity_id: frozenset(entity.geometry_ids) for entity in entities}
         for link in links:
             if link.entity_id not in entity_by_id:
                 raise ValueError("scene catalog link references an unknown entity")
             owner = entity_by_id[link.entity_id]
+            owner_link_ids = entity_link_ids[owner.entity_id]
             if link.parent_link_id is not None:
-                if link.parent_link_id not in owner.link_ids:
+                if link.parent_link_id not in owner_link_ids:
                     raise ValueError("scene catalog link parent is not declared by its entity")
                 parent = link_by_id.get(link.parent_link_id)
                 if parent is not None and parent.entity_id != link.entity_id:
                     raise ValueError("scene catalog link parent must belong to the same entity")
-            if link.link_id not in owner.link_ids:
+            if link.link_id not in owner_link_ids:
                 raise ValueError("scene catalog returned link is not declared by its entity")
-            if link.frame_id not in owner.frame_ids:
+            if link.frame_id not in entity_frame_ids[owner.entity_id]:
                 raise ValueError("scene catalog link frame is not declared by its entity")
-            if not set(link.geometry_ids).issubset(owner.geometry_ids):
+            if any(geometry_id not in entity_geometry_ids[owner.entity_id] for geometry_id in link.geometry_ids):
                 raise ValueError("scene catalog link geometry IDs must be declared by its entity")
         for articulation in articulations:
             if articulation.entity_id not in entity_by_id:
                 raise ValueError("scene catalog articulation references an unknown entity")
             owner = entity_by_id[articulation.entity_id]
-            available_links = set(owner.link_ids)
+            available_links = entity_link_ids[owner.entity_id]
+            available_frames = entity_frame_ids[owner.entity_id]
             for joint in articulation.joints:
                 if joint.parent_link_id not in available_links or joint.child_link_id not in available_links:
                     raise ValueError("scene catalog articulation joint references an unknown entity link")
@@ -635,11 +640,15 @@ class SceneCatalogSnapshot:
                     raise ValueError("scene catalog articulation joint links must close to LinkDescriptor values")
                 if parent.entity_id != articulation.entity_id or child.entity_id != articulation.entity_id:
                     raise ValueError("scene catalog articulation joint links must belong to its entity")
-                if joint.axis_frame_id not in owner.frame_ids:
+                if joint.axis_frame_id not in available_frames:
                     raise ValueError("scene catalog articulation joint axis frame is not declared by its entity")
-        declared_link_ids = frozenset(link_id for entity in entities for link_id in entity.link_ids)
-        if frozenset(link_by_id) != declared_link_ids:
+        declared_link_count = sum(len(link_ids) for link_ids in entity_link_ids.values())
+        if len(link_by_id) != declared_link_count or any(
+            link_id not in link_by_id for link_ids in entity_link_ids.values() for link_id in link_ids
+        ):
             raise ValueError("scene catalog links must exactly close all entity link declarations")
+        # These exact membership indexes are validation-local and can be released before articulation checks.
+        del entity_frame_ids, entity_geometry_ids, entity_link_ids
         _validate_articulation_set(articulations, links, "scene catalog")
 
 

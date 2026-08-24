@@ -70,6 +70,7 @@ def plan_factory(tmp_path: Path):
         precedence: tuple[str, ...] = (),
         groups: dict[str, list[str]] | None = None,
         embedded_base_joints: dict[str, object] | None = None,
+        launch_profile: str = "headless",
     ) -> ExecutionPlan:
         selected_joint_names = default_joint_names if joint_names is None else joint_names
         if backend == "isaaclab":
@@ -137,6 +138,7 @@ def plan_factory(tmp_path: Path):
             runtime=freeze(
                 {
                     "control_hz": 240.0,
+                    "launch_profile": launch_profile,
                     "physics_hz": 240.0,
                     "rate_policy": "exact",
                     "seed": 17,

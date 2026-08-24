@@ -263,7 +263,7 @@ def _controller_registry() -> ControllerRegistry:
                 }
             ),
             terminal_policies=frozenset({TerminalPolicy.HOLD, TerminalPolicy.ZERO}),
-            supports_convergence=False,
+            supports_convergence=True,
         )
     )
     registry = ControllerRegistry(spaces, (controller,))
@@ -277,6 +277,7 @@ def _portable_projection_evidence(projection: UniRoboSimProjection) -> dict[str,
         "plan_content_digest": projection.plan_content_digest,
         "physics_dt_seconds": projection.physics_dt_seconds,
         "control_hz": projection.control_hz,
+        "launch_profile": projection.launch_profile,
         "max_command_rate_hz": projection.control_hz,
         "rate_policy": projection.rate_policy,
         "planning_reads_demanded": projection.planning_reads_demanded,

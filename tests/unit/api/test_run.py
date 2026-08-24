@@ -19,6 +19,7 @@ from fastsim.application.event_loop import (
     ApplicationOperationError,
 )
 from fastsim.control import ControlService
+from fastsim.diagnostics import ConfigCompileError
 from fastsim.plan import ExecutionPlan, FrozenDict, ScenarioPlan, content_digest
 from fastsim.plugins import PluginServices
 from fastsim.runtime import (
@@ -334,6 +335,8 @@ def test_public_open_plan_and_top_level_exports_are_the_same_facade(monkeypatch)
     assert open_plan(plan, timeout=2.0) is sentinel
     assert fastsim.open_plan(plan, timeout=3.0) is sentinel
     assert calls == [(plan, 2.0), (plan, 3.0)]
+    with pytest.raises(TypeError, match="unexpected keyword argument 'launch_profile'"):
+        open_plan(plan, launch_profile="visible")  # type: ignore[call-arg]
 
 
 def test_owner_loop_rejects_synchronous_run_call_without_deadlock() -> None:
@@ -539,8 +542,19 @@ def test_run_public_surface_and_snapshots_do_not_expose_privileged_objects() -> 
         run.close(timeout=1.0)
 
 
-@pytest.mark.parametrize("lock", (None, Path("run.lock.yaml")))
-def test_path_open_reuses_project_compiler_and_then_open_plan(monkeypatch, lock: Path | None) -> None:
+@pytest.mark.parametrize(
+    ("lock", "launch_profile"),
+    (
+        (None, None),
+        (None, "visible"),
+        (Path("run.lock.yaml"), None),
+    ),
+)
+def test_path_open_reuses_project_compiler_and_then_open_plan(
+    monkeypatch,
+    lock: Path | None,
+    launch_profile: str | None,
+) -> None:
     module = importlib.import_module("fastsim.api.run")
     path = Path("run.yaml")
     plan = _plan()
@@ -548,8 +562,8 @@ def test_path_open_reuses_project_compiler_and_then_open_plan(monkeypatch, lock:
     calls: list[tuple[object, ...]] = []
 
     class Compiler:
-        def compile_file(self, run_path):
-            calls.append(("compile_file", run_path))
+        def compile_file(self, run_path, *, launch_profile_override=None):
+            calls.append(("compile_file", run_path, launch_profile_override))
             return compiled
 
         def compile_locked(self, run_path, lock_path):
@@ -565,10 +579,32 @@ def test_path_open_reuses_project_compiler_and_then_open_plan(monkeypatch, lock:
         lambda selected, *, timeout=None: calls.append(("open_plan", selected, timeout)) or sentinel,
     )
 
-    assert module.open(path, lock, timeout=4.0) is sentinel
-    expected_compile = ("compile_file", path) if lock is None else ("compile_locked", path, lock)
+    assert module.open(path, lock, launch_profile=launch_profile, timeout=4.0) is sentinel
+    expected_compile = ("compile_file", path, launch_profile) if lock is None else ("compile_locked", path, lock)
     assert calls == [
         ("load_project", path),
         expected_compile,
         ("open_plan", plan, 4.0),
+    ]
+
+
+def test_path_open_rejects_launch_profile_override_for_lock_before_project_loading(monkeypatch) -> None:
+    module = importlib.import_module("fastsim.api.run")
+    monkeypatch.setattr(
+        module,
+        "load_project",
+        lambda _path: pytest.fail("locked override must fail before project loading"),
+    )
+
+    with pytest.raises(ConfigCompileError) as caught:
+        module.open("run.yaml", "run.lock.yaml", launch_profile="visible")
+
+    diagnostics = caught.value.to_dict()["diagnostics"]
+    assert diagnostics == [
+        {
+            "code": "LOCK_LAUNCH_PROFILE_OVERRIDE_FORBIDDEN",
+            "message": "launch_profile cannot override a locked Run",
+            "path": "runtime.launch_profile",
+            "severity": "error",
+        }
     ]

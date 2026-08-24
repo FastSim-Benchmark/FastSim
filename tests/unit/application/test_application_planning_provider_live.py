@@ -59,12 +59,20 @@ from fastsim.application._planning_provider import (
 )
 from fastsim.application.services import ServiceBroker
 from fastsim.control import (
+    CommandSpaceId,
+    CommandSpaceRegistry,
     ControlAuthorityDriver,
     ControlChunkExecutor,
+    ControlChunkExecutorOptions,
     ControlEventKind,
+    ControllerDescriptor,
+    ControllerId,
+    ControllerRegistry,
     ControlProvenance,
     ControlService,
+    PassthroughController,
     ResourceCapability,
+    TerminalPolicy,
     default_passthrough_registry,
 )
 from fastsim.control._planning_submission import (
@@ -1760,6 +1768,8 @@ class _EasyVerticalActuation:
     def __init__(self) -> None:
         self.frames = []
         self.terminals = []
+        self.converged = False
+        self.convergence_checks = 0
 
     def apply_control(self, frame) -> None:
         self.frames.append(frame)
@@ -1769,10 +1779,39 @@ class _EasyVerticalActuation:
 
     def controller_converged(self, controller, resource) -> bool:
         del controller, resource
-        return False
+        self.convergence_checks += 1
+        return self.converged
 
 
-def _easy_vertical():
+def _converging_passthrough_registry() -> ControllerRegistry:
+    spaces = CommandSpaceRegistry.with_builtins()
+    registry = ControllerRegistry(
+        spaces,
+        (
+            PassthroughController(
+                ControllerDescriptor(
+                    controller_id=ControllerId("joint.passthrough@1"),
+                    command_spaces=frozenset(
+                        {
+                            CommandSpaceId("joint.position@1"),
+                            CommandSpaceId("joint.trajectory_point@1"),
+                        }
+                    ),
+                    terminal_policies=frozenset({TerminalPolicy.HOLD, TerminalPolicy.ZERO}),
+                    supports_convergence=True,
+                )
+            ),
+        ),
+    )
+    registry.seal()
+    return registry
+
+
+def _easy_vertical(
+    *,
+    supports_convergence: bool = False,
+    controller_done_max_settle_ticks: int = 120,
+):
     plugin = _broker_plugin(
         "plugin://example/rulebased",
         role="control_producer",
@@ -1794,11 +1833,16 @@ def _easy_vertical():
     holder: dict[str, RuntimeKernel] = {}
     executor = ControlChunkExecutor(
         _RUN_ID,
-        controller_registry=default_passthrough_registry(),
+        controller_registry=(
+            _converging_passthrough_registry() if supports_convergence else default_passthrough_registry()
+        ),
         dependency_provider=_EasyVerticalDependency(provider),
         plan_digest=plan.digest,
         capability_provider=_EasyVerticalCapabilities(),
         authority_submitter=lambda command, **kwargs: holder["kernel"].submit_authority(command, **kwargs),
+        options=ControlChunkExecutorOptions(
+            controller_done_max_settle_ticks=controller_done_max_settle_ticks,
+        ),
     )
     kernel = RuntimeKernel(
         plan,
@@ -2062,6 +2106,7 @@ def test_rulebased_easy_client_real_broker_multitrack_blocking_vertical() -> Non
             }
             assert len(vertical["actuation"].frames) == 2
             assert all(len(frame.commands) == 2 for frame in vertical["actuation"].frames)
+            assert vertical["actuation"].convergence_checks == 0
             assert mesh.closed is True
             assert vertical["raw"].opened == {}
         finally:
@@ -2077,6 +2122,129 @@ def test_rulebased_easy_client_real_broker_multitrack_blocking_vertical() -> Non
         assert vertical["raw"].opened == {}
         assert all(subscription._closed for subscription in vertical["raw"].subscriptions)
         assert planning_submission_record_count() == 0
+
+    asyncio.run(asyncio.wait_for(scenario(), _LIVE_SCENARIO_WATCHDOG_S))
+
+
+def test_easy_joint_control_option_waits_for_controller_convergence() -> None:
+    async def scenario() -> None:
+        vertical = _easy_vertical(supports_convergence=True)
+        client = vertical["client"]
+        runtime = vertical["runtime"]
+        actuation = vertical["actuation"]
+        try:
+            _refresh_easy_planning(vertical)
+            capture = await client.capture(
+                "robot",
+                "arm",
+                geometry=True,
+                timeout=_LIVE_CAPTURE_TIMEOUT_S,
+            )
+            target = capture.view.single
+            execution = next(
+                item for item in target.descriptor.controller_executions if item.controller_id == target.controller_id
+            )
+            assert execution.supports_convergence is True
+
+            control_task = asyncio.create_task(
+                client.control.joints(
+                    (target.positions, (0.2,)),
+                    source=capture,
+                    dt=0.01,
+                    expected_motion_entities=("robots.arm",),
+                    wait_until_settled=True,
+                    timeout=2.0,
+                )
+            )
+            await _wait_for_queued(vertical["executor"])
+            runtime.single_step(timeout=1.0)
+            runtime.single_step(timeout=1.0)
+            await asyncio.sleep(0)
+            assert control_task.done() is False
+            assert actuation.convergence_checks == 1
+
+            actuation.converged = True
+            runtime.single_step(timeout=1.0)
+            result = await asyncio.wait_for(control_task, 1.0)
+            assert result.status is PluginControlStatus.SUCCEEDED
+            assert result.raw.terminal is not None
+            assert result.raw.terminal.reason_code == "control.controller_converged"
+            assert actuation.convergence_checks == 2
+        finally:
+            await _close_easy_vertical(vertical)
+
+    asyncio.run(asyncio.wait_for(scenario(), _LIVE_SCENARIO_WATCHDOG_S))
+
+
+def test_easy_joint_control_failure_message_preserves_terminal_reason_code() -> None:
+    async def scenario() -> None:
+        vertical = _easy_vertical(
+            supports_convergence=True,
+            controller_done_max_settle_ticks=3,
+        )
+        try:
+            _refresh_easy_planning(vertical)
+            capture = await vertical["client"].capture(
+                "robot",
+                "arm",
+                geometry=True,
+                timeout=_LIVE_CAPTURE_TIMEOUT_S,
+            )
+            target = capture.view.single
+            control_task = asyncio.create_task(
+                vertical["client"].control.joints(
+                    (target.positions, (0.2,)),
+                    source=capture,
+                    dt=0.01,
+                    expected_motion_entities=("robots.arm",),
+                    wait_until_settled=True,
+                    timeout=2.0,
+                )
+            )
+            await _wait_for_queued(vertical["executor"])
+            for _ in range(8):
+                vertical["runtime"].single_step(timeout=1.0)
+                await asyncio.sleep(0)
+                if control_task.done():
+                    break
+            result = await asyncio.wait_for(control_task, 1.0)
+            assert result.status is PluginControlStatus.CONTROL_FAILED
+            assert result.raw.terminal is not None
+            assert result.raw.terminal.reason_code == "control.controller_settle_timeout"
+            assert result.message == "control finished with failed: control.controller_settle_timeout"
+        finally:
+            await _close_easy_vertical(vertical)
+
+    asyncio.run(asyncio.wait_for(scenario(), _LIVE_SCENARIO_WATCHDOG_S))
+
+
+def test_easy_joint_control_rejects_non_boolean_settle_option_without_consuming_capture() -> None:
+    async def scenario() -> None:
+        vertical = _easy_vertical(supports_convergence=True)
+        capture = None
+        try:
+            _refresh_easy_planning(vertical)
+            capture = await vertical["client"].capture(
+                "robot",
+                "arm",
+                geometry=True,
+                timeout=_LIVE_CAPTURE_TIMEOUT_S,
+            )
+            with pytest.raises(PluginClientError) as caught:
+                await vertical["client"].control.joints(
+                    (capture.view.single.positions, (0.2,)),
+                    source=capture,
+                    dt=0.01,
+                    wait_until_settled=1,  # type: ignore[arg-type]
+                    timeout=1.0,
+                )
+            assert caught.value.code == "INVALID_INPUT"
+            assert capture.closed is False
+            assert vertical["actuation"].frames == []
+        finally:
+            if capture is not None and not capture.closed:
+                await capture.close()
+            await _close_easy_vertical(vertical)
 
     asyncio.run(asyncio.wait_for(scenario(), _LIVE_SCENARIO_WATCHDOG_S))
 

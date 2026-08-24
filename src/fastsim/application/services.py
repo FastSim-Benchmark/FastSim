@@ -875,11 +875,7 @@ class ServiceBroker:
             planning_reads,
             run_id=run_id,
             generation=runtime.snapshot.generation,
-            demanded=(
-                planning_read_demand(plan) or application_planning_reads
-                if application_enabled
-                else None
-            ),
+            demanded=(planning_read_demand(plan) or application_planning_reads if application_enabled else None),
         )
 
         self._plan = plan

@@ -35,7 +35,7 @@ from .codecs import (
 )
 from .ingress import _detach_config_source, _resolve_config_path
 from .plugin_contract import validate_plugin_manifest_v2_semantics
-from .scenario import validate_scenario_manifest_contract
+from .scenario import validate_resource_dependency_graph, validate_scenario_manifest_contract
 from .uri import ComponentReference, ComponentVersion
 
 COMPONENT_SCHEMA = "fastsim-component/1"
@@ -65,6 +65,12 @@ _MAX_PLANNING_FRAME_ENTRIES = 4_096
 _MAX_PLANNING_FRAME_TEXT_CODEPOINTS = 512
 _MAX_PLANNING_FRAME_NAME_BYTES = 1_024
 _MAX_PLANNING_FRAME_TEXT_BYTES = 4_096
+_COMPOSITE_SCENE_SCHEMA = "fastsim-composite-scene/1"
+_COMPOSITE_SCENE_FIELDS = frozenset({"schema", "unbound_rigid_mode"})
+_COMPOSITE_UNBOUND_RIGID_MODES = frozenset({"authored", "kinematic"})
+_EMBEDDED_ENTITY_BINDING_SCHEMA = "fastsim-embedded-entity/1"
+_EMBEDDED_LOGICAL_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
+_EMBEDDED_PRIM_SEGMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SCHEME_KINDS = {
     "articulation": {"articulation"},
     "deformable": {"deformable"},
@@ -1554,6 +1560,8 @@ def _reject_nested_use(value: Any, diagnostics: list[Diagnostic], *, path: str) 
 
 def _validate_component_semantics(kind: str, semantics: dict[str, Any], diagnostics: list[Diagnostic]) -> None:
     _validate_planning_frames(semantics, diagnostics, path="semantics")
+    _validate_composite_scene_semantics(kind, semantics, diagnostics)
+    _validate_embedded_entity_binding(kind, semantics, diagnostics)
     if kind == "sensor":
         _validate_sensor_semantics(semantics, diagnostics)
         return
@@ -1643,6 +1651,217 @@ def _validate_component_semantics(kind: str, semantics: dict[str, Any], diagnost
                 )
             )
     _validate_embedded_base_joints(semantics, groups, diagnostics)
+
+
+def _validate_composite_scene_semantics(
+    kind: str,
+    semantics: dict[str, Any],
+    diagnostics: list[Diagnostic],
+) -> None:
+    marker = semantics.get("composite")
+    if marker is None:
+        return
+    path = "semantics.composite"
+    if kind != "environment":
+        diagnostics.append(
+            Diagnostic(
+                code="COMPOSITE_SCENE_KIND_REQUIRED",
+                message="composite semantics are only valid for an environment component",
+                path=path,
+            )
+        )
+        return
+    if (
+        not isinstance(marker, dict)
+        or "schema" not in marker
+        or set(marker) - _COMPOSITE_SCENE_FIELDS
+        or marker.get("schema") != _COMPOSITE_SCENE_SCHEMA
+        or marker.get("unbound_rigid_mode", "authored") not in _COMPOSITE_UNBOUND_RIGID_MODES
+    ):
+        diagnostics.append(
+            Diagnostic(
+                code="INVALID_COMPOSITE_SCENE_SEMANTICS",
+                message=(
+                    f"composite must use schema: {_COMPOSITE_SCENE_SCHEMA} and may set "
+                    "unbound_rigid_mode to authored or kinematic"
+                ),
+                path=path,
+            )
+        )
+
+
+def _validate_embedded_entity_binding(
+    kind: str,
+    semantics: dict[str, Any],
+    diagnostics: list[Diagnostic],
+) -> None:
+    binding = semantics.get("embedded_binding")
+    if binding is None:
+        return
+    path = "semantics.embedded_binding"
+    if kind not in {"articulation", "robot"}:
+        diagnostics.append(
+            Diagnostic(
+                code="EMBEDDED_ARTICULATION_KIND_REQUIRED",
+                message="embedded_binding is only valid for articulation or robot components",
+                path=path,
+            )
+        )
+        return
+    expected_fields = {
+        "schema",
+        "container_entity_id",
+        "root_body_prim_path",
+        "link_prims",
+        "joint_prims",
+    }
+    if not isinstance(binding, dict) or set(binding) != expected_fields:
+        diagnostics.append(
+            Diagnostic(
+                code="INVALID_EMBEDDED_ENTITY_BINDING",
+                message=(
+                    "embedded_binding must contain schema, container_entity_id, root_body_prim_path, "
+                    "link_prims, and joint_prims"
+                ),
+                path=path,
+            )
+        )
+        return
+    if binding.get("schema") != _EMBEDDED_ENTITY_BINDING_SCHEMA:
+        diagnostics.append(
+            Diagnostic(
+                code="UNSUPPORTED_EMBEDDED_ENTITY_BINDING_SCHEMA",
+                message=f"embedded binding schema must be {_EMBEDDED_ENTITY_BINDING_SCHEMA!r}",
+                path=f"{path}.schema",
+                actual=binding.get("schema"),
+            )
+        )
+    container_id = binding.get("container_entity_id")
+    if not isinstance(container_id, str) or _PLANNING_FRAME_NAME_RE.fullmatch(container_id) is None:
+        diagnostics.append(
+            Diagnostic(
+                code="INVALID_EMBEDDED_ENTITY_CONTAINER",
+                message="container_entity_id must be a stable entity identifier",
+                path=f"{path}.container_entity_id",
+            )
+        )
+    root_path = binding.get("root_body_prim_path")
+    if not _relative_composed_prim_path(root_path):
+        diagnostics.append(
+            Diagnostic(
+                code="INVALID_EMBEDDED_PRIM_PATH",
+                message="root_body_prim_path must be a traversal-free container-relative Prim path",
+                path=f"{path}.root_body_prim_path",
+            )
+        )
+    link_paths = _validate_embedded_prim_bindings(
+        binding.get("link_prims"),
+        expected_names=semantics.get("links"),
+        path=f"{path}.link_prims",
+        diagnostics=diagnostics,
+    )
+    joint_paths = _validate_embedded_prim_bindings(
+        binding.get("joint_prims"),
+        expected_names=semantics.get("joints"),
+        path=f"{path}.joint_prims",
+        diagnostics=diagnostics,
+    )
+    if isinstance(root_path, str) and root_path not in link_paths:
+        diagnostics.append(
+            Diagnostic(
+                code="EMBEDDED_ROOT_BODY_NOT_BOUND",
+                message="root_body_prim_path must match one link_prims Prim path",
+                path=f"{path}.root_body_prim_path",
+            )
+        )
+    overlap = sorted(set(link_paths) & set(joint_paths))
+    if overlap:
+        diagnostics.append(
+            Diagnostic(
+                code="DUPLICATE_EMBEDDED_PRIM_PATH",
+                message="link and joint Prim paths must be disjoint",
+                path=path,
+                actual=overlap,
+            )
+        )
+
+
+def _validate_embedded_prim_bindings(
+    value: object,
+    *,
+    expected_names: object,
+    path: str,
+    diagnostics: list[Diagnostic],
+) -> tuple[str, ...]:
+    if not isinstance(value, list) or not isinstance(expected_names, list) or len(value) != len(expected_names):
+        diagnostics.append(
+            Diagnostic(
+                code="INVALID_EMBEDDED_PRIM_BINDINGS",
+                message="Prim bindings must be an ordered list matching the declared semantic names",
+                path=path,
+            )
+        )
+        return ()
+    names: list[str] = []
+    prim_paths: list[str] = []
+    for index, item in enumerate(value):
+        item_path = f"{path}.{index}"
+        if not isinstance(item, dict) or set(item) != {"name", "prim_path"}:
+            diagnostics.append(
+                Diagnostic(
+                    code="INVALID_EMBEDDED_PRIM_BINDING",
+                    message="each Prim binding must contain only name and prim_path",
+                    path=item_path,
+                )
+            )
+            continue
+        name = item.get("name")
+        prim_path = item.get("prim_path")
+        if not isinstance(name, str) or _EMBEDDED_LOGICAL_NAME_RE.fullmatch(name) is None:
+            diagnostics.append(
+                Diagnostic(
+                    code="INVALID_EMBEDDED_PRIM_BINDING",
+                    message="Prim binding name must be a canonical logical identifier",
+                    path=f"{item_path}.name",
+                )
+            )
+        else:
+            names.append(name)
+        if not _relative_composed_prim_path(prim_path):
+            diagnostics.append(
+                Diagnostic(
+                    code="INVALID_EMBEDDED_PRIM_PATH",
+                    message="prim_path must be a traversal-free container-relative Prim path",
+                    path=f"{item_path}.prim_path",
+                )
+            )
+        elif isinstance(prim_path, str):
+            prim_paths.append(prim_path)
+    if names != expected_names:
+        diagnostics.append(
+            Diagnostic(
+                code="EMBEDDED_PRIM_BINDING_ORDER_MISMATCH",
+                message="Prim binding names and order must exactly match component semantics",
+                path=path,
+                expected=expected_names,
+                actual=names,
+            )
+        )
+    if len(names) != len(set(names)) or len(prim_paths) != len(set(prim_paths)):
+        diagnostics.append(
+            Diagnostic(
+                code="DUPLICATE_EMBEDDED_PRIM_BINDING",
+                message="Prim binding names and paths must be unique",
+                path=path,
+            )
+        )
+    return tuple(prim_paths)
+
+
+def _relative_composed_prim_path(value: object) -> bool:
+    if not isinstance(value, str) or not value or value.startswith("/") or value.endswith("/") or "\\" in value:
+        return False
+    return all(_EMBEDDED_PRIM_SEGMENT_RE.fullmatch(part) is not None for part in value.split("/"))
 
 
 def _validate_embedded_base_joints(
@@ -2279,7 +2498,7 @@ def _validate_resources(value: Any, path: str, diagnostics: list[Diagnostic]) ->
                 Diagnostic(code="INVALID_RESOURCE", message="resource must be a mapping", path=resource_path)
             )
             continue
-        unknown = sorted(set(resource) - {"uri", "sha256", "role", "format"})
+        unknown = sorted(set(resource) - {"uri", "sha256", "role", "format", "dependencies"})
         if unknown:
             diagnostics.append(
                 Diagnostic(
@@ -2316,6 +2535,11 @@ def _validate_resources(value: Any, path: str, diagnostics: list[Diagnostic]) ->
                     path=f"{resource_path}.sha256",
                 )
             )
+    graph = validate_resource_dependency_graph(value, path=path, diagnostics=diagnostics)
+    for name, dependencies in graph.items():
+        resource = value.get(name)
+        if isinstance(resource, dict) and "dependencies" in resource:
+            resource["dependencies"] = list(dependencies)
 
 
 def _revalidate_component_manifest(manifest: ComponentManifest) -> ComponentManifest:

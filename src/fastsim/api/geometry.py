@@ -2193,22 +2193,26 @@ def validate_geometry_projection(
     entities = {item.entity_id: item for item in scene_catalog.entities}
     links = {item.link_id: item for item in scene_catalog.links}
     frames = {item.frame_id: item for item in frame_catalog.frames}
+    entity_frame_ids = {item.entity_id: frozenset(item.frame_ids) for item in scene_catalog.entities}
+    entity_geometry_ids = {item.entity_id: frozenset(item.geometry_ids) for item in scene_catalog.entities}
+    link_geometry_ids = {item.link_id: frozenset(item.geometry_ids) for item in scene_catalog.links}
     world_frames = tuple(item.frame_id for item in frame_catalog.frames if item.kind is FrameKind.WORLD)
     if world_frames != (transform_snapshot.world_frame_id,):
         raise ValueError("geometry transform snapshot must name the unique catalogued world frame")
     world_frame_id = world_frames[0]
 
-    frames_by_entity: dict[str, tuple[FrameDescriptor, ...]] = {
-        entity_id: tuple(frame for frame in frame_catalog.frames if frame.owner_entity_id == entity_id)
-        for entity_id in entities
-    }
+    frames_by_entity: dict[str, list[FrameDescriptor]] = {entity_id: [] for entity_id in entities}
+    for frame in frame_catalog.frames:
+        owner_entity_id = frame.owner_entity_id
+        if owner_entity_id is not None and owner_entity_id in frames_by_entity:
+            frames_by_entity[owner_entity_id].append(frame)
     for frame in frame_catalog.frames:
         if frame.owner_entity_id is None:
             if frame.kind not in {FrameKind.WORLD, FrameKind.REFERENCE}:
                 raise ValueError("every unowned frame must be the world or a world-owned physical reference")
             continue
         entity = entities.get(frame.owner_entity_id)
-        if entity is None or frame.frame_id not in entity.frame_ids:
+        if entity is None or frame.frame_id not in entity_frame_ids[entity.entity_id]:
             raise ValueError("frame ownership must close against its declaring scene entity")
         if frame.owner_link_id is not None:
             link = links.get(frame.owner_link_id)
@@ -2216,9 +2220,9 @@ def validate_geometry_projection(
                 raise ValueError("frame link ownership must close against a link of the same entity")
 
     base_frame_by_entity: dict[str, FrameDescriptor] = {}
-    for entity_id, entity in entities.items():
+    for entity_id in entities:
         owned_frames = frames_by_entity[entity_id]
-        if frozenset(frame.frame_id for frame in owned_frames) != frozenset(entity.frame_ids):
+        if frozenset(frame.frame_id for frame in owned_frames) != entity_frame_ids[entity_id]:
             raise ValueError("entity frame_ids must exactly close its FrameCatalog ownership projection")
         base_frames = tuple(frame for frame in owned_frames if frame.kind is FrameKind.BASE)
         if len(base_frames) != 1:
@@ -2227,6 +2231,8 @@ def validate_geometry_projection(
         if base_frame.owner_link_id is not None or base_frame.parent_frame_id != world_frame_id:
             raise ValueError("an entity root/base frame must be unlinked and parented by the world frame")
         base_frame_by_entity[entity_id] = base_frame
+    # Do not overlap transient ownership indexes with the later transform maps at the 100k-item ceiling.
+    del entity_frame_ids, frames_by_entity
 
     primary_link_frame_ids = frozenset(link.frame_id for link in scene_catalog.links)
     physical_link_frame_ids = frozenset(
@@ -2401,14 +2407,18 @@ def validate_geometry_projection(
     owners: dict[str, tuple[str, str | None]] = {}
     for entry in geometry_catalog.entries:
         entity = entities.get(entry.entity_id)
-        if entity is None or entry.geometry_id not in entity.geometry_ids:
+        if entity is None or entry.geometry_id not in entity_geometry_ids[entity.entity_id]:
             raise ValueError("geometry entry must close against its scoped entity owner")
         expected_link_id = declared_link_geometry_owner.get(entry.geometry_id)
         if entry.link_id != expected_link_id:
             raise ValueError("geometry entry link ownership must exactly match SceneCatalog declarations")
         if entry.link_id is not None:
             link = links.get(entry.link_id)
-            if link is None or link.entity_id != entry.entity_id or entry.geometry_id not in link.geometry_ids:
+            if (
+                link is None
+                or link.entity_id != entry.entity_id
+                or entry.geometry_id not in link_geometry_ids[link.link_id]
+            ):
                 raise ValueError("geometry entry must close against its scoped link owner")
         expected_local_frame_id = (
             base_frame_by_entity[entry.entity_id].frame_id if entry.link_id is None else links[entry.link_id].frame_id
@@ -2417,11 +2427,12 @@ def validate_geometry_projection(
             raise ValueError("geometry local pose must use its exact root or physical link frame")
         owners[entry.geometry_id] = (entry.entity_id, entry.link_id)
 
-    declared_geometry_ids = frozenset(
-        geometry_id for entity in scene_catalog.entities for geometry_id in entity.geometry_ids
-    )
-    if frozenset(owners) != declared_geometry_ids:
+    declared_geometry_count = sum(len(geometry_ids) for geometry_ids in entity_geometry_ids.values())
+    if len(owners) != declared_geometry_count or any(
+        geometry_id not in owners for geometry_ids in entity_geometry_ids.values() for geometry_id in geometry_ids
+    ):
         raise ValueError("geometry catalog entries must exactly close all scoped entity geometry declarations")
+    del entity_geometry_ids, link_geometry_ids
     system_entity = entities.get(SIMULATOR_EFFECTIVE_ENTITY_ID)
     if system_entity is not None:
         if (
@@ -2430,6 +2441,7 @@ def validate_geometry_projection(
             or system_entity.component_version != SIMULATOR_EFFECTIVE_COMPONENT_VERSION
         ):
             raise ValueError("simulator-effective entity must use the exact reserved FastSim identity")
+        geometry_by_id = {entry.geometry_id: entry for entry in geometry_catalog.entries}
         system_frames = tuple(
             frame for frame in frame_catalog.frames if frame.owner_entity_id == SIMULATOR_EFFECTIVE_ENTITY_ID
         )
@@ -2442,13 +2454,14 @@ def validate_geometry_projection(
         ):
             raise ValueError("simulator-effective entity must close to one stable base frame")
         for geometry_id in system_entity.geometry_ids:
-            entry = next(item for item in geometry_catalog.entries if item.geometry_id == geometry_id)
+            entry = geometry_by_id[geometry_id]
             if (
                 entry.purpose is not GeometryPurpose.COLLISION
                 or entry.motion_class is not GeometryMotionClass.STATIC
                 or entry.link_id is not None
             ):
                 raise ValueError("simulator-effective geometry must be unlinked static collision geometry")
+        del geometry_by_id
         system_state = next(item for item in scene_state.entity_states if item.entity_id == system_entity.entity_id)
         if system_state.pose.frame_id != world_frame_id or system_state.twist.frame_id != world_frame_id:
             raise ValueError("simulator-effective state pose and twist must use the unique world frame")

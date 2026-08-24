@@ -37,6 +37,7 @@ from fastsim.control import (
     ChunkResult,
     ChunkStatus,
     CommandSpaceId,
+    CompletionPolicy,
     ControlChunk,
     ControlFrame,
     ControllerId,
@@ -76,6 +77,10 @@ _MAX_DURATION_S = 300.0
 _MAX_EXPECTED_MOTION = 4096
 _HEARTBEAT_PERIOD_S = 0.25
 _CLEANUP_TIMEOUT_S = 5.0
+_CAPTURED_START_LIMIT_TOLERANCE = {
+    "m": 1.0e-5,
+    "rad": 1.0e-5,
+}
 
 
 def _timeout(value: float | None) -> float | None:
@@ -278,6 +283,7 @@ class PluginControlClient:
         source: PluginCapture,
         dt: float,
         expected_motion_entities: Sequence[str] = (),
+        wait_until_settled: bool = False,
         timeout: float | None = None,
     ) -> ControlResult:
         if not isinstance(source, _PluginCapture):
@@ -297,6 +303,7 @@ class PluginControlClient:
             source=source,
             dt=dt,
             expected_motion_entities=expected_motion_entities,
+            wait_until_settled=wait_until_settled,
             timeout=timeout,
         )
 
@@ -307,8 +314,11 @@ class PluginControlClient:
         source: PluginCapture,
         dt: float | None = None,
         expected_motion_entities: Sequence[str] = (),
+        wait_until_settled: bool = False,
         timeout: float | None = None,
     ) -> ControlResult:
+        if type(wait_until_settled) is not bool:
+            raise PluginClientError("INVALID_INPUT", "wait_until_settled must be boolean") from None
         normalized_timeout = _timeout(timeout)
         deadline = _deadline(normalized_timeout)
         if not isinstance(source, _PluginCapture):
@@ -336,6 +346,7 @@ class PluginControlClient:
                 canonical_paths,
                 source.view,
                 revalidation,
+                wait_until_settled=wait_until_settled,
             ),
             result_targets=result_targets,
         )
@@ -764,6 +775,8 @@ class PluginClient:
         paths: tuple[JointPath, ...],
         source: PluginCaptureView,
         revalidation: PlanningRevalidationLease,
+        *,
+        wait_until_settled: bool = False,
     ) -> ControlChunk:
         counter = self._next_counter()
         path_by_key = {(path.actor, path.group): path for path in paths}
@@ -803,6 +816,9 @@ class PluginClient:
             revalidation,
             counter=counter,
             schema_version="fastsim-plugin-joint-path/1",
+            execution=(
+                ChunkExecutionPolicy(completion=CompletionPolicy.CONTROLLER_DONE) if wait_until_settled else None
+            ),
         )
 
     def _encode_physical_chunk(
@@ -1166,21 +1182,26 @@ def _validate_paths(paths: tuple[JointPath, ...], source: PluginCaptureView) -> 
         if resource in resources:
             raise PluginClientError("AXIS_OVERLAP", "joint paths overlap one physical resource") from None
         resources.add(resource)
-        for waypoint in path.positions:
+        for waypoint_index, waypoint in enumerate(path.positions):
             if len(waypoint) != len(target.joint_ids):
                 raise PluginClientError(
                     "WAYPOINT_SHAPE_MISMATCH",
                     "waypoint width does not match the target physical joints",
                 ) from None
-            for value, lower, upper in zip(
+            captured_start = waypoint_index == 0 and waypoint == target.positions
+            for value, lower, upper, unit in zip(
                 waypoint,
                 target.lower_limits,
                 target.upper_limits,
+                target.position_units,
                 strict=True,
             ):
                 if not math.isfinite(value):
                     raise PluginClientError("NONFINITE_WAYPOINT", "waypoint contains a non-finite value") from None
                 if lower is not None and (value < lower or value > cast(float, upper)):
+                    tolerance = _CAPTURED_START_LIMIT_TOLERANCE[unit]
+                    if captured_start and lower - tolerance <= value <= cast(float, upper) + tolerance:
+                        continue
                     raise PluginClientError("LIMIT_EXCEEDED", "waypoint exceeds a physical joint limit") from None
 
 
@@ -1423,7 +1444,7 @@ def _result_from_terminal(
         terminal_message = (
             "control succeeded"
             if terminal.status is ChunkStatus.SUCCEEDED
-            else (f"control finished with {terminal.status.value}")
+            else (f"control finished with {terminal.status.value}: {terminal.reason_code}")
         )
     return ControlResult(
         ok=status is PluginControlStatus.SUCCEEDED,

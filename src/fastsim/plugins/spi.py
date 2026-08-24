@@ -538,10 +538,12 @@ def _capture_resource_record(value: object, *, budget: list[int]) -> dict[str, o
             )
         }
         result["cache_hit"] = object.__getattribute__(value, "cache_hit")
+        result["dependencies"] = object.__getattribute__(value, "dependencies")
         if (
-            any(type(result[field]) is not str for field in result if field != "cache_hit")
+            any(type(result[field]) is not str for field in result if field not in {"cache_hit", "dependencies"})
             or _SHA256.fullmatch(result["sha256"]) is None
             or type(result["cache_hit"]) is not bool
+            or not _exact_string_tuple(result["dependencies"])
         ):
             return None
         budget[0] += 1  # resource mapping

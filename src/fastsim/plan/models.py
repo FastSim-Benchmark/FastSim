@@ -36,6 +36,7 @@ class ResourceRecord:
     local_path: str
     sha256: str
     cache_hit: bool
+    dependencies: tuple[str, ...] = ()
 
     def to_dict(self, *, portable: bool = False) -> dict[str, Any]:
         result = {
@@ -45,6 +46,8 @@ class ResourceRecord:
             "role": self.role,
             "sha256": self.sha256,
         }
+        if self.dependencies:
+            result["dependencies"] = list(self.dependencies)
         if not portable:
             result.update(
                 {
@@ -55,15 +58,18 @@ class ResourceRecord:
             )
         return result
 
-    def to_scenario_dict(self) -> dict[str, str]:
+    def to_scenario_dict(self) -> dict[str, Any]:
         """Project stable resource meaning into ScenarioPlan and entity lowering."""
 
-        return {
+        result = {
             "format": self.format,
             "name": self.name,
             "role": self.role,
             "sha256": self.sha256,
         }
+        if self.dependencies:
+            result["dependencies"] = list(self.dependencies)
+        return result
 
 
 @dataclass(frozen=True, slots=True)

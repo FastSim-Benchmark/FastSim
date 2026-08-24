@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib import import_module
 from pathlib import Path
 from types import MappingProxyType
@@ -53,10 +53,12 @@ _ENTITY_FIELDS = frozenset(
 )
 _COMPONENT_IDENTITY_FIELDS = frozenset({"identity", "manifest_sha256", "variant", "version"})
 _RESOURCE_SEMANTIC_FIELDS = frozenset({"format", "name", "role", "sha256"})
-_RUNTIME_FIELDS = frozenset({"control_hz", "physics_hz", "rate_policy", "seed", "sensor_hz"})
+_RESOURCE_SEMANTIC_OPTIONAL_FIELDS = frozenset({"dependencies"})
+_RUNTIME_FIELDS = frozenset({"control_hz", "launch_profile", "physics_hz", "rate_policy", "seed", "sensor_hz"})
+_LAUNCH_PROFILES = frozenset({"visible", "headless", "headless-physics"})
 _CONTROL_FIELDS = frozenset({"default_robot", "precedence"})
 _ARTICULATION_REQUIRED_SEMANTIC_FIELDS = frozenset({"groups", "joint_units", "joints"})
-_ARTICULATION_OPTIONAL_SEMANTIC_FIELDS = frozenset({"embedded_base_joints"})
+_ARTICULATION_OPTIONAL_SEMANTIC_FIELDS = frozenset({"embedded_base_joints", "embedded_binding"})
 _PHYSICAL_DECLARATION_SEMANTIC_FIELDS = frozenset({"frames", "links", "planning_frames"})
 _BASE_KINEMATIC_MODELS = frozenset({"ackermann", "differential_drive", "holonomic"})
 _SUPPORTED_PHYSICAL_KINDS = frozenset({"articulation", "environment", "fluid", "object", "robot", "sensor"})
@@ -83,10 +85,17 @@ _MAX_PARTICLE_FLUID_PARTICLES = 250_000
 _MAX_CAMERA_PAYLOAD_BYTES = 64 * 1024 * 1024
 _CAMERA_MODALITY_BYTES_PER_PIXEL = MappingProxyType({"depth": 4, "normals": 12, "rgb": 3})
 _PLANNING_FRAMES_SCHEMA = "fastsim-planning-frames/2"
+_COMPOSITE_SCENE_SCHEMA = "fastsim-composite-scene/1"
+_COMPOSITE_SCENE_FIELDS = frozenset({"schema", "unbound_rigid_mode"})
+_COMPOSITE_UNBOUND_RIGID_MODES = frozenset({"authored", "kinematic"})
+_COMPOSITE_UNBOUND_RIGID_CAPABILITY = "scene.composite.unbound-rigid-mode@1"
+_EMBEDDED_ENTITY_BINDING_SCHEMA = "fastsim-embedded-entity/1"
 _PLANNING_FRAME_DECLARATIONS_SCHEMA = "unirobosim.planning-frame-declarations/v2"
 _PLANNING_FRAME_KINDS = frozenset({"ee", "reference", "sensor", "tool"})
 _PLANNING_FRAME_SOURCE_KINDS = frozenset({"joint", "link", "native_named"})
 _PLANNING_FRAME_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]*$")
+_EMBEDDED_LOGICAL_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
+_EMBEDDED_PRIM_SEGMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _MAX_PLANNING_FRAME_ENTRIES = 4_096
 _MAX_PLANNING_FRAME_TEXT_CODEPOINTS = 512
 _MAX_PLANNING_FRAME_NAME_BYTES = 1_024
@@ -117,6 +126,7 @@ class ProjectedResource:
     requested_uri: str
     resolved_uri: str
     cache_hit: bool
+    dependencies: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,7 +144,7 @@ class ProjectedPhysicalEntity:
     component_manifest_source: str
     scale_xyz: tuple[float, float, float]
     resources: tuple[ProjectedResource, ...]
-    simulation_resource_name: str
+    simulation_resource_name: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,12 +223,13 @@ class ProjectedArticulation:
     component_digest: str
     scale_xyz: tuple[float, float, float]
     resources: tuple[ProjectedResource, ...]
-    asset_path: str
-    asset_sha256: str
-    asset_media_type: str
-    asset_requested_uri: str
-    asset_resolved_uri: str
-    asset_cache_hit: bool
+    asset_path: str | None
+    asset_sha256: str | None
+    asset_media_type: str | None
+    asset_requested_uri: str | None
+    asset_resolved_uri: str | None
+    asset_cache_hit: bool | None
+    embedded: bool
 
     def group(self, name: str) -> tuple[str, ...]:
         for candidate, joints in self.groups:
@@ -249,6 +260,7 @@ class UniRoboSimProjection:
     fluids: tuple[ProjectedParticleFluid, ...]
     cameras: tuple[ProjectedCamera, ...]
     default_entity_id: str | None
+    launch_profile: str
     physics_dt_seconds: float
     control_hz: float
     rate_policy: str
@@ -321,6 +333,14 @@ def project_execution_plan(
     sensor_hz = plan.runtime["sensor_hz"]
     if not isinstance(sensor_hz, FrozenDict) or sensor_hz:
         raise _lowering_error("runtime.sensor_hz must be empty until sensor lowering is frozen")
+    launch_profile = plan.runtime["launch_profile"]
+    if not isinstance(launch_profile, str) or launch_profile not in _LAUNCH_PROFILES:
+        raise _lowering_error("runtime.launch_profile is unsupported")
+    if alias.alias == "pybullet":
+        alias = replace(
+            alias,
+            runtime_connection_mode=("gui" if launch_profile == "visible" else "direct"),
+        )
     authored_seed = plan.runtime["seed"] if base_seed is None else base_seed
     if not isinstance(authored_seed, int) or isinstance(authored_seed, bool):
         raise _lowering_error("runtime seed must be an integer")
@@ -333,12 +353,26 @@ def project_execution_plan(
         raise _lowering_error("runtime.physics_hz cannot be represented as a finite time step")
 
     physical_inputs = _preflight_physical_entities(plan)
+    embedded_containers = _preflight_composite_entities(physical_inputs)
     camera_mounts = _preflight_camera_mounts(physical_inputs)
     api = import_module("unirobosim.api")
-    paths_by_entity_id = {
-        entity_id: _entity_path(api, entity_id, entity_kind)
-        for entity_id, entity_kind, _, _ in physical_inputs
-    }
+    paths_by_entity_id: dict[str, EntityPath] = {}
+    for entity_id, entity_kind, _, _ in physical_inputs:
+        container_id = embedded_containers.get(entity_id)
+        if container_id is None:
+            paths_by_entity_id[entity_id] = _entity_path(api, entity_id, entity_kind)
+            continue
+        container_path = paths_by_entity_id.get(container_id)
+        if container_path is None:
+            container_kind = next(kind for candidate, kind, _, _ in physical_inputs if candidate == container_id)
+            container_path = _entity_path(api, container_id, container_kind)
+            paths_by_entity_id[container_id] = container_path
+        paths_by_entity_id[entity_id] = _embedded_entity_path(
+            api,
+            container_path=container_path,
+            entity_id=entity_id,
+            entity_kind=entity_kind,
+        )
     entity_specs: list[object] = []
     physical_entities: list[ProjectedPhysicalEntity] = []
     articulations: list[ProjectedArticulation] = []
@@ -386,6 +420,7 @@ def project_execution_plan(
             path,
             raw_entity,
             component,
+            paths_by_entity_id=paths_by_entity_id,
             planning_reads_demanded=planning_reads_demanded,
         )
         physical_entities.append(physical)
@@ -425,11 +460,27 @@ def project_execution_plan(
     )
     uses_physical_scale = any(entity.scale_xyz != (1.0, 1.0, 1.0) for entity in physical_entities)
     uses_static_scene = any(entity.entity_kind == "environment" for entity in physical_entities)
-    uses_camera_mount = any(target is not None for target in camera_mounts.values())
-    uses_physical_schema = (
-        uses_physical_axis_units or uses_physical_scale or uses_static_scene or uses_camera_mount
+    uses_composite_scene = any(
+        entity.entity_kind == "environment"
+        and _is_composite_semantics(
+            next(raw for candidate, _, raw, _ in physical_inputs if candidate == entity.entity_id)["semantics"]
+        )
+        for entity in physical_entities
     )
+    uses_composite_unbound_rigid_mode = any(
+        entity_kind == "environment" and _composite_unbound_rigid_mode(raw_entity["semantics"]) == "kinematic"
+        for _, entity_kind, raw_entity, _ in physical_inputs
+    )
+    uses_embedded_binding = bool(embedded_containers)
+    uses_camera_mount = any(target is not None for target in camera_mounts.values())
+    uses_physical_schema = uses_physical_axis_units or uses_physical_scale or uses_static_scene or uses_camera_mount
     required_capabilities = ["profile.core-robotics@1"]
+    if uses_composite_scene:
+        required_capabilities.append("scene.composite@1")
+    if uses_composite_unbound_rigid_mode:
+        required_capabilities.append(_COMPOSITE_UNBOUND_RIGID_CAPABILITY)
+    if uses_embedded_binding:
+        required_capabilities.append("entity.embedded-binding@1")
     if articulations:
         required_capabilities.append("state.articulation@1")
     if any(articulation.groups for articulation in articulations):
@@ -466,11 +517,14 @@ def project_execution_plan(
                     "fastsim_effective_sha256": plan.effective_sha256,
                     "fastsim_authoring_sha256": plan.authoring_sha256,
                     "fastsim_backend": plan.backend,
+                    "fastsim_launch_profile": launch_profile,
                     "fastsim_initial_generation_seed": initial_generation_seed,
                 }
             ),
             schema_version=(
-                api.PHYSICAL_WORLD_SCHEMA_VERSION if uses_physical_schema else api.WORLD_SCHEMA_VERSION
+                api.COMPOSITE_WORLD_SCHEMA_VERSION
+                if uses_composite_scene
+                else (api.PHYSICAL_WORLD_SCHEMA_VERSION if uses_physical_schema else api.WORLD_SCHEMA_VERSION)
             ),
             build_resource_manifest_sha256=(None if build_input is None else build_input.manifest.sha256),
         )
@@ -487,6 +541,7 @@ def project_execution_plan(
         fluids=tuple(fluids),
         cameras=tuple(cameras),
         default_entity_id=default_entity_id,
+        launch_profile=launch_profile,
         physics_dt_seconds=physics_dt,
         control_hz=control_hz,
         rate_policy=rate_policy,
@@ -542,14 +597,75 @@ def _preflight_physical_entities(
     return tuple(result)
 
 
+def _preflight_composite_entities(
+    physical_inputs: tuple[tuple[str, str, FrozenDict[str, Any], ResolvedComponent], ...],
+) -> dict[str, str]:
+    """Validate locked composite/binding relationships without importing Core."""
+
+    by_id = {
+        entity_id: (entity_kind, entity, component) for entity_id, entity_kind, entity, component in physical_inputs
+    }
+    composite_ids = {
+        entity_id
+        for entity_id, entity_kind, entity, _ in physical_inputs
+        if entity_kind == "environment" and _is_composite_semantics(entity["semantics"])
+    }
+    if len(composite_ids) > 1:
+        raise _lowering_error("a World may contain at most one composite environment")
+    result: dict[str, str] = {}
+    for entity_id, entity_kind, entity, component in physical_inputs:
+        semantics = entity["semantics"]
+        binding = semantics.get("embedded_binding") if isinstance(semantics, FrozenDict) else None
+        if binding is None:
+            continue
+        if entity_kind not in {"articulation", "robot"}:
+            raise _lowering_error(f"entity {entity_id!r} embedded_binding requires an articulation kind")
+        if component.resources:
+            raise _lowering_error(f"entity {entity_id!r} embedded articulation must not declare asset resources")
+        if not isinstance(binding, FrozenDict):
+            raise _lowering_error(f"entity {entity_id!r} embedded_binding must be an immutable mapping")
+        container_id = binding.get("container_entity_id")
+        if not isinstance(container_id, str) or not container_id:
+            raise _lowering_error(f"entity {entity_id!r} embedded_binding container_entity_id is invalid")
+        container = by_id.get(container_id)
+        if container is None or container[0] != "environment" or container_id not in composite_ids:
+            raise _lowering_error(f"entity {entity_id!r} embedded_binding must name the enabled composite environment")
+        result[entity_id] = container_id
+    return result
+
+
+def _is_composite_semantics(value: object) -> bool:
+    if not isinstance(value, FrozenDict):
+        return False
+    marker = value.get("composite")
+    if not isinstance(marker, FrozenDict) or marker.get("schema") != _COMPOSITE_SCENE_SCHEMA:
+        return False
+    if set(marker) - _COMPOSITE_SCENE_FIELDS:
+        raise _lowering_error("composite scene semantics contain unsupported fields")
+    mode = marker.get("unbound_rigid_mode", "authored")
+    if type(mode) is not str or mode not in _COMPOSITE_UNBOUND_RIGID_MODES:
+        raise _lowering_error("composite scene unbound_rigid_mode must be authored or kinematic")
+    return True
+
+
+def _composite_unbound_rigid_mode(value: object) -> str:
+    if not _is_composite_semantics(value):
+        return "authored"
+    assert isinstance(value, FrozenDict)
+    marker = value["composite"]
+    assert isinstance(marker, FrozenDict)
+    mode = marker.get("unbound_rigid_mode", "authored")
+    assert isinstance(mode, str)
+    return mode
+
+
 def _preflight_camera_mounts(
     physical_inputs: tuple[tuple[str, str, FrozenDict[str, Any], ResolvedComponent], ...],
 ) -> dict[str, tuple[str, str | None] | None]:
     """Resolve exact locked camera mounts before importing the UniRoboSim API."""
 
     by_id = {
-        entity_id: (entity_kind, entity, component)
-        for entity_id, entity_kind, entity, component in physical_inputs
+        entity_id: (entity_kind, entity, component) for entity_id, entity_kind, entity, component in physical_inputs
     }
     result: dict[str, tuple[str, str | None] | None] = {}
     for entity_id, entity_kind, entity, _ in physical_inputs:
@@ -569,9 +685,7 @@ def _preflight_camera_mounts(
             robot_name = parts[1]
             remainder = parts[2:]
         else:
-            raise _lowering_error(
-                f"entity {entity_id!r} camera mount must target a robot root or robot link"
-            )
+            raise _lowering_error(f"entity {entity_id!r} camera mount must target a robot root or robot link")
         if not robot_name:
             raise _lowering_error(f"entity {entity_id!r} camera mount must name a robot")
         parent_entity_id = f"robots.{robot_name}"
@@ -581,9 +695,7 @@ def _preflight_camera_mounts(
         parent_link_name: str | None = None
         if remainder:
             if len(remainder) != 2 or remainder[0] != "links" or not remainder[1]:
-                raise _lowering_error(
-                    f"entity {entity_id!r} camera mount must target a robot root or robot link"
-                )
+                raise _lowering_error(f"entity {entity_id!r} camera mount must target a robot root or robot link")
             parent_link_name = remainder[1]
             links = parent[2].semantics.get("links")
             if type(links) is not tuple or parent_link_name not in links:
@@ -709,7 +821,10 @@ def _join_component(plan: ExecutionPlan, entity: FrozenDict[str, Any], entity_id
     _validate_component_resource_shape(component.resources)
     resources = entity["resources"]
     if not isinstance(resources, tuple) or any(
-        not isinstance(resource, FrozenDict) or set(resource) != _RESOURCE_SEMANTIC_FIELDS for resource in resources
+        not isinstance(resource, FrozenDict)
+        or not _RESOURCE_SEMANTIC_FIELDS.issubset(resource)
+        or set(resource) - _RESOURCE_SEMANTIC_FIELDS - _RESOURCE_SEMANTIC_OPTIONAL_FIELDS
+        for resource in resources
     ):
         raise _lowering_error(f"entity {entity_id!r} resource projection differs from its component")
     expected_resources = tuple(resource.to_scenario_dict() for resource in component.resources)
@@ -739,6 +854,28 @@ def _entity_path(api: Any, entity_id: str, entity_kind: str) -> EntityPath:
         return cast("EntityPath", api.EntityPath(value))
     except Exception as error:
         raise _lowering_error(f"entity ID {entity_id!r} cannot map to an EntityPath") from error
+
+
+def _embedded_entity_path(
+    api: Any,
+    *,
+    container_path: EntityPath,
+    entity_id: str,
+    entity_kind: str,
+) -> EntityPath:
+    group = _ENTITY_GROUP_BY_KIND.get(entity_kind)
+    if group is None:
+        raise _lowering_error(f"embedded entity {entity_id!r} kind is unsupported")
+    prefix = f"{group}."
+    if not entity_id.startswith(prefix):
+        raise _lowering_error(f"embedded entity {entity_id!r} does not match kind {entity_kind!r}")
+    name = entity_id.removeprefix(prefix)
+    if not name or "." in name or "/" in name:
+        raise _lowering_error(f"embedded entity ID {entity_id!r} cannot map to an EntityPath")
+    try:
+        return cast("EntityPath", api.EntityPath(f"{container_path.value}/{group}/{name}"))
+    except Exception as error:
+        raise _lowering_error(f"embedded entity ID {entity_id!r} cannot map to an EntityPath") from error
 
 
 def _preflight_procedural_entity(
@@ -934,9 +1071,8 @@ def _preflight_camera(
             f"entity {entity_id!r} params.modalities must be a non-empty unique tuple using rgb, depth, or normals"
         )
     bytes_per_pixel = sum(_CAMERA_MODALITY_BYTES_PER_PIXEL[modality] for modality in modalities)
-    if (
-        width > _MAX_CAMERA_PAYLOAD_BYTES // bytes_per_pixel
-        or height > _MAX_CAMERA_PAYLOAD_BYTES // (width * bytes_per_pixel)
+    if width > _MAX_CAMERA_PAYLOAD_BYTES // bytes_per_pixel or height > _MAX_CAMERA_PAYLOAD_BYTES // (
+        width * bytes_per_pixel
     ):
         raise _lowering_error(f"entity {entity_id!r} camera payload exceeds {_MAX_CAMERA_PAYLOAD_BYTES} bytes")
     fov = _finite_float(
@@ -966,9 +1102,7 @@ def _preflight_camera(
     for modality in modalities:
         channel = channels[modality]
         if not isinstance(channel, FrozenDict) or set(channel) != {"dtype", "frame", "shape", "unit"}:
-            raise _lowering_error(
-                f"entity {entity_id!r} semantics.channels.{modality} has an unsupported shape"
-            )
+            raise _lowering_error(f"entity {entity_id!r} semantics.channels.{modality} has an unsupported shape")
         expected_dtype, expected_shape, expected_unit = channel_contracts[modality]
         if (
             channel["dtype"] != expected_dtype
@@ -1143,6 +1277,7 @@ def _project_physical_entity(
     entity: FrozenDict[str, Any],
     component: ResolvedComponent,
     *,
+    paths_by_entity_id: Mapping[str, EntityPath],
     planning_reads_demanded: bool,
 ) -> tuple[ProjectedPhysicalEntity, ProjectedArticulation | None, object]:
     if component.kind != entity_kind:
@@ -1163,6 +1298,8 @@ def _project_physical_entity(
     scale = (scale_values[0], scale_values[1], scale_values[2])
     if any(value <= 0.0 for value in scale):
         raise _lowering_error(f"entity {entity_id!r} scale must contain only positive finite numbers")
+    if entity_kind == "environment" and _is_composite_semantics(entity["semantics"]) and scale != (1.0, 1.0, 1.0):
+        raise _lowering_error(f"entity {entity_id!r} composite scene requires unit scale")
     if entity_kind in {"articulation", "robot"} and not (scale[0] == scale[1] == scale[2]):
         raise _lowering_error(f"entity {entity_id!r} articulation scale must be uniform")
 
@@ -1174,8 +1311,33 @@ def _project_physical_entity(
     if not math.isclose(sum(value * value for value in orientation), 1.0, rel_tol=1e-12, abs_tol=1e-12):
         raise _lowering_error(f"entity {entity_id!r} pose.quat_xyzw must have unit norm")
 
-    resource_path, resource = _simulation_physical_asset(component, entity_id, alias)
-    _validate_component_resource_set(component.resources)
+    semantics = entity["semantics"]
+    embedded_binding = (
+        semantics.get("embedded_binding")
+        if entity_kind in {"articulation", "robot"} and isinstance(semantics, FrozenDict)
+        else None
+    )
+    resource_set_validated = False
+    if embedded_binding is None:
+        if entity_kind == "environment" and _is_composite_semantics(semantics):
+            # Composite entry selection is defined over the canonical, acyclic
+            # component-local resource graph.  Validate that graph first so a
+            # hostile locked Plan cannot turn a missing edge or a cycle into a
+            # misleading entry-root diagnostic.
+            _validate_component_resource_set(component.resources)
+            resource_set_validated = True
+            resource_path, resource = _simulation_composite_asset(component, entity_id, alias)
+        else:
+            resource_path, resource = _simulation_physical_asset(component, entity_id, alias)
+        simulation_resource_name: str | None = resource.name
+        if entity_kind == "environment" and _is_composite_semantics(semantics):
+            _validate_composite_resource_closure(component.resources, resource.name, entity_id)
+    else:
+        resource_path = None
+        resource = None
+        simulation_resource_name = None
+    if not resource_set_validated:
+        _validate_component_resource_set(component.resources)
     resources = tuple(_project_resource(item, index=index) for index, item in enumerate(component.resources))
     metadata: dict[str, object] = {
         "fastsim_entity_id": entity_id,
@@ -1194,8 +1356,10 @@ def _project_physical_entity(
             }
             for item in resources
         ),
-        "fastsim_simulation_resource": resource.name,
+        "fastsim_simulation_resource": simulation_resource_name,
     }
+    if entity_kind == "environment" and _composite_unbound_rigid_mode(semantics) == "kinematic":
+        metadata["composite_unbound_rigid_mode"] = "kinematic"
     if planning_reads_demanded:
         metadata["planning_entity_kind"] = {
             "articulation": "articulation",
@@ -1203,7 +1367,11 @@ def _project_physical_entity(
             "object": "rigid_object",
             "robot": "robot",
         }[entity_kind]
-        planning_frames = _planning_frame_declarations(component.semantics, entity_id, resource.sha256)
+        planning_frames = _planning_frame_declarations(
+            component.semantics,
+            entity_id,
+            component.manifest_sha256 if resource is None else resource.sha256,
+        )
         if planning_frames is not None:
             metadata["planning_frame_declarations"] = planning_frames
     try:
@@ -1223,7 +1391,7 @@ def _project_physical_entity(
         component_manifest_source=component.manifest_source,
         scale_xyz=scale,
         resources=resources,
-        simulation_resource_name=resource.name,
+        simulation_resource_name=simulation_resource_name,
     )
 
     if entity_kind in {"articulation", "robot"}:
@@ -1240,11 +1408,23 @@ def _project_physical_entity(
             resource_path=resource_path,
             resource=resource,
             metadata=metadata,
+            embedded_binding=(
+                None
+                if embedded_binding is None
+                else _project_embedded_binding(
+                    api,
+                    entity_id=entity_id,
+                    semantics=semantics,
+                    paths_by_entity_id=paths_by_entity_id,
+                )
+            ),
         )
         return physical, articulation, spec
 
-    semantics = entity["semantics"]
-    if not isinstance(semantics, FrozenDict) or set(semantics) - _PHYSICAL_DECLARATION_SEMANTIC_FIELDS:
+    allowed_semantics = _PHYSICAL_DECLARATION_SEMANTIC_FIELDS | (
+        {"composite"} if entity_kind == "environment" else set()
+    )
+    if not isinstance(semantics, FrozenDict) or set(semantics) - allowed_semantics:
         raise _lowering_error(f"entity {entity_id!r} rigid/environment semantics are not mapped")
     initial_state = entity["initial_state"]
     if not isinstance(initial_state, FrozenDict) or initial_state:
@@ -1252,7 +1432,11 @@ def _project_physical_entity(
     try:
         spec = api.EntitySpec(
             path=path,
-            kind=(api.EntityKind.STATIC_SCENE if entity_kind == "environment" else api.EntityKind.RIGID_BODY),
+            kind=(
+                api.EntityKind.COMPOSITE_SCENE
+                if entity_kind == "environment" and _is_composite_semantics(semantics)
+                else (api.EntityKind.STATIC_SCENE if entity_kind == "environment" else api.EntityKind.RIGID_BODY)
+            ),
             pose=native_pose,
             asset_uri=resource_path.as_uri(),
             scale_xyz=scale,
@@ -1274,9 +1458,10 @@ def _project_articulation(
     *,
     scale: tuple[float, float, float],
     resources: tuple[ProjectedResource, ...],
-    resource_path: Path,
-    resource: ResourceRecord,
+    resource_path: Path | None,
+    resource: ResourceRecord | None,
     metadata: dict[str, object],
+    embedded_binding: object | None,
 ) -> tuple[ProjectedArticulation, object]:
     semantics = entity["semantics"]
     if (
@@ -1346,12 +1531,13 @@ def _project_articulation(
         component_digest=component.manifest_sha256,
         scale_xyz=scale,
         resources=resources,
-        asset_path=str(resource_path),
-        asset_sha256=resource.sha256,
-        asset_media_type=resource.format,
-        asset_requested_uri=resource.requested_uri,
-        asset_resolved_uri=resource.resolved_uri,
-        asset_cache_hit=resource.cache_hit,
+        asset_path=None if resource_path is None else str(resource_path),
+        asset_sha256=None if resource is None else resource.sha256,
+        asset_media_type=None if resource is None else resource.format,
+        asset_requested_uri=None if resource is None else resource.requested_uri,
+        asset_resolved_uri=None if resource is None else resource.resolved_uri,
+        asset_cache_hit=None if resource is None else resource.cache_hit,
+        embedded=embedded_binding is not None,
     )
     try:
         spec = api.EntitySpec(
@@ -1361,13 +1547,111 @@ def _project_articulation(
             joint_names=joints,
             initial_joint_positions=positions,
             joint_position_units=position_units,
-            asset_uri=resource_path.as_uri(),
+            asset_uri=None if resource_path is None else resource_path.as_uri(),
             scale_xyz=scale,
             metadata=api.FrozenMap(metadata),
+            embedded_binding=embedded_binding,
         )
     except Exception as error:
         raise _lowering_error(f"entity {entity_id!r} UniRoboSim EntitySpec construction failed") from error
     return projected, spec
+
+
+def _project_embedded_binding(
+    api: Any,
+    *,
+    entity_id: str,
+    semantics: FrozenDict[str, Any],
+    paths_by_entity_id: Mapping[str, EntityPath],
+) -> object:
+    binding = semantics.get("embedded_binding")
+    expected_fields = {
+        "schema",
+        "container_entity_id",
+        "root_body_prim_path",
+        "link_prims",
+        "joint_prims",
+    }
+    if not isinstance(binding, FrozenDict) or set(binding) != expected_fields:
+        raise _lowering_error(f"entity {entity_id!r} embedded_binding has an unsupported locked shape")
+    if binding.get("schema") != _EMBEDDED_ENTITY_BINDING_SCHEMA:
+        raise _lowering_error(f"entity {entity_id!r} embedded_binding schema is unsupported")
+    container_id = binding.get("container_entity_id")
+    if not isinstance(container_id, str) or container_id not in paths_by_entity_id:
+        raise _lowering_error(f"entity {entity_id!r} embedded_binding container is unavailable")
+    root_path = binding.get("root_body_prim_path")
+    if not _relative_prim_path(root_path):
+        raise _lowering_error(f"entity {entity_id!r} embedded_binding root body Prim path is invalid")
+    link_prims = _project_prim_bindings(
+        api,
+        binding.get("link_prims"),
+        entity_id=entity_id,
+        field="link_prims",
+        expected_names=semantics.get("links"),
+    )
+    joint_prims = _project_prim_bindings(
+        api,
+        binding.get("joint_prims"),
+        entity_id=entity_id,
+        field="joint_prims",
+        expected_names=semantics.get("joints"),
+    )
+    if root_path not in tuple(item.relative_prim_path for item in link_prims):
+        raise _lowering_error(f"entity {entity_id!r} root body Prim path must name one declared link Prim")
+    if {item.relative_prim_path for item in link_prims} & {item.relative_prim_path for item in joint_prims}:
+        raise _lowering_error(f"entity {entity_id!r} embedded link and joint Prim paths must be disjoint")
+    try:
+        return api.EmbeddedEntityBinding(
+            container_path=paths_by_entity_id[container_id],
+            root_body_prim_path=root_path,
+            link_prims=link_prims,
+            joint_prims=joint_prims,
+        )
+    except Exception as error:
+        raise _lowering_error(f"entity {entity_id!r} embedded binding construction failed") from error
+
+
+def _project_prim_bindings(
+    api: Any,
+    value: object,
+    *,
+    entity_id: str,
+    field: str,
+    expected_names: object,
+) -> tuple[object, ...]:
+    if not isinstance(value, tuple) or not isinstance(expected_names, tuple) or len(value) != len(expected_names):
+        raise _lowering_error(f"entity {entity_id!r} embedded_binding {field} has an invalid locked shape")
+    projected: list[object] = []
+    names: list[str] = []
+    paths: list[str] = []
+    for item in value:
+        if not isinstance(item, FrozenDict) or set(item) != {"name", "prim_path"}:
+            raise _lowering_error(f"entity {entity_id!r} embedded_binding {field} entry is invalid")
+        name = item.get("name")
+        prim_path = item.get("prim_path")
+        if (
+            not isinstance(name, str)
+            or _EMBEDDED_LOGICAL_NAME_RE.fullmatch(name) is None
+            or not _relative_prim_path(prim_path)
+        ):
+            raise _lowering_error(f"entity {entity_id!r} embedded_binding {field} entry is invalid")
+        names.append(name)
+        paths.append(prim_path)
+        try:
+            projected.append(api.EmbeddedPrimBinding(logical_name=name, relative_prim_path=prim_path))
+        except Exception as error:
+            raise _lowering_error(f"entity {entity_id!r} embedded_binding {field} construction failed") from error
+    if tuple(names) != expected_names:
+        raise _lowering_error(f"entity {entity_id!r} embedded_binding {field} order must match component semantics")
+    if len(set(names)) != len(names) or len(set(paths)) != len(paths):
+        raise _lowering_error(f"entity {entity_id!r} embedded_binding {field} entries must be unique")
+    return tuple(projected)
+
+
+def _relative_prim_path(value: object) -> bool:
+    if not isinstance(value, str) or not value or value.startswith("/") or value.endswith("/") or "\\" in value:
+        return False
+    return all(_EMBEDDED_PRIM_SEGMENT_RE.fullmatch(part) is not None for part in value.split("/"))
 
 
 def _embedded_base_joint_declaration(
@@ -1519,11 +1803,12 @@ def _project_resource(resource: ResourceRecord, *, index: int) -> ProjectedResou
         requested_uri=resource.requested_uri,
         resolved_uri=resource.resolved_uri,
         cache_hit=resource.cache_hit,
+        dependencies=resource.dependencies,
     )
 
 
 def _physical_build_input(api: Any, entities: tuple[ProjectedPhysicalEntity, ...]) -> object:
-    """Build Core's immutable v0alpha5 carrier from already validated local resources."""
+    """Build Core's immutable physical/composite carrier from validated resources."""
 
     entries: list[object] = []
     sources: list[object] = []
@@ -1548,7 +1833,7 @@ def _physical_build_input(api: Any, entities: tuple[ProjectedPhysicalEntity, ...
                     selected_simulation_input=selected,
                     purposes=_resource_purposes(resource.role, selected=selected),
                     relative_bundle_path=f"entities/{entity.entity_id}/{resource.name}{path.suffix.lower()}",
-                    dependencies=(),
+                    dependencies=tuple(f"{entity.entity_id}/{name}" for name in resource.dependencies),
                 )
             )
             source_kind = "local-file" if urlsplit(resource.requested_uri).scheme in {"", "file"} else "cached-remote"
@@ -1599,6 +1884,21 @@ def _validate_component_resource_set(resources: object) -> None:
         raise _lowering_error("component resource names must be unique")
     if names != sorted(names):
         raise _lowering_error("component resources must use canonical name order")
+    names_set = set(names)
+    graph: dict[str, tuple[str, ...]] = {}
+    for index, resource in enumerate(resources):
+        dependencies = resource.dependencies
+        if (
+            type(dependencies) is not tuple
+            or any(type(item) is not str or _RESOURCE_ID_RE.fullmatch(item) is None for item in dependencies)
+            or len(set(dependencies)) != len(dependencies)
+            or tuple(sorted(dependencies)) != dependencies
+        ):
+            raise _resource_error(index, "dependencies are not a canonical sorted tuple")
+        if set(dependencies) - names_set:
+            raise _resource_error(index, "dependencies name missing component resources")
+        graph[resource.name] = dependencies
+    _validate_projected_resource_dag(graph)
 
 
 def _validate_component_resource_shape(resources: object) -> None:
@@ -1631,6 +1931,47 @@ def _validate_resource_identity(resource: ResourceRecord, *, index: int) -> None
         raise _resource_error(index, "media type is not canonical")
     if type(resource.sha256) is not str or _RESOURCE_SHA256_RE.fullmatch(resource.sha256) is None:
         raise _resource_error(index, "SHA-256 is not canonical")
+    if type(resource.dependencies) is not tuple:
+        raise _resource_error(index, "dependencies must be an exact immutable tuple")
+
+
+def _validate_projected_resource_dag(graph: Mapping[str, tuple[str, ...]]) -> None:
+    state: dict[str, int] = {}
+
+    def visit(name: str) -> None:
+        marker = state.get(name, 0)
+        if marker == 2:
+            return
+        if marker == 1:
+            raise _lowering_error("component resource dependencies must be acyclic")
+        state[name] = 1
+        for dependency in graph.get(name, ()):
+            visit(dependency)
+        state[name] = 2
+
+    for resource_name in sorted(graph):
+        visit(resource_name)
+
+
+def _validate_composite_resource_closure(
+    resources: tuple[ResourceRecord, ...],
+    selected_name: str,
+    entity_id: str,
+) -> None:
+    graph = {resource.name: resource.dependencies for resource in resources}
+    reachable: set[str] = set()
+    pending = [selected_name]
+    while pending:
+        name = pending.pop()
+        if name in reachable:
+            continue
+        reachable.add(name)
+        pending.extend(graph.get(name, ()))
+    missing = sorted(set(graph) - reachable)
+    if missing:
+        raise _lowering_error(
+            f"entity {entity_id!r} composite simulation resource dependency closure omits: {', '.join(missing)}"
+        )
 
 
 def _validate_local_resource_provenance(resource: ResourceRecord, *, index: int) -> None:
@@ -1764,6 +2105,50 @@ def _simulation_physical_asset(
         raise _lowering_error(f"entity {entity_id!r} {messages.get(code, 'resource validation failed')}")
     if resolved is None:
         raise _lowering_error(f"entity {entity_id!r} resource validation failed")
+    return resolved, resource
+
+
+def _simulation_composite_asset(
+    component: ResolvedComponent,
+    entity_id: str,
+    alias: BackendAlias,
+) -> tuple[Path, ResourceRecord]:
+    """Select the one entry layer from a complete component-local resource DAG."""
+
+    referenced = {dependency for resource in component.resources for dependency in resource.dependencies}
+    roots = tuple(resource for resource in component.resources if resource.name not in referenced)
+    accepted_roots = tuple(
+        resource
+        for resource in roots
+        if resource.role == "simulation" and alias.fastsim_articulation_asset_format(resource.format) is not None
+    )
+    if len(roots) != 1 or len(accepted_roots) != 1:
+        raise _lowering_error(
+            f"entity {entity_id!r} composite resource DAG requires exactly one accepted simulation entry root"
+        )
+    resource = accepted_roots[0]
+    try:
+        resolved = validate_local_articulation_asset(
+            alias,
+            media_type=resource.format,
+            local_path=resource.local_path,
+            sha256=resource.sha256,
+            requested_uri=resource.requested_uri,
+            resolved_uri=resource.resolved_uri,
+            cache_hit=resource.cache_hit,
+        )
+    except LocalArticulationAssetError as error:
+        messages = {
+            "media_type": "entry resource format is not accepted by the FastSim profile",
+            "path": "entry resource path is invalid",
+            "canonical": f"entry resource must be a canonical regular {error.detail}",
+            "hash": "entry resource could not be hashed",
+            "digest": "entry resource digest mismatch",
+            "provenance": "entry resource local provenance is inconsistent",
+        }
+        raise _lowering_error(
+            f"entity {entity_id!r} {messages.get(error.code, 'entry resource validation failed')}"
+        ) from error
     return resolved, resource
 
 

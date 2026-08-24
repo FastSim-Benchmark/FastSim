@@ -66,7 +66,7 @@ def _descriptor() -> ProviderDescriptor:
     return ProviderDescriptor(
         provider_id="bulletphysics.pybullet",
         display_name="SDK-free composition Provider",
-        version="0.9.0",
+        version="0.9.1",
         contract_version="v0alpha5",
         capabilities=CapabilitySet((*FAKE_CAPABILITIES, CapabilityDeclaration(CapabilityId("runtime.diagnostics@1")))),
         supported_world_schema_versions=("unirobosim.world/v0alpha4", "unirobosim.world/v0alpha5"),
@@ -277,7 +277,7 @@ class _RecordingCommandProvider(_Provider):
 @dataclass(frozen=True)
 class _Distribution:
     name: str = "unirobosim-pybullet"
-    version: str = "0.9.0"
+    version: str = "0.9.1"
 
 
 @dataclass
@@ -288,10 +288,16 @@ class _EntryPoint:
     group: str = PROVIDER_ENTRY_POINT_GROUP
     dist: _Distribution = field(default_factory=_Distribution)
     load_calls: int = 0
+    factory_launch_profiles: list[str | None] = field(default_factory=list)
 
     def load(self):
         self.load_calls += 1
-        return lambda: self.provider
+
+        def factory(*, launch_profile: str | None = None):
+            self.factory_launch_profiles.append(launch_profile)
+            return self.provider
+
+        return factory
 
 
 class _EntryPointSource:
@@ -437,6 +443,7 @@ def test_composition_drives_public_control_path_and_keeps_backend_private(plan_f
         bundle.runtime.prepare(timeout=2)
         assert source.calls == 1
         assert entry_point.load_calls == 1
+        assert entry_point.factory_launch_profiles == ["headless"]
         session = bundle.control.bind_session_factory(
             SessionPolicy(
                 principal_id="plugin:test",
@@ -465,7 +472,10 @@ def test_composition_drives_public_control_path_and_keeps_backend_private(plan_f
                     frames=(ControlFrame(0.0, axes, target, ("rad",) * 7),),
                 ),
             ),
-            execution=ChunkExecutionPolicy(idle=IdlePolicy(IdlePolicyKind.PAUSE_AT_BOUNDARY)),
+            execution=ChunkExecutionPolicy(
+                completion=CompletionPolicy.CONTROLLER_DONE,
+                idle=IdlePolicy(IdlePolicyKind.PAUSE_AT_BOUNDARY),
+            ),
         )
         submission = session.submit(chunk)
         submission.wait_admitted(timeout=2)
@@ -474,6 +484,10 @@ def test_composition_drives_public_control_path_and_keeps_backend_private(plan_f
 
         assert result.status.value == "succeeded"
         assert result.applied_frames == 1
+        assert any(
+            event["kind"] == "chunk_succeeded" and event["details"].get("reason_code") == "control.controller_converged"
+            for event in bundle.diagnostics["control_events"]
+        )
         assert bundle.runtime.snapshot.state is RuntimeState.PAUSED
         assert bundle.diagnostics["adapter"]["native_commands"] == 1
         assert bundle.diagnostics["adapter"]["applied_control_trace"][-1]["command_space"] == (
@@ -481,6 +495,7 @@ def test_composition_drives_public_control_path_and_keeps_backend_private(plan_f
         )
         assert bundle.diagnostics["adapter"]["selected_entry_point"]["group"] == PROVIDER_ENTRY_POINT_GROUP
         assert bundle.diagnostics["projection"]["articulations"][0]["joints"] == axes
+        assert bundle.diagnostics["projection"]["launch_profile"] == "headless"
         assert tuple(bundle.runtime.observations.latest_snapshot().values["robot.joint_position"].value) == target
         assert all("Provider" not in type(value).__name__ for value in bundle.diagnostics.values())
         assert source.calls == 1
@@ -563,7 +578,7 @@ def test_real_metadata_entry_point_wrong_group_fails_before_load_or_provider_ope
         nonlocal load_calls
         assert selected is entry_point
         load_calls += 1
-        return lambda: provider
+        return lambda *, launch_profile=None: provider
 
     monkeypatch.setattr(metadata.EntryPoint, "load", guarded_load)
 
@@ -919,16 +934,8 @@ def test_public_invalid_control_matrix_is_rejected_before_native_actuation(plan_
         bundle.close(timeout=2)
 
 
-@pytest.mark.parametrize(
-    "execution",
-    [
-        ChunkExecutionPolicy(terminal=TerminalPolicy.CONTROLLER_DEFAULT),
-        ChunkExecutionPolicy(completion=CompletionPolicy.CONTROLLER_DONE),
-    ],
-)
-def test_unsupported_terminal_and_convergence_are_rejected_at_public_admission(
-    plan_factory, execution: ChunkExecutionPolicy
-) -> None:
+def test_unsupported_terminal_is_rejected_at_public_admission(plan_factory) -> None:
+    execution = ChunkExecutionPolicy(terminal=TerminalPolicy.CONTROLLER_DEFAULT)
     provider = _Provider()
     bundle = _bundle(plan_factory(), provider, run_id="unsupported-policy-run")
     try:

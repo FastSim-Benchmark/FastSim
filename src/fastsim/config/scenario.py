@@ -41,8 +41,8 @@ _ASSET_FIELDS = frozenset(
     }
 )
 _ASSET_SHORT_SOURCE_FIELDS = frozenset({"uri", "format", "sha256"})
-_ASSET_RESOURCE_FIELDS = frozenset({"uri", "format", "role", "sha256"})
-_FORMAT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9+._-]{0,63}$")
+_ASSET_RESOURCE_FIELDS = frozenset({"uri", "format", "role", "sha256", "dependencies"})
+_FORMAT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9+._-]{0,63}(?:/[A-Za-z0-9][A-Za-z0-9+._-]{0,63})?$")
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
@@ -56,6 +56,88 @@ class ResourceResolveFn(Protocol):
         base_dir: Path,
         expected_sha256: str | None,
     ) -> ResolvedResource: ...
+
+
+def validate_resource_dependency_graph(
+    resources: dict[str, Any],
+    *,
+    path: str,
+    diagnostics: list[Diagnostic],
+) -> dict[str, tuple[str, ...]]:
+    """Validate and canonicalize one component-local resource DAG.
+
+    Dependencies name sibling resources.  Empty/missing declarations retain the
+    pre-DAG component meaning, while a declared graph is sorted before entering
+    the immutable Plan and Core BuildResourceManifest.
+    """
+
+    graph: dict[str, tuple[str, ...]] = {}
+    names = {name for name in resources if isinstance(name, str) and name}
+    for name, resource in sorted(resources.items(), key=lambda item: str(item[0])):
+        if not isinstance(name, str) or not name or not isinstance(resource, dict):
+            continue
+        raw_dependencies = resource.get("dependencies", [])
+        dependency_path = f"{path}.{name}.dependencies"
+        if not isinstance(raw_dependencies, list) or any(
+            not isinstance(item, str) or not item for item in raw_dependencies
+        ):
+            diagnostics.append(
+                Diagnostic(
+                    code="INVALID_RESOURCE_DEPENDENCIES",
+                    message="dependencies must be a list of non-empty sibling resource names",
+                    path=dependency_path,
+                )
+            )
+            graph[name] = ()
+            continue
+        if len(raw_dependencies) != len(set(raw_dependencies)):
+            diagnostics.append(
+                Diagnostic(
+                    code="DUPLICATE_RESOURCE_DEPENDENCY",
+                    message="dependencies must not contain duplicate resource names",
+                    path=dependency_path,
+                )
+            )
+        missing = sorted(set(raw_dependencies) - names)
+        if missing:
+            diagnostics.append(
+                Diagnostic(
+                    code="RESOURCE_DEPENDENCY_NOT_FOUND",
+                    message="dependencies must name resources in the same component variant",
+                    path=dependency_path,
+                    actual=missing,
+                    suggestions=tuple(sorted(names)),
+                )
+            )
+        graph[name] = tuple(sorted(set(raw_dependencies)))
+
+    state: dict[str, int] = {}
+
+    def visit(name: str, ancestry: tuple[str, ...]) -> None:
+        marker = state.get(name, 0)
+        if marker == 2:
+            return
+        if marker == 1:
+            cycle_start = ancestry.index(name) if name in ancestry else 0
+            cycle = (*ancestry[cycle_start:], name)
+            diagnostics.append(
+                Diagnostic(
+                    code="RESOURCE_DEPENDENCY_CYCLE",
+                    message="resource dependencies must form an acyclic graph",
+                    path=f"{path}.{name}.dependencies",
+                    actual=list(cycle),
+                )
+            )
+            return
+        state[name] = 1
+        for dependency in graph.get(name, ()):
+            if dependency in graph:
+                visit(dependency, (*ancestry, name))
+        state[name] = 2
+
+    for resource_name in sorted(graph):
+        visit(resource_name, ())
+    return graph
 
 
 def validate_scenario_manifest_contract(
@@ -275,7 +357,12 @@ def compile_inline_asset(
         params_schema = {}
 
     validation_start = len(diagnostics)
-    validated_specs: list[tuple[str, str, str, str, str | None, str, Path]] = []
+    dependency_graph = validate_resource_dependency_graph(
+        resource_specs,
+        path=f"{path}.resources" if has_resources else path,
+        diagnostics=diagnostics,
+    )
+    validated_specs: list[tuple[str, str, str, str, str | None, tuple[str, ...], str, Path]] = []
     for name, spec in sorted(resource_specs.items(), key=lambda item: str(item[0])):
         resource_path = f"{path}.resources.{name}" if has_resources else path
         if not isinstance(name, str) or not name or not isinstance(spec, dict):
@@ -355,7 +442,16 @@ def compile_inline_asset(
             continue
         resolution_uri, base_dir = resolution
         validated_specs.append(
-            (name, resolution_uri, resource_format.lower(), role, expected_sha, resource_path, base_dir)
+            (
+                name,
+                resolution_uri,
+                resource_format.lower(),
+                role,
+                expected_sha,
+                dependency_graph.get(name, ()),
+                resource_path,
+                base_dir,
+            )
         )
 
     # Validate the entire bundle before resolving its first member.  A hostile
@@ -366,7 +462,16 @@ def compile_inline_asset(
 
     resources: list[ResourceRecord] = []
     definition_resources: dict[str, Any] = {}
-    for name, resolution_uri, normalized_format, role, expected_sha, resource_path, base_dir in validated_specs:
+    for (
+        name,
+        resolution_uri,
+        normalized_format,
+        role,
+        expected_sha,
+        dependencies,
+        resource_path,
+        base_dir,
+    ) in validated_specs:
         try:
             if resolve_resource is None:
                 resolved = resolver.resolve(resolution_uri, base_dir=base_dir, expected_sha256=expected_sha)
@@ -411,6 +516,7 @@ def compile_inline_asset(
                 local_path=str(resolved.local_path),
                 sha256=resolved.sha256.lower(),
                 cache_hit=resolved.cache_hit,
+                dependencies=dependencies,
             )
         )
         definition_resources[name] = {
@@ -418,6 +524,8 @@ def compile_inline_asset(
             "role": role,
             "sha256": resolved.sha256.lower(),
         }
+        if dependencies:
+            definition_resources[name]["dependencies"] = list(dependencies)
 
     if len(resources) != len(resource_specs) or not resources:
         return None
@@ -687,6 +795,8 @@ def _materialize_inline_asset(component: ResolvedComponent) -> dict[str, Any]:
             "role": resource.role,
             "sha256": resource.sha256,
         }
+        if resource.dependencies:
+            resources[resource.name]["dependencies"] = list(resource.dependencies)
     return {
         "resources": resources,
         "capabilities": list(component.capabilities),

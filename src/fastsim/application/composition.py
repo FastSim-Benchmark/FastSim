@@ -16,6 +16,7 @@ from enum import StrEnum
 from typing import Protocol
 
 from fastsim.api.authority import ApplicationAuthority, normalize_application_authority
+from fastsim.api.services import PublishedPluginEvent
 from fastsim.api.snapshots import (
     ApplicationFailureRecord,
     ApplicationSnapshot,
@@ -128,6 +129,9 @@ class _SelectedRegistry(Protocol):
 
 
 class _ServiceBroker(Protocol):
+    @property
+    def events(self) -> tuple[PublishedPluginEvent, ...]: ...
+
     def grant(self, binding: PluginBinding) -> PluginServices: ...
 
     def grant_application(self, authority: ApplicationAuthority) -> ApplicationServiceGrant: ...
@@ -390,6 +394,13 @@ class CompositionRoot:
     async def plugin_status_async(self) -> PluginHostSnapshot | None:
         self._require_owner_loop()
         return self.plugin_snapshot
+
+    async def plugin_events_async(self) -> tuple[PublishedPluginEvent, ...]:
+        """Return the broker journal snapshot without exposing its private owner."""
+
+        self._require_owner_loop()
+        broker = self._broker
+        return () if broker is None else broker.events
 
     async def committed_state_async(self) -> tuple[WorldStateSnapshot, ObservationSnapshot]:
         """Return one latest committed portable state envelope."""

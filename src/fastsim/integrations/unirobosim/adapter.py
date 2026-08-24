@@ -60,6 +60,14 @@ _APPLIED_CONTROL_TRACE_CAPACITY = 1024
 _AUTHORITY_REJECTION_CAPACITY = 64
 _RUNTIME_DIAGNOSTICS_TRACE_CAPACITY = 64
 _RUNTIME_DIAGNOSTICS_CAPABILITY = "runtime.diagnostics@1"
+# Controller-done is deliberately based on observed position changes instead
+# of backend-reported joint velocities.  Some PhysX/TGS articulations can hold
+# an exactly constant position while continuing to report a non-zero velocity.
+# Unit-keyed absolute SI thresholds also keep translational virtual joints from
+# accidentally inheriting angular tolerances.
+_POSITION_CONVERGENCE_TOLERANCE = MappingProxyType({"m": 1.0e-3, "rad": 5.0e-2})
+_FINITE_DIFFERENCE_VELOCITY_TOLERANCE = MappingProxyType({"m": 5.0e-3, "rad": 2.0e-2})
+_CONVERGENCE_STABLE_TICKS = 3
 _DIAGNOSTICS_MAX_DEPTH = 16
 _DIAGNOSTICS_MAX_CONTAINER_ITEMS = 1024
 _DIAGNOSTICS_MAX_TEXT = 4096
@@ -110,6 +118,20 @@ class _CapturedArticulationState:
     joint_velocities: np.ndarray
     joint_position_units: tuple[str, ...]
     joint_velocity_units: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _PersistentPositionTarget:
+    axes: tuple[str, ...]
+    values: tuple[float, ...]
+    units: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _PositionConvergenceSample:
+    tick: int
+    positions: tuple[float, ...]
+    stable_ticks: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,7 +238,8 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._native_origin_time = 0.0
         self._state_cache_key: tuple[int, int] | None = None
         self._state_cache: dict[str, _CapturedArticulationState] = {}
-        self._persistent_targets: dict[ActuatorResource, tuple[float, ...]] = {}
+        self._persistent_targets: dict[ActuatorResource, _PersistentPositionTarget] = {}
+        self._position_convergence_samples: dict[ActuatorResource, _PositionConvergenceSample] = {}
         self._provider_id: str | None = None
         self._provider_version: str | None = None
         self._provider_descriptor: dict[str, object] | None = None
@@ -705,6 +728,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             _portable_diagnostics_mapping(
                 {
                     "backend_alias": self._projection.backend.alias,
+                    "launch_profile": self._projection.launch_profile,
                     "provider_id": self._provider_id,
                     "provider_version": self._provider_version,
                     "provider_open_entered": self._provider_open_entered,
@@ -726,6 +750,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                     "live_camera_count": len(self._live_cameras),
                     "state_cache_entry_count": len(self._state_cache),
                     "persistent_target_count": len(self._persistent_targets),
+                    "position_convergence_sample_count": len(self._position_convergence_samples),
                     "world_close_attempts": self._world_close_attempts,
                     "session_close_attempts": self._session_close_attempts,
                     "authority_thread_id": self._guard.owner_thread_id,
@@ -787,7 +812,11 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             factory = _invoke("discovery.load", self._projection.backend.alias, entry_point.load)
             if not callable(factory):
                 raise _runtime_error("discovery", self._projection.backend.alias, "entry point did not load a factory")
-            provider = _invoke("provider.factory", self._projection.backend.alias, factory)
+            provider = _invoke_provider_factory(
+                self._projection.backend.alias,
+                factory,
+                launch_profile=self._projection.launch_profile,
+            )
             if not _invoke(
                 "provider.protocol", self._projection.backend.alias, lambda: isinstance(provider, api.Provider)
             ):
@@ -948,6 +977,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._live_cameras.clear()
         self._invalidate_caches()
         self._persistent_targets.clear()
+        self._position_convergence_samples.clear()
         try:
             api = _api()
             world = self._required_world()
@@ -974,6 +1004,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             self._live_cameras.clear()
             self._invalidate_caches()
             self._persistent_targets.clear()
+            self._position_convergence_samples.clear()
             raise
 
     def step(self) -> BackendTick:
@@ -1263,7 +1294,13 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             self._required_world().apply_articulation_command(native)
         except api.CommandError as error:
             raise _control_error(self._projection.backend.alias, "native articulation command failed") from error
-        self._persistent_targets[command.resource] = command.values
+        self._remember_position_target(
+            command.resource,
+            group_axes=tuple(live.projected.group(command.resource.group.value)),
+            axes=tuple(command.axes),
+            values=tuple(command.values),
+            units=tuple(command.units),
+        )
         self._native_commands += 1
         self._append_applied_control_trace(
             {
@@ -1321,16 +1358,119 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                 self._required_world().apply_articulation_command(command)
             except api.CommandError as error:
                 raise _control_error(self._projection.backend.alias, "native zero terminal failed") from error
-            self._persistent_targets[resource] = tuple(0.0 for _ in self._resource_binding(resource)[1])
+            live, axes = self._resource_binding(resource)
+            self._persistent_targets[resource] = _PersistentPositionTarget(
+                axes=axes,
+                values=tuple(0.0 for _ in axes),
+                units=tuple(live.projected.joint_units[axis] for axis in axes),
+            )
+            self._position_convergence_samples.pop(resource, None)
             self._native_commands += 1
         self._record("terminal.zero")
 
     def controller_converged(self, controller: ControllerId, resource: ActuatorResource) -> bool:
         self._require_control_ready("controller_converged")
-        self._resource_binding(resource)
+        live, group_axes = self._resource_binding(resource)
         if not isinstance(controller, ControllerId) or controller.value != _POSITION_CONTROLLER:
             raise _control_error(self._projection.backend.alias, "controller is unsupported")
-        raise _control_error(self._projection.backend.alias, "controller convergence is unsupported")
+        target = self._persistent_targets.get(resource)
+        if target is None:
+            return False
+        if (
+            not target.axes
+            or any(axis not in group_axes for axis in target.axes)
+            or len(target.axes) != len(target.values)
+            or len(target.axes) != len(target.units)
+        ):
+            raise _control_error(self._projection.backend.alias, "persistent controller target is invalid")
+        self._capture_state()
+        state = self._state_cache[live.projected.entity_id]
+        positions: list[float] = []
+        velocity_tolerances: list[float] = []
+        for axis, desired, unit in zip(target.axes, target.values, target.units, strict=True):
+            index = live.projected.joint_indices[axis]
+            if state.joint_position_units[index] != unit:
+                raise _control_error(self._projection.backend.alias, "persistent controller target unit changed")
+            try:
+                position_tolerance = _POSITION_CONVERGENCE_TOLERANCE[unit]
+                velocity_tolerance = _FINITE_DIFFERENCE_VELOCITY_TOLERANCE[unit]
+            except KeyError:
+                raise _control_error(
+                    self._projection.backend.alias,
+                    "controller convergence unit is unsupported",
+                ) from None
+            position = float(state.joint_positions[index])
+            if abs(position - desired) > position_tolerance:
+                self._position_convergence_samples.pop(resource, None)
+                return False
+            positions.append(position)
+            velocity_tolerances.append(velocity_tolerance)
+
+        current_positions = tuple(positions)
+        previous = self._position_convergence_samples.get(resource)
+        if previous is not None and previous.tick == self._local_tick:
+            # Convergence queries are idempotent within one authority tick.
+            # They must neither manufacture additional evidence nor erase an
+            # already-complete streak.
+            if previous.positions != current_positions:
+                self._position_convergence_samples[resource] = _PositionConvergenceSample(
+                    tick=self._local_tick,
+                    positions=current_positions,
+                    stable_ticks=0,
+                )
+                return False
+            return previous.stable_ticks >= _CONVERGENCE_STABLE_TICKS
+        if previous is None or previous.tick + 1 != self._local_tick:
+            # The first in-tolerance sample is a baseline, not evidence of
+            # zero velocity.  A skipped authority tick also breaks the streak.
+            self._position_convergence_samples[resource] = _PositionConvergenceSample(
+                tick=self._local_tick,
+                positions=current_positions,
+                stable_ticks=0,
+            )
+            return False
+
+        inverse_dt = 1.0 / self._projection.physics_dt_seconds
+        stable = all(
+            abs(position - old_position) * inverse_dt <= velocity_tolerance
+            for position, old_position, velocity_tolerance in zip(
+                current_positions,
+                previous.positions,
+                velocity_tolerances,
+                strict=True,
+            )
+        )
+        stable_ticks = previous.stable_ticks + 1 if stable else 0
+        self._position_convergence_samples[resource] = _PositionConvergenceSample(
+            tick=self._local_tick,
+            positions=current_positions,
+            stable_ticks=stable_ticks,
+        )
+        return stable_ticks >= _CONVERGENCE_STABLE_TICKS
+
+    def _remember_position_target(
+        self,
+        resource: ActuatorResource,
+        *,
+        group_axes: tuple[str, ...],
+        axes: tuple[str, ...],
+        values: tuple[float, ...],
+        units: tuple[str, ...],
+    ) -> None:
+        previous = self._persistent_targets.get(resource)
+        target_by_axis: dict[str, tuple[float, str]] = {}
+        if previous is not None:
+            target_by_axis.update(zip(previous.axes, zip(previous.values, previous.units, strict=True), strict=True))
+        target_by_axis.update(zip(axes, zip(values, units, strict=True), strict=True))
+        ordered_axes = tuple(axis for axis in group_axes if axis in target_by_axis)
+        target = _PersistentPositionTarget(
+            axes=ordered_axes,
+            values=tuple(target_by_axis[axis][0] for axis in ordered_axes),
+            units=tuple(target_by_axis[axis][1] for axis in ordered_axes),
+        )
+        self._persistent_targets[resource] = target
+        if target != previous:
+            self._position_convergence_samples.pop(resource, None)
 
     def close(self) -> None:
         if self._state == "closed":
@@ -1509,6 +1649,38 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                 )
 
         for articulation in self._projection.articulations:
+            if articulation.embedded:
+                entity_specs = tuple(
+                    entity for entity in self._projection.world_spec.entities if entity.path == articulation.path
+                )
+                if (
+                    len(entity_specs) != 1
+                    or entity_specs[0].asset_uri is not None
+                    or getattr(entity_specs[0], "embedded_binding", None) is None
+                    or any(
+                        value is not None
+                        for value in (
+                            articulation.asset_path,
+                            articulation.asset_sha256,
+                            articulation.asset_media_type,
+                            articulation.asset_requested_uri,
+                            articulation.asset_resolved_uri,
+                            articulation.asset_cache_hit,
+                        )
+                    )
+                ):
+                    raise _runtime_error(
+                        "asset_revalidation",
+                        self._projection.backend.alias,
+                        "embedded articulation must remain asset-free and bound to its composite container",
+                    )
+                continue
+            assert articulation.asset_path is not None
+            assert articulation.asset_sha256 is not None
+            assert articulation.asset_media_type is not None
+            assert articulation.asset_requested_uri is not None
+            assert articulation.asset_resolved_uri is not None
+            assert articulation.asset_cache_hit is not None
             try:
                 validate_local_articulation_asset(
                     self._projection.backend,
@@ -1813,6 +1985,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._live_cameras.clear()
         self._invalidate_caches()
         self._persistent_targets.clear()
+        self._position_convergence_samples.clear()
         return tuple(errors)
 
     def _sample_runtime_diagnostics(
@@ -2082,6 +2255,23 @@ def _invoke(stage: str, alias: str, function: Callable[[], Any]) -> Any:
         raise
     except BaseException as error:
         raise _runtime_error(stage, alias, f"{stage} failed") from error
+
+
+def _invoke_provider_factory(alias: str, factory: Callable[..., Any], *, launch_profile: str) -> Any:
+    """Call the additive Provider SPI and diagnose pre-profile factories clearly."""
+
+    try:
+        return factory(launch_profile=launch_profile)
+    except TypeError:
+        raise _runtime_error(
+            "provider.factory",
+            alias,
+            "factory must accept the keyword argument 'launch_profile'; update the UniRoboSim adapter",
+        ) from None
+    except RuntimeInvariantError:
+        raise
+    except BaseException as error:
+        raise _runtime_error("provider.factory", alias, "provider.factory failed") from error
 
 
 def _runtime_error(stage: str, alias: str, message: str) -> RuntimeInvariantError:

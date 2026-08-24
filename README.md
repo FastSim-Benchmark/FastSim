@@ -70,11 +70,11 @@ backend provider.
 
 | Package | Current compatible version | Python | Notes |
 | --- | ---: | ---: | --- |
-| `fastsim` | `0.1.0a3` | 3.11, 3.12 | Pins `unirobosim==0.9.2` |
-| `unirobosim` | `0.9.2` | 3.11, 3.12 | Portable core; no simulator is bundled |
-| `unirobosim-isaaclab` | `0.9.5` | 3.12 | Requires a compatible Isaac Lab 3.0 / Isaac Sim 6.0 installation |
-| `unirobosim-mujoco` | `0.9.0` | 3.12 | Provider currently pins MuJoCo 3.11.0 |
-| `unirobosim-pybullet` | `0.9.0` | 3.11 | Provider currently pins PyBullet 3.2.7 |
+| `fastsim` | `0.1.0a3` | 3.11, 3.12 | Pins `unirobosim==0.10.0` |
+| `unirobosim` | `0.10.0` | 3.11, 3.12 | Portable core; no simulator is bundled |
+| `unirobosim-isaaclab` | `0.10.1` | 3.12 | Requires a compatible Isaac Lab 3.0 / Isaac Sim 6.0 installation |
+| `unirobosim-mujoco` | `0.9.1` | 3.12 | Provider currently pins MuJoCo 3.11.0 |
+| `unirobosim-pybullet` | `0.9.1` | 3.11 | Provider currently pins PyBullet 3.2.7 |
 
 The repositories are currently installed from source; the commands below do not
 assume that packages are available from PyPI. For a PyBullet development setup:
@@ -123,6 +123,7 @@ name: quickstart
 backend: pybullet
 
 runtime:
+  launch_profile: headless
   physics_hz: 60
   control_hz: 30
   seed: 7
@@ -329,6 +330,7 @@ runnable authoring.
 ```yaml
 backend: isaaclab
 runtime:
+  launch_profile: headless
   physics_hz: 60
   control_hz: 30
   sensor_hz: {}
@@ -336,7 +338,17 @@ runtime:
   seed: 7
 ```
 
-Defaults are 60 Hz physics, 30 Hz control, `exact` rate policy, and seed `0`.
+The launch profile is one of `visible`, `headless`, or `headless-physics`:
+
+| Launch profile | Native window | Camera sensor rendering |
+| --- | --- | --- |
+| `visible` | Enabled | Enabled |
+| `headless` | Disabled | Available on demand |
+| `headless-physics` | Disabled | Disabled |
+
+The default is `headless`; existing Run files therefore keep their current no-window,
+camera-capable behavior. The remaining defaults are 60 Hz physics, 30 Hz control,
+`exact` rate policy, and seed `0`.
 With `exact`, physics frequency must be an integer multiple of every control or
 sensor frequency. `accumulate` permits non-integer ratios.
 
@@ -351,11 +363,12 @@ overridden without editing the file:
 
 ```bash
 fastsim config validate examples/quickstart/run.yaml --backend mujoco --json
-fastsim run examples/quickstart/run.yaml --backend mujoco --duration 2 --json
+fastsim run examples/quickstart/run.yaml --backend mujoco --launch-profile visible --duration 2 --json
 ```
 
-`--backend` is forbidden together with `--lock`: changing a backend changes the
-execution plan and requires a new lock.
+`--backend` and `--launch-profile` are compilation overrides. Neither may be used
+with `--lock`, because changing either value changes the execution plan and requires
+a regenerated lock.
 
 Backend switching is not format conversion by itself. The same Run is portable only
 when every selected component provides a compatible variant or resource and the
@@ -551,7 +564,7 @@ The stable synchronous application facade is exported from `fastsim` and
 ```python
 import fastsim
 
-with fastsim.open("examples/quickstart/run.yaml") as run:
+with fastsim.open("examples/quickstart/run.yaml", launch_profile="visible") as run:
     running = run.start(timeout=30.0)
     paused = run.pause(timeout=30.0)
     stepped = run.single_step(timeout=30.0)
@@ -564,6 +577,22 @@ with fastsim.open("examples/quickstart/run.yaml") as run:
 `FastSimRun` also exposes `prepare`, `reset`, and idempotent `close`. One Run owns one
 application-loop thread and one UniRoboSim runtime. Plugins must not call this facade;
 they receive asynchronous scoped services in `PluginRuntimeContext`.
+
+The asynchronous path API accepts the same compilation override:
+
+```python
+import fastsim
+
+app = fastsim.app(
+    "examples/quickstart/run.yaml",
+    launch_profile="headless-physics",
+)
+```
+
+`fastsim.open_plan(plan)` and `fastsim.application_plan(plan)` intentionally have no
+launch-profile argument. An immutable `ExecutionPlan` is the sole authority at that
+boundary. When using a lock, author the desired profile before creating the lock;
+path APIs reject a second `launch_profile` override.
 
 ### Compilation and plans
 
@@ -625,8 +654,10 @@ below.
 | `fastsim run RUN` | Compile and execute one application |
 
 All compile-based commands accept `--project PATH`, repeatable `--registry PATH`,
-`--offline`, `--backend ID`, and `--json`, except that `verify-lock` has no backend
-override and `convert` only converts syntax. `run` additionally accepts:
+`--offline`, `--backend ID`,
+`--launch-profile {visible,headless,headless-physics}`, and `--json`, except that
+`verify-lock` has no compilation overrides and `convert` only converts syntax. `run`
+additionally accepts:
 
 - `--lock PATH` — verify and use a previously written lock;
 - `--duration SECONDS` — stop after a non-negative wall-clock duration;
@@ -639,6 +670,7 @@ fastsim config convert run.yaml --to json --output run.json
 fastsim plugins list run.yaml --json
 fastsim plugins inspect run.yaml controller --json
 fastsim plugins diagnose run.yaml --json
+fastsim run run.yaml --launch-profile headless-physics --duration 60 --timeout 30 --json
 fastsim run run.yaml --lock run.lock --duration 60 --timeout 30 --json
 ```
 

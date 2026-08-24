@@ -9,6 +9,7 @@ import pytest
 
 from fastsim import cli
 from fastsim.api import ApplicationState
+from fastsim.diagnostics import ConfigCompileError
 from fastsim.plan import ExecutionPlan, FrozenDict, ResolvedComponent, ScenarioPlan, content_digest, freeze
 from fastsim.plugins import PluginContractError
 
@@ -251,6 +252,27 @@ def test_locked_run_forbids_backend_override_before_compilation() -> None:
     )
     with pytest.raises(Exception, match="--backend cannot override"):
         cli._compile_for_command(args)
+
+
+def test_locked_run_forbids_launch_profile_override_before_compilation() -> None:
+    args = argparse.Namespace(
+        backend=None,
+        launch_profile="visible",
+        lock="run.lock.yaml",
+        run="run.yaml",
+    )
+
+    with pytest.raises(ConfigCompileError) as caught:
+        cli._compile_for_command(args)
+
+    assert caught.value.to_dict()["diagnostics"] == [
+        {
+            "code": "LOCK_LAUNCH_PROFILE_OVERRIDE_FORBIDDEN",
+            "message": "--launch-profile cannot override a locked Run",
+            "path": "runtime.launch_profile",
+            "severity": "error",
+        }
+    ]
 
 
 @pytest.mark.parametrize("value", ("-1", "nan", "inf", "-inf"))

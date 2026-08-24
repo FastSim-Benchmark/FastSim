@@ -20,6 +20,8 @@ from fastsim.config import load_project
 from fastsim.plan import ExecutionPlan
 from fastsim.plugins.events import PluginHostSnapshot
 
+from ._path_compilation import reject_locked_launch_profile_override
+
 
 class FastSimRun:
     """Blocking application facade for exactly one immutable ExecutionPlan.
@@ -227,13 +229,23 @@ def open(
     path: str | Path,
     lock: str | Path | None = None,
     *,
+    launch_profile: str | None = None,
     timeout: float | None = None,
 ) -> FastSimRun:
-    """Compile a project Run, optionally verify its lock, then open it."""
+    """Compile a project Run, optionally override its launch profile, then open it.
 
+    ``launch_profile`` is only a compilation input.  It cannot modify an
+    existing lock; regenerate the lock with the desired profile instead.
+    """
+
+    reject_locked_launch_profile_override(lock, launch_profile)
     context = load_project(path)
     compiler = context.compiler()
-    compiled = compiler.compile_file(path) if lock is None else compiler.compile_locked(path, lock)
+    compiled = (
+        compiler.compile_file(path, launch_profile_override=launch_profile)
+        if lock is None
+        else compiler.compile_locked(path, lock)
+    )
     return open_plan(compiled.execution_plan, timeout=timeout)
 
 

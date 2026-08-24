@@ -131,6 +131,9 @@ _MAX_PLANNING_FRAME_ENTRIES = 4_096
 _MAX_PLANNING_FRAME_TEXT_CODEPOINTS = 512
 _MAX_PLANNING_FRAME_NAME_BYTES = 1_024
 _MAX_PLANNING_FRAME_TEXT_BYTES = 4_096
+_SCOPED_DIGEST_MAX_GROUPS = 8
+_SCOPED_DIGEST_MAX_IDENTIFIERS = 1_000_000
+_SCOPED_DIGEST_MAX_IDENTIFIER_BYTES = 4_096
 
 _DeltaT = TypeVar("_DeltaT", SceneDelta, FrameDelta, GeometryDelta)
 
@@ -1483,6 +1486,8 @@ def _kind_compatible(raw_kind: str, entity: object) -> bool:
         return kind == "articulation"
     if raw_kind == "rigid_object":
         return kind == "object"
+    if raw_kind == "other":
+        return kind == "environment"
     return False
 
 
@@ -2148,18 +2153,60 @@ def _scoped_digest(service: str, parent: str, query: object, *identities: tuple[
         }
     else:
         raise TypeError("scoped planning digest requires an exact public query")
-    return cast(
-        str,
-        content_digest(
-            {
-                "schema": "fastsim-application-planning-scope/1",
-                "service": service,
-                "parent": parent,
-                "query": query_value,
-                "identities": identities,
-            }
-        ),
+    query_digest = content_digest(
+        {
+            "schema": "fastsim-application-planning-scope-query/1",
+            "service": service,
+            "parent": parent,
+            "query": query_value,
+        }
     )
+    return _stream_scoped_identity_digest(service, parent, query_digest, identities)
+
+
+def _stream_scoped_identity_digest(
+    service: str,
+    parent: str,
+    query_digest: str,
+    identities: tuple[tuple[str, ...], ...],
+) -> str:
+    """Fold validated scoped IDs without the generic portable graph budget."""
+
+    if type(service) is not str or type(parent) is not str or type(query_digest) is not str:
+        raise TypeError("scoped planning digest metadata must use exact strings")
+    if len(identities) > _SCOPED_DIGEST_MAX_GROUPS or any(type(group) is not tuple for group in identities):
+        raise ValueError("scoped planning digest identity groups exceed their bounded contract")
+    total = sum(len(group) for group in identities)
+    if total > _SCOPED_DIGEST_MAX_IDENTIFIERS:
+        raise ValueError("scoped planning digest identities exceed their bounded contract")
+    try:
+        query_digest_bytes = bytes.fromhex(query_digest)
+    except ValueError:
+        raise ValueError("scoped planning query digest must be a lowercase SHA-256 string") from None
+    if len(query_digest_bytes) != hashlib.sha256().digest_size or query_digest != query_digest.lower():
+        raise ValueError("scoped planning query digest must be a lowercase SHA-256 string")
+
+    digest = hashlib.sha256()
+
+    def emit(payload: bytes) -> None:
+        digest.update(len(payload).to_bytes(8, "big"))
+        digest.update(payload)
+
+    emit(b"fastsim-application-planning-scope/2")
+    emit(service.encode("utf-8", "strict"))
+    emit(parent.encode("utf-8", "strict"))
+    emit(query_digest_bytes)
+    digest.update(len(identities).to_bytes(4, "big"))
+    for group in identities:
+        digest.update(len(group).to_bytes(8, "big"))
+        for identifier in group:
+            if type(identifier) is not str:
+                raise TypeError("scoped planning digest identities must use exact strings")
+            encoded = identifier.encode("utf-8", "strict")
+            if not encoded or len(encoded) > _SCOPED_DIGEST_MAX_IDENTIFIER_BYTES:
+                raise ValueError("scoped planning digest identity exceeds its bounded contract")
+            emit(encoded)
+    return digest.hexdigest()
 
 
 def _scene_delta(
