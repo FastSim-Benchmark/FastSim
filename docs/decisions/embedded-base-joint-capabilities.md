@@ -1,6 +1,6 @@
 # Embedded base-joint capabilities
 
-Status: accepted  
+Status: accepted
 Scope: component manifest, control target discovery, plugin capture and physical-track admission
 
 ## Decision
