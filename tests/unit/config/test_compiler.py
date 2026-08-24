@@ -168,6 +168,32 @@ def test_wrong_kind_mount_and_capability_are_aggregated(component_world) -> None
     assert {"ENTITY_KIND_MISMATCH", "MOUNT_ENTITY_NOT_FOUND", "MISSING_CAPABILITY"} <= _codes(caught.value)
 
 
+@pytest.mark.parametrize("mount", ["robot", "robot.links.panda_link8"])
+def test_compiler_preserves_shorthand_robot_camera_mounts(component_world, mount: str) -> None:
+    component_world.register(
+        "robot://mount-target",
+        "robot",
+        semantics={"groups": {}, "joints": [], "links": ["panda_link8"]},
+    )
+    component_world.register("sensor://camera", "sensor")
+
+    compiled = component_world.compiler().compile_mapping(
+        {
+            "schema": "fastsim/2",
+            "name": "camera-mount-shorthand",
+            "backend": "pybullet",
+            "scenario": {
+                "scene": {
+                    "robots": {"robot": {"use": "robot://mount-target"}},
+                    "sensors": {"camera": {"use": "sensor://camera", "mount": mount}},
+                }
+            },
+        }
+    )
+
+    assert compiled.execution_plan.entities["sensors.camera"]["mount"] == mount
+
+
 def test_unknown_fields_legacy_and_forbidden_composition_fail_with_locations(component_world, tmp_path: Path) -> None:
     text = """schema: fastsim/v2
 name: old

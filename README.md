@@ -70,9 +70,9 @@ backend provider.
 
 | Package | Current compatible version | Python | Notes |
 | --- | ---: | ---: | --- |
-| `fastsim` | `0.1.0a3` | 3.11, 3.12 | Pins `unirobosim==0.9.1` |
-| `unirobosim` | `0.9.1` | 3.11, 3.12 | Portable core; no simulator is bundled |
-| `unirobosim-isaaclab` | `0.9.3` | 3.12 | Requires a compatible Isaac Lab 3.0 / Isaac Sim 6.0 installation |
+| `fastsim` | `0.1.0a3` | 3.11, 3.12 | Pins `unirobosim==0.9.2` |
+| `unirobosim` | `0.9.2` | 3.11, 3.12 | Portable core; no simulator is bundled |
+| `unirobosim-isaaclab` | `0.9.4` | 3.12 | Requires a compatible Isaac Lab 3.0 / Isaac Sim 6.0 installation |
 | `unirobosim-mujoco` | `0.9.0` | 3.12 | Provider currently pins MuJoCo 3.11.0 |
 | `unirobosim-pybullet` | `0.9.0` | 3.11 | Provider currently pins PyBullet 3.2.7 |
 

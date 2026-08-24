@@ -1078,8 +1078,8 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
 
         self._validate_simulation_query_context(entity_id, context, group="sensors")
         live = self._live_cameras.get(entity_id)
-        if live is None:
-            raise _SimulationQueryFault("lookup", "camera entity is not represented by the active Plan") from None
+        if live is None or "rgb" not in live.projected.modalities:
+            raise _SimulationQueryFault("lookup", "RGB camera entity is not represented by the active Plan") from None
         api = _api()
         world = cast(Any, self._required_world())
         before = self._simulation_query_native_tick("simulation.camera_rgb")
@@ -1091,15 +1091,16 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._native_camera_reads += 1
         after = self._simulation_query_native_tick("simulation.camera_rgb")
         try:
+            expected_modalities = tuple(api.CameraModality(value) for value in live.projected.modalities)
             if (
                 not isinstance(sample, api.SensorSample)
                 or sample.handle != live.handle
                 or sample.tick != before
                 or after != before
-                or len(sample.channels) != 1
+                or tuple(channel.modality for channel in sample.channels) != expected_modalities
             ):
                 raise _SimulationQueryFault("integrity", "camera sample envelope is invalid")
-            channel = sample.channels[0]
+            channel = next(channel for channel in sample.channels if channel.modality is api.CameraModality.RGB)
             data = channel.data
             expected_shape = (1, live.projected.height_px, live.projected.width_px, 3)
             if (

@@ -1057,7 +1057,7 @@ def test_every_physical_kind_preserves_canonical_requested_uri_schemes_in_every_
     ids=["robot", "ordinary-articulation", "rigid-object", "environment"],
 )
 @pytest.mark.parametrize("resource_index", [0, 1, 2], ids=["primary", "secondary", "third"])
-def test_scheme_less_posix_path_with_backslash_requires_complete_local_provenance(
+def test_scheme_less_posix_path_with_backslash_respects_physical_build_path_contract(
     plan_factory,
     tmp_path: Path,
     world: str,
@@ -1078,6 +1078,13 @@ def test_scheme_less_posix_path_with_backslash_requires_complete_local_provenanc
         sha256=hashlib.sha256(content).hexdigest(),
     )
     candidate = _with_component_resources(base, entity_id, tuple(resources))
+
+    if world == "environment":
+        with pytest.raises(RuntimeInvariantError, match="WorldSpec construction") as caught:
+            project_execution_plan(candidate)
+        assert caught.value.__cause__ is not None
+        assert "normalized POSIX relative path" in str(caught.value.__cause__)
+        return
 
     projected = project_execution_plan(candidate).entity(entity_id).resources[resource_index]
 
@@ -1121,16 +1128,42 @@ def test_requested_uri_rejects_unsafe_authority_and_preserves_sanitizer_exactnes
         project_execution_plan(candidate)
 
 
-@pytest.mark.parametrize("entity_id", ["articulations.microwave", "objects.cube", "robots.alpha"])
-def test_non_unit_scale_is_explicitly_blocked_for_every_supported_physical_kind(plan_factory, entity_id: str) -> None:
+@pytest.mark.parametrize(
+    ("entity_id", "scale", "capability"),
+    [
+        ("articulations.microwave", [1.5, 1.5, 1.5], "entity.scale.articulation.uniform@1"),
+        ("objects.cube", [1.0, 2.0, 3.0], "entity.scale.rigid@1"),
+        ("robots.alpha", [0.5, 0.5, 0.5], "entity.scale.articulation.uniform@1"),
+    ],
+)
+def test_non_unit_scale_projects_through_physical_world_v5(
+    plan_factory,
+    entity_id: str,
+    scale: list[float],
+    capability: str,
+) -> None:
+    plan = _multi_entity_plan(plan_factory())
+    entities = thaw(plan.entities)
+    entities[entity_id]["scale"] = scale
+
+    projection = project_execution_plan(_seal_plan(_replace_entities(plan, entities)))
+    projected = projection.entity(entity_id)
+    spec = next(item for item in projection.world_spec.entities if item.path == projected.path)
+
+    assert projection.world_spec.schema_version == "unirobosim.world/v0alpha5"
+    assert projection.build_input is not None
+    assert projected.scale_xyz == tuple(scale)
+    assert spec.scale_xyz == tuple(scale)
+    assert capability in {item.capability.value for item in projection.world_spec.requirements}
+
+
+@pytest.mark.parametrize("entity_id", ["articulations.microwave", "robots.alpha"])
+def test_nonuniform_articulation_scale_fails_closed(plan_factory, entity_id: str) -> None:
     plan = _multi_entity_plan(plan_factory())
     entities = thaw(plan.entities)
     entities[entity_id]["scale"] = [1.0, 1.0, 1.01]
 
-    with pytest.raises(
-        RuntimeInvariantError,
-        match=r"non-unit scale cannot be represented by UniRoboSim EntitySpec",
-    ):
+    with pytest.raises(RuntimeInvariantError, match="articulation scale must be uniform"):
         project_execution_plan(_seal_plan(_replace_entities(plan, entities)))
 
 
@@ -1268,16 +1301,27 @@ def test_missing_and_illegal_axis_units_fail_closed(plan_factory, joint_units, m
         project_execution_plan(plan)
 
 
-def test_authored_environment_is_a_physical_rigid_entity_not_a_robot(plan_factory) -> None:
-    projection = project_execution_plan(_with_planning_reader(_environment_plan(plan_factory())))
+def test_authored_environment_is_a_scaled_static_scene_not_a_robot(plan_factory) -> None:
+    plan = _environment_plan(plan_factory())
+    entities = thaw(plan.entities)
+    entities["environment"]["scale"] = [2.0, 3.0, 4.0]
+    candidate = _with_planning_reader(_seal_plan(_replace_entities(plan, entities)))
+    projection = project_execution_plan(candidate)
 
     environment = projection.entity("environment")
     spec = next(item for item in projection.world_spec.entities if item.path.value == "/environment")
     assert environment.entity_kind == "environment"
-    assert spec.kind.value == "rigid_body"
+    assert environment.scale_xyz == (2.0, 3.0, 4.0)
+    assert spec.kind.value == "static_scene"
+    assert spec.scale_xyz == (2.0, 3.0, 4.0)
     assert spec.metadata["planning_entity_kind"] == "other"
     assert spec.metadata["fastsim_entity_kind"] == "environment"
     assert all(item.entity_id != "environment" for item in projection.articulations)
+    assert projection.world_spec.schema_version == "unirobosim.world/v0alpha5"
+    assert projection.build_input is not None
+    assert {"scene.static@1", "entity.scale.static_scene@1"} <= {
+        item.capability.value for item in projection.world_spec.requirements
+    }
 
 
 @pytest.mark.parametrize(
@@ -1532,7 +1576,8 @@ def test_projection_revalidates_exact_control_ratio_for_programmatic_plans(plan_
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
-        ({"scale": (2.0, 1.0, 1.0)}, "non-unit scale"),
+        ({"scale": (2.0, 1.0, 1.0)}, "articulation scale must be uniform"),
+        ({"scale": (0.0, 0.0, 0.0)}, "scale must contain only positive finite numbers"),
         ({"entity_kind": "object", "entity_id": "objects.cube"}, "component kind 'robot' differs"),
         ({"initial_joints": {"panda_joint1": {"velocity": 0.1}}}, "initial velocity"),
         (
@@ -1626,7 +1671,7 @@ def test_alias_separates_provider_asset_formats_from_fastsim_execution_profile()
         ("model/vnd.usd", (".usd", ".usda", ".usdc")),
     )
 
-    for name, provider_version in (("mujoco", "0.9.0"), ("isaaclab", "0.9.3")):
+    for name, provider_version in (("mujoco", "0.9.0"), ("isaaclab", "0.9.4")):
         alias = backend_alias(name)
         assert alias.provider_version == provider_version
         assert alias.contract_version == "v0alpha5"

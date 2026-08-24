@@ -551,7 +551,7 @@ def test_plan_005_omitted_joint_positions_are_explicit_zeros_in_semantic_order(p
         project_execution_plan(plan_factory(initial_joints={"panda_joint1": {"velocity": 1e-6}}))
 
 
-def test_plan_006_pose_is_not_reordered_or_rescaled_and_non_unit_scale_fails(plan_factory) -> None:
+def test_plan_006_pose_is_not_reordered_or_rescaled_and_nonuniform_articulation_scale_fails(plan_factory) -> None:
     position = (1.25, -2.5, 0.375)
     orientation_xyzw = (0.5, -0.5, 0.5, 0.5)
     entity = project_execution_plan(plan_factory(xyz_m=position, quat_xyzw=orientation_xyzw)).world_spec.entities[0]
@@ -559,7 +559,7 @@ def test_plan_006_pose_is_not_reordered_or_rescaled_and_non_unit_scale_fails(pla
     assert entity.pose.position == position
     assert entity.pose.orientation_xyzw == orientation_xyzw
 
-    with pytest.raises(RuntimeInvariantError, match="non-unit scale cannot be represented"):
+    with pytest.raises(RuntimeInvariantError, match="articulation scale must be uniform"):
         project_execution_plan(plan_factory(scale=(1.0, 1.0, 1.000001)))
 
 

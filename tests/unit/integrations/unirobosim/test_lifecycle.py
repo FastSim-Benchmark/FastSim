@@ -602,7 +602,7 @@ def _isaaclab_adapter(projection):
     provider_descriptor = ProviderDescriptor(
         provider_id="nvidia.isaaclab",
         display_name="SDK-free Isaac Lab profile Provider",
-        version="0.9.3",
+        version="0.9.4",
         contract_version="v0alpha5",
         capabilities=CapabilitySet(FAKE_CAPABILITIES),
         supported_world_schema_versions=("unirobosim.world/v0alpha4", "unirobosim.world/v0alpha5"),
@@ -612,7 +612,7 @@ def _isaaclab_adapter(projection):
         provider,
         name="isaaclab",
         value="unirobosim_isaaclab:create_easy_provider",
-        dist=Distribution(name="unirobosim-isaaclab", version="0.9.3"),
+        dist=Distribution(name="unirobosim-isaaclab", version="0.9.4"),
     )
     adapter = _UniRoboSimAdapter(projection, entry_points=lambda: (entry,))
     return adapter, provider
@@ -808,7 +808,7 @@ def test_mixed_axis_virtual_base_closes_planning_state_observation_and_control_u
         provider._descriptor = ProviderDescriptor(
             provider_id="nvidia.isaaclab",
             display_name="SDK-free Isaac Lab profile Provider",
-            version="0.9.3",
+            version="0.9.4",
             contract_version="v0alpha5",
             capabilities=CapabilitySet(FAKE_CAPABILITIES),
             supported_world_schema_versions=("unirobosim.world/v0alpha4", "unirobosim.world/v0alpha5"),
@@ -817,7 +817,7 @@ def test_mixed_axis_virtual_base_closes_planning_state_observation_and_control_u
             provider,
             name="isaaclab",
             value="unirobosim_isaaclab:create_easy_provider",
-            dist=Distribution(name="unirobosim-isaaclab", version="0.9.3"),
+            dist=Distribution(name="unirobosim-isaaclab", version="0.9.4"),
         )
     else:
         entry = EntryPoint(provider)

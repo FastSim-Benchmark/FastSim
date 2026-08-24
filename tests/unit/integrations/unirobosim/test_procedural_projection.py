@@ -32,28 +32,41 @@ def _fluid_params() -> dict[str, object]:
     }
 
 
-def _camera_params() -> dict[str, object]:
+def _camera_params(modalities: tuple[str, ...] = ("rgb",)) -> dict[str, object]:
     return {
         "width_px": 1280,
         "height_px": 720,
-        "modalities": ["rgb"],
+        "modalities": list(modalities),
         "horizontal_fov_degrees": 58.0,
         "near_plane_m": 0.05,
         "far_plane_m": 20.0,
     }
 
 
-def _camera_semantics() -> dict[str, object]:
+def _camera_semantics(modalities: tuple[str, ...] = ("rgb",)) -> dict[str, object]:
+    contracts: dict[str, dict[str, object]] = {
+        "rgb": {
+            "dtype": "uint8",
+            "shape": [1, 720, 1280, 3],
+            "unit": "pixel",
+            "frame": "sensor",
+        },
+        "depth": {
+            "dtype": "float32",
+            "shape": [1, 720, 1280],
+            "unit": "m",
+            "frame": "sensor",
+        },
+        "normals": {
+            "dtype": "float32",
+            "shape": [1, 720, 1280, 3],
+            "unit": "1",
+            "frame": "sensor",
+        },
+    }
     return {
         "sensor_type": "camera",
-        "channels": {
-            "rgb": {
-                "dtype": "uint8",
-                "shape": [1, 720, 1280, 3],
-                "unit": "pixel",
-                "frame": "sensor",
-            }
-        },
+        "channels": {modality: contracts[modality] for modality in modalities},
     }
 
 
@@ -217,6 +230,77 @@ def _replace_entity_data(
     return _seal(replace(plan, scenario=scenario, entities=freeze(entities), components=tuple(components)))
 
 
+def _with_camera_mount(
+    plan: ExecutionPlan,
+    mount: str,
+    *,
+    links: tuple[str, ...] = (),
+    frames: tuple[str, ...] = (),
+) -> ExecutionPlan:
+    entities = thaw(plan.entities)
+    robot_entity_id = next(
+        entity_id for entity_id, entity in entities.items() if entity["kind"] == "robot"
+    )
+    _, robot_name = robot_entity_id.split(".", maxsplit=1)
+    entities["sensors.scene_camera"]["mount"] = mount
+    robot_semantics = entities[robot_entity_id]["semantics"]
+    if links:
+        robot_semantics["links"] = list(links)
+    if frames:
+        robot_semantics["frames"] = list(frames)
+    components = tuple(
+        replace(component, semantics=freeze(robot_semantics))
+        if component.identity == entities[robot_entity_id]["component"]["identity"]
+        else component
+        for component in plan.components
+    )
+    scene = thaw(plan.scenario.scene)
+    scene["robots"][robot_name] = entities[robot_entity_id]
+    scene["sensors"]["scene_camera"] = entities["sensors.scene_camera"]
+    scenario = replace(
+        plan.scenario,
+        scene=freeze(scene),
+        digest=content_digest(
+            {
+                "behavior": None,
+                "evaluation": None,
+                "scene": scene,
+                "schema": plan.scenario.schema,
+            }
+        ),
+    )
+    return _seal(replace(plan, scenario=scenario, entities=freeze(entities), components=components))
+
+
+def _rename_robot(plan: ExecutionPlan, name: str) -> ExecutionPlan:
+    entities = thaw(plan.entities)
+    robot = entities.pop("robots.franka")
+    robot["id"] = f"robots.{name}"
+    entities[f"robots.{name}"] = robot
+    scene = thaw(plan.scenario.scene)
+    scene["robots"] = {name: robot}
+    scenario = replace(
+        plan.scenario,
+        scene=freeze(scene),
+        digest=content_digest(
+            {
+                "behavior": None,
+                "evaluation": None,
+                "scene": scene,
+                "schema": plan.scenario.schema,
+            }
+        ),
+    )
+    return _seal(
+        replace(
+            plan,
+            scenario=scenario,
+            entities=freeze(entities),
+            control=freeze({"default_robot": name, "precedence": []}),
+        )
+    )
+
+
 def test_fluid_and_camera_lower_to_zero_asset_world_entities_without_polluting_asset_projection(plan_factory) -> None:
     projection = project_execution_plan(_with_procedural_entities(plan_factory()))
 
@@ -292,6 +376,99 @@ def test_camera_projection_is_exact_720p_rgb_world_pose(plan_factory) -> None:
         "near_plane_m": 0.05,
         "far_plane_m": 20.0,
     }
+
+
+def test_camera_projection_preserves_ordered_rgb_depth_normals_contract(plan_factory) -> None:
+    plan = _with_procedural_entities(plan_factory())
+    modalities = ("normals", "rgb", "depth")
+    candidate = _replace_entity_data(
+        plan,
+        "sensors.scene_camera",
+        params=_camera_params(modalities),
+        semantics=_camera_semantics(modalities),
+    )
+
+    projection = project_execution_plan(candidate)
+    camera = projection.camera("sensors.scene_camera")
+    spec = next(item for item in projection.world_spec.entities if item.path == camera.path)
+
+    assert camera.modalities == modalities
+    assert spec.camera is not None
+    assert tuple(modality.value for modality in spec.camera.modalities) == modalities
+    assert {"sensor.camera.rgb@1", "sensor.camera.depth@1", "sensor.camera.normals@1"} <= {
+        item.capability.value for item in projection.world_spec.requirements
+    }
+
+
+@pytest.mark.parametrize(
+    ("mount", "robot_name", "links", "parent_path", "parent_link_name"),
+    [
+        ("robot", "robot", (), "/robots/robot", None),
+        ("robot.links.panda_link8", "robot", ("panda_link8",), "/robots/robot", "panda_link8"),
+        ("robots.franka", "franka", (), "/robots/franka", None),
+        (
+            "robots.franka.links.panda_hand",
+            "franka",
+            ("panda_hand",),
+            "/robots/franka",
+            "panda_hand",
+        ),
+    ],
+)
+def test_camera_mount_projects_robot_root_or_declared_link(
+    plan_factory,
+    mount: str,
+    robot_name: str,
+    links: tuple[str, ...],
+    parent_path: str,
+    parent_link_name: str | None,
+) -> None:
+    plan = _with_procedural_entities(plan_factory())
+    if robot_name != "franka":
+        plan = _rename_robot(plan, robot_name)
+    plan = _with_camera_mount(plan, mount, links=links)
+
+    projection = project_execution_plan(plan)
+    camera = projection.camera("sensors.scene_camera")
+    spec = next(item for item in projection.world_spec.entities if item.path == camera.path)
+
+    assert projection.world_spec.schema_version == "unirobosim.world/v0alpha5"
+    assert projection.build_input is not None
+    assert camera.pose.position == (2.4, -3.6, 1.8)
+    assert spec.mount is not None
+    assert spec.mount.parent_path.value == parent_path
+    assert spec.mount.parent_link_name == parent_link_name
+
+
+@pytest.mark.parametrize(
+    ("mount", "links", "frames", "message"),
+    [
+        ("robots.missing", (), (), "must target an enabled robot"),
+        ("robots.franka.links.missing", ("panda_hand",), (), "is not declared by the robot"),
+        (
+            "robots.franka.frames.camera_mount",
+            (),
+            ("camera_mount",),
+            "must target a robot root or robot link",
+        ),
+    ],
+)
+def test_camera_mount_fails_closed_without_an_exact_robot_link_mapping(
+    plan_factory,
+    mount: str,
+    links: tuple[str, ...],
+    frames: tuple[str, ...],
+    message: str,
+) -> None:
+    plan = _with_camera_mount(
+        _with_procedural_entities(plan_factory()),
+        mount,
+        links=links,
+        frames=frames,
+    )
+
+    with pytest.raises(RuntimeInvariantError, match=message):
+        project_execution_plan(plan)
 
 
 @pytest.mark.parametrize(
@@ -385,7 +562,9 @@ def test_fluid_derived_underflow_and_unresolvable_grid_precision_fail_closed(pla
     [
         (lambda value: value.update({"width_px": True}), "width_px"),
         (lambda value: value.update({"height_px": 0}), "height_px"),
-        (lambda value: value.update({"modalities": ["depth"]}), "modalities"),
+        (lambda value: value.update({"modalities": []}), "modalities"),
+        (lambda value: value.update({"modalities": ["rgb", "rgb"]}), "modalities"),
+        (lambda value: value.update({"modalities": ["segmentation"]}), "modalities"),
         (lambda value: value.update({"horizontal_fov_degrees": 180.0}), "horizontal_fov_degrees"),
         (lambda value: value.update({"near_plane_m": 0.0}), "near_plane_m"),
         (lambda value: value.update({"far_plane_m": 0.01}), "far_plane_m"),
@@ -406,7 +585,7 @@ def test_camera_params_fail_closed(plan_factory, mutate, message: str) -> None:
     ("semantics", "message"),
     [
         ({"sensor_type": "lidar", "channels": _camera_semantics()["channels"]}, "sensor_type"),
-        ({"sensor_type": "camera", "channels": {}}, "channels must contain exactly rgb"),
+        ({"sensor_type": "camera", "channels": {}}, "channels keys must exactly match"),
         (
             {
                 "sensor_type": "camera",
@@ -421,7 +600,7 @@ def test_camera_params_fail_closed(plan_factory, mutate, message: str) -> None:
                 "sensor_type": "camera",
                 "channels": {"rgb": {"dtype": "uint8", "shape": [720, 1280, 3], "unit": "pixel", "frame": "sensor"}},
             },
-            "shape must equal",
+            "channels.rgb must use",
         ),
     ],
 )

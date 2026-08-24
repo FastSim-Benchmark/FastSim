@@ -80,7 +80,8 @@ _JOINT_POSITION_UNITS = frozenset({"m", "rad"})
 _MAX_RESOURCE_PATH_CHARACTERS = 4_096
 _MAX_RESOURCE_URI_CHARACTERS = 2_048
 _MAX_PARTICLE_FLUID_PARTICLES = 250_000
-_MAX_CAMERA_RGB_BYTES = 64 * 1024 * 1024
+_MAX_CAMERA_PAYLOAD_BYTES = 64 * 1024 * 1024
+_CAMERA_MODALITY_BYTES_PER_PIXEL = MappingProxyType({"depth": 4, "normals": 12, "rgb": 3})
 _PLANNING_FRAMES_SCHEMA = "fastsim-planning-frames/2"
 _PLANNING_FRAME_DECLARATIONS_SCHEMA = "unirobosim.planning-frame-declarations/v2"
 _PLANNING_FRAME_KINDS = frozenset({"ee", "reference", "sensor", "tool"})
@@ -161,7 +162,11 @@ class ProjectedParticleFluid:
 
 @dataclass(frozen=True, slots=True)
 class ProjectedCamera:
-    """One procedural world-pose camera kept outside asset revalidation."""
+    """One procedural camera kept outside asset revalidation.
+
+    ``pose`` is an environment-local world pose when the EntitySpec has no mount,
+    and is parent-link local when a camera mount is present.
+    """
 
     entity_id: str
     path: EntityPath
@@ -328,14 +333,19 @@ def project_execution_plan(
         raise _lowering_error("runtime.physics_hz cannot be represented as a finite time step")
 
     physical_inputs = _preflight_physical_entities(plan)
+    camera_mounts = _preflight_camera_mounts(physical_inputs)
     api = import_module("unirobosim.api")
+    paths_by_entity_id = {
+        entity_id: _entity_path(api, entity_id, entity_kind)
+        for entity_id, entity_kind, _, _ in physical_inputs
+    }
     entity_specs: list[object] = []
     physical_entities: list[ProjectedPhysicalEntity] = []
     articulations: list[ProjectedArticulation] = []
     fluids: list[ProjectedParticleFluid] = []
     cameras: list[ProjectedCamera] = []
     for entity_id, entity_kind, raw_entity, component in physical_inputs:
-        path = _entity_path(api, entity_id, entity_kind)
+        path = paths_by_entity_id[entity_id]
         if entity_kind == "fluid":
             fluid, entity_spec = _project_particle_fluid(
                 api,
@@ -348,12 +358,22 @@ def project_execution_plan(
             entity_specs.append(entity_spec)
             continue
         if entity_kind == "sensor":
+            mount_target = camera_mounts[entity_id]
+            mount = (
+                None
+                if mount_target is None
+                else api.CameraMountSpec(
+                    parent_path=paths_by_entity_id[mount_target[0]],
+                    parent_link_name=mount_target[1],
+                )
+            )
             camera, entity_spec = _project_camera(
                 api,
                 entity_id,
                 path,
                 raw_entity,
                 component,
+                mount=mount,
             )
             cameras.append(camera)
             entity_specs.append(entity_spec)
@@ -403,6 +423,12 @@ def project_execution_plan(
     uses_physical_axis_units = any(
         unit != "rad" for articulation in articulations for unit in articulation.joint_position_units
     )
+    uses_physical_scale = any(entity.scale_xyz != (1.0, 1.0, 1.0) for entity in physical_entities)
+    uses_static_scene = any(entity.entity_kind == "environment" for entity in physical_entities)
+    uses_camera_mount = any(target is not None for target in camera_mounts.values())
+    uses_physical_schema = (
+        uses_physical_axis_units or uses_physical_scale or uses_static_scene or uses_camera_mount
+    )
     required_capabilities = ["profile.core-robotics@1"]
     if articulations:
         required_capabilities.append("state.articulation@1")
@@ -421,12 +447,12 @@ def project_execution_plan(
         required_capabilities.append("state.fluid.particles@1")
     if cameras:
         required_capabilities.append("sensor.camera@1")
-    if any("rgb" in camera.modalities for camera in cameras):
-        required_capabilities.append("sensor.camera.rgb@1")
+    for camera in cameras:
+        required_capabilities.extend(f"sensor.camera.{modality}@1" for modality in camera.modalities)
     required_capabilities.extend(alias.required_capabilities)
     required_capabilities = list(dict.fromkeys(required_capabilities))
     try:
-        build_input = _physical_build_input(api, tuple(physical_entities)) if uses_physical_axis_units else None
+        build_input = _physical_build_input(api, tuple(physical_entities)) if uses_physical_schema else None
         requirements = tuple(api.CapabilityRequirement(api.CapabilityId(value)) for value in required_capabilities)
         world_spec = api.WorldSpec(
             world_id=f"fastsim-{plan.digest[:16]}",
@@ -444,7 +470,7 @@ def project_execution_plan(
                 }
             ),
             schema_version=(
-                api.PHYSICAL_WORLD_SCHEMA_VERSION if uses_physical_axis_units else api.WORLD_SCHEMA_VERSION
+                api.PHYSICAL_WORLD_SCHEMA_VERSION if uses_physical_schema else api.WORLD_SCHEMA_VERSION
             ),
             build_resource_manifest_sha256=(None if build_input is None else build_input.manifest.sha256),
         )
@@ -514,6 +540,58 @@ def _preflight_physical_entities(
             _preflight_camera(entity_id, raw_entity, component)
         result.append((entity_id, entity_kind, raw_entity, component))
     return tuple(result)
+
+
+def _preflight_camera_mounts(
+    physical_inputs: tuple[tuple[str, str, FrozenDict[str, Any], ResolvedComponent], ...],
+) -> dict[str, tuple[str, str | None] | None]:
+    """Resolve exact locked camera mounts before importing the UniRoboSim API."""
+
+    by_id = {
+        entity_id: (entity_kind, entity, component)
+        for entity_id, entity_kind, entity, component in physical_inputs
+    }
+    result: dict[str, tuple[str, str | None] | None] = {}
+    for entity_id, entity_kind, entity, _ in physical_inputs:
+        if entity_kind != "sensor":
+            continue
+        mount = entity["mount"]
+        if mount is None:
+            result[entity_id] = None
+            continue
+        if type(mount) is not str or not mount:
+            raise _lowering_error(f"entity {entity_id!r} camera mount must be a non-empty semantic path string")
+        parts = mount.split(".")
+        if len(parts) in {1, 3}:
+            robot_name = parts[0]
+            remainder = parts[1:]
+        elif len(parts) in {2, 4} and parts[0] == "robots":
+            robot_name = parts[1]
+            remainder = parts[2:]
+        else:
+            raise _lowering_error(
+                f"entity {entity_id!r} camera mount must target a robot root or robot link"
+            )
+        if not robot_name:
+            raise _lowering_error(f"entity {entity_id!r} camera mount must name a robot")
+        parent_entity_id = f"robots.{robot_name}"
+        parent = by_id.get(parent_entity_id)
+        if parent is None or parent[0] != "robot":
+            raise _lowering_error(f"entity {entity_id!r} camera mount must target an enabled robot")
+        parent_link_name: str | None = None
+        if remainder:
+            if len(remainder) != 2 or remainder[0] != "links" or not remainder[1]:
+                raise _lowering_error(
+                    f"entity {entity_id!r} camera mount must target a robot root or robot link"
+                )
+            parent_link_name = remainder[1]
+            links = parent[2].semantics.get("links")
+            if type(links) is not tuple or parent_link_name not in links:
+                raise _lowering_error(
+                    f"entity {entity_id!r} camera mount link {parent_link_name!r} is not declared by the robot"
+                )
+        result[entity_id] = (parent_entity_id, parent_link_name)
+    return result
 
 
 def _compiled_service_tuple(plugin: FrozenDict[str, Any], section_name: str) -> tuple[str, ...]:
@@ -668,6 +746,8 @@ def _preflight_procedural_entity(
     entity_kind: str,
     entity: FrozenDict[str, Any],
     component: ResolvedComponent,
+    *,
+    allow_mount: bool = False,
 ) -> tuple[tuple[float, float, float], tuple[float, float, float, float]]:
     """Validate shared zero-resource intent without importing UniRoboSim."""
 
@@ -682,7 +762,7 @@ def _preflight_procedural_entity(
         raise _lowering_error(
             f"entity {entity_id!r} component requirements are not mapped by the procedural projection"
         )
-    if entity["mount"] is not None:
+    if entity["mount"] is not None and not allow_mount:
         raise _lowering_error(f"entity {entity_id!r} mount cannot be represented")
     if component.resources or entity["resources"]:
         raise _lowering_error(f"entity {entity_id!r} procedural component must have zero resources")
@@ -820,7 +900,13 @@ def _preflight_camera(
     float,
     float,
 ]:
-    position, orientation = _preflight_procedural_entity(entity_id, "sensor", entity, component)
+    position, orientation = _preflight_procedural_entity(
+        entity_id,
+        "sensor",
+        entity,
+        component,
+        allow_mount=True,
+    )
     params = entity["params"]
     expected_params = {
         "far_plane_m",
@@ -837,11 +923,22 @@ def _preflight_camera(
         )
     width = _positive_integer(params["width_px"], f"entity {entity_id!r} params.width_px")
     height = _positive_integer(params["height_px"], f"entity {entity_id!r} params.height_px")
-    if width > _MAX_CAMERA_RGB_BYTES // 3 or height > _MAX_CAMERA_RGB_BYTES // (width * 3):
-        raise _lowering_error(f"entity {entity_id!r} camera RGB payload exceeds {_MAX_CAMERA_RGB_BYTES} bytes")
     modalities = params["modalities"]
-    if not isinstance(modalities, tuple) or modalities != ("rgb",):
-        raise _lowering_error(f"entity {entity_id!r} params.modalities must be exactly ('rgb',)")
+    if (
+        not isinstance(modalities, tuple)
+        or not modalities
+        or any(type(modality) is not str or modality not in _CAMERA_MODALITY_BYTES_PER_PIXEL for modality in modalities)
+        or len(modalities) != len(set(modalities))
+    ):
+        raise _lowering_error(
+            f"entity {entity_id!r} params.modalities must be a non-empty unique tuple using rgb, depth, or normals"
+        )
+    bytes_per_pixel = sum(_CAMERA_MODALITY_BYTES_PER_PIXEL[modality] for modality in modalities)
+    if (
+        width > _MAX_CAMERA_PAYLOAD_BYTES // bytes_per_pixel
+        or height > _MAX_CAMERA_PAYLOAD_BYTES // (width * bytes_per_pixel)
+    ):
+        raise _lowering_error(f"entity {entity_id!r} camera payload exceeds {_MAX_CAMERA_PAYLOAD_BYTES} bytes")
     fov = _finite_float(
         params["horizontal_fov_degrees"],
         f"entity {entity_id!r} params.horizontal_fov_degrees must be finite",
@@ -859,20 +956,31 @@ def _preflight_camera(
     if semantics["sensor_type"] != "camera":
         raise _lowering_error(f"entity {entity_id!r} semantics.sensor_type must be 'camera'")
     channels = semantics["channels"]
-    if not isinstance(channels, FrozenDict) or set(channels) != {"rgb"}:
-        raise _lowering_error(f"entity {entity_id!r} semantics.channels must contain exactly rgb")
-    rgb = channels["rgb"]
-    if not isinstance(rgb, FrozenDict) or set(rgb) != {"dtype", "frame", "shape", "unit"}:
-        raise _lowering_error(f"entity {entity_id!r} semantics.channels.rgb has an unsupported shape")
-    if rgb["dtype"] != "uint8" or rgb["unit"] != "pixel" or rgb["frame"] != "sensor":
-        raise _lowering_error(
-            f"entity {entity_id!r} semantics.channels.rgb must use dtype uint8, unit pixel, and frame sensor"
-        )
-    if rgb["shape"] != (1, height, width, 3):
-        raise _lowering_error(
-            f"entity {entity_id!r} semantics.channels.rgb.shape must equal (1, height_px, width_px, 3)"
-        )
-    return position, orientation, width, height, modalities, fov, near, far
+    if not isinstance(channels, FrozenDict) or set(channels) != set(modalities):
+        raise _lowering_error(f"entity {entity_id!r} semantics.channels keys must exactly match params.modalities")
+    channel_contracts = {
+        "rgb": ("uint8", (1, height, width, 3), "pixel"),
+        "depth": ("float32", (1, height, width), "m"),
+        "normals": ("float32", (1, height, width, 3), "1"),
+    }
+    for modality in modalities:
+        channel = channels[modality]
+        if not isinstance(channel, FrozenDict) or set(channel) != {"dtype", "frame", "shape", "unit"}:
+            raise _lowering_error(
+                f"entity {entity_id!r} semantics.channels.{modality} has an unsupported shape"
+            )
+        expected_dtype, expected_shape, expected_unit = channel_contracts[modality]
+        if (
+            channel["dtype"] != expected_dtype
+            or channel["shape"] != expected_shape
+            or channel["unit"] != expected_unit
+            or channel["frame"] != "sensor"
+        ):
+            raise _lowering_error(
+                f"entity {entity_id!r} semantics.channels.{modality} must use dtype {expected_dtype}, "
+                f"shape {expected_shape}, unit {expected_unit}, and frame sensor"
+            )
+    return position, orientation, width, height, cast(tuple[str, ...], modalities), fov, near, far
 
 
 def _project_particle_fluid(
@@ -966,6 +1074,8 @@ def _project_camera(
     path: EntityPath,
     entity: FrozenDict[str, Any],
     component: ResolvedComponent,
+    *,
+    mount: object | None,
 ) -> tuple[ProjectedCamera, object]:
     position, orientation, width, height, modalities, fov, near, far = _preflight_camera(
         entity_id,
@@ -987,6 +1097,7 @@ def _project_camera(
             kind=api.EntityKind.CAMERA_SENSOR,
             pose=pose,
             camera=camera_spec,
+            mount=mount,
             metadata=api.FrozenMap(_procedural_metadata(entity_id, "sensor", component)),
         )
     except Exception as error:
@@ -1050,8 +1161,10 @@ def _project_physical_entity(
         raise _lowering_error(f"entity {entity_id!r} params must be empty")
     scale_values = _finite_vector(entity["scale"], 3, f"entity {entity_id!r} scale")
     scale = (scale_values[0], scale_values[1], scale_values[2])
-    if scale != (1.0, 1.0, 1.0):
-        raise _lowering_error(f"entity {entity_id!r} non-unit scale cannot be represented by UniRoboSim EntitySpec")
+    if any(value <= 0.0 for value in scale):
+        raise _lowering_error(f"entity {entity_id!r} scale must contain only positive finite numbers")
+    if entity_kind in {"articulation", "robot"} and not (scale[0] == scale[1] == scale[2]):
+        raise _lowering_error(f"entity {entity_id!r} articulation scale must be uniform")
 
     pose = entity["pose"]
     if not isinstance(pose, FrozenDict) or set(pose) != {"quat_xyzw", "xyz_m"}:
@@ -1139,9 +1252,10 @@ def _project_physical_entity(
     try:
         spec = api.EntitySpec(
             path=path,
-            kind=api.EntityKind.RIGID_BODY,
+            kind=(api.EntityKind.STATIC_SCENE if entity_kind == "environment" else api.EntityKind.RIGID_BODY),
             pose=native_pose,
             asset_uri=resource_path.as_uri(),
+            scale_xyz=scale,
             metadata=api.FrozenMap(metadata),
         )
     except Exception as error:
@@ -1248,6 +1362,7 @@ def _project_articulation(
             initial_joint_positions=positions,
             joint_position_units=position_units,
             asset_uri=resource_path.as_uri(),
+            scale_xyz=scale,
             metadata=api.FrozenMap(metadata),
         )
     except Exception as error:
