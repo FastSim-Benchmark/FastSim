@@ -109,6 +109,7 @@ class _Executor:
         self.open_future: Future | None = None
         self.close_future: Future | None = None
         self.close_calls = 0
+        self.open_policies = []
         self.reclaimed_handles: list[ExecutorSessionHandle] = []
         self.handle = ExecutorSessionHandle("session-1", run_id, 1, "driver", object())
         self.controllers = default_passthrough_registry()
@@ -120,6 +121,10 @@ class _Executor:
     @property
     def completion_sink(self) -> _CompletionSink:
         return self._completion_sink
+
+    @property
+    def resources(self):
+        return (ActuatorResource(EntityId("robots.franka"), ResourceGroupId("arm")),)
 
     def request_start(self):
         return ControlRequest.completed(None)
@@ -138,10 +143,19 @@ class _Executor:
         )
 
     def request_open_session(self, policy):
-        del policy
+        self.open_policies.append(policy)
         if self.open_future is not None:
             return ControlRequest(self.open_future)
-        return ControlRequest.completed(_operation_ticket(self.handle))
+        handle = self.handle
+        if policy.source_id != handle.source_id:
+            handle = ExecutorSessionHandle(
+                f"session-{len(self.open_policies) + 1}",
+                self._run_id,
+                len(self.open_policies) + 1,
+                policy.source_id,
+                object(),
+            )
+        return ControlRequest.completed(_operation_ticket(handle))
 
     def reclaim_abandoned_session(self, handle):
         self.reclaimed_handles.append(handle)
@@ -391,6 +405,30 @@ def test_grant_matrix_uses_final_scope_and_explicit_services() -> None:
     assert isinstance(driver.require("observations"), ScopedObservationService)
     assert isinstance(driver.require("run.info"), RunInfoService)
     assert isinstance(driver.require("event.publish"), EventPublishService)
+
+
+def test_direct_application_policy_tolerates_the_observe_submit_tick_race(monkeypatch) -> None:
+    monkeypatch.setattr(
+        service_implementation,
+        "application_planning_service_grants",
+        lambda provider, token: {
+            "scene.query": object(),
+            "frame.query": object(),
+            "scene.geometry": object(),
+        },
+    )
+    broker, _, executor = _broker(_plan({}))
+    grant = broker.grant_application()
+    assert grant.control is not None
+
+    async def exercise() -> None:
+        session = await grant.control.open_session()
+        await session.close()
+
+    asyncio.run(exercise())
+    policy = executor.open_policies[-1]
+    assert policy.source_id == "application"
+    assert policy.max_observation_age_sim_s == pytest.approx(0.25)
 
 
 def test_artifact_read_is_explicit_exact_isolated_verified_and_revocable(tmp_path) -> None:

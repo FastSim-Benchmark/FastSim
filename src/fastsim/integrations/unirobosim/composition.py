@@ -143,6 +143,7 @@ def compose_unirobosim_runtime(
     runtime_options: RuntimeOptions | None = None,
     executor_options: ControlChunkExecutorOptions | None = None,
     provider_entry_point_source: ProviderEntryPointSource | None = None,
+    application_planning_reads: bool = False,
 ) -> UniRoboSimRuntimeBundle:
     """Compose public FastSim services without opening a native simulator.
 
@@ -162,6 +163,8 @@ def compose_unirobosim_runtime(
 
     if provider_entry_point_source is not None and not callable(provider_entry_point_source):
         raise TypeError("provider_entry_point_source must be callable or None")
+    if type(application_planning_reads) is not bool:
+        raise TypeError("application_planning_reads must be boolean")
 
     return _compose_unirobosim_runtime(
         plan,
@@ -170,6 +173,7 @@ def compose_unirobosim_runtime(
         runtime_options=runtime_options,
         executor_options=executor_options,
         entry_points=provider_entry_point_source,
+        application_planning_reads=application_planning_reads,
     )
 
 
@@ -181,8 +185,13 @@ def _compose_unirobosim_runtime(
     runtime_options: RuntimeOptions | None,
     executor_options: ControlChunkExecutorOptions | None,
     entry_points: ProviderEntryPointSource | None,
+    application_planning_reads: bool = False,
 ) -> UniRoboSimRuntimeBundle:
-    projection = project_execution_plan(plan, base_seed=seed)
+    projection = project_execution_plan(
+        plan,
+        base_seed=seed,
+        planning_read_demand=(True if application_planning_reads else None),
+    )
     expected_rate_policy = ScheduleRatePolicy(projection.rate_policy)
     if executor_options is None:
         executor_options = ControlChunkExecutorOptions(rate_policy=expected_rate_policy)

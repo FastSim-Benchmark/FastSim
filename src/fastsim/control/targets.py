@@ -234,6 +234,18 @@ class ControlTargetProvider(Protocol):
     def describe_control_target(self, resource: ActuatorResource) -> ControlTargetCapability: ...
 
 
+@runtime_checkable
+class ControlTargetCatalogProvider(Protocol):
+    """Trusted core-only enumeration implemented by complete capability tables.
+
+    This stays separate from :class:`ControlTargetProvider` so existing lookup-only
+    providers and test doubles do not acquire a new structural requirement.
+    """
+
+    @property
+    def resources(self) -> tuple[ActuatorResource, ...]: ...
+
+
 def describe_control_target(
     capability: ResourceCapability,
     controllers: ControllerRegistry,
@@ -472,6 +484,7 @@ __all__ = (
     "ControlCommandSpaceCapability",
     "ControlControllerExecutionCapability",
     "ControlTargetCapability",
+    "ControlTargetCatalogProvider",
     "ControlTargetProvider",
     "describe_control_target",
     "normalize_control_target_track",

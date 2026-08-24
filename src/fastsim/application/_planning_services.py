@@ -289,12 +289,15 @@ def validate_planning_read_provider(
     *,
     run_id: str,
     generation: int,
+    demanded: bool | None = None,
 ) -> PlanningReadProvider | None:
     """Validate the demand/provider iff and the prepared root identity."""
 
-    demanded = planning_read_demand(plan)
-    if demanded != (provider is not None):
-        if demanded:
+    effective_demand = planning_read_demand(plan) if demanded is None else demanded
+    if type(effective_demand) is not bool:
+        raise TypeError("planning-read demand override must be boolean or None")
+    if effective_demand != (provider is not None):
+        if effective_demand:
             raise ValueError("planning-read services are demanded but the prepared runtime exposed no provider")
         raise ValueError("the prepared runtime exposed a planning-read provider without locked service demand")
     if provider is None:
@@ -339,6 +342,21 @@ def validate_planning_read_provider(
         if not callable(member):
             raise TypeError("planning-read provider does not expose the frozen structural root")
     return candidate
+
+
+def application_planning_service_grants(
+    provider: PlanningReadProvider | None,
+    token: _RevocationToken,
+) -> Mapping[str, object]:
+    """Create full-Plan portable read grants for the core application source."""
+
+    if provider is None:
+        raise ValueError("application planning reads require the prepared provider")
+    return {
+        "scene.query": _SceneQueryGrant(provider, token, None),
+        "frame.query": _FrameQueryGrant(provider, token, None),
+        "scene.geometry": _SceneGeometryGrant(provider, token, None),
+    }
 
 
 class _PlanningGrantBase:

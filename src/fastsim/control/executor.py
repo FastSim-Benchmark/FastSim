@@ -95,7 +95,12 @@ from .errors import (
 )
 from .scheduling import BoundChunkSchedule, CompiledChunkSchedule, ScheduleRatePolicy, compile_chunk_schedule
 from .service import ChunkAdmission, ExecutorSessionHandle
-from .targets import ControlTargetCapability, describe_control_target, normalize_control_target_track
+from .targets import (
+    ControlTargetCapability,
+    ControlTargetCatalogProvider,
+    describe_control_target,
+    normalize_control_target_track,
+)
 from .tickets import ChunkCompletionSink, ChunkTicket, ControlOperationTicket, ControlRequest
 
 T = TypeVar("T")
@@ -391,6 +396,25 @@ class ControlChunkExecutor(ChunkCompletionSink):
         if capability.resource != resource:
             raise UnsupportedControlError("capability provider returned a mismatched control resource")
         return describe_control_target(capability, self._controllers)
+
+    @property
+    def resources(self) -> tuple[ActuatorResource, ...]:
+        """Return the immutable resource catalog without exposing its provider."""
+
+        provider = self._capability_provider
+        if provider is None or not isinstance(provider, ControlTargetCatalogProvider):
+            raise UnsupportedControlError("control target enumeration is unavailable")
+        resources = provider.resources
+        if (
+            type(resources) is not tuple
+            or any(not isinstance(resource, ActuatorResource) for resource in resources)
+            or len(set(resources)) != len(resources)
+        ):
+            raise UnsupportedControlError("control target provider returned an invalid resource catalog")
+        canonical = tuple(sorted(resources))
+        if resources != canonical:
+            raise UnsupportedControlError("control target provider resource catalog is not canonical")
+        return resources
 
     @property
     def coordination_thread_id(self) -> int | None:

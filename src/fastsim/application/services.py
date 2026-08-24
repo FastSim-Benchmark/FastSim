@@ -16,6 +16,7 @@ from types import MappingProxyType
 from typing import Protocol, cast
 
 from fastsim.api.artifacts import ARTIFACT_READ_SERVICE_ID
+from fastsim.api.authority import ApplicationAuthority, normalize_application_authority
 from fastsim.api.planning import PLANNING_CAPTURE_SERVICE_ID, PLANNING_CAPTURE_SERVICE_KEY
 from fastsim.api.scenario import (
     SCENARIO_READ_SERVICE_ID,
@@ -53,6 +54,8 @@ from fastsim.control import (
     ControlSessionState,
     ControlSubmission,
     ResourceGroupId,
+    ResourceSet,
+    SessionPolicy,
 )
 from fastsim.plan import ExecutionPlan, FrozenDict
 from fastsim.plugins.errors import PluginServiceAccessError, PluginServiceRevokedError
@@ -74,6 +77,7 @@ from fastsim.runtime import (
 from ._planning_capture import ScopedPlanningCaptureGrant
 from ._planning_services import (
     PlanningReadProvider,
+    application_planning_service_grants,
     planning_service_grants,
     validate_planning_read_provider,
 )
@@ -88,6 +92,7 @@ _EVENT_PAYLOAD_NODES = 2048
 _EVENT_PAYLOAD_TEXT_BYTES = 65_536
 _EVENT_PAYLOAD_INTEGER_BITS = 4096
 _FROZEN_MAPPING_TYPE = type(MappingProxyType({}))
+_APPLICATION_OBSERVATION_FRESHNESS_SECONDS = 0.25
 
 
 class _GrantState(StrEnum):
@@ -793,14 +798,33 @@ class _GrantRecord:
     instance: str
     token: _RevocationToken
     resources: tuple[_RevocableGrant, ...]
-    services: PluginServices
+    services: object
     revoke_task: asyncio.Task[None] | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class ApplicationServiceGrant:
+    """Private, bounded services for the public application facade.
+
+    This is deliberately not a ``PluginServices`` catalog and is never built
+    from a synthetic ``PluginBinding``.  The application principal is fixed by
+    core and has no caller-controlled precedence or priority surface.
+    """
+
+    authority: ApplicationAuthority
+    control: _ControlGrant | None
+    targets: _ControlTargetsGrant | None
+    descriptors: tuple[ControlTargetDescriptor, ...]
+    scene: object
+    frames: object
+    geometry: object
 
 
 class ServiceBroker:
     """Issue and revoke one immutable service catalog per plugin instance."""
 
     __slots__ = (
+        "_application_record",
         "_closed",
         "_control",
         "_journal",
@@ -821,6 +845,7 @@ class ServiceBroker:
         control: ControlService,
         *,
         planning_reads: PlanningReadProvider | None = None,
+        application_enabled: bool = False,
         event_history_capacity: int = 1024,
         revoke_timeout_seconds: float = 5.0,
     ) -> None:
@@ -832,6 +857,8 @@ class ServiceBroker:
             raise TypeError("ServiceBroker requires the root ControlService")
         if type(event_history_capacity) is not int or not 1 <= event_history_capacity <= 1_000_000:
             raise ValueError("event_history_capacity must be an exact integer between 1 and 1000000")
+        if type(application_enabled) is not bool:
+            raise TypeError("application_enabled must be boolean")
         revoke_timeout = _positive_seconds(revoke_timeout_seconds, "revoke_timeout_seconds")
         run_id = runtime.snapshot.run_id
         if control.run_id != run_id:
@@ -841,6 +868,7 @@ class ServiceBroker:
             planning_reads,
             run_id=run_id,
             generation=runtime.snapshot.generation,
+            demanded=(True if application_enabled else None),
         )
 
         self._plan = plan
@@ -857,6 +885,7 @@ class ServiceBroker:
             backend=plan.backend,
         )
         self._journal = _EventJournal(run_id=run_id, plan_digest=plan.digest, capacity=event_history_capacity)
+        self._application_record: _GrantRecord | None = None
         self._records: dict[str, _GrantRecord] = {}
         self._lock = threading.RLock()
 
@@ -1045,6 +1074,92 @@ class ServiceBroker:
             )
             return services
 
+    def grant_application(
+        self,
+        authority: ApplicationAuthority | str = ApplicationAuthority.EXCLUSIVE,
+    ) -> ApplicationServiceGrant:
+        """Grant the core-owned direct-application principal exactly once.
+
+        Core maps the bounded authority enum to a fixed arbitration policy.
+        No direct caller can author a precedence tier or numeric priority.
+        """
+
+        canonical_authority = normalize_application_authority(authority)
+        instance = "fastsim.application"
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("service broker is closed")
+            if self._application_record is not None:
+                record = self._application_record
+                if not isinstance(record.services, ApplicationServiceGrant):
+                    raise RuntimeError("application service identity is already in use")
+                if record.services.authority is not canonical_authority:
+                    raise RuntimeError("application service authority is already frozen")
+                return record.services
+
+            resources = self._control.target_resources()
+            precedence = _validated_application_precedence(self._plan)
+            if canonical_authority is ApplicationAuthority.EXCLUSIVE:
+                _reject_application_plugin_overlap(self._plan, resources)
+            descriptors = tuple(
+                _control_target_descriptor(resource.entity_id.value, resource, self._control) for resource in resources
+            )
+            token = _RevocationToken(instance)
+            revocables: list[_RevocableGrant] = []
+            control_grant: _ControlGrant | None = None
+            target_grant: _ControlTargetsGrant | None = None
+            if resources:
+                target_grant = _ControlTargetsGrant(descriptors, token, instance)
+                revocables.append(target_grant)
+            if resources and canonical_authority is not ApplicationAuthority.READ_ONLY:
+                channels = tuple(
+                    sorted(
+                        {descriptor.key.value for descriptor in self._observations.descriptors},
+                        key=str.encode,
+                    )
+                )
+                policy = SessionPolicy(
+                    principal_id="application:direct",
+                    source_id="application",
+                    allowed_resources=ResourceSet(resources),
+                    observation_channels=channels,
+                    precedence_tier=(
+                        len(precedence) + 1 if canonical_authority is ApplicationAuthority.BACKGROUND else 0
+                    ),
+                    priority=(1 if canonical_authority is ApplicationAuthority.OPERATOR else 0),
+                    # Direct applications observe and submit through two
+                    # authority requests. A continuously running simulator may
+                    # commit another tick between those awaits, so exact
+                    # freshness would reject a newly built Chunk by race.
+                    max_observation_age_sim_s=_APPLICATION_OBSERVATION_FRESHNESS_SECONDS,
+                    lease_timeout_wall_s=5.0,
+                    heartbeat_timeout_wall_s=1.0,
+                )
+                control_grant = _ControlGrant(
+                    self._control.bind_session_factory(policy),
+                    token,
+                    instance,
+                )
+                revocables.append(control_grant)
+            planning = application_planning_service_grants(self._planning_reads, token)
+            revocables.extend(cast(_RevocableGrant, value) for value in planning.values())
+            grant = ApplicationServiceGrant(
+                authority=canonical_authority,
+                control=control_grant,
+                targets=target_grant,
+                descriptors=descriptors,
+                scene=planning["scene.query"],
+                frames=planning["frame.query"],
+                geometry=planning["scene.geometry"],
+            )
+            self._application_record = _GrantRecord(
+                instance=instance,
+                token=token,
+                resources=tuple(revocables),
+                services=grant,
+            )
+            return grant
+
     async def revoke(self, instance: str, reason: str = "plugin stopped") -> None:
         """Irrevocably close one instance's services inside a total wall budget."""
 
@@ -1080,7 +1195,10 @@ class ServiceBroker:
         failures: list[Exception] = []
         predecessor: asyncio.Task[None] | None = None
         with self._lock:
-            records = tuple(reversed(tuple(self._records.values())))
+            records = tuple(self._records.values())
+            if self._application_record is not None:
+                records = (self._application_record, *records)
+            records = tuple(reversed(records))
             for record in records:
                 if record.revoke_task is None:
                     record.token.begin(canonical_reason)
@@ -1119,6 +1237,8 @@ class ServiceBroker:
                 raise RuntimeError("service broker is closed")
             provider = self._planning_reads
             records = tuple(self._records.values())
+            if self._application_record is not None:
+                records = (self._application_record, *records)
         if provider is None:
             return
         started = time.monotonic()
@@ -1260,52 +1380,129 @@ def _control_target_descriptors(
         for group in sorted(groups):
             if type(group) is not str:
                 raise TypeError("compiled control target resource group is invalid")
-            capability = control.describe_target(ActuatorResource(EntityId(entity), ResourceGroupId(group)))
-            command_spaces = tuple(
-                ControlCommandSpaceDescriptor(
-                    command_space_id=item.command_space_id.value,
-                    controller_ids=tuple(controller_id.value for controller_id in item.controller_ids),
-                    axes=tuple(ControlAxisDescriptor(name=axis.name, units=axis.units) for axis in item.axes),
-                    unit_rule=item.unit_rule.value,
-                    supports_linear=item.supports_linear,
-                    frame_requirement=item.frame_requirement.value,
-                    allowed_frames=item.allowed_frames,
-                    default_frame=item.default_frame,
-                    required_semantics=MappingProxyType(dict(item.required_semantics)),
-                )
-                for item in capability.command_spaces
-            )
             descriptors.append(
-                ControlTargetDescriptor(
-                    binding_role=role,
-                    entity_id=capability.resource.entity_id.value,
-                    resource_group=capability.resource.group.value,
-                    controller_ids=tuple(item.value for item in capability.controller_ids),
-                    controller_executions=tuple(
-                        ControlControllerExecutionDescriptor(
-                            controller_id=item.controller_id.value,
-                            terminal_policies=tuple(policy.value for policy in item.terminal_policies),
-                            supports_convergence=item.supports_convergence,
-                        )
-                        for item in capability.controller_executions
-                    ),
-                    command_space_ids=tuple(item.command_space_id for item in command_spaces),
-                    command_spaces=command_spaces,
-                    max_command_rate_hz=capability.max_command_rate_hz,
-                    embedded_base_joints=(
-                        None
-                        if capability.embedded_base_joints is None
-                        else ControlEmbeddedBaseJointDescriptor(
-                            declaration_id=capability.embedded_base_joints.declaration_id,
-                            physical_joint_names=capability.embedded_base_joints.physical_joint_names,
-                            units=capability.embedded_base_joints.units,
-                            supported_models=capability.embedded_base_joints.supported_models,
-                            controller_id=capability.embedded_base_joints.controller.value,
-                        )
-                    ),
+                _control_target_descriptor(
+                    role,
+                    ActuatorResource(EntityId(entity), ResourceGroupId(group)),
+                    control,
                 )
             )
     return tuple(descriptors)
+
+
+def _control_target_descriptor(
+    role: str,
+    resource: ActuatorResource,
+    control: ControlService,
+) -> ControlTargetDescriptor:
+    capability = control.describe_target(resource)
+    command_spaces = tuple(
+        ControlCommandSpaceDescriptor(
+            command_space_id=item.command_space_id.value,
+            controller_ids=tuple(controller_id.value for controller_id in item.controller_ids),
+            axes=tuple(ControlAxisDescriptor(name=axis.name, units=axis.units) for axis in item.axes),
+            unit_rule=item.unit_rule.value,
+            supports_linear=item.supports_linear,
+            frame_requirement=item.frame_requirement.value,
+            allowed_frames=item.allowed_frames,
+            default_frame=item.default_frame,
+            required_semantics=MappingProxyType(dict(item.required_semantics)),
+        )
+        for item in capability.command_spaces
+    )
+    return ControlTargetDescriptor(
+        binding_role=role,
+        entity_id=capability.resource.entity_id.value,
+        resource_group=capability.resource.group.value,
+        controller_ids=tuple(item.value for item in capability.controller_ids),
+        controller_executions=tuple(
+            ControlControllerExecutionDescriptor(
+                controller_id=item.controller_id.value,
+                terminal_policies=tuple(policy.value for policy in item.terminal_policies),
+                supports_convergence=item.supports_convergence,
+            )
+            for item in capability.controller_executions
+        ),
+        command_space_ids=tuple(item.command_space_id for item in command_spaces),
+        command_spaces=command_spaces,
+        max_command_rate_hz=capability.max_command_rate_hz,
+        embedded_base_joints=(
+            None
+            if capability.embedded_base_joints is None
+            else ControlEmbeddedBaseJointDescriptor(
+                declaration_id=capability.embedded_base_joints.declaration_id,
+                physical_joint_names=capability.embedded_base_joints.physical_joint_names,
+                units=capability.embedded_base_joints.units,
+                supported_models=capability.embedded_base_joints.supported_models,
+                controller_id=capability.embedded_base_joints.controller.value,
+            )
+        ),
+    )
+
+
+def _validated_application_precedence(plan: ExecutionPlan) -> tuple[str, ...]:
+    """Validate the locked producer order before assigning core authority."""
+
+    value = plan.control.get("precedence")
+    if not isinstance(value, tuple) or any(type(item) is not str or not item for item in value):
+        raise PluginServiceAccessError(
+            service_id=CONTROL_SERVICE_ID,
+            instance="fastsim.application",
+            reason="control.precedence is not a locked tuple of plugin instance names",
+        ) from None
+    precedence = tuple(value)
+    if len(set(precedence)) != len(precedence):
+        raise PluginServiceAccessError(
+            service_id=CONTROL_SERVICE_ID,
+            instance="fastsim.application",
+            reason="control.precedence contains duplicate plugin instances",
+        ) from None
+
+    producers: set[str] = set()
+    for instance in sorted(plan.plugins, key=str.encode):
+        binding = PluginBinding.from_plan(plan, instance)
+        control_scope, _, _ = _validated_access(binding)
+        if any(isinstance(groups, tuple) and bool(groups) for groups in control_scope.values()):
+            producers.add(instance)
+    if set(precedence) != producers:
+        missing = sorted(producers - set(precedence), key=str.encode)
+        unexpected = sorted(set(precedence) - producers, key=str.encode)
+        details: list[str] = []
+        if missing:
+            details.append(f"missing producers: {', '.join(missing)}")
+        if unexpected:
+            details.append(f"non-producers: {', '.join(unexpected)}")
+        raise PluginServiceAccessError(
+            service_id=CONTROL_SERVICE_ID,
+            instance="fastsim.application",
+            reason=f"control.precedence does not exactly cover control producers ({'; '.join(details)})",
+        ) from None
+    return precedence
+
+
+def _reject_application_plugin_overlap(
+    plan: ExecutionPlan,
+    application_resources: tuple[ActuatorResource, ...],
+) -> None:
+    allowed = set(application_resources)
+    overlaps: list[str] = []
+    for instance in sorted(plan.plugins, key=str.encode):
+        binding = PluginBinding.from_plan(plan, instance)
+        control_scope, _, _ = _validated_access(binding)
+        for role, groups in control_scope.items():
+            entity = binding.bindings.get(role)
+            if type(entity) is not str or not isinstance(groups, tuple):
+                continue
+            for group in groups:
+                if ActuatorResource(EntityId(entity), ResourceGroupId(group)) in allowed:
+                    overlaps.append(f"{instance}:{role}/{group}")
+    if overlaps:
+        joined = ", ".join(overlaps[:16])
+        raise PluginServiceAccessError(
+            service_id=CONTROL_SERVICE_ID,
+            instance="fastsim.application",
+            reason=f"direct application control overlaps configured control producers: {joined}",
+        ) from None
 
 
 def _validate_access_within_requirements(

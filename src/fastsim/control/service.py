@@ -29,7 +29,7 @@ from .contracts import (
     SessionPolicy,
 )
 from .errors import ControlSessionError, ControlTicketTimeoutError, ControlValidationError
-from .targets import ControlTargetCapability, ControlTargetProvider
+from .targets import ControlTargetCapability, ControlTargetCatalogProvider, ControlTargetProvider
 from .tickets import ChunkCompletionSink, ChunkTicket, ControlOperationTicket, ControlRequest, _normalize_timeout
 
 _IDENTITY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]*$")
@@ -570,6 +570,24 @@ class ControlService:
         if not isinstance(executor, ControlTargetProvider):
             raise ControlValidationError("control target discovery is unavailable")
         return executor.describe_control_target(resource)
+
+    def target_resources(self) -> tuple[ActuatorResource, ...]:
+        """Enumerate the immutable Plan target set for trusted composition code."""
+
+        executor = self._executor
+        if not isinstance(executor, ControlTargetCatalogProvider):
+            raise ControlValidationError("control target enumeration is unavailable")
+        resources = executor.resources
+        if (
+            type(resources) is not tuple
+            or any(not isinstance(resource, ActuatorResource) for resource in resources)
+            or len(set(resources)) != len(resources)
+        ):
+            raise ControlValidationError("control target enumeration returned an invalid catalog")
+        canonical = tuple(sorted(resources))
+        if resources != canonical:
+            raise ControlValidationError("control target enumeration must use canonical order")
+        return resources
 
     def close(self, timeout: float | None = None) -> None:
         self._executor.request_close().result(timeout)

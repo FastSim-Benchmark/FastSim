@@ -5,6 +5,17 @@ configuration and runtime compatibility are intentionally outside this package.
 """
 
 from ._version import __version__
+from .api.application import ApplicationAuthority, FastSimApplication, application_plan
+from .api.application import application as app
 from .api.run import FastSimRun, open, open_plan
 
-__all__ = ("FastSimRun", "__version__", "open", "open_plan")
+__all__ = (
+    "ApplicationAuthority",
+    "FastSimApplication",
+    "FastSimRun",
+    "__version__",
+    "app",
+    "application_plan",
+    "open",
+    "open_plan",
+)

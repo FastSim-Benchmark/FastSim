@@ -8,7 +8,7 @@ starts one simulator through UniRoboSim, and gives independently installed plugi
 scoped access to observations, scene queries, planning geometry, and asynchronous
 control.
 
-FastSim `0.1.0a2` is an alpha release. This repository is the clean vNext
+FastSim `0.1.0a3` is an alpha release. This repository is the clean vNext
 implementation: it intentionally does not accept legacy FastSim configuration or
 provide legacy import aliases.
 
@@ -70,7 +70,7 @@ backend provider.
 
 | Package | Current compatible version | Python | Notes |
 | --- | ---: | ---: | --- |
-| `fastsim` | `0.1.0a2` | 3.11, 3.12 | Pins `unirobosim==0.9.1` |
+| `fastsim` | `0.1.0a3` | 3.11, 3.12 | Pins `unirobosim==0.9.1` |
 | `unirobosim` | `0.9.1` | 3.11, 3.12 | Portable core; no simulator is bundled |
 | `unirobosim-isaaclab` | `0.9.3` | 3.12 | Requires a compatible Isaac Lab 3.0 / Isaac Sim 6.0 installation |
 | `unirobosim-mujoco` | `0.9.0` | 3.12 | Provider currently pins MuJoCo 3.11.0 |
@@ -171,6 +171,60 @@ The top-level fields are intentionally small:
 | `control` | Default actor and precedence between control-producing plugin instances |
 | `plugins` | Installed plugin instances selected for this Run |
 | `overrides` | Explicit authoring-time overrides compiled with provenance |
+
+## Direct application API
+
+Developers building a complete simulation application can use the asynchronous
+`FastSimApplication` facade without implementing a plugin:
+
+```python
+import asyncio
+import fastsim
+
+
+async def main() -> None:
+    async with fastsim.app("run.yaml") as simulation:
+        await simulation.start()
+        targets = await simulation.control.targets()
+        print([(item.entity_id, item.resource_group) for item in targets])
+
+        operation = await simulation.control.submit_joints(
+            actor="droid",
+            group="arm",
+            path=[
+                [0.0, -0.4, 0.0, -2.0, 0.0, 1.6, 0.8],
+                [0.2, -0.2, 0.1, -1.8, 0.1, 1.4, 0.6],
+            ],
+            dt=1.0 / 60.0,
+            timeout=10.0,
+        )
+        print(await operation.status())
+        result = await operation.result()
+        await operation.release()
+        print(result.status)
+
+
+asyncio.run(main())
+```
+
+The facade provides async lifecycle operations, coherent world and observation
+state, scene/frame/planning-geometry reads, packed RGB and particle-fluid queries,
+control-target discovery, joint paths, generic multi-resource physical tracks, and
+explicit operation status/result/cancel/release. It exposes no simulator-native
+handle and does not add task semantics such as pick, place, or planning.
+
+The optional `fastsim-plugin-server` package exposes the same facade through
+`fastsim-http/1`:
+
+```bash
+pip install fastsim-plugin-server
+fastsim-server run.yaml --host 127.0.0.1 --port 8000
+```
+
+Control routes return `202 Accepted` with an operation ID, so HTTP remains
+asynchronous as well. Non-loopback listeners require both HTTPS and bearer-token
+authentication. See the package's OpenAPI document at `/api/v1/docs` for the exact
+transport schema.
 
 ## Configuration model
 

@@ -19,6 +19,7 @@ from tests.unit.application.test_composition_root_lifecycle import (
 )
 from tests.unit.application.test_service_broker import _plan, _plugin, _Provider, _roots
 
+from fastsim.api.authority import ApplicationAuthority
 from fastsim.api.frames import (
     FRAME_QUERY_SERVICE_ID,
     FrameCatalogSnapshot,
@@ -66,6 +67,21 @@ from fastsim.plugins import (
     PluginServiceRevokedError,
 )
 from fastsim.runtime import RuntimeState
+
+
+def _application_control_plan(*, instance: str = "driver"):
+    return _plan(
+        {
+            instance: _plugin(
+                "plugin://example/application-authority-driver",
+                role="control_producer",
+                bindings={"robot": "robots.franka"},
+                control={"robot": ["arm"]},
+                services=["control", "control.targets"],
+            )
+        },
+        precedence=[instance],
+    )
 
 
 def _pose(frame_id: str) -> Pose:
@@ -506,6 +522,161 @@ def test_planning_demand_rejects_non_exact_plan_and_plugins_container() -> None:
         planning_read_demand(object())  # type: ignore[arg-type]
     with pytest.raises(TypeError):
         planning_read_demand(replace(plan, plugins=_HostileFrozenDict(plan.plugins)))
+
+
+@pytest.mark.parametrize(
+    ("authority", "expected_rank"),
+    (
+        (ApplicationAuthority.OPERATOR, (0, 1)),
+        (ApplicationAuthority.BACKGROUND, (2, 0)),
+    ),
+)
+def test_application_authority_maps_to_fixed_core_policy(authority, expected_rank) -> None:
+    async def scenario() -> None:
+        plan = _application_control_plan()
+        _, runtime, control, executor = _roots(plan)
+        control.start(timeout=1.0)
+        runtime.prepare(timeout=1.0)
+        provider = _FakePlanningReadRoot(run_id="run-1", plan_digest=plan.digest)
+        broker = ServiceBroker(
+            plan,
+            runtime,
+            control,
+            planning_reads=provider,
+            application_enabled=True,
+        )
+        try:
+            grant = broker.grant_application(authority)
+            assert grant.authority is authority
+            assert grant.control is not None
+            assert grant.targets is not None
+            assert tuple((item.entity_id, item.resource_group) for item in grant.descriptors) == (
+                ("robots.franka", "arm"),
+            )
+            session = await grant.control.open_session(1.0)
+            assert (executor.open_policies[-1].precedence_tier, executor.open_policies[-1].priority) == expected_rank
+            await session.close(1.0)
+        finally:
+            await broker.close("application authority policy cleanup")
+            runtime.close(timeout=1.0)
+            control.close(timeout=1.0)
+
+    asyncio.run(scenario())
+
+
+def test_exclusive_application_rejects_overlap_but_read_only_preserves_catalog() -> None:
+    async def scenario() -> None:
+        plan = _application_control_plan()
+        _, runtime, control, _ = _roots(plan)
+        control.start(timeout=1.0)
+        runtime.prepare(timeout=1.0)
+        provider = _FakePlanningReadRoot(run_id="run-1", plan_digest=plan.digest)
+        broker = ServiceBroker(
+            plan,
+            runtime,
+            control,
+            planning_reads=provider,
+            application_enabled=True,
+        )
+        try:
+            with pytest.raises(PluginServiceAccessError, match="overlaps configured control producers"):
+                broker.grant_application(ApplicationAuthority.EXCLUSIVE)
+            grant = broker.grant_application(ApplicationAuthority.READ_ONLY)
+            assert grant.control is None
+            assert grant.targets is not None
+            assert len(grant.descriptors) == 1
+        finally:
+            await broker.close("application authority overlap cleanup")
+            runtime.close(timeout=1.0)
+            control.close(timeout=1.0)
+
+    asyncio.run(scenario())
+
+
+def test_application_principal_record_is_separate_from_plugin_namespace() -> None:
+    async def scenario() -> None:
+        plan = _application_control_plan(instance="application")
+        _, runtime, control, _ = _roots(plan)
+        control.start(timeout=1.0)
+        runtime.prepare(timeout=1.0)
+        provider = _FakePlanningReadRoot(run_id="run-1", plan_digest=plan.digest)
+        broker = ServiceBroker(
+            plan,
+            runtime,
+            control,
+            planning_reads=provider,
+            application_enabled=True,
+        )
+        try:
+            application_grant = broker.grant_application(ApplicationAuthority.OPERATOR)
+            plugin_grant = broker.grant(PluginBinding.from_plan(plan, "application"))
+            assert application_grant.control is not None
+            assert plugin_grant.require("control") is not application_grant.control
+            assert broker._application_record is not None
+            assert tuple(broker._records) == ("application",)
+        finally:
+            await broker.close("application identity isolation cleanup")
+            runtime.close(timeout=1.0)
+            control.close(timeout=1.0)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "precedence",
+    (
+        ["driver", "driver"],
+        [],
+        ["not-a-producer"],
+    ),
+)
+def test_application_authority_fails_closed_on_invalid_precedence(precedence) -> None:
+    async def scenario() -> None:
+        base = _application_control_plan()
+        plan = replace(base, control=freeze({"default_robot": None, "precedence": precedence}))
+        _, runtime, control, _ = _roots(plan)
+        runtime.prepare(timeout=1.0)
+        provider = _FakePlanningReadRoot(run_id="run-1", plan_digest=plan.digest)
+        broker = ServiceBroker(
+            plan,
+            runtime,
+            control,
+            planning_reads=provider,
+            application_enabled=True,
+        )
+        try:
+            with pytest.raises(PluginServiceAccessError, match=r"control\.precedence"):
+                broker.grant_application(ApplicationAuthority.READ_ONLY)
+        finally:
+            await broker.close("invalid application precedence cleanup")
+            runtime.close(timeout=1.0)
+            control.close(timeout=1.0)
+
+    asyncio.run(scenario())
+
+
+def test_application_authority_rejects_numeric_priority_surface() -> None:
+    async def scenario() -> None:
+        plan = _application_control_plan()
+        _, runtime, control, _ = _roots(plan)
+        runtime.prepare(timeout=1.0)
+        provider = _FakePlanningReadRoot(run_id="run-1", plan_digest=plan.digest)
+        broker = ServiceBroker(
+            plan,
+            runtime,
+            control,
+            planning_reads=provider,
+            application_enabled=True,
+        )
+        try:
+            with pytest.raises(TypeError, match="ApplicationAuthority"):
+                broker.grant_application(1)  # type: ignore[arg-type]
+        finally:
+            await broker.close("invalid application authority cleanup")
+            runtime.close(timeout=1.0)
+            control.close(timeout=1.0)
+
+    asyncio.run(scenario())
 
 
 def test_planning_demand_validates_every_plugin_before_returning_true() -> None:

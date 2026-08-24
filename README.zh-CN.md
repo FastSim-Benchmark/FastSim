@@ -6,7 +6,7 @@ FastSim 是面向可复现机器人仿真的配置驱动应用运行时。它把
 配置编译成不可变执行计划，通过 UniRoboSim 启动一个仿真器，并向独立安装的
 插件授予范围明确的观测、场景查询、规划几何与异步控制接口。
 
-FastSim `0.1.0a2` 目前是 Alpha 版本。本仓库是全新的 vNext 实现：不读取旧版
+FastSim `0.1.0a3` 目前是 Alpha 版本。本仓库是全新的 vNext 实现：不读取旧版
 FastSim 配置，也不提供旧运行时的兼容导入。
 
 ## 为什么需要 FastSim？
@@ -63,7 +63,7 @@ Python 版本。
 
 | 包 | 当前兼容版本 | Python | 说明 |
 | --- | ---: | ---: | --- |
-| `fastsim` | `0.1.0a2` | 3.11、3.12 | 固定依赖 `unirobosim==0.9.1` |
+| `fastsim` | `0.1.0a3` | 3.11、3.12 | 固定依赖 `unirobosim==0.9.1` |
 | `unirobosim` | `0.9.1` | 3.11、3.12 | 可移植核心，不内置任何仿真器 |
 | `unirobosim-isaaclab` | `0.9.3` | 3.12 | 需要兼容的 Isaac Lab 3.0 / Isaac Sim 6.0 环境 |
 | `unirobosim-mujoco` | `0.9.0` | 3.12 | Provider 当前固定 MuJoCo 3.11.0 |
@@ -160,6 +160,57 @@ fastsim run examples/quickstart/run.yaml --duration 2 --json
 | `control` | 默认控制对象和控制源插件实例之间的优先级 |
 | `plugins` | 本次 Run 选择的已安装插件实例 |
 | `overrides` | 带来源记录的显式配置覆盖 |
+
+## 直接开发仿真应用
+
+需要自行编写完整仿真应用的开发者，可以直接使用异步
+`FastSimApplication`，不必先实现 Plugin：
+
+```python
+import asyncio
+import fastsim
+
+
+async def main() -> None:
+    async with fastsim.app("run.yaml") as simulation:
+        await simulation.start()
+        targets = await simulation.control.targets()
+        print([(item.entity_id, item.resource_group) for item in targets])
+
+        operation = await simulation.control.submit_joints(
+            actor="droid",
+            group="arm",
+            path=[
+                [0.0, -0.4, 0.0, -2.0, 0.0, 1.6, 0.8],
+                [0.2, -0.2, 0.1, -1.8, 0.1, 1.4, 0.6],
+            ],
+            dt=1.0 / 60.0,
+            timeout=10.0,
+        )
+        print(await operation.status())
+        result = await operation.result()
+        await operation.release()
+        print(result.status)
+
+
+asyncio.run(main())
+```
+
+这一门面提供异步生命周期、一致的 World/Observation 状态、Scene/Frame/规划几何
+查询、紧凑 RGB 与粒子流体查询、控制目标发现、Joint Path、通用多资源物理 Track，
+以及明确的 operation `status/result/cancel/release`。它不暴露仿真器原生句柄，也不
+引入 pick、place、规划等任务语义。
+
+可选的 `fastsim-plugin-server` 包把同一套门面开放为 `fastsim-http/1`：
+
+```bash
+pip install fastsim-plugin-server
+fastsim-server run.yaml --host 127.0.0.1 --port 8000
+```
+
+控制接口返回 `202 Accepted` 与 operation ID，因此 HTTP 调用同样是异步的。非本机
+监听必须同时启用 HTTPS 与 Bearer Token 鉴权。精确传输 Schema 可在服务启动后通过
+`/api/v1/docs` 查看。
 
 ## 配置模型
 

@@ -1,0 +1,1483 @@
+"""Asynchronous, backend-neutral facade for directly developed simulation apps."""
+
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import math
+import time
+import uuid
+from collections.abc import Mapping, Sequence
+from contextlib import suppress
+from dataclasses import dataclass, replace
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any, cast
+
+from fastsim.api.authority import ApplicationAuthority, normalize_application_authority
+from fastsim.api.frames import FrameQuery, FrameQueryError
+from fastsim.api.geometry import GeometryQuery, GeometryRepresentation, SceneGeometryError
+from fastsim.api.scene import SceneQuery, SceneQueryError
+from fastsim.api.services import ControlCommandSpaceDescriptor, ControlTargetDescriptor, RunInfoSnapshot
+from fastsim.api.simulation import (
+    CameraRgbFrame,
+    ParticleFluidSnapshot,
+    SimulationQueryError,
+    SimulationQueryErrorCode,
+)
+from fastsim.api.snapshots import ApplicationSnapshot
+from fastsim.application.composition import CompositionRoot, RuntimeBundleFactory
+from fastsim.application.event_loop import ApplicationEventLoop
+from fastsim.application.services import ApplicationServiceGrant
+from fastsim.config import load_project
+from fastsim.control import (
+    ActuatorResource,
+    ChunkExecutionPolicy,
+    ChunkProgress,
+    ChunkResult,
+    ChunkStatus,
+    CommandSpaceId,
+    ControlChunk,
+    ControlContext,
+    ControlFrame,
+    ControllerId,
+    ControlProvenance,
+    ControlTrack,
+    InterpolationMode,
+    PreemptionPolicy,
+)
+from fastsim.plan import ExecutionPlan, FrozenDict, ScenarioPlan
+from fastsim.plugins.events import PluginHostSnapshot
+from fastsim.runtime import ObservationSnapshot, WorldStateSnapshot
+
+_MAX_PATH_FRAMES = 4096
+_MAX_TRACKS = 64
+_MAX_TOTAL_FRAMES = 16384
+_HEARTBEAT_PERIOD_SECONDS = 0.25
+_CLEANUP_TIMEOUT_SECONDS = 5.0
+_MAX_RETAINED_OPERATIONS = 1024
+
+
+@dataclass(frozen=True, slots=True)
+class ApplicationStateSnapshot:
+    """One coherent committed world/observation envelope."""
+
+    world: WorldStateSnapshot
+    observation: ObservationSnapshot
+
+    def __post_init__(self) -> None:
+        if type(self.world) is not WorldStateSnapshot or type(self.observation) is not ObservationSnapshot:
+            raise TypeError("application state requires exact portable snapshots")
+        world_envelope = (
+            self.world.run_id,
+            self.world.generation,
+            self.world.sim_tick,
+            self.world.sim_time_s,
+        )
+        observation_envelope = (
+            self.observation.run_id,
+            self.observation.generation,
+            self.observation.sim_tick,
+            self.observation.sim_time_s,
+        )
+        if world_envelope != observation_envelope:
+            raise ValueError("application world and observation snapshots must share one committed envelope")
+
+    @property
+    def run_id(self) -> str:
+        return self.world.run_id
+
+    @property
+    def generation(self) -> int:
+        return self.world.generation
+
+    @property
+    def sim_tick(self) -> int:
+        return self.world.sim_tick
+
+    @property
+    def sim_time_s(self) -> float:
+        return self.world.sim_time_s
+
+
+@dataclass(frozen=True, slots=True)
+class ApplicationControlStatus:
+    """Portable progress for one application-owned control operation."""
+
+    operation_id: str
+    chunk_id: str
+    status: ChunkStatus
+    done: bool
+    progress: ChunkProgress
+
+    def __post_init__(self) -> None:
+        if type(self.operation_id) is not str or not self.operation_id:
+            raise TypeError("application operation_id must be an exact non-empty string")
+        if type(self.chunk_id) is not str or not self.chunk_id:
+            raise TypeError("application chunk_id must be an exact non-empty string")
+        if type(self.status) is not ChunkStatus or type(self.done) is not bool:
+            raise TypeError("application control status is invalid")
+        if type(self.progress) is not ChunkProgress:
+            raise TypeError("application control progress must be exact")
+
+
+class ApplicationControlError(RuntimeError):
+    """Stable direct-application input or capability error."""
+
+    __slots__ = ("choices", "code", "message")
+
+    def __init__(self, code: str, message: str, *, choices: Sequence[str] = ()) -> None:
+        if type(code) is not str or not code or type(message) is not str or not message:
+            raise TypeError("application control errors require non-empty code and message")
+        canonical = tuple(sorted(set(choices), key=str.encode))
+        if len(canonical) > 64 or any(type(choice) is not str for choice in canonical):
+            raise TypeError("application control error choices are invalid")
+        self.code = code
+        self.message = message[:4096]
+        self.choices = canonical
+        super().__init__(self.message)
+        self.__cause__ = None
+        self.__context__ = None
+
+
+@dataclass(frozen=True, slots=True)
+class _PublicQueryFailure:
+    kind: str
+    code: str
+    message: str
+    run_id: str | None
+    generation: int | None
+    entity_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _PublicQueryOutcome:
+    value: object | None = None
+    failure: _PublicQueryFailure | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _PublicControlFailure:
+    code: str
+    message: str
+    choices: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _PublicControlOutcome:
+    value: object | None = None
+    failure: _PublicControlFailure | None = None
+    timed_out: bool = False
+
+
+@dataclass(slots=True)
+class _OwnedOperation:
+    operation_id: str
+    chunk: ControlChunk
+    session: object
+    submission: object
+    watcher: asyncio.Task[None]
+    terminal: asyncio.Future[ChunkResult]
+
+
+class _ApplicationControlManager:
+    """Application-loop-confined control transaction owner."""
+
+    def __init__(
+        self,
+        grant: ApplicationServiceGrant,
+        *,
+        run_id: str,
+        aliases: Mapping[str, str],
+    ) -> None:
+        self._grant = grant
+        self._run_id = run_id
+        self._aliases = MappingProxyType(dict(aliases))
+        self._session = None
+        self._session_lock = asyncio.Lock()
+        self._heartbeat: asyncio.Task[None] | None = None
+        self._operations: dict[str, _OwnedOperation] = {}
+        self._counter = 0
+        self._closed = False
+
+    @property
+    def descriptors(self) -> tuple[ControlTargetDescriptor, ...]:
+        return self._grant.descriptors
+
+    async def context(self, timeout: float | None = None) -> ControlContext:
+        session = await self._ensure_session(timeout)
+        return await session.observe(timeout)
+
+    async def submit_joints(
+        self,
+        *,
+        actor: str,
+        group: str,
+        path: Sequence[Sequence[float]],
+        dt: float,
+        preempt: bool,
+        timeout: float | None,
+    ) -> str:
+        descriptor = self._select_target(actor, group)
+        space = _joint_position_space(descriptor)
+        rows = _joint_path(path, len(space.axes))
+        interval = _positive_seconds(dt, "dt")
+        units = tuple(_single_axis_unit(axis.units, axis.name) for axis in space.axes)
+        frames = tuple(
+            ControlFrame(
+                time_from_start_s=index * interval,
+                axes=tuple(axis.name for axis in space.axes),
+                values=row,
+                units=units,
+            )
+            for index, row in enumerate(rows)
+        )
+        controller = _joint_controller(space)
+        track = ControlTrack(
+            track_id="application-track-placeholder",
+            resource=ActuatorResource(descriptor.entity_id, descriptor.resource_group),
+            controller=ControllerId(controller),
+            command_space=CommandSpaceId(space.command_space_id),
+            frames=frames,
+            interpolation=InterpolationMode.LINEAR,
+        )
+        return await self.submit_tracks((track,), preempt=preempt, timeout=timeout)
+
+    async def submit_tracks(
+        self,
+        tracks: Sequence[ControlTrack],
+        *,
+        preempt: bool,
+        timeout: float | None,
+    ) -> str:
+        if self._closed:
+            raise ApplicationControlError("CLOSED", "application control is closed") from None
+        if type(preempt) is not bool:
+            raise ApplicationControlError("INVALID_PREEMPT", "preempt must be boolean") from None
+        self._make_operation_room()
+        values = _tracks(tracks)
+        allowed = {ActuatorResource(descriptor.entity_id, descriptor.resource_group) for descriptor in self.descriptors}
+        unexpected = tuple(str(track.resource) for track in values if track.resource not in allowed)
+        if unexpected:
+            raise ApplicationControlError(
+                "TARGET_OUT_OF_SCOPE",
+                "one or more tracks address resources outside this Run",
+                choices=unexpected,
+            ) from None
+        for track in values:
+            _validate_track_required_semantics(track, self.descriptors)
+        session = await self._ensure_session(timeout)
+        context = await session.observe(timeout)
+        self._counter += 1
+        ordinal = self._counter
+        canonical_tracks = tuple(
+            replace(track, track_id=f"application-track-{ordinal:08d}-{index:02d}")
+            for index, track in enumerate(values)
+        )
+        chunk_id = f"application-chunk-{ordinal:08d}"
+        operation_id = f"application-operation-{ordinal:08d}"
+        chunk = ControlChunk(
+            run_id=context.run_id,
+            chunk_id=chunk_id,
+            session_id=session.session_id,
+            generation=context.generation,
+            dependency=context.dependency,
+            observation=context.observation_ref,
+            tracks=canonical_tracks,
+            execution=ChunkExecutionPolicy(
+                preemption=PreemptionPolicy.ALLOW if preempt else PreemptionPolicy.DENY,
+            ),
+            provenance=ControlProvenance(
+                producer="fastsim.application",
+                producer_version="1",
+                trace_id=f"application-trace-{ordinal:08d}",
+                details={"schema_version": "fastsim-application-control/1"},
+            ),
+        )
+        submission = await session.submit(chunk)
+        terminal: asyncio.Future[ChunkResult] = asyncio.get_running_loop().create_future()
+        watcher = asyncio.create_task(
+            self._watch_submission(submission, terminal),
+            name=f"fastsim-application-operation:{operation_id}",
+        )
+        operation = _OwnedOperation(operation_id, chunk, session, submission, watcher, terminal)
+        self._operations[operation_id] = operation
+        return operation_id
+
+    def release(self, operation_id: str) -> bool:
+        operation = self._operation(operation_id)
+        if not operation.submission.execution.done:
+            raise ApplicationControlError(
+                "OPERATION_RUNNING",
+                "a running operation cannot be released",
+            ) from None
+        self._operations.pop(operation_id, None)
+        return True
+
+    def status(self, operation_id: str) -> ApplicationControlStatus:
+        operation = self._operation(operation_id)
+        ticket = operation.submission.execution
+        progress = ticket.progress
+        return ApplicationControlStatus(
+            operation_id=operation.operation_id,
+            chunk_id=operation.chunk.chunk_id,
+            status=progress.status,
+            done=ticket.done,
+            progress=progress,
+        )
+
+    async def result(self, operation_id: str, timeout: float | None = None) -> ChunkResult:
+        operation = self._operation(operation_id)
+        normalized = _optional_timeout(timeout)
+        if normalized is None:
+            return await asyncio.shield(operation.terminal)
+        return await asyncio.wait_for(asyncio.shield(operation.terminal), normalized)
+
+    async def cancel(self, operation_id: str, timeout: float | None = None) -> bool:
+        operation = self._operation(operation_id)
+        if operation.submission.execution.done:
+            return False
+        normalized = _optional_timeout(timeout)
+        deadline = None if normalized is None else time.monotonic() + normalized
+        cancelled = False
+        with suppress(Exception):
+            ticket = await operation.session.cancel(operation.chunk.chunk_id, _remaining(deadline))
+            cancelled = await ticket.async_result(_remaining(deadline))
+        if not cancelled and not operation.submission.execution.done:
+            with suppress(Exception):
+                await operation.submission.wait_admitted_async(_remaining(deadline))
+            if not operation.submission.execution.done:
+                with suppress(Exception):
+                    ticket = await operation.session.cancel(operation.chunk.chunk_id, _remaining(deadline))
+                    cancelled = await ticket.async_result(_remaining(deadline)) or cancelled
+        if not operation.submission.execution.done:
+            with suppress(Exception):
+                await self.result(operation_id, _remaining(deadline))
+        return cancelled
+
+    async def close(self, timeout: float | None = None) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        normalized = _optional_timeout(timeout)
+        budget = _CLEANUP_TIMEOUT_SECONDS if normalized is None else normalized
+        deadline = time.monotonic() + budget
+        heartbeat, self._heartbeat = self._heartbeat, None
+        if heartbeat is not None:
+            heartbeat.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await heartbeat
+        for operation_id in tuple(self._operations):
+            with suppress(Exception):
+                await self.cancel(operation_id, _remaining(deadline))
+        for operation in self._operations.values():
+            if not operation.watcher.done():
+                operation.watcher.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await operation.watcher
+        session, self._session = self._session, None
+        if session is not None:
+            with suppress(Exception):
+                await session.close(_remaining(deadline))
+
+    async def _ensure_session(self, timeout: float | None) -> Any:
+        if self._closed:
+            raise ApplicationControlError("CLOSED", "application control is closed") from None
+        if self._grant.control is None:
+            raise ApplicationControlError("NO_CONTROL_TARGETS", "this Run has no actuator resources") from None
+        async with self._session_lock:
+            if self._session is None or self._session.closed:
+                self._session = await self._grant.control.open_session(timeout)
+                self._heartbeat = asyncio.create_task(
+                    self._heartbeat_loop(),
+                    name=f"fastsim-application-heartbeat:{self._run_id}",
+                )
+            return self._session
+
+    async def _heartbeat_loop(self) -> None:
+        try:
+            while not self._closed:
+                await asyncio.sleep(_HEARTBEAT_PERIOD_SECONDS)
+                session = self._session
+                if session is not None and not session.closed:
+                    ticket = await session.heartbeat(_CLEANUP_TIMEOUT_SECONDS)
+                    await ticket.async_result(_CLEANUP_TIMEOUT_SECONDS)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return
+
+    async def _watch_submission(self, submission: Any, terminal: asyncio.Future[ChunkResult]) -> None:
+        try:
+            with suppress(Exception):
+                await submission.wait_admitted_async()
+            # Admission rejection still completes the long-lived execution
+            # ticket with its portable terminal result.
+            result = await submission.wait_result_async()
+            if not terminal.done():
+                terminal.set_result(result)
+        except asyncio.CancelledError:
+            if not terminal.done():
+                terminal.cancel()
+            raise
+        except BaseException as error:
+            if not terminal.done():
+                terminal.set_exception(error)
+
+    def _select_target(self, actor: str, group: str) -> ControlTargetDescriptor:
+        if type(actor) is not str or not actor or type(group) is not str or not group:
+            raise ApplicationControlError("INVALID_TARGET", "actor and group must be non-empty strings") from None
+        entity_id = self._aliases.get(actor, actor)
+        matches = tuple(
+            descriptor
+            for descriptor in self.descriptors
+            if descriptor.entity_id == entity_id and descriptor.resource_group == group
+        )
+        if len(matches) == 1:
+            return matches[0]
+        choices = tuple(f"{item.entity_id}:{item.resource_group}" for item in self.descriptors)
+        raise ApplicationControlError(
+            "TARGET_NOT_FOUND",
+            f"no unique control target matches actor={actor!r}, group={group!r}",
+            choices=choices,
+        ) from None
+
+    def _operation(self, operation_id: str) -> _OwnedOperation:
+        if type(operation_id) is not str or not operation_id:
+            raise ApplicationControlError("INVALID_OPERATION_ID", "operation_id must be non-empty") from None
+        try:
+            return self._operations[operation_id]
+        except KeyError:
+            raise ApplicationControlError("OPERATION_NOT_FOUND", "control operation does not exist") from None
+
+    def _make_operation_room(self) -> None:
+        if len(self._operations) < _MAX_RETAINED_OPERATIONS:
+            return
+        for operation_id, operation in tuple(self._operations.items()):
+            if operation.submission.execution.done:
+                self._operations.pop(operation_id, None)
+                if len(self._operations) < _MAX_RETAINED_OPERATIONS:
+                    return
+        raise ApplicationControlError(
+            "OPERATION_CAPACITY",
+            "too many live application control operations",
+        ) from None
+
+
+class ApplicationControlOperation:
+    """Stable non-blocking handle; cancellation linearizes through ControlService."""
+
+    __slots__ = ("_application", "operation_id")
+
+    def __init__(self, application: FastSimApplication, operation_id: str) -> None:
+        self._application = application
+        self.operation_id = operation_id
+
+    async def status(self) -> ApplicationControlStatus:
+        return await self._application._control_status(self.operation_id)
+
+    async def result(self, timeout: float | None = None) -> ChunkResult:
+        effective_timeout = self._application._effective_timeout(timeout)
+        try:
+            if effective_timeout is None:
+                return await self._application._control_result(self.operation_id, None)
+            async with asyncio.timeout(effective_timeout):
+                return await self._application._control_result(self.operation_id, None)
+        except TimeoutError:
+            # A timed-out wait must not leave an unseen Chunk driving the
+            # simulator after the application caller has moved on.
+            with suppress(Exception):
+                await asyncio.shield(self.cancel(_CLEANUP_TIMEOUT_SECONDS))
+            raise
+        except asyncio.CancelledError:
+            # ApplicationEventLoop waits are deliberately detached. Explicitly
+            # issue and drain authority cancellation before propagating caller
+            # cancellation so no hidden Chunk keeps driving the simulator.
+            with suppress(Exception):
+                await asyncio.shield(self.cancel(_CLEANUP_TIMEOUT_SECONDS))
+            raise
+
+    async def cancel(self, timeout: float | None = None) -> bool:
+        return await self._application._control_cancel(self.operation_id, timeout)
+
+    async def release(self) -> bool:
+        return await self._application._control_release(self.operation_id)
+
+
+class ApplicationControlClient:
+    """Physical direct-control surface for joint paths and generic tracks."""
+
+    __slots__ = ("_application",)
+
+    def __init__(self, application: FastSimApplication) -> None:
+        self._application = application
+
+    async def targets(self) -> tuple[ControlTargetDescriptor, ...]:
+        manager = await self._application._manager()
+        return manager.descriptors
+
+    async def state(self, timeout: float | None = None) -> ControlContext:
+        manager = await self._application._manager()
+        effective_timeout = self._application._effective_timeout(timeout)
+        return cast(ControlContext, await self._application._invoke_control(manager.context(effective_timeout)))
+
+    async def submit_joints(
+        self,
+        *,
+        actor: str,
+        group: str,
+        path: Sequence[Sequence[float]],
+        dt: float,
+        preempt: bool = False,
+        timeout: float | None = None,
+    ) -> ApplicationControlOperation:
+        manager = await self._application._manager()
+        effective_timeout = self._application._effective_timeout(timeout)
+        operation_id = await self._application._submit_control(
+            manager.submit_joints(
+                actor=actor,
+                group=group,
+                path=path,
+                dt=dt,
+                preempt=preempt,
+                timeout=effective_timeout,
+            )
+        )
+        return ApplicationControlOperation(self._application, operation_id)
+
+    async def joints(self, **kwargs: Any) -> ChunkResult:
+        operation = await self.submit_joints(**kwargs)
+        try:
+            return await operation.result(kwargs.get("timeout"))
+        finally:
+            with suppress(asyncio.CancelledError, Exception):
+                await asyncio.shield(operation.release())
+
+    async def submit_tracks(
+        self,
+        tracks: Sequence[ControlTrack],
+        *,
+        preempt: bool = False,
+        timeout: float | None = None,
+    ) -> ApplicationControlOperation:
+        manager = await self._application._manager()
+        effective_timeout = self._application._effective_timeout(timeout)
+        operation_id = await self._application._submit_control(
+            manager.submit_tracks(tracks, preempt=preempt, timeout=effective_timeout)
+        )
+        return ApplicationControlOperation(self._application, operation_id)
+
+    async def tracks(
+        self,
+        tracks: Sequence[ControlTrack],
+        *,
+        preempt: bool = False,
+        timeout: float | None = None,
+    ) -> ChunkResult:
+        operation = await self.submit_tracks(tracks, preempt=preempt, timeout=timeout)
+        try:
+            return await operation.result(timeout)
+        finally:
+            with suppress(asyncio.CancelledError, Exception):
+                await asyncio.shield(operation.release())
+
+
+class _ApplicationReadClient:
+    __slots__ = ("_application", "_service")
+
+    def __init__(self, application: FastSimApplication, service: str) -> None:
+        self._application = application
+        self._service = service
+
+    async def _call(self, method: str, *args: object, **kwargs: object) -> Any:
+        await self._application._ensure_prepared()
+
+        async def invoke() -> Any:
+            grant = await self._application._root_required().application_services_async()
+            service = getattr(grant, self._service)
+            result = getattr(service, method)(*args, **kwargs)
+            return await result if asyncio.iscoroutine(result) else result
+
+        return await self._application._invoke_query(invoke())
+
+
+class ApplicationSceneClient(_ApplicationReadClient):
+    def __init__(self, application: FastSimApplication) -> None:
+        super().__init__(application, "scene")
+
+    async def catalog(self, query: SceneQuery | None = None):
+        return await self._call("catalog", query)
+
+    async def state(self, query: SceneQuery | None = None):
+        return await self._call("state", query)
+
+
+class ApplicationFrameClient(_ApplicationReadClient):
+    def __init__(self, application: FastSimApplication) -> None:
+        super().__init__(application, "frames")
+
+    async def catalog(self, query: FrameQuery | None = None):
+        return await self._call("catalog", query)
+
+    async def lookup(
+        self,
+        target_frame: str,
+        source_frame: str,
+        *,
+        generation: int | None = None,
+    ):
+        return await self._call("lookup", target_frame, source_frame, generation=generation)
+
+    async def transform(
+        self,
+        source_frame: str,
+        target_frame: str,
+        *,
+        generation: int | None = None,
+    ):
+        """Return ``target_frame_T_source_frame`` for explicit source/target order."""
+
+        return await self.lookup(target_frame, source_frame, generation=generation)
+
+
+class ApplicationGeometryResource:
+    """Async owner-loop proxy for one provider-owned geometry resource lease."""
+
+    __slots__ = ("_application", "_closed", "_resource")
+
+    def __init__(self, application: FastSimApplication, resource: object) -> None:
+        self._application = application
+        self._resource = resource
+        self._closed = False
+
+    async def descriptor(self):
+        async def read():
+            if self._closed:
+                raise RuntimeError("application geometry resource is closed")
+            return self._resource.descriptor
+
+        return await self._application._invoke_query(read())
+
+    async def read(self, offset: int = 0, length: int | None = None) -> bytes:
+        async def read_bytes() -> bytes:
+            if self._closed:
+                raise RuntimeError("application geometry resource is closed")
+            return self._resource.read(offset, length)
+
+        return cast(bytes, await self._application._invoke_query(read_bytes()))
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+
+        async def close_owned() -> None:
+            self._resource.close()
+
+        try:
+            await self._application._invoke_query(close_owned())
+        finally:
+            self._closed = True
+
+    async def __aenter__(self) -> ApplicationGeometryResource:
+        if self._closed:
+            raise RuntimeError("application geometry resource is closed")
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.close()
+
+
+class ApplicationGeometryClient(_ApplicationReadClient):
+    def __init__(self, application: FastSimApplication) -> None:
+        super().__init__(application, "geometry")
+
+    async def capabilities(self):
+        await self._application._ensure_prepared()
+
+        async def read():
+            grant = await self._application._root_required().application_services_async()
+            return grant.geometry.capabilities
+
+        return await self._application._invoke_query(read())
+
+    async def catalog(self, query: GeometryQuery | None = None):
+        return await self._call("catalog", query)
+
+    async def transforms(self, query: GeometryQuery | None = None):
+        return await self._call("transforms", query)
+
+    async def resolve(
+        self,
+        geometry_id: str,
+        representation: GeometryRepresentation | str | None = None,
+    ):
+        resource = await self._call("resolve", geometry_id, representation)
+        return ApplicationGeometryResource(self._application, resource)
+
+
+@dataclass(frozen=True, slots=True)
+class ApplicationScenarioView:
+    """Immutable Scenario data exactly as frozen into the Run."""
+
+    source: FrozenDict[str, object]
+    scene: FrozenDict[str, object]
+    behavior: FrozenDict[str, object] | None
+    evaluation: FrozenDict[str, object] | None
+    digest: str
+
+
+class FastSimApplication:
+    """Asynchronous facade for one immutable direct-development Run."""
+
+    __slots__ = (
+        "_authority",
+        "_closed",
+        "_control",
+        "_default_timeout",
+        "_factory_options",
+        "_frames",
+        "_geometry",
+        "_loop",
+        "_manager_init_lock",
+        "_manager_value",
+        "_open_lock",
+        "_plan",
+        "_root",
+        "_scene",
+        "_snapshot_cache",
+    )
+
+    def __init__(
+        self,
+        plan: ExecutionPlan,
+        *,
+        authority: ApplicationAuthority | str = ApplicationAuthority.EXCLUSIVE,
+        timeout: float | None = None,
+        _factory_options: Mapping[str, object] | None = None,
+    ) -> None:
+        if type(plan) is not ExecutionPlan:
+            raise TypeError("FastSimApplication requires an exact ExecutionPlan")
+        self._plan = plan
+        self._authority = normalize_application_authority(authority)
+        self._factory_options = dict(_factory_options or {})
+        self._default_timeout = _optional_timeout(timeout)
+        self._loop: ApplicationEventLoop | None = None
+        self._root: CompositionRoot | None = None
+        self._snapshot_cache: ApplicationSnapshot | None = None
+        self._manager_value: _ApplicationControlManager | None = None
+        self._manager_init_lock: asyncio.Lock | None = None
+        self._closed = False
+        self._open_lock = asyncio.Lock()
+        self._control = ApplicationControlClient(self)
+        self._scene = ApplicationSceneClient(self)
+        self._frames = ApplicationFrameClient(self)
+        self._geometry = ApplicationGeometryClient(self)
+
+    @property
+    def run_id(self) -> str:
+        return self._root_required().run_id
+
+    @property
+    def plan_digest(self) -> str:
+        return self._plan.digest
+
+    @property
+    def authority(self) -> ApplicationAuthority:
+        return self._authority
+
+    @property
+    def control(self) -> ApplicationControlClient:
+        return self._control
+
+    @property
+    def scene(self) -> ApplicationSceneClient:
+        return self._scene
+
+    @property
+    def frames(self) -> ApplicationFrameClient:
+        return self._frames
+
+    @property
+    def geometry(self) -> ApplicationGeometryClient:
+        return self._geometry
+
+    @property
+    def scenario(self) -> ApplicationScenarioView:
+        scenario = self._plan.scenario
+        return ApplicationScenarioView(
+            source=cast(FrozenDict[str, object], scenario.source),
+            scene=cast(FrozenDict[str, object], scenario.scene),
+            behavior=cast(FrozenDict[str, object] | None, scenario.behavior),
+            evaluation=cast(FrozenDict[str, object] | None, scenario.evaluation),
+            digest=scenario.digest,
+        )
+
+    async def open(self, timeout: float | None = None) -> FastSimApplication:
+        effective_timeout = self._effective_timeout(timeout)
+        async with self._open_lock:
+            if self._closed:
+                raise RuntimeError("FastSimApplication is closed")
+            if self._root is not None:
+                return self
+            run_id = uuid.uuid4().hex
+            loop = ApplicationEventLoop(run_id)
+
+            def open_owned() -> CompositionRoot:
+                loop.start(effective_timeout)
+                return loop.run(
+                    CompositionRoot.open_plan(
+                        self._plan,
+                        run_id=run_id,
+                        application_enabled=True,
+                        application_authority=self._authority,
+                        **self._factory_options,
+                    ),
+                    effective_timeout,
+                )
+
+            task = asyncio.create_task(asyncio.to_thread(open_owned))
+            try:
+                root = await asyncio.shield(task)
+            except asyncio.CancelledError:
+                with suppress(Exception):
+                    root = await asyncio.shield(task)
+                    loop.run(root.close(effective_timeout), effective_timeout)
+                    loop.close(effective_timeout)
+                raise
+            except BaseException:
+                with suppress(Exception):
+                    loop.close(effective_timeout)
+                raise
+            self._loop = loop
+            self._root = root
+            self._snapshot_cache = root.snapshot
+            return self
+
+    async def prepare(self, timeout: float | None = None) -> ApplicationSnapshot:
+        effective_timeout = self._effective_timeout(timeout)
+        await self.open(effective_timeout)
+        snapshot = await self._invoke(self._root_required().prepare(effective_timeout))
+        self._snapshot_cache = snapshot
+        await self._manager()
+        return snapshot
+
+    async def start(self, timeout: float | None = None) -> ApplicationSnapshot:
+        effective_timeout = self._effective_timeout(timeout)
+        await self.open(effective_timeout)
+        snapshot = await self._invoke(self._root_required().start(effective_timeout))
+        self._snapshot_cache = snapshot
+        await self._manager()
+        return snapshot
+
+    async def pause(self, timeout: float | None = None) -> ApplicationSnapshot:
+        return await self._lifecycle("pause", timeout)
+
+    async def resume(self, timeout: float | None = None) -> ApplicationSnapshot:
+        return await self._lifecycle("resume", timeout)
+
+    async def single_step(self, timeout: float | None = None) -> ApplicationSnapshot:
+        return await self._lifecycle("single_step", timeout)
+
+    async def reset(self, timeout: float | None = None) -> ApplicationSnapshot:
+        return await self._lifecycle("reset", timeout)
+
+    async def stop(self, timeout: float | None = None) -> ApplicationSnapshot:
+        effective_timeout = self._effective_timeout(timeout)
+        if self._root is None:
+            await self.open(effective_timeout)
+        await self._close_manager(effective_timeout)
+        snapshot = await self._invoke(self._root_required().stop(effective_timeout))
+        self._snapshot_cache = snapshot
+        return snapshot
+
+    async def snapshot(self) -> ApplicationSnapshot:
+        await self.open()
+        snapshot = await self._invoke(self._root_required().snapshot_async())
+        self._snapshot_cache = snapshot
+        return snapshot
+
+    async def plugin_status(self) -> PluginHostSnapshot | None:
+        await self.open()
+        return await self._invoke(self._root_required().plugin_status_async())
+
+    async def run_info(self) -> RunInfoSnapshot:
+        """Return immutable public identity for this direct Run."""
+
+        await self.open()
+        return RunInfoSnapshot(
+            run_id=self.run_id,
+            plan_digest=self._plan.digest,
+            name=self._plan.name,
+            backend=self._plan.backend,
+        )
+
+    async def state(self) -> ApplicationStateSnapshot:
+        await self._ensure_prepared()
+        world, observation = await self._invoke(self._root_required().committed_state_async())
+        return ApplicationStateSnapshot(world, observation)
+
+    async def camera_rgb(self, entity_id: str, timeout: float | None = None) -> CameraRgbFrame:
+        await self._ensure_prepared()
+        effective_timeout = self._effective_timeout(timeout)
+
+        async def query() -> CameraRgbFrame:
+            service = await self._root_required().simulation_query_async()
+            return service.camera_rgb(entity_id, effective_timeout)
+
+        return cast(CameraRgbFrame, await self._invoke_query(query()))
+
+    async def particle_fluid(
+        self,
+        entity_id: str,
+        timeout: float | None = None,
+    ) -> ParticleFluidSnapshot:
+        await self._ensure_prepared()
+        effective_timeout = self._effective_timeout(timeout)
+
+        async def query() -> ParticleFluidSnapshot:
+            service = await self._root_required().simulation_query_async()
+            return service.particle_fluid(entity_id, effective_timeout)
+
+        return cast(ParticleFluidSnapshot, await self._invoke_query(query()))
+
+    async def close(self, timeout: float | None = None) -> ApplicationSnapshot | None:
+        effective_timeout = self._effective_timeout(timeout)
+        async with self._open_lock:
+            if self._closed:
+                return self._snapshot_cache
+            self._closed = True
+            root, loop = self._root, self._loop
+            if root is None or loop is None:
+                return self._snapshot_cache
+            primary: BaseException | None = None
+            with suppress(Exception):
+                await self._close_manager(effective_timeout)
+            try:
+                self._snapshot_cache = await self._invoke(root.close(effective_timeout))
+            except BaseException as error:
+                primary = error
+                self._snapshot_cache = root.snapshot
+            try:
+                await asyncio.to_thread(loop.close, effective_timeout)
+            except BaseException as error:
+                if primary is None:
+                    primary = error
+                else:
+                    with suppress(Exception):
+                        primary.add_note(f"additional application-loop cleanup failure: {type(error).__name__}")
+            self._root = None
+            self._loop = None
+            if primary is not None:
+                raise primary
+            return self._snapshot_cache
+
+    async def __aenter__(self) -> FastSimApplication:
+        return await self.open()
+
+    async def __aexit__(
+        self,
+        _exception_type: type[BaseException] | None,
+        exception: BaseException | None,
+        _traceback: object,
+    ) -> None:
+        if exception is None:
+            await self.close()
+            return
+        try:
+            await self.close()
+        except BaseException as cleanup_error:
+            with suppress(Exception):
+                exception.add_note(f"FastSimApplication cleanup failed: {type(cleanup_error).__name__}")
+
+    async def _lifecycle(self, operation: str, timeout: float | None) -> ApplicationSnapshot:
+        effective_timeout = self._effective_timeout(timeout)
+        await self.open(effective_timeout)
+        snapshot = await self._invoke(getattr(self._root_required(), operation)(effective_timeout))
+        self._snapshot_cache = snapshot
+        return snapshot
+
+    async def _ensure_prepared(self) -> None:
+        snapshot = await self.snapshot()
+        if snapshot.runtime.generation <= 0:
+            await self.prepare()
+
+    async def _manager(self) -> _ApplicationControlManager:
+        await self._ensure_prepared()
+        manager = self._manager_value
+        if manager is not None:
+            return manager
+
+        async def get_or_create() -> _ApplicationControlManager:
+            lock = self._manager_init_lock
+            if lock is None:
+                lock = asyncio.Lock()
+                self._manager_init_lock = lock
+            async with lock:
+                current = self._manager_value
+                if current is None:
+                    grant = await self._root_required().application_services_async()
+                    current = _ApplicationControlManager(
+                        grant,
+                        run_id=self._root_required().run_id,
+                        aliases=_scenario_aliases(self._plan.scenario, grant.descriptors),
+                    )
+                    self._manager_value = current
+                return current
+
+        return await self._invoke(get_or_create())
+
+    async def _close_manager(self, timeout: float | None) -> None:
+        if self._loop is None:
+            return
+
+        async def close_owned() -> None:
+            lock = self._manager_init_lock
+            if lock is None:
+                lock = asyncio.Lock()
+                self._manager_init_lock = lock
+            async with lock:
+                manager = self._manager_value
+                if manager is not None:
+                    await manager.close(timeout)
+                    self._manager_value = None
+
+        await self._invoke(close_owned())
+
+    async def _submit_control(self, operation) -> str:
+        """Submit with cancellation recovery so an unseen Chunk cannot survive."""
+
+        loop = self._loop
+        if loop is None:
+            operation.close()
+            raise RuntimeError("FastSimApplication is not open")
+        registered: concurrent.futures.Future[tuple[str | None, tuple[str, str, tuple[str, ...]] | None]] = (
+            concurrent.futures.Future()
+        )
+        cancel_requested: concurrent.futures.Future[None] = concurrent.futures.Future()
+
+        async def submit_owned() -> str:
+            try:
+                operation_id = await operation
+            except ApplicationControlError as error:
+                if not registered.done():
+                    registered.set_result((None, (error.code, error.message, error.choices)))
+                raise
+            except BaseException:
+                if not registered.done():
+                    registered.set_result((None, None))
+                raise
+            if not registered.done():
+                registered.set_result((operation_id, None))
+            if cancel_requested.done():
+                manager = self._manager_value
+                if manager is not None:
+                    with suppress(Exception):
+                        await manager.cancel(operation_id, _CLEANUP_TIMEOUT_SECONDS)
+            return operation_id
+
+        bridge = loop.submit(submit_owned())
+        try:
+            operation_id, control_error = await asyncio.wrap_future(registered)
+            if control_error is not None:
+                code, message, choices = control_error
+                raise ApplicationControlError(code, message, choices=choices) from None
+            if operation_id is None:
+                return await asyncio.wrap_future(bridge)
+            return operation_id
+        except asyncio.CancelledError:
+            if not cancel_requested.done():
+                cancel_requested.set_result(None)
+            operation_id: str | None = None
+            with suppress(asyncio.CancelledError, Exception):
+                operation_id, _ = await asyncio.wait_for(
+                    asyncio.shield(asyncio.wrap_future(registered)),
+                    timeout=_CLEANUP_TIMEOUT_SECONDS,
+                )
+            if operation_id is not None:
+                with suppress(Exception):
+                    await asyncio.shield(self._control_cancel(operation_id, _CLEANUP_TIMEOUT_SECONDS))
+            raise
+        except BaseException:
+            if not registered.done():
+                operation.close()
+            raise
+
+    async def _control_status(self, operation_id: str) -> ApplicationControlStatus:
+        manager = await self._manager()
+
+        async def read() -> ApplicationControlStatus:
+            return manager.status(operation_id)
+
+        return cast(ApplicationControlStatus, await self._invoke_control(read()))
+
+    async def _control_result(self, operation_id: str, timeout: float | None) -> ChunkResult:
+        manager = await self._manager()
+        return cast(ChunkResult, await self._invoke_control(manager.result(operation_id, _optional_timeout(timeout))))
+
+    async def _control_cancel(self, operation_id: str, timeout: float | None) -> bool:
+        manager = await self._manager()
+        return cast(bool, await self._invoke_control(manager.cancel(operation_id, self._effective_timeout(timeout))))
+
+    async def _control_release(self, operation_id: str) -> bool:
+        manager = await self._manager()
+
+        async def release() -> bool:
+            return manager.release(operation_id)
+
+        return cast(bool, await self._invoke_control(release()))
+
+    async def _invoke_control(self, coroutine) -> object:
+        """Preserve stable control failures across the owner-loop boundary."""
+
+        if self._loop is None:
+            coroutine.close()
+            raise RuntimeError("FastSimApplication is not open")
+
+        async def capture() -> _PublicControlOutcome:
+            try:
+                return _PublicControlOutcome(value=await coroutine)
+            except ApplicationControlError as error:
+                return _PublicControlOutcome(failure=_PublicControlFailure(error.code, error.message, error.choices))
+            except TimeoutError:
+                return _PublicControlOutcome(timed_out=True)
+
+        outcome = cast(_PublicControlOutcome, await self._invoke(capture()))
+        if outcome.failure is not None:
+            failure = outcome.failure
+            raise ApplicationControlError(
+                failure.code,
+                failure.message,
+                choices=failure.choices,
+            ) from None
+        if outcome.timed_out:
+            raise TimeoutError("application control operation timed out") from None
+        return outcome.value
+
+    async def _invoke_query(self, coroutine) -> object:
+        """Detach and reconstruct typed query failures outside the owner loop."""
+
+        if self._loop is None:
+            coroutine.close()
+            raise RuntimeError("FastSimApplication is not open")
+
+        async def capture() -> _PublicQueryOutcome:
+            try:
+                return _PublicQueryOutcome(value=await coroutine)
+            except SceneQueryError as error:
+                return _PublicQueryOutcome(failure=_planning_query_failure("scene", error))
+            except FrameQueryError as error:
+                return _PublicQueryOutcome(failure=_planning_query_failure("frame", error))
+            except SceneGeometryError as error:
+                return _PublicQueryOutcome(failure=_planning_query_failure("geometry", error))
+            except SimulationQueryError as error:
+                return _PublicQueryOutcome(
+                    failure=_PublicQueryFailure(
+                        kind="simulation",
+                        code=error.code.value,
+                        message=error.message,
+                        run_id=error.run_id,
+                        generation=error.generation,
+                        entity_id=error.entity_id,
+                    )
+                )
+
+        outcome = cast(_PublicQueryOutcome, await self._invoke(capture()))
+        if outcome.failure is None:
+            return outcome.value
+        failure = outcome.failure
+        if failure.kind == "scene":
+            raise SceneQueryError(
+                failure.code,
+                failure.message,
+                run_id=failure.run_id,
+                generation=failure.generation,
+            ) from None
+        if failure.kind == "frame":
+            raise FrameQueryError(
+                failure.code,
+                failure.message,
+                run_id=failure.run_id,
+                generation=failure.generation,
+            ) from None
+        if failure.kind == "geometry":
+            raise SceneGeometryError(
+                failure.code,
+                failure.message,
+                run_id=failure.run_id,
+                generation=failure.generation,
+            ) from None
+        if failure.kind == "simulation":
+            raise SimulationQueryError(
+                SimulationQueryErrorCode(failure.code),
+                failure.message,
+                run_id=failure.run_id,
+                generation=failure.generation,
+                entity_id=failure.entity_id,
+            ) from None
+        raise RuntimeError("application query returned an invalid failure envelope") from None
+
+    async def _invoke(self, coroutine):
+        loop = self._loop
+        if loop is None:
+            coroutine.close()
+            raise RuntimeError("FastSimApplication is not open")
+        future = loop.submit(coroutine)
+        return await asyncio.wrap_future(future)
+
+    def _root_required(self) -> CompositionRoot:
+        root = self._root
+        if root is None:
+            raise RuntimeError("FastSimApplication is not open")
+        return root
+
+    def _effective_timeout(self, timeout: float | None) -> float | None:
+        return self._default_timeout if timeout is None else _optional_timeout(timeout)
+
+
+def application_plan(
+    plan: ExecutionPlan,
+    *,
+    authority: ApplicationAuthority | str = ApplicationAuthority.EXCLUSIVE,
+    timeout: float | None = None,
+) -> FastSimApplication:
+    """Create a lazy asynchronous application from one compiled Plan."""
+
+    return FastSimApplication(plan, authority=authority, timeout=timeout)
+
+
+def _application_plan(
+    plan: ExecutionPlan,
+    *,
+    authority: ApplicationAuthority | str = ApplicationAuthority.EXCLUSIVE,
+    timeout: float | None = None,
+    runtime_bundle_factory: RuntimeBundleFactory | None = None,
+    registry_factory=None,
+    broker_factory=None,
+    host_factory=None,
+    host_options=None,
+) -> FastSimApplication:
+    """Private factory-injection seam for isolated application tests."""
+
+    options: dict[str, object] = {}
+    if runtime_bundle_factory is not None:
+        options["runtime_bundle_factory"] = runtime_bundle_factory
+    if registry_factory is not None:
+        options["registry_factory"] = registry_factory
+    if broker_factory is not None:
+        options["broker_factory"] = broker_factory
+    if host_factory is not None:
+        options["host_factory"] = host_factory
+    if host_options is not None:
+        options["host_options"] = host_options
+    return FastSimApplication(
+        plan,
+        authority=authority,
+        timeout=timeout,
+        _factory_options=options,
+    )
+
+
+def application(
+    path: str | Path,
+    lock: str | Path | None = None,
+    *,
+    authority: ApplicationAuthority | str = ApplicationAuthority.EXCLUSIVE,
+    timeout: float | None = None,
+) -> FastSimApplication:
+    """Compile a project Run and return its lazy asynchronous application."""
+
+    context = load_project(path)
+    compiler = context.compiler()
+    compiled = compiler.compile_file(path) if lock is None else compiler.compile_locked(path, lock)
+    return application_plan(compiled.execution_plan, authority=authority, timeout=timeout)
+
+
+def _scenario_aliases(
+    scenario: ScenarioPlan,
+    descriptors: tuple[ControlTargetDescriptor, ...],
+) -> Mapping[str, str]:
+    canonical = {descriptor.entity_id for descriptor in descriptors}
+    candidates: dict[str, set[str]] = {}
+    for group in scenario.scene.values():
+        if not isinstance(group, FrozenDict):
+            continue
+        for alias, record in group.items():
+            if type(alias) is not str or not isinstance(record, FrozenDict):
+                continue
+            entity_id = record.get("id")
+            if type(entity_id) is str and entity_id in canonical:
+                candidates.setdefault(alias, set()).add(entity_id)
+    return MappingProxyType({alias: next(iter(values)) for alias, values in candidates.items() if len(values) == 1})
+
+
+def _planning_query_failure(kind: str, error: BaseException) -> _PublicQueryFailure:
+    """Copy only bounded public fields; never transfer an owner traceback."""
+
+    values = BaseException.__getattribute__(error, "__dict__")
+    code = values.get("code") if type(values) is dict else None
+    message = values.get("message") if type(values) is dict else None
+    run_id = values.get("run_id") if type(values) is dict else None
+    generation = values.get("generation") if type(values) is dict else None
+    if type(code) is not str or type(message) is not str:
+        code = "SERVICE_ACCESS_DENIED"
+        message = "application query returned an invalid public error"
+        run_id = None
+        generation = None
+    if run_id is not None and type(run_id) is not str:
+        run_id = None
+    if generation is not None and type(generation) is not int:
+        generation = None
+    return _PublicQueryFailure(kind, code, message, run_id, generation)
+
+
+def _joint_position_space(descriptor: ControlTargetDescriptor) -> ControlCommandSpaceDescriptor:
+    matches = tuple(space for space in descriptor.command_spaces if space.command_space_id == "joint.position@1")
+    if len(matches) != 1 or not matches[0].axes:
+        raise ApplicationControlError(
+            "NO_JOINT_POSITION_SPACE",
+            "target has no unique joint.position@1 command space",
+        ) from None
+    return matches[0]
+
+
+def _validate_track_required_semantics(
+    track: ControlTrack,
+    descriptors: tuple[ControlTargetDescriptor, ...],
+) -> None:
+    """Admit only the exact semantic contract advertised for this target space."""
+
+    targets = tuple(
+        descriptor
+        for descriptor in descriptors
+        if (descriptor.entity_id, descriptor.resource_group)
+        == (track.resource.entity_id.value, track.resource.group.value)
+    )
+    if len(targets) != 1:
+        raise ApplicationControlError(
+            "TARGET_OUT_OF_SCOPE",
+            "physical track resource does not map to one application control target",
+        ) from None
+    target = targets[0]
+    spaces = tuple(space for space in target.command_spaces if space.command_space_id == track.command_space.value)
+    if len(spaces) != 1:
+        raise ApplicationControlError(
+            "COMMAND_SPACE_NOT_AUTHORIZED",
+            "physical track command space is not authorized for its target",
+            choices=target.command_space_ids,
+        ) from None
+    required = spaces[0].required_semantics
+    required_keys = frozenset(required)
+    actual_keys = frozenset(track.semantics)
+    if actual_keys != required_keys:
+        raise ApplicationControlError(
+            "SEMANTICS_MISMATCH",
+            "physical track semantics keys must exactly match the target contract",
+            choices=tuple(required),
+        ) from None
+    for key, choices in required.items():
+        value = track.semantics[key]
+        if type(value) is not str or value not in choices:
+            raise ApplicationControlError(
+                "SEMANTICS_MISMATCH",
+                f"physical track semantics.{key} is not authorized",
+                choices=choices,
+            ) from None
+
+
+def _joint_controller(space: ControlCommandSpaceDescriptor) -> str:
+    if len(space.controller_ids) != 1:
+        raise ApplicationControlError(
+            "AMBIGUOUS_CONTROLLER",
+            "joint position target does not have one unambiguous controller",
+            choices=space.controller_ids,
+        ) from None
+    return space.controller_ids[0]
+
+
+def _single_axis_unit(units: tuple[str, ...], axis: str) -> str:
+    if len(units) != 1:
+        raise ApplicationControlError(
+            "AMBIGUOUS_UNITS",
+            f"joint axis {axis!r} does not have one unambiguous physical unit",
+            choices=units,
+        ) from None
+    return units[0]
+
+
+def _joint_path(value: Sequence[Sequence[float]], width: int) -> tuple[tuple[float, ...], ...]:
+    if isinstance(value, (str, bytes, bytearray)):
+        raise ApplicationControlError("INVALID_PATH", "joint path must be a sequence") from None
+    try:
+        rows = tuple(value)
+    except TypeError:
+        raise ApplicationControlError("INVALID_PATH", "joint path must be a sequence") from None
+    if not 1 <= len(rows) <= _MAX_PATH_FRAMES:
+        raise ApplicationControlError("INVALID_PATH", "joint path must contain 1..4096 waypoints") from None
+    result: list[tuple[float, ...]] = []
+    for row in rows:
+        if isinstance(row, (str, bytes, bytearray)):
+            raise ApplicationControlError("INVALID_PATH", "joint waypoint must be a numeric sequence") from None
+        try:
+            values = tuple(row)
+        except TypeError:
+            raise ApplicationControlError("INVALID_PATH", "joint waypoint must be a numeric sequence") from None
+        if len(values) != width:
+            raise ApplicationControlError(
+                "PATH_SHAPE_MISMATCH",
+                f"joint waypoint must contain exactly {width} values",
+            ) from None
+        converted: list[float] = []
+        for item in values:
+            if type(item) not in {int, float} or not math.isfinite(float(item)):
+                raise ApplicationControlError("INVALID_PATH", "joint waypoint values must be finite") from None
+            converted.append(float(item))
+        result.append(tuple(converted))
+    return tuple(result)
+
+
+def _tracks(value: Sequence[ControlTrack]) -> tuple[ControlTrack, ...]:
+    if isinstance(value, (str, bytes, bytearray)):
+        raise ApplicationControlError("INVALID_TRACKS", "tracks must be a sequence") from None
+    try:
+        tracks = tuple(value)
+    except TypeError:
+        raise ApplicationControlError("INVALID_TRACKS", "tracks must be a sequence") from None
+    if not 1 <= len(tracks) <= _MAX_TRACKS or any(type(track) is not ControlTrack for track in tracks):
+        raise ApplicationControlError("INVALID_TRACKS", "tracks must contain 1..64 ControlTrack values") from None
+    if len({track.resource for track in tracks}) != len(tracks):
+        raise ApplicationControlError("DUPLICATE_TRACK_TARGET", "tracks cannot overlap one actuator resource") from None
+    if sum(len(track.frames) for track in tracks) > _MAX_TOTAL_FRAMES:
+        raise ApplicationControlError("TOO_MANY_FRAMES", "tracks exceed the 16384-frame request limit") from None
+    return tracks
+
+
+def _positive_seconds(value: object, label: str) -> float:
+    if type(value) not in {int, float} or not math.isfinite(float(value)) or float(value) <= 0.0:
+        raise ApplicationControlError("INVALID_TIMING", f"{label} must be finite and positive") from None
+    return float(value)
+
+
+def _optional_timeout(value: object | None) -> float | None:
+    return None if value is None else _positive_seconds(value, "timeout")
+
+
+def _remaining(deadline: float | None) -> float | None:
+    return None if deadline is None else max(1.0e-9, deadline - time.monotonic())
+
+
+__all__ = (
+    "ApplicationAuthority",
+    "ApplicationControlClient",
+    "ApplicationControlError",
+    "ApplicationControlOperation",
+    "ApplicationControlStatus",
+    "ApplicationFrameClient",
+    "ApplicationGeometryClient",
+    "ApplicationGeometryResource",
+    "ApplicationScenarioView",
+    "ApplicationSceneClient",
+    "ApplicationStateSnapshot",
+    "FastSimApplication",
+    "application",
+    "application_plan",
+)

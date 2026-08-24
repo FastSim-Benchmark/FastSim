@@ -282,6 +282,7 @@ def project_execution_plan(
     plan: ExecutionPlan,
     *,
     base_seed: int | None = None,
+    planning_read_demand: bool | None = None,
 ) -> UniRoboSimProjection:
     """Validate and lower the first real-backend slice without loading a Provider."""
 
@@ -299,7 +300,11 @@ def project_execution_plan(
         raise _lowering_error("ExecutionPlan.control has an unsupported shape")
     if not isinstance(plan.plugins, FrozenDict):
         raise _lowering_error("ExecutionPlan.plugins must be an immutable mapping")
-    planning_reads_demanded = _planning_reads_demanded(plan.plugins)
+    if planning_read_demand is not None and type(planning_read_demand) is not bool:
+        raise _lowering_error("planning_read_demand must be boolean or null")
+    planning_reads_demanded = (
+        _planning_reads_demanded(plan.plugins) if planning_read_demand is None else planning_read_demand
+    )
 
     physics_hz = _positive_float(plan.runtime["physics_hz"], "runtime.physics_hz")
     control_hz = _positive_float(plan.runtime["control_hz"], "runtime.control_hz")

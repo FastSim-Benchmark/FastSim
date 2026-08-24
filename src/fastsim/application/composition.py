@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol
 
+from fastsim.api.authority import ApplicationAuthority, normalize_application_authority
 from fastsim.api.snapshots import (
     ApplicationFailureRecord,
     ApplicationSnapshot,
@@ -33,6 +34,7 @@ from fastsim.plugins.events import (
 from fastsim.plugins.host import PluginHost, PluginHostOptions, PluginHostRegistration
 from fastsim.plugins.spi import PluginBinding, PluginFactory, PluginServices, PluginStopReason
 from fastsim.runtime import (
+    ObservationSnapshot,
     RuntimeEvent,
     RuntimeEventKind,
     RuntimeEventSubscription,
@@ -40,6 +42,7 @@ from fastsim.runtime import (
     RuntimeService,
     RuntimeSnapshot,
     RuntimeState,
+    WorldStateSnapshot,
 )
 
 from ._planning_services import (
@@ -52,7 +55,7 @@ from .ownership import (
     CleanupOrder,
     OwnershipLedger,
 )
-from .services import ServiceBroker
+from .services import ApplicationServiceGrant, ServiceBroker
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _ROLE_ORDER = {
@@ -97,6 +100,7 @@ class RuntimeBundle(Protocol):
 
     runtime: RuntimeService
     control: ControlService
+    simulation: object
 
     @property
     def planning_raw(self) -> object | None: ...
@@ -108,7 +112,13 @@ class RuntimeBundle(Protocol):
 
 
 class RuntimeBundleFactory(Protocol):
-    def __call__(self, plan: ExecutionPlan, *, run_id: str) -> RuntimeBundle: ...
+    def __call__(
+        self,
+        plan: ExecutionPlan,
+        *,
+        run_id: str,
+        application_planning_reads: bool = False,
+    ) -> RuntimeBundle: ...
 
 
 class _SelectedRegistry(Protocol):
@@ -119,6 +129,8 @@ class _SelectedRegistry(Protocol):
 
 class _ServiceBroker(Protocol):
     def grant(self, binding: PluginBinding) -> PluginServices: ...
+
+    def grant_application(self, authority: ApplicationAuthority) -> ApplicationServiceGrant: ...
 
     async def revoke(self, instance: str, reason: str = "plugin stopped") -> None: ...
 
@@ -141,6 +153,7 @@ class _ServiceBrokerFactory(Protocol):
         control: ControlService,
         *,
         planning_reads: PlanningReadProvider | None,
+        application_enabled: bool = False,
     ) -> _ServiceBroker: ...
 
 
@@ -159,6 +172,9 @@ class CompositionRoot:
     """
 
     __slots__ = (
+        "_application_authority",
+        "_application_enabled",
+        "_application_grant",
         "_application_thread_id",
         "_broker",
         "_broker_factory",
@@ -199,10 +215,15 @@ class CompositionRoot:
         host_factory: Callable[..., PluginHost],
         host_options: PluginHostOptions | None,
         terminal_timeout_ref: list[float | None],
+        application_enabled: bool,
+        application_authority: ApplicationAuthority | None,
     ) -> None:
         self._loop = asyncio.get_running_loop()
         self._application_thread_id = threading.get_ident()
         self._plan = plan
+        self._application_enabled = application_enabled
+        self._application_authority = application_authority
+        self._application_grant: ApplicationServiceGrant | None = None
         self._run_id = run_id
         self._runtime_event_subscription: RuntimeEventSubscription | None = None
         self._runtime_monitor_stopping = False
@@ -238,6 +259,8 @@ class CompositionRoot:
         broker_factory: _ServiceBrokerFactory = ServiceBroker,
         host_factory: Callable[..., PluginHost] = PluginHost,
         host_options: PluginHostOptions | None = None,
+        application_enabled: bool = False,
+        application_authority: ApplicationAuthority | str | None = None,
     ) -> CompositionRoot:
         """Preflight one immutable Plan without opening a native simulator."""
 
@@ -249,11 +272,28 @@ class CompositionRoot:
             raise TypeError("composition factories must be callable")
         if host_options is not None and type(host_options) is not PluginHostOptions:
             raise TypeError("host_options must be PluginHostOptions or None")
+        if type(application_enabled) is not bool:
+            raise TypeError("application_enabled must be boolean")
+        if application_enabled:
+            canonical_application_authority = normalize_application_authority(
+                ApplicationAuthority.EXCLUSIVE if application_authority is None else application_authority
+            )
+        else:
+            if application_authority is not None:
+                raise ValueError("application_authority requires application_enabled=True")
+            canonical_application_authority = None
 
         ledger = OwnershipLedger()
         bundle_error: BaseException | None = None
         try:
-            bundle = runtime_bundle_factory(plan, run_id=canonical_run_id)
+            if application_enabled:
+                bundle = runtime_bundle_factory(
+                    plan,
+                    run_id=canonical_run_id,
+                    application_planning_reads=True,
+                )
+            else:
+                bundle = runtime_bundle_factory(plan, run_id=canonical_run_id)
         except BaseException as error:
             bundle_error = error
             bundle = None
@@ -297,6 +337,8 @@ class CompositionRoot:
                 host_factory=host_factory,
                 host_options=host_options,
                 terminal_timeout_ref=terminal_timeout,
+                application_enabled=application_enabled,
+                application_authority=canonical_application_authority,
             )
             root._start_runtime_monitor()
             return root
@@ -338,6 +380,59 @@ class CompositionRoot:
     async def plugin_status_async(self) -> PluginHostSnapshot | None:
         self._require_owner_loop()
         return self.plugin_snapshot
+
+    async def committed_state_async(self) -> tuple[WorldStateSnapshot, ObservationSnapshot]:
+        """Return one latest committed portable state envelope."""
+
+        self._require_owner_loop()
+        failure: Exception | None = None
+        for _ in range(4):
+            runtime = self._bundle.runtime.snapshot
+            if runtime.generation <= 0:
+                raise CompositionStateError("committed state requires a prepared Run")
+            try:
+                world = self._bundle.runtime.world_state.latest_snapshot(generation=runtime.generation)
+                observation = self._bundle.runtime.observations.latest_snapshot(generation=runtime.generation)
+            except Exception as error:
+                failure = error
+                continue
+            world_envelope = (world.run_id, world.generation, world.sim_tick, world.sim_time_s)
+            observation_envelope = (
+                observation.run_id,
+                observation.generation,
+                observation.sim_tick,
+                observation.sim_time_s,
+            )
+            if world_envelope == observation_envelope and world.generation == runtime.generation:
+                return world, observation
+        if failure is not None:
+            raise CompositionStateError("committed state changed while it was being read") from failure
+        raise CompositionStateError("latest world and observation snapshots do not share one committed tick")
+
+    async def application_services_async(self) -> ApplicationServiceGrant:
+        """Return the one private direct-application grant after prepare."""
+
+        self._require_owner_loop()
+        if not self._application_enabled:
+            raise CompositionStateError("direct application services were not enabled for this Run")
+        grant = self._application_grant
+        if grant is None:
+            raise CompositionStateError("direct application services require a prepared Run")
+        return grant
+
+    async def simulation_query_async(self) -> object:
+        """Return only the portable SimulationQueryService held by the bundle."""
+
+        self._require_owner_loop()
+        try:
+            service = self._bundle.simulation
+        except BaseException as error:
+            raise RuntimeError("simulation query capability is unavailable") from error
+        from fastsim.runtime import SimulationQueryService
+
+        if not isinstance(service, SimulationQueryService):
+            raise RuntimeError("simulation query capability is unavailable")
+        return service
 
     async def prepare(self, timeout: float | None = None) -> ApplicationSnapshot:
         self._require_owner_loop()
@@ -456,7 +551,7 @@ class CompositionRoot:
             self._bundle.runtime.prepare(timeout=timeout)
             runtime_snapshot = self._bundle.runtime.snapshot
             raw_root = _bundle_planning_raw(self._bundle)
-            demanded = planning_read_demand(self._plan)
+            demanded = self._application_enabled or planning_read_demand(self._plan)
             if demanded != (raw_root is not None):
                 if demanded:
                     raise ValueError(
@@ -478,14 +573,28 @@ class CompositionRoot:
                 planning_candidate,
                 run_id=self._run_id,
                 generation=runtime_snapshot.generation,
+                demanded=demanded,
             )
-            broker = self._broker_factory(
-                self._plan,
-                self._bundle.runtime,
-                self._bundle.control,
-                planning_reads=planning_reads,
+            if self._application_enabled:
+                broker = self._broker_factory(
+                    self._plan,
+                    self._bundle.runtime,
+                    self._bundle.control,
+                    planning_reads=planning_reads,
+                    application_enabled=True,
+                )
+            else:
+                broker = self._broker_factory(
+                    self._plan,
+                    self._bundle.runtime,
+                    self._bundle.control,
+                    planning_reads=planning_reads,
+                )
+            _validate_broker(
+                broker,
+                require_planning_sync=planning_reads is not None,
+                require_application_grant=self._application_enabled,
             )
-            _validate_broker(broker, require_planning_sync=planning_reads is not None)
             self._broker = broker
             self._ledger.register(
                 "service_broker.close",
@@ -497,6 +606,10 @@ class CompositionRoot:
                 CleanupOrder.PLUGIN_GRANTS_REVOKE,
                 lambda: broker.revoke_all("application terminal cleanup"),
             )
+            if self._application_enabled:
+                if self._application_authority is None:
+                    raise RuntimeError("application authority is unavailable")
+                self._application_grant = broker.grant_application(self._application_authority)
             registrations: list[PluginHostRegistration] = []
             for selected in self._selected:
                 services = broker.grant(selected.binding)
@@ -580,7 +693,7 @@ class CompositionRoot:
             lifecycle_error: BaseException | None = None
             try:
                 getattr(self._bundle.runtime, operation)(timeout=normalized_timeout)
-                if operation == "reset" and planning_read_demand(self._plan):
+                if operation == "reset" and (self._application_enabled or planning_read_demand(self._plan)):
                     broker = self._broker
                     if broker is None:
                         raise RuntimeError("service broker is unavailable during reset")
@@ -1006,10 +1119,17 @@ def _bundle_planning_raw(bundle: object) -> object | None:
         raise TypeError("runtime bundle planning_raw property cannot be inspected") from error
 
 
-def _validate_broker(broker: object, *, require_planning_sync: bool) -> None:
+def _validate_broker(
+    broker: object,
+    *,
+    require_planning_sync: bool,
+    require_application_grant: bool = False,
+) -> None:
     names = ["grant", "revoke", "revoke_all", "close"]
     if require_planning_sync:
         names.append("synchronize_planning_generation")
+    if require_application_grant:
+        names.append("grant_application")
     for name in names:
         try:
             value = getattr(broker, name)
