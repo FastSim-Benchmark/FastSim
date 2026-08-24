@@ -1671,7 +1671,7 @@ def test_alias_separates_provider_asset_formats_from_fastsim_execution_profile()
         ("model/vnd.usd", (".usd", ".usda", ".usdc")),
     )
 
-    for name, provider_version in (("mujoco", "0.9.0"), ("isaaclab", "0.9.4")):
+    for name, provider_version in (("mujoco", "0.9.0"), ("isaaclab", "0.9.5")):
         alias = backend_alias(name)
         assert alias.provider_version == provider_version
         assert alias.contract_version == "v0alpha5"

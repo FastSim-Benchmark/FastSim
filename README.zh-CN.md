@@ -65,7 +65,7 @@ Python 版本。
 | --- | ---: | ---: | --- |
 | `fastsim` | `0.1.0a3` | 3.11、3.12 | 固定依赖 `unirobosim==0.9.2` |
 | `unirobosim` | `0.9.2` | 3.11、3.12 | 可移植核心，不内置任何仿真器 |
-| `unirobosim-isaaclab` | `0.9.4` | 3.12 | 需要兼容的 Isaac Lab 3.0 / Isaac Sim 6.0 环境 |
+| `unirobosim-isaaclab` | `0.9.5` | 3.12 | 需要兼容的 Isaac Lab 3.0 / Isaac Sim 6.0 环境 |
 | `unirobosim-mujoco` | `0.9.0` | 3.12 | Provider 当前固定 MuJoCo 3.11.0 |
 | `unirobosim-pybullet` | `0.9.0` | 3.11 | Provider 当前固定 PyBullet 3.2.7 |
 
