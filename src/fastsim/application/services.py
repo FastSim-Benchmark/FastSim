@@ -78,6 +78,7 @@ from ._planning_capture import ScopedPlanningCaptureGrant
 from ._planning_services import (
     PlanningReadProvider,
     application_planning_service_grants,
+    planning_read_demand,
     planning_service_grants,
     validate_planning_read_provider,
 )
@@ -836,6 +837,7 @@ class ServiceBroker:
         "_records",
         "_revoke_timeout_seconds",
         "_run_info",
+        "_runtime",
     )
 
     def __init__(
@@ -846,6 +848,7 @@ class ServiceBroker:
         *,
         planning_reads: PlanningReadProvider | None = None,
         application_enabled: bool = False,
+        application_planning_reads: bool = False,
         event_history_capacity: int = 1024,
         revoke_timeout_seconds: float = 5.0,
     ) -> None:
@@ -859,6 +862,10 @@ class ServiceBroker:
             raise ValueError("event_history_capacity must be an exact integer between 1 and 1000000")
         if type(application_enabled) is not bool:
             raise TypeError("application_enabled must be boolean")
+        if type(application_planning_reads) is not bool:
+            raise TypeError("application_planning_reads must be boolean")
+        if application_planning_reads and not application_enabled:
+            raise ValueError("application_planning_reads requires application_enabled=True")
         revoke_timeout = _positive_seconds(revoke_timeout_seconds, "revoke_timeout_seconds")
         run_id = runtime.snapshot.run_id
         if control.run_id != run_id:
@@ -868,10 +875,15 @@ class ServiceBroker:
             planning_reads,
             run_id=run_id,
             generation=runtime.snapshot.generation,
-            demanded=(True if application_enabled else None),
+            demanded=(
+                planning_read_demand(plan) or application_planning_reads
+                if application_enabled
+                else None
+            ),
         )
 
         self._plan = plan
+        self._runtime = runtime
         self._closed = False
         self._observations = runtime.observations
         self._planning_reads = planning_reads
@@ -1141,7 +1153,13 @@ class ServiceBroker:
                     instance,
                 )
                 revocables.append(control_grant)
-            planning = application_planning_service_grants(self._planning_reads, token)
+            planning = application_planning_service_grants(
+                self._planning_reads,
+                token,
+                run_id=self._run_info.run_id,
+                plan_digest=self._run_info.plan_digest,
+                generation=self._runtime.snapshot.generation,
+            )
             revocables.extend(cast(_RevocableGrant, value) for value in planning.values())
             grant = ApplicationServiceGrant(
                 authority=canonical_authority,
@@ -1239,10 +1257,9 @@ class ServiceBroker:
             records = tuple(self._records.values())
             if self._application_record is not None:
                 records = (self._application_record, *records)
-        if provider is None:
-            return
         started = time.monotonic()
-        provider.synchronize_generation(generation, normalized_timeout)
+        if provider is not None:
+            provider.synchronize_generation(generation, normalized_timeout)
         deadline = math.inf if normalized_timeout is None else started + normalized_timeout
         failures: list[Exception] = []
         for record in records:

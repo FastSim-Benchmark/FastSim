@@ -208,10 +208,15 @@ asyncio.run(main())
 ```
 
 The facade provides async lifecycle operations, coherent world and observation
-state, scene/frame/planning-geometry reads, packed RGB and particle-fluid queries,
+state, opt-in scene/frame/planning-geometry reads, packed RGB and particle-fluid queries,
 control-target discovery, joint paths, generic multi-resource physical tracks, and
 explicit operation status/result/cancel/release. It exposes no simulator-native
 handle and does not add task semantics such as pick, place, or planning.
+
+Planning publication can be expensive and requires a complete collision scene. Use
+`fastsim.app("run.yaml", planning_reads=True)` only when scene, frame, or planning
+geometry APIs are needed. The default keeps planning disabled for control and sensor
+runs; a planning call then fails explicitly instead of returning partial geometry.
 
 The optional `fastsim-plugin-server` package exposes the same facade through
 `fastsim-http/1`:

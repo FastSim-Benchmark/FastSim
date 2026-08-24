@@ -411,7 +411,7 @@ def test_direct_application_policy_tolerates_the_observe_submit_tick_race(monkey
     monkeypatch.setattr(
         service_implementation,
         "application_planning_service_grants",
-        lambda provider, token: {
+        lambda provider, token, **identity: {
             "scene.query": object(),
             "frame.query": object(),
             "scene.geometry": object(),

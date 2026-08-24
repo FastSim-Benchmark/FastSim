@@ -703,6 +703,97 @@ def test_preflight_is_native_free_and_lifecycle_order_is_exact() -> None:
     asyncio.run(scenario())
 
 
+def test_direct_application_without_planning_opt_in_prepares_without_raw_provider() -> None:
+    class _ApplicationBroker(_TraceBroker):
+        def grant_application(self, authority):
+            self.trace.append("grant:fastsim.application")
+            return SimpleNamespace(authority=authority)
+
+    async def scenario() -> None:
+        trace: list[str] = []
+        plan = _plan({})
+        run_id = "composition-test-run"
+        bundle = _TraceBundle(run_id, trace)
+        broker = _ApplicationBroker(trace)
+        registry = _TraceRegistry(trace, {})
+
+        def bundle_factory(compiled, *, run_id, application_planning_reads):
+            assert compiled is plan
+            assert run_id == "composition-test-run"
+            assert application_planning_reads is False
+            trace.append("bundle.compose:no-planning")
+            return bundle
+
+        def broker_factory(
+            compiled,
+            runtime,
+            control,
+            *,
+            planning_reads,
+            application_enabled,
+            application_planning_reads,
+        ):
+            assert compiled is plan
+            assert runtime is bundle.runtime
+            assert control is bundle.control
+            assert planning_reads is None
+            assert application_enabled is True
+            assert application_planning_reads is False
+            trace.append("broker.create:no-planning")
+            return broker
+
+        root = await CompositionRoot.open_plan(
+            plan,
+            run_id=run_id,
+            runtime_bundle_factory=bundle_factory,
+            broker_factory=broker_factory,
+            registry_factory=lambda: registry,
+            application_enabled=True,
+            application_planning_reads=False,
+        )
+        try:
+            prepared = await root.prepare()
+            assert prepared.state is ApplicationState.READY
+            assert "broker.create:no-planning" in trace
+            assert "grant:fastsim.application" in trace
+        finally:
+            await root.close()
+
+    asyncio.run(scenario())
+
+
+def test_direct_application_planning_opt_in_still_fails_closed_without_raw_provider() -> None:
+    async def scenario() -> None:
+        trace: list[str] = []
+        plan = _plan({})
+        bundle = _TraceBundle("composition-test-run", trace)
+
+        def bundle_factory(compiled, *, run_id, application_planning_reads):
+            assert compiled is plan
+            assert run_id == "composition-test-run"
+            assert application_planning_reads is True
+            return bundle
+
+        def forbidden_broker_factory(*args, **kwargs):
+            raise AssertionError((args, kwargs))
+
+        root = await CompositionRoot.open_plan(
+            plan,
+            run_id="composition-test-run",
+            runtime_bundle_factory=bundle_factory,
+            broker_factory=forbidden_broker_factory,
+            registry_factory=lambda: _TraceRegistry(trace, {}),
+            application_enabled=True,
+            application_planning_reads=True,
+        )
+        with pytest.raises(ApplicationLifecycleError, match="exposed no raw provider"):
+            await root.prepare()
+        assert root.snapshot.state is ApplicationState.FAILED
+        assert trace.count("runtime.close") == 1
+
+    asyncio.run(scenario())
+
+
 def test_composition_rejects_execution_plan_1_before_opening_a_runtime_bundle() -> None:
     async def scenario() -> None:
         candidate = replace(_plan({}), schema="fastsim-execution-plan/1", digest="")

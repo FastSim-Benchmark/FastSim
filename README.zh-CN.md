@@ -196,10 +196,15 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-这一门面提供异步生命周期、一致的 World/Observation 状态、Scene/Frame/规划几何
+这一门面提供异步生命周期、一致的 World/Observation 状态、可选启用的 Scene/Frame/规划几何
 查询、紧凑 RGB 与粒子流体查询、控制目标发现、Joint Path、通用多资源物理 Track，
 以及明确的 operation `status/result/cancel/release`。它不暴露仿真器原生句柄，也不
 引入 pick、place、规划等任务语义。
+
+Planning 发布开销较高，而且必须拿到完整碰撞场景。只有确实需要 Scene、Frame 或
+规划几何 API 时，才使用 `fastsim.app("run.yaml", planning_reads=True)`。普通控制和
+传感器运行默认不启用 Planning；此时若误调用 Planning API，会明确失败，而不会返回
+缺少部分碰撞体的数据。
 
 可选的 `fastsim-plugin-server` 包把同一套门面开放为 `fastsim-http/1`：
 

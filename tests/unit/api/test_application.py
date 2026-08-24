@@ -31,6 +31,7 @@ from fastsim.api.application import (
     _ApplicationControlManager,
     application_plan,
 )
+from fastsim.api.application import application as application_path
 from fastsim.api.snapshots import ApplicationSnapshot
 from fastsim.application.event_loop import ApplicationEventLoop
 from fastsim.application.services import ApplicationServiceGrant
@@ -662,9 +663,18 @@ class _FakeRoot:
 def test_application_factory_owner_loop_manager_singleton_timeout_and_run_info(monkeypatch) -> None:
     roots = []
 
-    async def fake_open(plan, *, run_id, application_enabled, application_authority, **options):
+    async def fake_open(
+        plan,
+        *,
+        run_id,
+        application_enabled,
+        application_planning_reads,
+        application_authority,
+        **options,
+    ):
         del options
         assert application_enabled is True
+        assert application_planning_reads is False
         root = _FakeRoot(plan, run_id, application_authority)
         roots.append(root)
         return root
@@ -689,6 +699,68 @@ def test_application_factory_owner_loop_manager_singleton_timeout_and_run_info(m
         assert ("close", 0.75) in roots[0].timeouts
 
     asyncio.run(scenario())
+
+
+def test_application_planning_reads_is_an_exact_bool_and_explicitly_reaches_composition(monkeypatch) -> None:
+    calls = []
+
+    async def fake_open(
+        plan,
+        *,
+        run_id,
+        application_enabled,
+        application_planning_reads,
+        application_authority,
+        **options,
+    ):
+        del options
+        calls.append(application_planning_reads)
+        return _FakeRoot(plan, run_id, application_authority)
+
+    monkeypatch.setattr("fastsim.api.application.CompositionRoot.open_plan", fake_open)
+    plan = _plan({})
+
+    with pytest.raises(TypeError, match="planning_reads must be boolean"):
+        application_plan(plan, planning_reads=1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="planning_reads must be boolean"):
+        FastSimApplication(plan, planning_reads=None)  # type: ignore[arg-type]
+
+    async def scenario() -> None:
+        app = application_plan(plan, planning_reads=True)
+        try:
+            await app.open()
+        finally:
+            await app.close()
+
+    asyncio.run(scenario())
+    assert calls == [True]
+
+
+def test_application_path_forwards_planning_opt_in_and_validates_before_loading(monkeypatch) -> None:
+    plan = _plan({})
+    loaded = []
+
+    class _Compiler:
+        def compile_file(self, path):
+            assert str(path) == "run.yaml"
+            return SimpleNamespace(execution_plan=plan)
+
+    class _Context:
+        def compiler(self):
+            return _Compiler()
+
+    def load(path):
+        loaded.append(path)
+        return _Context()
+
+    monkeypatch.setattr("fastsim.api.application.load_project", load)
+    with pytest.raises(TypeError, match="planning_reads must be boolean"):
+        application_path("run.yaml", planning_reads="yes")  # type: ignore[arg-type]
+    assert loaded == []
+
+    app = application_path("run.yaml", planning_reads=True)
+    assert app._planning_reads is True
+    assert loaded == ["run.yaml"]
 
 
 def test_frame_transform_uses_explicit_source_target_order() -> None:

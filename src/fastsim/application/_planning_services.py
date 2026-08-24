@@ -7,7 +7,7 @@ import traceback
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from contextlib import suppress
 from functools import wraps
-from typing import Literal, ParamSpec, Protocol, TypeAlias, TypeVar, cast
+from typing import Literal, NoReturn, ParamSpec, Protocol, TypeAlias, TypeVar, cast
 
 from fastsim.api.frames import (
     FRAME_QUERY_SERVICE_ID,
@@ -246,6 +246,121 @@ class PlanningReadProvider(Protocol):
     def close(self) -> None: ...
 
 
+class _UnavailableApplicationPlanningReadProvider:
+    """Typed fail-closed root used when an Application did not opt in.
+
+    The object deliberately publishes no catalog or capability.  Keeping the
+    regular scoped grant wrappers means every public call still crosses the
+    same revocation and error-containment boundary as an enabled provider.
+    """
+
+    __slots__ = ("closed", "generation", "plan_digest", "run_id")
+
+    def __init__(self, *, run_id: str, plan_digest: str, generation: int) -> None:
+        self.run_id = run_id
+        self.plan_digest = plan_digest
+        self.generation = generation
+        self.closed = False
+
+    @property
+    def geometry_capabilities(self) -> GeometryCapabilities:
+        self._geometry_unavailable()
+
+    def scene_catalog(self, query: SceneQuery | None = None) -> SceneCatalogSnapshot:
+        del query
+        self._scene_unavailable()
+
+    def scene_state(self, query: SceneQuery | None = None) -> SceneStateSnapshot:
+        del query
+        self._scene_unavailable()
+
+    def frame_catalog(self, query: FrameQuery | None = None) -> FrameCatalogSnapshot:
+        del query
+        self._frame_unavailable()
+
+    def frame_lookup(
+        self,
+        target_frame: str,
+        source_frame: str,
+        *,
+        generation: int | None = None,
+    ) -> TransformStamped:
+        del target_frame, source_frame, generation
+        self._frame_unavailable()
+
+    def geometry_catalog(self, query: GeometryQuery | None = None) -> GeometryCatalogSnapshot:
+        del query
+        self._geometry_unavailable()
+
+    def geometry_transforms(self, query: GeometryQuery | None = None) -> GeometryTransformSnapshot:
+        del query
+        self._geometry_unavailable()
+
+    def subscribe_scene(
+        self,
+        query: SceneQuery | None = None,
+        capacity: int = 16,
+    ) -> SceneDeltaSubscription:
+        del query, capacity
+        self._scene_unavailable()
+
+    def subscribe_frames(
+        self,
+        query: FrameQuery | None = None,
+        capacity: int = 16,
+    ) -> FrameDeltaSubscription:
+        del query, capacity
+        self._frame_unavailable()
+
+    def subscribe_geometry(
+        self,
+        query: GeometryQuery | None = None,
+        capacity: int = 16,
+    ) -> GeometryDeltaSubscription:
+        del query, capacity
+        self._geometry_unavailable()
+
+    async def resolve_geometry(
+        self,
+        geometry_id: str,
+        representation: GeometryRepresentation | str | None = None,
+        query: GeometryQuery | None = None,
+    ) -> ResolvedGeometryResource:
+        del geometry_id, representation, query
+        self._geometry_unavailable()
+
+    def synchronize_generation(self, generation: int, timeout: float | None = None) -> None:
+        del timeout
+        self.generation = generation
+
+    def close(self) -> None:
+        self.closed = True
+
+    def _scene_unavailable(self) -> NoReturn:
+        raise SceneQueryError(
+            SceneQueryErrorCode.SERVICE_ACCESS_DENIED,
+            "application planning reads are disabled; create the Application with planning_reads=True",
+            run_id=self.run_id,
+            generation=self.generation,
+        ) from None
+
+    def _frame_unavailable(self) -> NoReturn:
+        raise FrameQueryError(
+            FrameQueryErrorCode.SERVICE_ACCESS_DENIED,
+            "application planning reads are disabled; create the Application with planning_reads=True",
+            run_id=self.run_id,
+            generation=self.generation,
+        ) from None
+
+    def _geometry_unavailable(self) -> NoReturn:
+        raise SceneGeometryError(
+            SceneGeometryErrorCode.SERVICE_ACCESS_DENIED,
+            "application planning reads are disabled; create the Application with planning_reads=True",
+            run_id=self.run_id,
+            generation=self.generation,
+        ) from None
+
+
 class _RevocationToken(Protocol):
     def require_active(self, service_id: str) -> None: ...
 
@@ -347,11 +462,28 @@ def validate_planning_read_provider(
 def application_planning_service_grants(
     provider: PlanningReadProvider | None,
     token: _RevocationToken,
+    *,
+    run_id: str | None = None,
+    plan_digest: str | None = None,
+    generation: int | None = None,
 ) -> Mapping[str, object]:
     """Create full-Plan portable read grants for the core application source."""
 
     if provider is None:
-        raise ValueError("application planning reads require the prepared provider")
+        if (
+            type(run_id) is not str
+            or not run_id
+            or type(plan_digest) is not str
+            or not plan_digest
+            or type(generation) is not int
+            or generation <= 0
+        ):
+            raise ValueError("disabled application planning reads require prepared runtime identity")
+        provider = _UnavailableApplicationPlanningReadProvider(
+            run_id=run_id,
+            plan_digest=plan_digest,
+            generation=generation,
+        )
     return {
         "scene.query": _SceneQueryGrant(provider, token, None),
         "frame.query": _FrameQueryGrant(provider, token, None),
@@ -405,6 +537,8 @@ class _PlanningGrantBase:
 
     def _synchronize_generation(self, generation: int, deadline: float) -> None:
         del deadline
+        if type(self._provider) is _UnavailableApplicationPlanningReadProvider:
+            self._provider.synchronize_generation(generation)
         with self._lock:
             subscriptions = tuple(self._subscriptions)
             self._subscriptions.clear()

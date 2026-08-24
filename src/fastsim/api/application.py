@@ -742,6 +742,7 @@ class FastSimApplication:
         "_manager_value",
         "_open_lock",
         "_plan",
+        "_planning_reads",
         "_root",
         "_scene",
         "_snapshot_cache",
@@ -753,11 +754,15 @@ class FastSimApplication:
         *,
         authority: ApplicationAuthority | str = ApplicationAuthority.EXCLUSIVE,
         timeout: float | None = None,
+        planning_reads: bool = False,
         _factory_options: Mapping[str, object] | None = None,
     ) -> None:
         if type(plan) is not ExecutionPlan:
             raise TypeError("FastSimApplication requires an exact ExecutionPlan")
+        if type(planning_reads) is not bool:
+            raise TypeError("planning_reads must be boolean")
         self._plan = plan
+        self._planning_reads = planning_reads
         self._authority = normalize_application_authority(authority)
         self._factory_options = dict(_factory_options or {})
         self._default_timeout = _optional_timeout(timeout)
@@ -829,6 +834,7 @@ class FastSimApplication:
                         self._plan,
                         run_id=run_id,
                         application_enabled=True,
+                        application_planning_reads=self._planning_reads,
                         application_authority=self._authority,
                         **self._factory_options,
                     ),
@@ -1239,10 +1245,23 @@ def application_plan(
     *,
     authority: ApplicationAuthority | str = ApplicationAuthority.EXCLUSIVE,
     timeout: float | None = None,
+    planning_reads: bool = False,
 ) -> FastSimApplication:
-    """Create a lazy asynchronous application from one compiled Plan."""
+    """Create a lazy asynchronous application from one compiled Plan.
 
-    return FastSimApplication(plan, authority=authority, timeout=timeout)
+    Planning scene/frame/geometry publication is pay-for-play.  Set
+    ``planning_reads=True`` only when those APIs are required; the default
+    avoids locking ``planning.scene@2`` into ordinary control or sensor runs.
+    Disabled planning calls fail with their typed ``SERVICE_ACCESS_DENIED``
+    error and never return a partial collision scene.
+    """
+
+    return FastSimApplication(
+        plan,
+        authority=authority,
+        timeout=timeout,
+        planning_reads=planning_reads,
+    )
 
 
 def _application_plan(
@@ -1250,6 +1269,7 @@ def _application_plan(
     *,
     authority: ApplicationAuthority | str = ApplicationAuthority.EXCLUSIVE,
     timeout: float | None = None,
+    planning_reads: bool = False,
     runtime_bundle_factory: RuntimeBundleFactory | None = None,
     registry_factory=None,
     broker_factory=None,
@@ -1273,6 +1293,7 @@ def _application_plan(
         plan,
         authority=authority,
         timeout=timeout,
+        planning_reads=planning_reads,
         _factory_options=options,
     )
 
@@ -1283,13 +1304,26 @@ def application(
     *,
     authority: ApplicationAuthority | str = ApplicationAuthority.EXCLUSIVE,
     timeout: float | None = None,
+    planning_reads: bool = False,
 ) -> FastSimApplication:
-    """Compile a project Run and return its lazy asynchronous application."""
+    """Compile a project Run and return its lazy asynchronous application.
+
+    ``planning_reads`` has the same opt-in semantics as
+    :func:`application_plan`.
+    """
+
+    if type(planning_reads) is not bool:
+        raise TypeError("planning_reads must be boolean")
 
     context = load_project(path)
     compiler = context.compiler()
     compiled = compiler.compile_file(path) if lock is None else compiler.compile_locked(path, lock)
-    return application_plan(compiled.execution_plan, authority=authority, timeout=timeout)
+    return application_plan(
+        compiled.execution_plan,
+        authority=authority,
+        timeout=timeout,
+        planning_reads=planning_reads,
+    )
 
 
 def _scenario_aliases(

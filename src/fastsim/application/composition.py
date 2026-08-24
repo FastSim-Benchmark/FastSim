@@ -154,6 +154,7 @@ class _ServiceBrokerFactory(Protocol):
         *,
         planning_reads: PlanningReadProvider | None,
         application_enabled: bool = False,
+        application_planning_reads: bool = False,
     ) -> _ServiceBroker: ...
 
 
@@ -175,6 +176,7 @@ class CompositionRoot:
         "_application_authority",
         "_application_enabled",
         "_application_grant",
+        "_application_planning_reads",
         "_application_thread_id",
         "_broker",
         "_broker_factory",
@@ -216,12 +218,14 @@ class CompositionRoot:
         host_options: PluginHostOptions | None,
         terminal_timeout_ref: list[float | None],
         application_enabled: bool,
+        application_planning_reads: bool,
         application_authority: ApplicationAuthority | None,
     ) -> None:
         self._loop = asyncio.get_running_loop()
         self._application_thread_id = threading.get_ident()
         self._plan = plan
         self._application_enabled = application_enabled
+        self._application_planning_reads = application_planning_reads
         self._application_authority = application_authority
         self._application_grant: ApplicationServiceGrant | None = None
         self._run_id = run_id
@@ -260,6 +264,7 @@ class CompositionRoot:
         host_factory: Callable[..., PluginHost] = PluginHost,
         host_options: PluginHostOptions | None = None,
         application_enabled: bool = False,
+        application_planning_reads: bool = False,
         application_authority: ApplicationAuthority | str | None = None,
     ) -> CompositionRoot:
         """Preflight one immutable Plan without opening a native simulator."""
@@ -274,6 +279,10 @@ class CompositionRoot:
             raise TypeError("host_options must be PluginHostOptions or None")
         if type(application_enabled) is not bool:
             raise TypeError("application_enabled must be boolean")
+        if type(application_planning_reads) is not bool:
+            raise TypeError("application_planning_reads must be boolean")
+        if application_planning_reads and not application_enabled:
+            raise ValueError("application_planning_reads requires application_enabled=True")
         if application_enabled:
             canonical_application_authority = normalize_application_authority(
                 ApplicationAuthority.EXCLUSIVE if application_authority is None else application_authority
@@ -290,7 +299,7 @@ class CompositionRoot:
                 bundle = runtime_bundle_factory(
                     plan,
                     run_id=canonical_run_id,
-                    application_planning_reads=True,
+                    application_planning_reads=application_planning_reads,
                 )
             else:
                 bundle = runtime_bundle_factory(plan, run_id=canonical_run_id)
@@ -338,6 +347,7 @@ class CompositionRoot:
                 host_options=host_options,
                 terminal_timeout_ref=terminal_timeout,
                 application_enabled=application_enabled,
+                application_planning_reads=application_planning_reads,
                 application_authority=canonical_application_authority,
             )
             root._start_runtime_monitor()
@@ -551,7 +561,7 @@ class CompositionRoot:
             self._bundle.runtime.prepare(timeout=timeout)
             runtime_snapshot = self._bundle.runtime.snapshot
             raw_root = _bundle_planning_raw(self._bundle)
-            demanded = self._application_enabled or planning_read_demand(self._plan)
+            demanded = self._application_planning_reads or planning_read_demand(self._plan)
             if demanded != (raw_root is not None):
                 if demanded:
                     raise ValueError(
@@ -582,6 +592,7 @@ class CompositionRoot:
                     self._bundle.control,
                     planning_reads=planning_reads,
                     application_enabled=True,
+                    application_planning_reads=self._application_planning_reads,
                 )
             else:
                 broker = self._broker_factory(

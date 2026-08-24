@@ -544,6 +544,7 @@ def test_application_authority_maps_to_fixed_core_policy(authority, expected_ran
             control,
             planning_reads=provider,
             application_enabled=True,
+            application_planning_reads=True,
         )
         try:
             grant = broker.grant_application(authority)
@@ -564,6 +565,39 @@ def test_application_authority_maps_to_fixed_core_policy(authority, expected_ran
     asyncio.run(scenario())
 
 
+def test_application_without_planning_opt_in_starts_and_every_planning_read_fails_typed() -> None:
+    async def scenario() -> None:
+        plan = _plan({})
+        with _prepared_roots(plan) as (runtime, control):
+            broker = ServiceBroker(
+                plan,
+                runtime,
+                control,
+                application_enabled=True,
+                application_planning_reads=False,
+            )
+            try:
+                grant = broker.grant_application(ApplicationAuthority.READ_ONLY)
+                with pytest.raises(SceneQueryError) as scene:
+                    grant.scene.catalog()
+                with pytest.raises(FrameQueryError) as frame:
+                    grant.frames.catalog()
+                with pytest.raises(SceneGeometryError) as geometry:
+                    grant.geometry.catalog()
+                with pytest.raises(SceneGeometryError) as capabilities:
+                    _ = grant.geometry.capabilities
+
+                for error in (scene.value, frame.value, geometry.value, capabilities.value):
+                    assert error.code == "SERVICE_ACCESS_DENIED"
+                    assert error.run_id == "run-1"
+                    assert error.generation == 1
+                    assert "planning_reads=True" in error.message
+            finally:
+                await broker.close("disabled application planning cleanup")
+
+    asyncio.run(scenario())
+
+
 def test_exclusive_application_rejects_overlap_but_read_only_preserves_catalog() -> None:
     async def scenario() -> None:
         plan = _application_control_plan()
@@ -577,6 +611,7 @@ def test_exclusive_application_rejects_overlap_but_read_only_preserves_catalog()
             control,
             planning_reads=provider,
             application_enabled=True,
+            application_planning_reads=True,
         )
         try:
             with pytest.raises(PluginServiceAccessError, match="overlaps configured control producers"):
@@ -606,6 +641,7 @@ def test_application_principal_record_is_separate_from_plugin_namespace() -> Non
             control,
             planning_reads=provider,
             application_enabled=True,
+            application_planning_reads=True,
         )
         try:
             application_grant = broker.grant_application(ApplicationAuthority.OPERATOR)
@@ -643,6 +679,7 @@ def test_application_authority_fails_closed_on_invalid_precedence(precedence) ->
             control,
             planning_reads=provider,
             application_enabled=True,
+            application_planning_reads=True,
         )
         try:
             with pytest.raises(PluginServiceAccessError, match=r"control\.precedence"):
@@ -667,6 +704,7 @@ def test_application_authority_rejects_numeric_priority_surface() -> None:
             control,
             planning_reads=provider,
             application_enabled=True,
+            application_planning_reads=True,
         )
         try:
             with pytest.raises(TypeError, match="ApplicationAuthority"):
