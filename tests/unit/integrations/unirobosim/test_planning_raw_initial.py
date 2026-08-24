@@ -55,6 +55,8 @@ from tests.unit.integrations.unirobosim.conftest import plan_factory
 from tests.unit.integrations.unirobosim.test_unirobosim_composition import _Provider, _bundle
 from unirobosim.testing.fake_backend import FakeWorld
 
+assert sys.dont_write_bytecode
+
 module = "fastsim.integrations.unirobosim._planning_raw"
 with tempfile.TemporaryDirectory() as raw:
     make = plan_factory.__wrapped__(Path(raw))
@@ -466,8 +468,10 @@ def test_demand_rejects_unknown_component_semantic_fields(plan_factory) -> None:
 
 
 def test_no_demand_is_structurally_absent_in_a_fresh_process() -> None:
+    command = (sys.executable, "-B", "-c", _FRESH_NO_DEMAND_SCRIPT)
+    assert command[:3] == (sys.executable, "-B", "-c")
     completed = subprocess.run(
-        [sys.executable, "-c", _FRESH_NO_DEMAND_SCRIPT],
+        command,
         capture_output=True,
         text=True,
         timeout=15,
