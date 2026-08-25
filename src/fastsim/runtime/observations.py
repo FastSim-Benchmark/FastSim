@@ -341,6 +341,7 @@ class ObservationSnapshot:
     captured_monotonic_ns: int
     schema_version: str
     values: Mapping[str, ObservationSample]
+    record_sequence: int | None = None
 
     def __post_init__(self) -> None:
         run_id = _canonical_schema_string(self.run_id, "observation snapshot run_id")
@@ -355,6 +356,10 @@ class ObservationSnapshot:
             self.sim_time_s,
             self.sequence,
             self.captured_monotonic_ns,
+        )
+        record_sequence = _optional_record_sequence(
+            self.record_sequence,
+            "observation snapshot record_sequence",
         )
         values = dict(self.values)
         for key, sample in values.items():
@@ -387,6 +392,7 @@ class ObservationSnapshot:
         object.__setattr__(self, "sim_time_s", sim_time_s)
         object.__setattr__(self, "sequence", sequence)
         object.__setattr__(self, "captured_monotonic_ns", captured_monotonic_ns)
+        object.__setattr__(self, "record_sequence", record_sequence)
         object.__setattr__(self, "values", MappingProxyType(values))
 
     @property
@@ -413,6 +419,7 @@ class ObservationGenerationBarrier:
     captured_monotonic_ns: int
     schema_version: str = OBSERVATION_BARRIER_SCHEMA_VERSION
     event: str = "generation_barrier"
+    record_sequence: int | None = None
 
     def __post_init__(self) -> None:
         run_id = _canonical_schema_string(self.run_id, "generation barrier run_id")
@@ -437,6 +444,10 @@ class ObservationGenerationBarrier:
             raise ObservationSchemaError("generation barrier sequence/timestamp are invalid")
         if event != "generation_barrier":
             raise ObservationSchemaError("generation barrier event tag is invalid")
+        record_sequence = _optional_record_sequence(
+            self.record_sequence,
+            "generation barrier record_sequence",
+        )
         object.__setattr__(self, "run_id", run_id)
         object.__setattr__(self, "schema_version", schema_version)
         object.__setattr__(self, "event", event)
@@ -444,6 +455,7 @@ class ObservationGenerationBarrier:
         object.__setattr__(self, "generation", generation)
         object.__setattr__(self, "sequence", sequence)
         object.__setattr__(self, "captured_monotonic_ns", captured_monotonic_ns)
+        object.__setattr__(self, "record_sequence", record_sequence)
 
 
 @dataclass(frozen=True, slots=True)
@@ -583,9 +595,17 @@ class ObservationSubscription:
 class ObservationHub:
     """Ordered providers, immutable snapshots, and typed generation queries."""
 
-    def __init__(self, history_capacity: int = 256, *, run_id: str | None = None):
+    def __init__(
+        self,
+        history_capacity: int = 256,
+        *,
+        run_id: str | None = None,
+        record_sequence_allocator: Callable[[], int] | None = None,
+    ):
         if not isinstance(history_capacity, int) or isinstance(history_capacity, bool) or history_capacity <= 0:
             raise ValueError("observation history capacity must be a positive integer")
+        if record_sequence_allocator is not None and not callable(record_sequence_allocator):
+            raise TypeError("record_sequence_allocator must be callable or None")
         self._run_id = _canonical_schema_string(
             uuid.uuid4().hex if run_id is None else run_id,
             "observation hub run_id",
@@ -601,6 +621,7 @@ class ObservationHub:
         self._prepared = False
         self._owned_providers: list[_RegisteredProvider] = []
         self._closed = False
+        self._record_sequence_allocator = record_sequence_allocator
         self._lock = threading.RLock()
         self._collection_lock = threading.Lock()
 
@@ -684,6 +705,10 @@ class ObservationHub:
                 if generation <= self._generation:
                     raise ValueError("observation generation must increase monotonically")
                 previous = self._generation
+                self._subscriptions = {
+                    subscription for subscription in self._subscriptions if not subscription.closed
+                }
+                subscriptions = tuple(self._subscriptions)
                 barrier = None
                 if previous > 0:
                     self._sequence += 1
@@ -693,10 +718,14 @@ class ObservationHub:
                         generation=generation,
                         sequence=self._sequence,
                         captured_monotonic_ns=time.monotonic_ns(),
+                        record_sequence=(
+                            None
+                            if self._record_sequence_allocator is None
+                            else self._record_sequence_allocator()
+                        ),
                     )
                 self._generation = generation
                 self._latest = None
-                subscriptions = tuple(self._subscriptions)
             if barrier is not None:
                 disconnected: list[ObservationSubscription] = []
                 for subscription in subscriptions:
@@ -812,21 +841,46 @@ class ObservationHub:
                         )
                     )
                 samples[descriptor.key.value] = sample
+            snapshot = self._publish(
+                generation=generation,
+                tick=tick,
+                sim_time_s=sim_time_seconds,
+                sequence=sequence,
+                captured_monotonic_ns=captured,
+                values=samples,
+            )
+            return CollectionResult(snapshot=snapshot, failures=tuple(failures))
+
+    def _publish(
+        self,
+        *,
+        generation: int,
+        tick: int,
+        sim_time_s: float,
+        sequence: int,
+        captured_monotonic_ns: int,
+        values: Mapping[str, ObservationSample],
+    ) -> ObservationSnapshot:
+        with self._lock:
+            self._subscriptions = {
+                subscription for subscription in self._subscriptions if not subscription.closed
+            }
+            subscriptions = tuple(self._subscriptions)
             snapshot = ObservationSnapshot(
                 run_id=self._run_id,
                 generation=generation,
                 sim_tick=tick,
-                sim_time_s=sim_time_seconds,
+                sim_time_s=sim_time_s,
                 sequence=sequence,
-                captured_monotonic_ns=captured,
+                captured_monotonic_ns=captured_monotonic_ns,
                 schema_version=OBSERVATION_SCHEMA_VERSION,
-                values=samples,
+                values=values,
+                record_sequence=(
+                    None
+                    if self._record_sequence_allocator is None
+                    else self._record_sequence_allocator()
+                ),
             )
-            self._publish(snapshot)
-            return CollectionResult(snapshot=snapshot, failures=tuple(failures))
-
-    def _publish(self, snapshot: ObservationSnapshot) -> None:
-        with self._lock:
             if len(self._history) == self._history.maxlen:
                 evicted = self._history[0]
                 self._by_tick.pop((evicted.generation, evicted.sim_tick), None)
@@ -834,7 +888,6 @@ class ObservationHub:
             self._by_tick[(snapshot.generation, snapshot.sim_tick)] = snapshot
             self._latest = snapshot
             self._sequence = snapshot.sequence
-            subscriptions = tuple(self._subscriptions)
         disconnected: list[ObservationSubscription] = []
         for subscription in subscriptions:
             if not subscription._publish(snapshot):
@@ -842,6 +895,7 @@ class ObservationHub:
         if disconnected:
             with self._lock:
                 self._subscriptions.difference_update(disconnected)
+        return snapshot
 
     def latest_snapshot(self, *, generation: int | None = None) -> ObservationSnapshot:
         with self._lock:
@@ -1033,6 +1087,18 @@ def _validate_envelope(
     if not math.isfinite(sim_time_value) or sim_time_value < 0:
         raise ObservationSchemaError("observation envelope sim_time_s is invalid")
     return normalized
+
+
+def _optional_record_sequence(value: object, label: str) -> int | None:
+    if value is None:
+        return None
+    try:
+        sequence = canonical_int(value, label)
+    except (TypeError, ValueError) as error:
+        raise ObservationSchemaError(f"{label} must be a positive integer or None") from error
+    if sequence <= 0:
+        raise ObservationSchemaError(f"{label} must be a positive integer or None")
+    return sequence
 
 
 def freeze_observation_value(value: object) -> object:

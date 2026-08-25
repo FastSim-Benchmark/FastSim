@@ -17,9 +17,11 @@ from typing import Protocol, cast
 
 from fastsim.api.artifacts import ARTIFACT_READ_SERVICE_ID
 from fastsim.api.authority import ApplicationAuthority, normalize_application_authority
-from fastsim.api.planning import PLANNING_CAPTURE_SERVICE_ID, PLANNING_CAPTURE_SERVICE_KEY
 from fastsim.api.output import RUN_OUTPUT_SERVICE_ID, RUN_OUTPUT_SERVICE_KEY
+from fastsim.api.planning import PLANNING_CAPTURE_SERVICE_ID, PLANNING_CAPTURE_SERVICE_KEY
 from fastsim.api.recording import (
+    CONTROL_AUDIT_SERVICE_ID,
+    CONTROL_AUDIT_SERVICE_KEY,
     EVENT_SUBSCRIBE_SERVICE_KEY,
     RUN_LIFECYCLE_SERVICE_KEY,
     RUN_MANIFEST_SERVICE_KEY,
@@ -51,6 +53,10 @@ from fastsim.control import (
     ActuatorResource,
     BoundControlService,
     ChunkTicket,
+    ControlAuditHub,
+    ControlAuditOverloadPolicy,
+    ControlAuditStreamItem,
+    ControlAuditSubscription,
     ControlChunk,
     ControlContext,
     ControlOperationTicket,
@@ -76,6 +82,7 @@ from fastsim.runtime import (
     ObservationSnapshot,
     ObservationStreamItem,
     ObservationSubscription,
+    RecordingCaptureContext,
     RuntimeService,
     SubscriptionOverflowPolicy,
 )
@@ -368,6 +375,123 @@ class _ControlGrant:
             self._pending.clear()
         if failures:
             raise ExceptionGroup(f"control grant {self._instance!r} revocation failed", failures)
+
+
+class _ScopedControlAuditSubscription:
+    __slots__ = ("_grant", "_lock", "_root", "_token")
+
+    def __init__(
+        self,
+        root: ControlAuditSubscription,
+        token: _RevocationToken,
+        grant: _ControlAuditGrant,
+    ) -> None:
+        self._root: ControlAuditSubscription | None = root
+        self._token = token
+        self._grant = grant
+        self._lock = threading.Lock()
+
+    @property
+    def closed(self) -> bool:
+        with self._lock:
+            root = self._root
+        return root is None or root.closed
+
+    @property
+    def queued_items(self) -> int:
+        return self._active_root().queued_items
+
+    @property
+    def queued_bytes(self) -> int:
+        return self._active_root().queued_bytes
+
+    @property
+    def dropped_items(self) -> int:
+        return self._active_root().dropped_items
+
+    @property
+    def dropped_bytes(self) -> int:
+        return self._active_root().dropped_bytes
+
+    def get(self, timeout: float | None = None) -> ControlAuditStreamItem:
+        root = self._active_root()
+        try:
+            return root.get(timeout)
+        except Exception:
+            self._token.require_active(CONTROL_AUDIT_SERVICE_ID)
+            raise
+
+    async def get_async(self, timeout: float | None = None) -> ControlAuditStreamItem:
+        return await asyncio.to_thread(self.get, timeout)
+
+    def close(self) -> None:
+        with self._lock:
+            root, self._root = self._root, None
+        if root is not None:
+            root.close()
+            self._grant._forget_subscription(self)
+
+    def _active_root(self) -> ControlAuditSubscription:
+        self._token.require_active(CONTROL_AUDIT_SERVICE_ID)
+        with self._lock:
+            root = self._root
+        if root is None:
+            raise RuntimeError("scoped control audit subscription is closed")
+        return root
+
+    def _force_close(self) -> None:
+        with self._lock:
+            root, self._root = self._root, None
+        if root is not None:
+            root.close()
+
+
+class _ControlAuditGrant:
+    __slots__ = ("_hub", "_instance", "_lock", "_subscriptions", "_token")
+
+    def __init__(self, hub: ControlAuditHub, token: _RevocationToken, instance: str) -> None:
+        self._hub: ControlAuditHub | None = hub
+        self._token = token
+        self._instance = instance
+        self._lock = threading.Lock()
+        self._subscriptions: set[_ScopedControlAuditSubscription] = set()
+
+    @property
+    def service_id(self) -> str:
+        return CONTROL_AUDIT_SERVICE_ID
+
+    def subscribe(
+        self,
+        capacity: int = 1024,
+        max_item_bytes: int = 1_048_576,
+        overload: ControlAuditOverloadPolicy | str = ControlAuditOverloadPolicy.FAIL_RUN,
+    ) -> _ScopedControlAuditSubscription:
+        self._token.require_active(self.service_id)
+        with self._lock:
+            hub = self._hub
+        if hub is None:
+            raise self._token.revoked_error(self.service_id) from None
+        root = hub.subscribe(capacity, max_item_bytes, overload)
+        scoped = _ScopedControlAuditSubscription(root, self._token, self)
+        with self._lock:
+            if self._hub is None:
+                root.close()
+                raise self._token.revoked_error(self.service_id) from None
+            self._subscriptions.add(scoped)
+        return scoped
+
+    def _forget_subscription(self, subscription: _ScopedControlAuditSubscription) -> None:
+        with self._lock:
+            self._subscriptions.discard(subscription)
+
+    async def _revoke(self, deadline: float) -> None:
+        del deadline
+        with self._lock:
+            self._hub = None
+            subscriptions = tuple(self._subscriptions)
+            self._subscriptions.clear()
+        for subscription in subscriptions:
+            subscription._force_close()
 
 
 class _ScopedObservationSubscription:
@@ -667,6 +791,7 @@ class _EventJournal:
         "_events",
         "_lock",
         "_plan_digest",
+        "_record_sequence_allocator",
         "_run_id",
         "_sequence",
         "_subscriptions",
@@ -679,10 +804,14 @@ class _EventJournal:
         plan_digest: str,
         capacity: int,
         committed: Callable[[], object],
+        record_sequence_allocator: Callable[[], int] | None = None,
     ) -> None:
+        if record_sequence_allocator is not None and not callable(record_sequence_allocator):
+            raise TypeError("record_sequence_allocator must be callable or None")
         self._run_id = run_id
         self._plan_digest = plan_digest
         self._committed = committed
+        self._record_sequence_allocator = record_sequence_allocator
         self._events: deque[PublishedPluginEvent] = deque(maxlen=capacity)
         self._sequence = 0
         self._lock = threading.Lock()
@@ -712,7 +841,11 @@ class _EventJournal:
             self._subscriptions = set(subscriptions)
             envelope = (
                 PluginEventEnvelope(
-                    record_sequence=None,
+                    record_sequence=(
+                        None
+                        if self._record_sequence_allocator is None
+                        else self._record_sequence_allocator()
+                    ),
                     journal_sequence=event.sequence,
                     run_id=event.run_id,
                     plan_digest=event.plan_digest,
@@ -901,6 +1034,7 @@ class ServiceBroker:
         "_plan",
         "_planning_reads",
         "_policy_factory",
+        "_recording_capture",
         "_records",
         "_revoke_timeout_seconds",
         "_run_info",
@@ -917,6 +1051,7 @@ class ServiceBroker:
         application_enabled: bool = False,
         application_planning_reads: bool = False,
         output_manager: RunOutputManager | None = None,
+        recording_capture: RecordingCaptureContext | None = None,
         event_history_capacity: int = 1024,
         revoke_timeout_seconds: float = 5.0,
     ) -> None:
@@ -936,12 +1071,16 @@ class ServiceBroker:
             raise ValueError("application_planning_reads requires application_enabled=True")
         if output_manager is not None and type(output_manager) is not RunOutputManager:
             raise TypeError("output_manager must be an exact RunOutputManager or None")
+        if recording_capture is not None and type(recording_capture) is not RecordingCaptureContext:
+            raise TypeError("recording_capture must be an exact RecordingCaptureContext or None")
         revoke_timeout = _positive_seconds(revoke_timeout_seconds, "revoke_timeout_seconds")
         run_id = runtime.snapshot.run_id
         if control.run_id != run_id:
             raise ValueError("runtime and control roots must belong to the same run")
         if output_manager is not None and output_manager.run_id != run_id:
             raise ValueError("runtime and output manager roots must belong to the same run")
+        if recording_capture is not None and recording_capture.run_id != run_id:
+            raise ValueError("runtime and recording capture roots must belong to the same run")
         planning_reads = validate_planning_read_provider(
             plan,
             planning_reads,
@@ -955,6 +1094,7 @@ class ServiceBroker:
         self._closed = False
         self._observations = runtime.observations
         self._output = output_manager
+        self._recording_capture = recording_capture
         self._planning_reads = planning_reads
         self._control = control
         self._policy_factory = ControlPolicyFactory(plan)
@@ -970,6 +1110,9 @@ class ServiceBroker:
             plan_digest=plan.digest,
             capacity=event_history_capacity,
             committed=lambda: runtime.committed_tick,
+            record_sequence_allocator=(
+                None if recording_capture is None else recording_capture.next_sequence
+            ),
         )
         self._application_record: _GrantRecord | None = None
         self._records: dict[str, _GrantRecord] = {}
@@ -980,6 +1123,12 @@ class ServiceBroker:
         """Return the bounded immutable event history for trusted application code."""
 
         return self._journal.events
+
+    @property
+    def recording_capture(self) -> RecordingCaptureContext | None:
+        """Return the exact optional ordered-capture identity retained by the broker."""
+
+        return self._recording_capture
 
     def grant(self, binding: PluginBinding) -> PluginServices:
         """Build the least-privilege catalog for one canonical compiled binding."""
@@ -1161,6 +1310,22 @@ class ServiceBroker:
                 )
                 catalog[EVENT_SUBSCRIBE_SERVICE_KEY] = event_subscribe_grant
                 resources.append(event_subscribe_grant)
+
+            if CONTROL_AUDIT_SERVICE_KEY in requested:
+                try:
+                    control_audit_grant = _ControlAuditGrant(
+                        self._control.audit_hub,
+                        token,
+                        binding.instance,
+                    )
+                except Exception as error:
+                    raise PluginServiceAccessError(
+                        service_id=CONTROL_AUDIT_SERVICE_ID,
+                        instance=binding.instance,
+                        reason=f"control audit cannot be granted: {type(error).__name__}",
+                    ) from None
+                catalog[CONTROL_AUDIT_SERVICE_KEY] = control_audit_grant
+                resources.append(control_audit_grant)
 
             if RUN_LIFECYCLE_SERVICE_KEY in requested:
                 lifecycle_grant = ScopedRunLifecycleGrant(
@@ -1716,7 +1881,7 @@ def _validate_requested_services(
             instance=instance,
             reason=f"unsupported explicit service: {', '.join(unknown)}",
         ) from None
-    restricted_record_services = {EVENT_SUBSCRIBE_SERVICE_KEY}
+    restricted_record_services = {CONTROL_AUDIT_SERVICE_KEY, EVENT_SUBSCRIBE_SERVICE_KEY}
     disallowed = (
         sorted(set(requested) & restricted_record_services)
         if role not in {"data_consumer", "interface"}

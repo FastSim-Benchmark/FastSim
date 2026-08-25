@@ -152,6 +152,7 @@ class RuntimeEvent:
     details: Mapping[str, Any] = field(default_factory=dict)
     committed: CommittedTickEnvelope | None = None
     published_monotonic_ns: int = field(default_factory=time.monotonic_ns)
+    record_sequence: int | None = None
 
     def __post_init__(self) -> None:
         try:
@@ -164,6 +165,11 @@ class RuntimeEvent:
             published_monotonic_ns = canonical_int(
                 self.published_monotonic_ns,
                 "runtime event published_monotonic_ns",
+            )
+            record_sequence = (
+                None
+                if self.record_sequence is None
+                else canonical_int(self.record_sequence, "runtime event record_sequence")
             )
         except (TypeError, ValueError) as error:
             raise RuntimeInvariantError("runtime event contains invalid portable values") from error
@@ -178,6 +184,7 @@ class RuntimeEvent:
             or not math.isfinite(wall_time_seconds)
             or wall_time_seconds < 0.0
             or published_monotonic_ns <= 0
+            or (record_sequence is not None and record_sequence <= 0)
         ):
             raise RuntimeInvariantError("runtime event contains invalid portable values")
         details = dict(self.details)
@@ -192,6 +199,7 @@ class RuntimeEvent:
         object.__setattr__(self, "wall_time_seconds", wall_time_seconds)
         object.__setattr__(self, "generation", generation)
         object.__setattr__(self, "published_monotonic_ns", published_monotonic_ns)
+        object.__setattr__(self, "record_sequence", record_sequence)
         object.__setattr__(self, "details", MappingProxyType(details))
 
 

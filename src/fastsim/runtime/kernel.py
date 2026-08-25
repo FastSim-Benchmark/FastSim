@@ -178,6 +178,7 @@ class RuntimeKernel:
         thread_name: str | None = None,
         run_id: str | None = None,
         authority_participants: Iterable[AuthorityParticipantSpec] = (),
+        record_sequence_allocator: Callable[[], int] | None = None,
     ):
         if not isinstance(backend, RuntimeBackend):
             raise TypeError("backend does not implement RuntimeBackend")
@@ -189,6 +190,8 @@ class RuntimeKernel:
             raise TypeError("runtime seed must be an integer")
         if not callable(seed_hook):
             raise TypeError("seed_hook must be callable")
+        if record_sequence_allocator is not None and not callable(record_sequence_allocator):
+            raise TypeError("record_sequence_allocator must be callable or None")
         self._seed_hook = seed_hook
         self._physics_dt = self._plan_physics_dt(plan)
         self._thread_name = thread_name or f"fastsim-authority-{id(self):x}"
@@ -197,6 +200,7 @@ class RuntimeKernel:
         except (TypeError, ValueError) as error:
             raise ValueError("runtime run_id must be non-empty") from error
         self._authority_participants = self._seal_authority_participants(authority_participants)
+        self._record_sequence_allocator = record_sequence_allocator
         self._prepared_participants: list[AuthorityParticipantSpec] = []
         self._generation_participants: list[AuthorityParticipantSpec] = []
         self._closed_participant_ids: set[str] = set()
@@ -244,6 +248,7 @@ class RuntimeKernel:
         self.observations = ObservationHub(
             self._options.observation_history_capacity,
             run_id=self._run_id,
+            record_sequence_allocator=record_sequence_allocator,
         )
         self.world_state = WorldStateHub(
             self._options.observation_history_capacity,
@@ -1766,6 +1771,8 @@ class RuntimeKernel:
         with self._event_lock:
             self._event_sequence += 1
             snapshot = self.snapshot
+            live_subscriptions = {subscription for subscription in self._event_subscriptions if not subscription.closed}
+            self._event_subscriptions = live_subscriptions
             event = RuntimeEvent(
                 sequence=self._event_sequence,
                 run_id=self._run_id,
@@ -1778,10 +1785,13 @@ class RuntimeKernel:
                 details=details,
                 committed=self._committed_ticks.latest,
                 published_monotonic_ns=time.monotonic_ns(),
+                record_sequence=(
+                    None
+                    if self._record_sequence_allocator is None
+                    else self._record_sequence_allocator()
+                ),
             )
             self._events.append(event)
-            live_subscriptions = {subscription for subscription in self._event_subscriptions if not subscription.closed}
-            self._event_subscriptions = live_subscriptions
             subscriptions = tuple(live_subscriptions)
         for subscription in subscriptions:
             subscription._publish(event)

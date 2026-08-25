@@ -87,7 +87,12 @@ from .participants import (
     AuthorityTickParticipant,
     AuthorityTickStart,
 )
-from .recording import COMMITTED_TICK_SCHEMA, CommittedTickEnvelope
+from .recording import (
+    COMMITTED_TICK_SCHEMA,
+    CommittedTickEnvelope,
+    RecordingCaptureContext,
+    RecordingSequencer,
+)
 from .service import (
     ObservationService,
     RuntimeFailureCause,
@@ -148,9 +153,9 @@ __all__ = [
     "CancellationRequestedError",
     "CancellationToken",
     "CollectionResult",
+    "CommittedTickEnvelope",
     "CooperativeAuthorityCommand",
     "CooperativeExecutionContext",
-    "CommittedTickEnvelope",
     "EntityId",
     "Freshness",
     "InvalidRuntimeStateError",
@@ -178,6 +183,8 @@ __all__ = [
     "ProviderFailure",
     "ProviderFailurePolicy",
     "ProviderLifecycleContext",
+    "RecordingCaptureContext",
+    "RecordingSequencer",
     "RequiredObservationError",
     "RuntimeBackend",
     "RuntimeCommandError",

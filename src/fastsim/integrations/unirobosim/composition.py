@@ -11,6 +11,7 @@ from typing import Any, cast
 from fastsim.control import (
     CommandSpaceId,
     CommandSpaceRegistry,
+    ControlAuditHub,
     ControlAuthorityDriver,
     ControlChunkExecutor,
     ControlChunkExecutorOptions,
@@ -23,7 +24,13 @@ from fastsim.control import (
     TerminalPolicy,
 )
 from fastsim.plan import ExecutionPlan
-from fastsim.runtime import RuntimeKernel, RuntimeOptions, RuntimeService, SimulationQueryService
+from fastsim.runtime import (
+    RecordingCaptureContext,
+    RuntimeKernel,
+    RuntimeOptions,
+    RuntimeService,
+    SimulationQueryService,
+)
 
 from ._simulation_query import _SimulationQueryRoot
 from .adapter import _UniRoboSimAdapter
@@ -42,6 +49,7 @@ class UniRoboSimRuntimeBundle:
         "__kernel",
         "__planning_raw",
         "__projection_evidence",
+        "__recording_capture",
         "__simulation_root",
         "control",
         "runtime",
@@ -58,6 +66,7 @@ class UniRoboSimRuntimeBundle:
         executor: ControlChunkExecutor,
         planning_raw: object | None,
         simulation_root: _SimulationQueryRoot,
+        recording_capture: RecordingCaptureContext | None,
     ) -> None:
         self.__kernel = runtime
         self.runtime = RuntimeService(runtime)
@@ -66,6 +75,7 @@ class UniRoboSimRuntimeBundle:
         self.__executor = executor
         self.__planning_raw = planning_raw
         self.__simulation_root = simulation_root
+        self.__recording_capture = recording_capture
         self.simulation: SimulationQueryService = simulation_root.service
         self.__projection_evidence = _portable_projection_evidence(projection)
         self.__close_lock = threading.Lock()
@@ -75,6 +85,12 @@ class UniRoboSimRuntimeBundle:
         """Return the private detached Uni planning root for CompositionRoot."""
 
         return self.__planning_raw
+
+    @property
+    def recording_capture(self) -> RecordingCaptureContext | None:
+        """Return the exact optional capture identity supplied by composition."""
+
+        return self.__recording_capture
 
     @property
     def diagnostics(self) -> Mapping[str, object]:
@@ -144,6 +160,7 @@ def compose_unirobosim_runtime(
     executor_options: ControlChunkExecutorOptions | None = None,
     provider_entry_point_source: ProviderEntryPointSource | None = None,
     application_planning_reads: bool = False,
+    recording_capture: RecordingCaptureContext | None = None,
 ) -> UniRoboSimRuntimeBundle:
     """Compose public FastSim services without opening a native simulator.
 
@@ -165,6 +182,10 @@ def compose_unirobosim_runtime(
         raise TypeError("provider_entry_point_source must be callable or None")
     if type(application_planning_reads) is not bool:
         raise TypeError("application_planning_reads must be boolean")
+    if recording_capture is not None and type(recording_capture) is not RecordingCaptureContext:
+        raise TypeError("recording_capture must be an exact RecordingCaptureContext or None")
+    if recording_capture is not None and recording_capture.run_id != run_id:
+        raise ValueError("recording_capture and runtime must share run_id")
 
     return _compose_unirobosim_runtime(
         plan,
@@ -174,6 +195,7 @@ def compose_unirobosim_runtime(
         executor_options=executor_options,
         entry_points=provider_entry_point_source,
         application_planning_reads=application_planning_reads,
+        recording_capture=recording_capture,
     )
 
 
@@ -186,6 +208,7 @@ def _compose_unirobosim_runtime(
     executor_options: ControlChunkExecutorOptions | None,
     entry_points: ProviderEntryPointSource | None,
     application_planning_reads: bool = False,
+    recording_capture: RecordingCaptureContext | None = None,
 ) -> UniRoboSimRuntimeBundle:
     projection = project_execution_plan(
         plan,
@@ -202,6 +225,11 @@ def _compose_unirobosim_runtime(
     simulation_root = _SimulationQueryRoot(run_id=run_id, projection=projection)
     capabilities = PlanControlCapabilities(projection)
     dependencies = PlanWorldDependencies(projection, generation=lambda: adapter.generation)
+    audit_hub = (
+        ControlAuditHub(record_sequence_allocator=recording_capture.next_sequence)
+        if recording_capture is not None and _plan_requests_control_audit(plan)
+        else None
+    )
     executor = ControlChunkExecutor(
         run_id,
         controller_registry=_controller_registry(),
@@ -209,6 +237,7 @@ def _compose_unirobosim_runtime(
         plan_digest=projection.plan_digest,
         capability_provider=capabilities,
         options=executor_options,
+        audit_hub=audit_hub,
     )
     driver = ControlAuthorityDriver(executor, adapter)
     planning_raw: object | None = None
@@ -233,6 +262,9 @@ def _compose_unirobosim_runtime(
         seed=seed,
         options=runtime_options,
         authority_participants=tuple(participants),
+        record_sequence_allocator=(
+            None if recording_capture is None else recording_capture.next_sequence
+        ),
     )
     if planning_raw is not None:
         cast(Any, planning_raw)._bind_authority_reads(runtime.submit_authority_read, lambda: runtime.snapshot)
@@ -248,7 +280,23 @@ def _compose_unirobosim_runtime(
         executor=executor,
         planning_raw=planning_raw,
         simulation_root=simulation_root,
+        recording_capture=recording_capture,
     )
+
+
+def _plan_requests_control_audit(plan: ExecutionPlan) -> bool:
+    for instance, record in plan.plugins.items():
+        if not isinstance(record, Mapping):
+            raise ValueError(f"compiled plugin {instance!r} is not a mapping")
+        access = record.get("access")
+        if not isinstance(access, Mapping):
+            raise ValueError(f"compiled plugin {instance!r} has no immutable access mapping")
+        services = access.get("services")
+        if not isinstance(services, tuple) or any(type(item) is not str for item in services):
+            raise ValueError(f"compiled plugin {instance!r} has malformed service access")
+        if "control.audit" in services:
+            return True
+    return False
 
 
 def _controller_registry() -> ControllerRegistry:

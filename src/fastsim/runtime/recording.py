@@ -1,4 +1,4 @@
-"""Portable identity for one fully committed simulation tick."""
+"""Portable committed identity and optional ordered-record capture primitives."""
 
 from __future__ import annotations
 
@@ -10,6 +10,61 @@ from ._validation import canonical_float, canonical_int, canonical_string
 from .errors import RuntimeInvariantError
 
 COMMITTED_TICK_SCHEMA = "fastsim-committed-tick/1"
+
+
+class RecordingSequencer:
+    """One process-local O(1) allocator shared by all selected capture lanes."""
+
+    __slots__ = ("_last", "_lock")
+
+    def __init__(self) -> None:
+        self._last = 0
+        self._lock = threading.Lock()
+
+    @property
+    def last_sequence(self) -> int:
+        with self._lock:
+            return self._last
+
+    def allocate(self) -> int:
+        with self._lock:
+            self._last += 1
+            return self._last
+
+    def __reduce__(self):
+        raise TypeError("RecordingSequencer is a process-local capability and cannot be pickled")
+
+    def __reduce_ex__(self, protocol: int):
+        del protocol
+        raise TypeError("RecordingSequencer is a process-local capability and cannot be pickled")
+
+
+class RecordingCaptureContext:
+    """Composition-owned identity for one globally ordered recording capture."""
+
+    __slots__ = ("_run_id", "_sequencer")
+
+    def __init__(self, run_id: str) -> None:
+        self._run_id = canonical_string(run_id, "recording capture run_id")
+        self._sequencer = RecordingSequencer()
+
+    @property
+    def run_id(self) -> str:
+        return self._run_id
+
+    @property
+    def last_sequence(self) -> int:
+        return self._sequencer.last_sequence
+
+    def next_sequence(self) -> int:
+        return self._sequencer.allocate()
+
+    def __reduce__(self):
+        raise TypeError("RecordingCaptureContext is a process-local capability and cannot be pickled")
+
+    def __reduce_ex__(self, protocol: int):
+        del protocol
+        raise TypeError("RecordingCaptureContext is a process-local capability and cannot be pickled")
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,4 +158,9 @@ class _CommittedTickSource:
             self._latest = envelope
 
 
-__all__ = ("COMMITTED_TICK_SCHEMA", "CommittedTickEnvelope")
+__all__ = (
+    "COMMITTED_TICK_SCHEMA",
+    "CommittedTickEnvelope",
+    "RecordingCaptureContext",
+    "RecordingSequencer",
+)

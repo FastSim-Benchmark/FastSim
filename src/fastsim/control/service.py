@@ -19,6 +19,7 @@ from typing import Protocol, runtime_checkable
 
 from fastsim.plan import ExecutionPlan, FrozenDict
 
+from .audit import ControlAuditHub
 from .contracts import (
     ActuatorResource,
     ChunkResult,
@@ -549,6 +550,18 @@ class ControlService:
     @property
     def run_id(self) -> str:
         return self._executor.run_id
+
+    @property
+    def audit_hub(self) -> ControlAuditHub:
+        """Return the trusted audit root without widening the executor protocol."""
+
+        try:
+            audit = self._executor.audit_hub
+        except BaseException as error:
+            raise ControlValidationError("control audit is unavailable") from error
+        if not isinstance(audit, ControlAuditHub):
+            raise ControlValidationError("control audit is unavailable")
+        return audit
 
     def start(self, timeout: float | None = None) -> None:
         self._executor.request_start().result(timeout)

@@ -14,13 +14,14 @@ import pytest
 import fastsim.application.services as service_implementation
 from fastsim.api import (
     SCENARIO_READ_SERVICE_ID,
+    ControlAuditService,
     ControlAxisDescriptor,
     ControlCommandSpaceDescriptor,
     ControlControllerExecutionDescriptor,
     EventPublishService,
     PublishedPluginEvent,
-    RunOutputPolicy,
     RunInfoService,
+    RunOutputPolicy,
     ScenarioReadError,
     ScenarioReadErrorCode,
     ScenarioReadService,
@@ -37,7 +38,13 @@ from fastsim.application.services import ServiceBroker
 from fastsim.control import (
     ActuatorResource,
     ChunkAdmission,
+    ControlAuditEnvelope,
+    ControlAuditGap,
+    ControlAuditHub,
+    ControlAuditOverloadPolicy,
     ControlChunk,
+    ControlEvent,
+    ControlEventKind,
     ControlFrame,
     ControlObservationRef,
     ControlOperationTicket,
@@ -1678,3 +1685,114 @@ def test_run_output_is_data_consumer_only_and_requires_injected_policy(tmp_path)
     asyncio.run(broker.close())
     manager.close()
     policy.close()
+
+
+def test_control_audit_is_scoped_to_consumer_and_interface_and_revoked() -> None:
+    plan = _plan(
+        {
+            "record": _plugin(
+                "plugin://example/record-audit",
+                role="data_consumer",
+                services=["control.audit"],
+            ),
+            "web": _plugin(
+                "plugin://example/web-audit",
+                role="interface",
+                services=["control.audit"],
+            ),
+            "producer": _plugin(
+                "plugin://example/producer-audit",
+                role="control_producer",
+                services=["control.audit"],
+            ),
+        }
+    )
+
+    class AuditExecutor(_Executor):
+        def __init__(self) -> None:
+            super().__init__()
+            self.hub = ControlAuditHub(record_sequence_allocator=iter(range(1, 20)).__next__)
+            self.audit_accesses = 0
+
+        @property
+        def audit_hub(self) -> ControlAuditHub:
+            self.audit_accesses += 1
+            return self.hub
+
+    kernel = RuntimeKernel(plan, _Backend(), run_id="run-1")
+    executor = AuditExecutor()
+    runtime = RuntimeService(kernel)
+    broker = ServiceBroker(plan, runtime, ControlService(executor))
+    record_services = broker.grant(PluginBinding.from_plan(plan, "record"))
+    web_services = broker.grant(PluginBinding.from_plan(plan, "web"))
+    record_audit = record_services.require("control.audit")
+    web_audit = web_services.require("control.audit")
+    assert isinstance(record_audit, ControlAuditService)
+    assert isinstance(web_audit, ControlAuditService)
+    assert executor.audit_accesses == 2
+
+    record_subscription = record_audit.subscribe(1, 4096, ControlAuditOverloadPolicy.DROP_OLDEST)
+    web_subscription = web_audit.subscribe(2, 4096)
+    first = ControlEvent(
+        sequence=1,
+        kind=ControlEventKind.SESSION_HEARTBEAT,
+        generation=1,
+        sim_tick=1,
+        sim_time_s=0.01,
+        received_monotonic_ns=1,
+        session_id="session-audit",
+    )
+    second = replace(first, sequence=2, sim_tick=2, sim_time_s=0.02, received_monotonic_ns=2)
+    executor.hub.publish_event(first)
+    executor.hub.publish_event(second)
+
+    record_gap = record_subscription.get(0)
+    record_survivor = record_subscription.get(0)
+    web_first = web_subscription.get(0)
+    web_second = web_subscription.get(0)
+    assert isinstance(record_gap, ControlAuditGap)
+    assert isinstance(record_survivor, ControlAuditEnvelope)
+    assert isinstance(web_first, ControlAuditEnvelope)
+    assert isinstance(web_second, ControlAuditEnvelope)
+    assert record_gap.first_record_sequence == web_first.record_sequence == 1
+    assert record_survivor.record_sequence == web_second.record_sequence == 2
+
+    with pytest.raises(PluginServiceAccessError, match=r"cannot receive: control\.audit"):
+        broker.grant(PluginBinding.from_plan(plan, "producer"))
+
+    async def revoke() -> None:
+        await broker.revoke("record")
+        assert record_subscription.closed
+        with pytest.raises(PluginServiceRevokedError):
+            record_subscription.get(0)
+        assert executor.hub.subscriber_count == 1
+        await broker.revoke("web")
+        assert web_subscription.closed
+        assert executor.hub.subscriber_count == 0
+
+    asyncio.run(revoke())
+    asyncio.run(broker.close())
+    runtime.close()
+
+
+def test_control_audit_root_is_never_touched_without_service_demand() -> None:
+    plan = _plan({"empty": _plugin("plugin://example/no-audit")})
+
+    class AuditProbeExecutor(_Executor):
+        def __init__(self) -> None:
+            super().__init__()
+            self.audit_accesses = 0
+
+        @property
+        def audit_hub(self) -> ControlAuditHub:
+            self.audit_accesses += 1
+            return ControlAuditHub()
+
+    kernel = RuntimeKernel(plan, _Backend(), run_id="run-1")
+    executor = AuditProbeExecutor()
+    runtime = RuntimeService(kernel)
+    broker = ServiceBroker(plan, runtime, ControlService(executor))
+    assert tuple(broker.grant(PluginBinding.from_plan(plan, "empty"))) == ()
+    assert executor.audit_accesses == 0
+    asyncio.run(broker.close())
+    runtime.close()

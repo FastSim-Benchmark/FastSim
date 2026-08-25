@@ -18,6 +18,11 @@ from typing import Protocol
 
 from fastsim.api.authority import ApplicationAuthority, normalize_application_authority
 from fastsim.api.output import RUN_OUTPUT_SERVICE_KEY, RunOutputPolicy
+from fastsim.api.recording import (
+    CONTROL_AUDIT_SERVICE_KEY,
+    EVENT_SUBSCRIBE_SERVICE_KEY,
+    RUN_LIFECYCLE_SERVICE_KEY,
+)
 from fastsim.api.services import PublishedPluginEvent
 from fastsim.api.snapshots import (
     ApplicationFailureRecord,
@@ -38,6 +43,7 @@ from fastsim.plugins.host import PluginHost, PluginHostOptions, PluginHostRegist
 from fastsim.plugins.spi import PluginBinding, PluginFactory, PluginServices, PluginStopReason
 from fastsim.runtime import (
     ObservationSnapshot,
+    RecordingCaptureContext,
     RuntimeEvent,
     RuntimeEventKind,
     RuntimeEventSubscription,
@@ -53,12 +59,12 @@ from ._planning_services import (
     planning_read_demand,
     validate_planning_read_provider,
 )
+from .output import RunOutputManager
 from .ownership import (
     ApplicationLifecycleError,
     CleanupOrder,
     OwnershipLedger,
 )
-from .output import RunOutputManager
 from .services import ApplicationServiceGrant, ServiceBroker
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -110,6 +116,9 @@ class RuntimeBundle(Protocol):
     def planning_raw(self) -> object | None: ...
 
     @property
+    def recording_capture(self) -> RecordingCaptureContext | None: ...
+
+    @property
     def diagnostics(self) -> Mapping[str, object]: ...
 
     def close(self, timeout: float | None = None) -> None: ...
@@ -122,6 +131,7 @@ class RuntimeBundleFactory(Protocol):
         *,
         run_id: str,
         application_planning_reads: bool = False,
+        recording_capture: RecordingCaptureContext | None = None,
     ) -> RuntimeBundle: ...
 
 
@@ -134,6 +144,9 @@ class _SelectedRegistry(Protocol):
 class _ServiceBroker(Protocol):
     @property
     def events(self) -> tuple[PublishedPluginEvent, ...]: ...
+
+    @property
+    def recording_capture(self) -> RecordingCaptureContext | None: ...
 
     def grant(self, binding: PluginBinding) -> PluginServices: ...
 
@@ -163,6 +176,7 @@ class _ServiceBrokerFactory(Protocol):
         application_enabled: bool = False,
         application_planning_reads: bool = False,
         output_manager: RunOutputManager | None = None,
+        recording_capture: RecordingCaptureContext | None = None,
     ) -> _ServiceBroker: ...
 
 
@@ -197,9 +211,10 @@ class CompositionRoot:
         "_ledger",
         "_lifecycle_lock",
         "_loop",
-        "_plan",
         "_output_manager",
+        "_plan",
         "_public_state",
+        "_recording_capture",
         "_run_id",
         "_runtime_event_subscription",
         "_runtime_monitor_stopping",
@@ -209,8 +224,8 @@ class CompositionRoot:
         "_stop_reason",
         "_supervisor_tasks",
         "_terminal_complete",
-        "_terminal_failures",
         "_terminal_deadline_ref",
+        "_terminal_failures",
         "_terminal_timeout",
         "_terminal_timeout_ref",
     )
@@ -232,11 +247,13 @@ class CompositionRoot:
         application_planning_reads: bool,
         application_authority: ApplicationAuthority | None,
         output_manager: RunOutputManager | None,
+        recording_capture: RecordingCaptureContext | None,
     ) -> None:
         self._loop = asyncio.get_running_loop()
         self._application_thread_id = threading.get_ident()
         self._plan = plan
         self._output_manager = output_manager
+        self._recording_capture = recording_capture
         self._application_enabled = application_enabled
         self._application_planning_reads = application_planning_reads
         self._application_authority = application_authority
@@ -309,20 +326,24 @@ class CompositionRoot:
         if output_policy is not None and type(output_policy) is not RunOutputPolicy:
             raise TypeError("output_policy must be an exact RunOutputPolicy or None")
         output_demanded = _plan_requests_output(plan)
+        ordered_capture_demanded = _plan_requests_ordered_capture(plan)
         if output_demanded and output_policy is None:
             raise ValueError("run.output requires a trusted deployment RunOutputPolicy")
 
         ledger = OwnershipLedger()
+        recording_capture = (
+            RecordingCaptureContext(canonical_run_id)
+            if ordered_capture_demanded
+            else None
+        )
         bundle_error: BaseException | None = None
         try:
+            bundle_options: dict[str, object] = {"run_id": canonical_run_id}
             if application_enabled:
-                bundle = runtime_bundle_factory(
-                    plan,
-                    run_id=canonical_run_id,
-                    application_planning_reads=application_planning_reads,
-                )
-            else:
-                bundle = runtime_bundle_factory(plan, run_id=canonical_run_id)
+                bundle_options["application_planning_reads"] = application_planning_reads
+            if recording_capture is not None:
+                bundle_options["recording_capture"] = recording_capture
+            bundle = runtime_bundle_factory(plan, **bundle_options)
         except BaseException as error:
             bundle_error = error
             bundle = None
@@ -335,6 +356,29 @@ class CompositionRoot:
             bundle_error = None
             raise ApplicationLifecycleError("open_plan", (failure,)) from None
         assert bundle is not None
+
+        if recording_capture is not None:
+            try:
+                bundle_capture = bundle.recording_capture
+            except BaseException as error:
+                failure = ApplicationFailureRecord.from_exception(
+                    error,
+                    operation="compose.recording_capture_identity",
+                    fatal=True,
+                )
+                with suppress(BaseException):
+                    bundle.close(timeout=None)
+                raise ApplicationLifecycleError("open_plan", (failure,)) from None
+            if bundle_capture is not recording_capture:
+                failure = ApplicationFailureRecord(
+                    operation="compose.recording_capture_identity",
+                    error_type="RecordingCaptureIdentityError",
+                    message="runtime bundle did not retain the exact composition-owned recording capture context",
+                    fatal=True,
+                )
+                with suppress(BaseException):
+                    bundle.close(timeout=None)
+                raise ApplicationLifecycleError("open_plan", (failure,)) from None
 
         terminal_timeout: list[float | None] = [None]
         terminal_deadline: list[float] = [math.inf]
@@ -395,6 +439,7 @@ class CompositionRoot:
                 application_planning_reads=application_planning_reads,
                 application_authority=canonical_application_authority,
                 output_manager=output_manager,
+                recording_capture=recording_capture,
             )
             root._start_runtime_monitor()
             return root
@@ -646,6 +691,8 @@ class CompositionRoot:
                 }
                 if self._output_manager is not None:
                     broker_options["output_manager"] = self._output_manager
+                if self._recording_capture is not None:
+                    broker_options["recording_capture"] = self._recording_capture
                 broker = self._broker_factory(
                     self._plan,
                     self._bundle.runtime,
@@ -656,6 +703,8 @@ class CompositionRoot:
                 broker_options = {"planning_reads": planning_reads}
                 if self._output_manager is not None:
                     broker_options["output_manager"] = self._output_manager
+                if self._recording_capture is not None:
+                    broker_options["recording_capture"] = self._recording_capture
                 broker = self._broker_factory(
                     self._plan,
                     self._bundle.runtime,
@@ -666,6 +715,7 @@ class CompositionRoot:
                 broker,
                 require_planning_sync=planning_reads is not None,
                 require_application_grant=self._application_enabled,
+                recording_capture=self._recording_capture,
             )
             self._broker = broker
             self._ledger.register(
@@ -1166,6 +1216,29 @@ def _plan_requests_output(plan: ExecutionPlan) -> bool:
     return False
 
 
+def _plan_requests_ordered_capture(plan: ExecutionPlan) -> bool:
+    ordered_sources = {
+        CONTROL_AUDIT_SERVICE_KEY,
+        EVENT_SUBSCRIBE_SERVICE_KEY,
+        RUN_LIFECYCLE_SERVICE_KEY,
+        "observations",
+    }
+    for instance, record in plan.plugins.items():
+        if not isinstance(record, Mapping):
+            raise ValueError(f"compiled plugin {instance!r} is not a mapping")
+        if record.get("role") != "data_consumer":
+            continue
+        access = record.get("access")
+        if not isinstance(access, Mapping):
+            raise ValueError(f"compiled plugin {instance!r} has no immutable access mapping")
+        services = access.get("services")
+        if not isinstance(services, tuple) or any(type(item) is not str for item in services):
+            raise ValueError(f"compiled plugin {instance!r} has malformed service access")
+        if ordered_sources.intersection(services):
+            return True
+    return False
+
+
 def _validate_plan(plan: object) -> None:
     if type(plan) is not ExecutionPlan:
         raise TypeError("open_plan requires an exact immutable ExecutionPlan")
@@ -1212,6 +1285,7 @@ def _validate_broker(
     *,
     require_planning_sync: bool,
     require_application_grant: bool = False,
+    recording_capture: RecordingCaptureContext | None = None,
 ) -> None:
     names = ["grant", "revoke", "revoke_all", "close"]
     if require_planning_sync:
@@ -1225,6 +1299,13 @@ def _validate_broker(
             raise TypeError("service broker does not implement the private grant protocol") from error
         if not callable(value):
             raise TypeError("service broker does not implement the private grant protocol")
+    if recording_capture is not None:
+        try:
+            broker_capture = broker.recording_capture
+        except BaseException as error:
+            raise TypeError("service broker does not expose its recording capture identity") from error
+        if broker_capture is not recording_capture:
+            raise ValueError("service broker did not retain the composition-owned recording capture context")
 
 
 def _select_plugins(plan: ExecutionPlan, registry: _SelectedRegistry) -> tuple[_SelectedPlugin, ...]:

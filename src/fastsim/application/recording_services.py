@@ -629,7 +629,7 @@ def _reject_sensitive_or_host_specific(value: object, *, key: str = "") -> None:
 
 def _lifecycle_envelope(event: RuntimeEvent, plan_digest: str) -> RunLifecycleEnvelope:
     return RunLifecycleEnvelope(
-        record_sequence=None,
+        record_sequence=event.record_sequence,
         lifecycle_sequence=event.sequence,
         run_id=event.run_id,
         plan_digest=plan_digest,

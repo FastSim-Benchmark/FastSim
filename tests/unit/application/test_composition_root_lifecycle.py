@@ -7,6 +7,7 @@ from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
+import fastsim.application.composition as composition_implementation
 from fastsim.api import RunOutputPolicy
 from fastsim.api.snapshots import ApplicationState
 from fastsim.application.composition import CompositionRoot, CompositionStateError
@@ -26,6 +27,7 @@ from fastsim.plugins import (
 )
 from fastsim.runtime import (
     BackendTick,
+    RecordingCaptureContext,
     RuntimeEvent,
     RuntimeEventKind,
     RuntimeEventSubscription,
@@ -602,6 +604,18 @@ def _plan(plugins: dict[str, str]) -> ExecutionPlan:
     return replace(provisional, digest=digest)
 
 
+def _with_plugin_services(plan: ExecutionPlan, services: dict[str, list[str]]) -> ExecutionPlan:
+    values = thaw(plan.plugins)
+    for instance, selected in services.items():
+        values[instance]["access"]["services"] = list(selected)
+        values[instance]["requirements"]["services"] = list(selected)
+    provisional = replace(plan, plugins=freeze(values), digest="0" * 64)
+    return replace(
+        provisional,
+        digest=content_digest(provisional.to_dict(include_digest=False, portable=True)),
+    )
+
+
 async def _compose(
     plan: ExecutionPlan,
     trace: list[str],
@@ -701,6 +715,149 @@ def test_preflight_is_native_free_and_lifecycle_order_is_exact() -> None:
         assert (await root.close()).state is ApplicationState.CLOSED
         assert (await root.close()).state is ApplicationState.CLOSED
         assert trace == []
+
+    asyncio.run(scenario())
+
+
+def test_ordered_capture_context_exists_before_bundle_and_identity_is_retained() -> None:
+    async def scenario() -> None:
+        trace: list[str] = []
+        plan = _with_plugin_services(
+            _plan({"recordA": "data_consumer", "recordB": "data_consumer"}),
+            {"recordA": ["event.subscribe"], "recordB": ["run.lifecycle"]},
+        )
+        received: list[RecordingCaptureContext] = []
+
+        class CaptureBundle(_TraceBundle):
+            def __init__(self, run_id: str, capture: RecordingCaptureContext) -> None:
+                super().__init__(run_id, trace)
+                self.recording_capture = capture
+
+        def bundle_factory(
+            compiled: ExecutionPlan,
+            *,
+            run_id: str,
+            recording_capture: RecordingCaptureContext,
+        ) -> CaptureBundle:
+            assert compiled is plan
+            assert recording_capture.run_id == run_id
+            assert recording_capture.last_sequence == 0
+            received.append(recording_capture)
+            return CaptureBundle(run_id, recording_capture)
+
+        root = await CompositionRoot.open_plan(
+            plan,
+            run_id="ordered-capture-run",
+            runtime_bundle_factory=bundle_factory,
+            registry_factory=lambda: _TraceRegistry(
+                trace,
+                {
+                    instance: _TraceFactory(f"plugin://test/{instance.lower()}", trace)
+                    for instance in plan.plugins
+                },
+            ),
+        )
+        assert len(received) == 1
+        await root.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("mode", ["missing", "replacement"])
+def test_ordered_capture_rejects_bundle_that_does_not_retain_exact_identity(mode: str) -> None:
+    async def scenario() -> None:
+        trace: list[str] = []
+        plan = _with_plugin_services(
+            _plan({"record": "data_consumer"}),
+            {"record": ["control.audit"]},
+        )
+
+        def bundle_factory(
+            compiled: ExecutionPlan,
+            *,
+            run_id: str,
+            recording_capture: RecordingCaptureContext,
+        ) -> _TraceBundle:
+            del compiled, recording_capture
+            bundle = _TraceBundle(run_id, trace)
+            if mode == "replacement":
+                bundle.recording_capture = RecordingCaptureContext(run_id)
+            return bundle
+
+        with pytest.raises(ApplicationLifecycleError, match="open_plan"):
+            await CompositionRoot.open_plan(
+                plan,
+                run_id="ordered-capture-run",
+                runtime_bundle_factory=bundle_factory,
+                registry_factory=lambda: _TraceRegistry(trace, {}),
+            )
+
+    asyncio.run(scenario())
+
+
+def test_interface_only_ordered_service_preserves_legacy_bundle_factory_signature() -> None:
+    async def scenario() -> None:
+        trace: list[str] = []
+        plan = _with_plugin_services(
+            _plan({"web": "interface"}),
+            {"web": ["control.audit"]},
+        )
+        bundle = _TraceBundle("interface-only-run", trace)
+
+        def legacy_factory(compiled: ExecutionPlan, *, run_id: str) -> _TraceBundle:
+            assert compiled is plan
+            assert run_id == "interface-only-run"
+            return bundle
+
+        root = await CompositionRoot.open_plan(
+            plan,
+            run_id="interface-only-run",
+            runtime_bundle_factory=legacy_factory,
+            registry_factory=lambda: _TraceRegistry(
+                trace,
+                {"web": _TraceFactory("plugin://test/web", trace)},
+            ),
+        )
+        await root.close()
+
+    asyncio.run(scenario())
+
+
+def test_unrelated_data_consumer_service_allocates_no_capture_infrastructure(monkeypatch) -> None:
+    class ForbiddenCapture:
+        def __init__(self, *_: object, **__: object) -> None:
+            pytest.fail("unrelated data consumer demand must not allocate RecordingCaptureContext")
+
+    monkeypatch.setattr(composition_implementation, "RecordingCaptureContext", ForbiddenCapture)
+
+    async def scenario() -> None:
+        trace: list[str] = []
+        plan = _with_plugin_services(
+            _plan({"manifestReader": "data_consumer"}),
+            {"manifestReader": ["run.manifest"]},
+        )
+        bundle = _TraceBundle("unrelated-consumer-run", trace)
+
+        def legacy_factory(compiled: ExecutionPlan, *, run_id: str) -> _TraceBundle:
+            assert compiled is plan
+            assert run_id == "unrelated-consumer-run"
+            return bundle
+
+        root = await CompositionRoot.open_plan(
+            plan,
+            run_id="unrelated-consumer-run",
+            runtime_bundle_factory=legacy_factory,
+            registry_factory=lambda: _TraceRegistry(
+                trace,
+                {
+                    "manifestReader": _TraceFactory(
+                        "plugin://test/manifestreader",
+                        trace,
+                    )
+                },
+            ),
+        )
+        await root.close()
 
     asyncio.run(scenario())
 
