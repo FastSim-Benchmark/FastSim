@@ -105,6 +105,21 @@ main { padding: 1.25rem clamp(1rem, 3vw, 3rem) 3rem; }
 .connection-actions { display: grid; justify-items: end; gap: 0.5rem; min-width: 220px; }
 .health-row { display: flex; gap: 0.45rem; flex-wrap: wrap; justify-content: flex-end; }
 .optional { display: inline !important; color: var(--muted); font-size: 10px; font-weight: 500; }
+.launch-panel { margin-top: 0.8rem; padding: 1rem; }
+.launch-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; margin-bottom: 0.9rem; }
+.launch-status { display: flex; align-items: center; justify-content: flex-end; gap: 0.55rem; flex-wrap: wrap; text-align: right; }
+.source-picker { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.65rem; margin: 0; padding: 0; border: 0; }
+.source-picker legend { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.source-option { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 0.6rem; min-height: 66px; padding: 0.7rem; border: 1px solid var(--border); border-radius: 10px; background: #0c1220; cursor: pointer; }
+.source-option:has(input:checked) { border-color: rgba(102, 168, 255, 0.75); background: rgba(40, 119, 235, 0.12); }
+.source-option input { width: auto; min-height: auto; accent-color: var(--blue); }
+.source-option span { display: grid; gap: 0.15rem; }
+.source-option strong { color: var(--text); font-size: 13px; }
+.source-option small { color: var(--muted); font-size: 11px; }
+.launch-source-fields { display: grid; grid-template-columns: minmax(180px, 0.35fr) minmax(260px, 1fr); gap: 0.7rem; margin-top: 0.75rem; }
+.launch-source-fields[hidden] { display: none; }
+.launch-actions { display: grid; grid-template-columns: minmax(180px, 0.35fr) minmax(160px, auto); align-items: end; gap: 0.7rem; margin-top: 0.75rem; }
+.launch-actions button { min-height: 38px; }
 .toolbar { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: 0.8rem; }
 .button-row, .rates { display: flex; align-items: center; gap: 0.65rem; flex-wrap: wrap; }
 .rates label { display: flex; align-items: center; gap: 0.5rem; }
@@ -163,6 +178,8 @@ footer { padding: 1.2rem 3rem 2rem; color: #69778e; text-align: center; font-siz
 @media (max-width: 680px) {
   .topbar, .toolbar { align-items: stretch; flex-direction: column; }
   .connection-fields { grid-template-columns: 1fr; }
+  .launch-heading, .launch-status { align-items: flex-start; flex-direction: column; text-align: left; }
+  .source-picker, .launch-source-fields, .launch-actions { grid-template-columns: 1fr; }
   .connection-block { align-items: flex-start; }
   .metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .two-column { grid-template-columns: 1fr; }

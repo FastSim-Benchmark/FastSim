@@ -3,9 +3,10 @@
 English | [简体中文](README.zh-CN.md) | [All demos](../README.md)
 
 This learning path treats FastSim Server as a remote simulator: one process owns one
-immutable Run, while one or more clients use the versioned `fastsim-http/1` API. The
-examples start with discovery, then add lifecycle, state, control, planning data,
-scene-camera images, particle fluid, and terminal cleanup.
+Run slot and at most one immutable Run at a time, while one or more clients use the
+versioned `fastsim-http/1` API. The examples start with discovery, then add lifecycle,
+state, control, planning data, scene-camera images, particle fluid, and terminal
+cleanup. The optional Web Client also demonstrates launching a Run into an empty slot.
 
 Every `main.py` uses only Python's standard library. It connects to a server that you
 started yourself; it never launches, kills, or silently reconfigures that process.
@@ -20,7 +21,7 @@ a native camera, fluid, or control run passed on another machine.
 ## Install
 
 Use the Python environment that already contains FastSim and its selected backend.
-The reliable installation source for version `0.3.0` is currently the companion
+The reliable installation source for version `0.4.0` is currently the companion
 GitHub repository:
 
 ```bash
@@ -31,12 +32,12 @@ fastsim-server --help
 ```
 
 From an existing checkout, run only the install command from its repository root.
-Version `0.3.0` does not by itself mean that the package is available from PyPI or
+Version `0.4.0` does not by itself mean that the package is available from PyPI or
 another package index. If your organization has actually published it to an index,
 the equivalent indexed install is:
 
 ```bash
-python -m pip install "fastsim-plugin-server==0.3.0"
+python -m pip install "fastsim-plugin-server==0.4.0"
 ```
 
 The native Isaac examples use FastSim `0.1.0a3`, UniRoboSim Core `0.10.0`, the
@@ -69,6 +70,7 @@ stop terminal A before starting another case on the same port.
 
 | Option | Purpose |
 | --- | --- |
+| `--launch-root ALIAS=/ABS/PATH` | Authorize one named root for remote server-path launch; repeat as needed |
 | `--lock run.lock.yaml` | Use an immutable compiled Run lock |
 | `--host HOST` / `--port PORT` | Select the listener; default `127.0.0.1:8000` |
 | `--token-file PATH` | Read bearer authentication from a private file |
@@ -107,8 +109,9 @@ Use `fastsim-server --help` as the executable source of truth. There are no publ
 [`web_client/`](web_client/README.md) is an unnumbered, opt-in engineering demo for
 operators who want one browser page for a real FastSim Server. It is a standalone
 static application hosted independently from the simulation process and connects
-directly to a separately started Server origin. The Server command selects the Run;
-the browser cannot upload a configuration or choose a filesystem path.
+directly to a separately started Server origin. The Server can start with a Run chosen
+on the command line, or it can start empty and let the browser upload one standalone
+configuration or choose a configuration below an operator-authorized launch root.
 
 The page uses the same public API covered by the numbered clients. It exposes Run
 lifecycle, operation cancellation, plugin and scene state, observed FPS/real-time
@@ -128,6 +131,12 @@ to finish. The response contains an operation ID. The shared client polls
 or `cancelled`. Control writes require an `Idempotency-Key`, so retrying the same
 request cannot accidentally execute it twice.
 
+When the Server owns a replaceable Run slot, every lifecycle or control write also
+sends `X-FastSim-Slot-Generation` from the latest `GET /api/v1/launch` response. A
+stale client receives `409 stale_slot_generation` instead of controlling a Run that
+another client launched later. Fixed, non-replaceable SDK Servers keep the older
+header-optional behavior.
+
 Accepted work belongs to the Run, not to a network connection. Closing a client does
 not cancel it. Cancellation is an explicit
 `DELETE /api/v1/operations/{operation_id}` request.
@@ -136,8 +145,8 @@ not cancel it. Cancellation is an explicit
 
 | Group | Routes |
 | --- | --- |
-| Discovery | `/health/live`, `/health/ready`, `/api/v1`, `/api/v1/capabilities`, OpenAPI |
-| Run | `/api/v1/run`, `/run/snapshot`, every lifecycle write including `/run/close` |
+| Discovery | `/health/live`, `/health/ready`, `/api/v1`, `/api/v1/capabilities`, `/api/v1/launch`, OpenAPI |
+| Run | `/api/v1/run`, `/api/v1/run/launch`, `/run/snapshot`, every lifecycle write including `/run/close` |
 | Scenario/plugins | Scenario summary and four sections; plugin-host, exact-instance status, and paged events |
 | State/control | State, targets, control state, joint paths, generic Tracks |
 | Operations | List, get, filter, and delete |
@@ -156,13 +165,17 @@ Geometry resources support one standard `Range: bytes=...` header and return
 immutable Run and requested entity through `X-FastSim-Run-Id` and
 `X-FastSim-Entity-Id`, alongside generation, tick, and simulation time.
 
-## One immutable Run per process
+## One active Run per process
 
-The server chooses `run.yaml` at process launch. Remote callers cannot upload another
-configuration, replace assets, execute Python, or obtain backend-native handles.
-This is deliberate: a simulator process has one owner and one reproducible Run.
-Multi-Run scheduling and configuration upload belong to a separate authenticated
-orchestration service.
+The Server may choose `run.yaml` at process startup or start with an empty Run slot.
+In empty-slot mode, it accepts either one bounded YAML/JSON/TOML configuration upload
+or a relative server path below an operator-authorized launch root. A later Run can be
+launched only after terminal close has released the current Run. Use separate Server
+processes for concurrent Runs. Remote callers cannot execute arbitrary Python or
+obtain backend-native handles.
+This is deliberate: a simulator process has one owner and one reproducible active
+Run. Fleet scheduling and concurrent multi-Run placement remain the responsibility
+of a separate authenticated orchestration service.
 
 ## Remote listener security
 
@@ -195,6 +208,7 @@ Run work; the stopped application is not reusable. The HTTP process and operatio
 history remain available, and `POST /api/v1/run/close` is the only subsequent
 lifecycle mutation accepted. Close performs plugin post-processing and application
 cleanup and releases resources. The closed Run cannot be reopened; end the server
-process and start a new one for another Run.
+process if it was started with a fixed positional Run. An empty-slot Server with
+dynamic launch enabled returns to `idle`, so the browser can launch another Run.
 
 Start with [01 — Discovery and capabilities](01_discovery_and_capabilities/README.md).

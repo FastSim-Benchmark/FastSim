@@ -77,11 +77,14 @@ API. Ten dependency-free clients cover discovery, asynchronous lifecycle, cohere
 state, control targets, joint paths, generic multi-resource Tracks, operation
 cancellation, planning geometry, 1280×720 scene-camera images, particle fluid,
 terminal cleanup, and secured non-loopback deployment. Each server process owns one
-immutable Run; the numbered examples connect to it but never start or kill it. The
+Run slot and at most one immutable active Run; the numbered examples connect to a
+preselected Run but never start or kill the process. The
 optional, unnumbered [browser control plane](server/web_client/README.md) is a
 standalone static Web Client. It connects directly to a separately started
-`fastsim-server` for lifecycle, state, generic control, operations, plugins, scene
-inspection, and 1280×720 scene-camera images; it never starts or owns the simulator.
+`fastsim-server`, can request a Run from an uploaded configuration or an authorized
+server path, and then provides lifecycle, state, generic control, operations, plugins,
+scene inspection, and 1280×720 scene-camera images. It never spawns or owns the Server
+process.
 
 ## Official plugin applications
 

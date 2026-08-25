@@ -253,6 +253,16 @@ asynchronous as well. Non-loopback listeners require both HTTPS and bearer-token
 authentication. See the package's OpenAPI document at `/api/v1/docs` for the exact
 transport schema.
 
+For a persistent remote control plane, start an empty Server and authorize one trusted
+Project tree. The independent Web Client can then upload one standalone config or
+select a config below the named root and ask the Server to launch it:
+
+```bash
+fastsim-server \
+  --launch-root runs=/srv/fastsim-runs \
+  --browser-origin http://127.0.0.1:8080
+```
+
 ## Configuration model
 
 ### Files and project discovery

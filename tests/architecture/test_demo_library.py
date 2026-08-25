@@ -221,12 +221,14 @@ def test_server_demo_index_registers_every_case_and_remote_safety_boundary() -> 
         assert f"{case.name}/README.md" in english
         assert f"{case.name}/README.zh-CN.md" in chinese
     for document in (english, chinese):
-        assert "fastsim-plugin-server==0.3.0" in document
+        assert "fastsim-plugin-server==0.4.0" in document
         assert "1280" in document and "720" in document
         assert "TLS" in document
         assert "token-file" in document
         assert "immutable Run" in document or "不可变 Run" in document
         assert "/api/v1/run/close" in document
+        assert "launch-root" in document
+        assert "/api/v1/run/launch" in document
     assert "web_client/README.md" in english
     assert "web_client/README.zh-CN.md" in chinese
 

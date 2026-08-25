@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import {
@@ -7,24 +8,39 @@ import {
   MemoryBearerToken,
   SingleFlightPollLane,
   buildApiUrl,
+  buildServerPathLaunchRequest,
   buildTrackRequest,
+  buildUploadLaunchRequest,
   captureBearerToken,
   clearBearerToken,
+  connectionHealthPresentation,
   computePerformance,
   directRequestOptions,
   disconnectDirectTransport,
   dataPlanePollingAllowed,
   extractClock,
   hasActiveLifecycleOperation,
+  isLoopbackBackendHostname,
   isTopLevelBrowsingContext,
+  launchDisplayState,
+  launchTransitionRequiresRunReset,
+  lifecycleActionAllowed,
   loadPersistedBackendBaseUrl,
+  mutationRequestHeaders,
   normalizeScene,
   normalizeBackendBaseUrl,
+  normalizeLaunchStatus,
+  normalizeRelativeConfigPath,
   observedStartValues,
+  operationCanCancel,
+  operationFailureDetail,
   persistBackendBaseUrl,
   pngDimensions,
   pollingLanePolicy,
+  readConfigUploadFile,
   requestDeadlineMs,
+  requireActiveSlotGeneration,
+  runMutationHeaders,
 } from "../static/app.mjs";
 
 async function waitUntil(predicate, message) {
@@ -34,6 +50,33 @@ async function waitUntil(predicate, message) {
   }
   throw new Error(message);
 }
+
+test("standalone HTML exposes the frozen launch controls without inline script", () => {
+  const html = readFileSync(new URL("../static/index.html", import.meta.url), "utf8");
+  for (const identifier of [
+    "launchSourceServer",
+    "launchSourceUpload",
+    "launchRoot",
+    "launchConfigPath",
+    "launchConfigFile",
+    "launchTargetState",
+    "launchButton",
+    "launchState",
+    "launchDetail",
+  ]) {
+    assert.match(html, new RegExp(`id=["']${identifier}["']`));
+  }
+  assert.doesNotMatch(html, /<script(?![^>]+src=)[^>]*>/i);
+});
+
+test("launch secrets have no browser persistence path", () => {
+  const source = readFileSync(new URL("../static/app.mjs", import.meta.url), "utf8");
+  assert.equal((source.match(/window\.localStorage/g) ?? []).length, 2);
+  assert.doesNotMatch(source, /sessionStorage|indexedDB/);
+  assert.match(source, /clearLaunchInputs\(\)/);
+  assert.match(source, /byId\("launchConfigFile"\)\.value = ""/);
+  assert.match(source, /`web-launch-\$\{crypto\.randomUUID\(\)\}`/);
+});
 
 test("bootstrap gate allows only a top-level browsing context and fails closed", () => {
   const topLevel = {};
@@ -77,7 +120,7 @@ test("cold and unprepared Runs keep every heavy data-plane poll disabled", () =>
   }
 });
 
-test("an active lifecycle operation leaves only health and operation polling enabled", () => {
+test("an active lifecycle operation leaves only health, launch, and operation polling enabled", () => {
   const snapshot = {
     hidden: false,
     connected: true,
@@ -89,6 +132,7 @@ test("an active lifecycle operation leaves only health and operation polling ena
   };
   assert.deepEqual(pollingLanePolicy(snapshot), {
     health: true,
+    launch: true,
     run: false,
     operations: true,
     simulation: false,
@@ -104,6 +148,142 @@ test("an active lifecycle operation leaves only health and operation polling ena
     { kind: "lifecycle.prepare", state: "succeeded" },
     { kind: "control.tracks", state: "running" },
   ]), false);
+  assert.equal(hasActiveLifecycleOperation([
+    { kind: "lifecycle.launch", state: "queued" },
+  ]), true);
+});
+
+test("idle launch slots poll discovery but never Run or heavy data", () => {
+  assert.deepEqual(pollingLanePolicy({
+    hidden: false,
+    connected: true,
+    serverLive: true,
+    launchSlotState: "idle",
+    applicationOpened: false,
+    lifecycle: "cold",
+    lifecycleBlocked: false,
+    cameraEnabled: true,
+  }), {
+    health: true,
+    launch: true,
+    run: false,
+    operations: true,
+    simulation: false,
+    plugins: false,
+    control: false,
+    scene: false,
+    camera: false,
+  });
+});
+
+test("an active cold Run keeps prepare available without opening heavy data", () => {
+  assert.equal(lifecycleActionAllowed({
+    connected: true,
+    serverLive: true,
+    launchSlotState: "active",
+    launchGeneration: 1,
+    lifecycle: "cold",
+    lifecycleBlocked: false,
+    action: "prepare",
+  }), true);
+  assert.equal(dataPlanePollingAllowed({
+    connected: true,
+    serverLive: true,
+    launchSlotState: "active",
+    applicationOpened: false,
+    lifecycle: "cold",
+  }), false);
+  assert.equal(lifecycleActionAllowed({
+    connected: true,
+    serverLive: true,
+    launchSlotState: "idle",
+    launchGeneration: 1,
+    lifecycle: "cold",
+    action: "prepare",
+  }), false);
+});
+
+test("health presentation distinguishes a live cold Server from an opened Run", () => {
+  assert.deepEqual(connectionHealthPresentation(200, { application_opened: true }), {
+    readyLabel: "Ready",
+    readyKind: "online",
+    connectionLabel: "Connected · ready",
+    connectionKind: "online",
+  });
+  assert.deepEqual(connectionHealthPresentation(200, {
+    application_opened: false,
+    accepting_work: true,
+  }), {
+    readyLabel: "Run cold",
+    readyKind: "warning",
+    connectionLabel: "Connected · cold",
+    connectionKind: "warning",
+  });
+  assert.deepEqual(connectionHealthPresentation(503, { application_opened: false }), {
+    readyLabel: "Run not ready",
+    readyKind: "warning",
+    connectionLabel: "Connected · cold",
+    connectionKind: "warning",
+  });
+});
+
+test("Run writes bind to the current positive slot generation and reject stale submissions before fetch", async () => {
+  const active = { slotState: "active", generation: 7 };
+  assert.equal(requireActiveSlotGeneration(active), 7);
+  const headers = runMutationHeaders(active, 7, { "Content-Type": "application/json" });
+  assert.equal(headers.get("X-FastSim-Slot-Generation"), "7");
+  assert.equal(headers.get("Content-Type"), "application/json");
+  assert.throws(() => requireActiveSlotGeneration({ slotState: "idle", generation: 7 }), /active positive/);
+  assert.throws(() => requireActiveSlotGeneration({ slotState: "active", generation: 0 }), /active positive/);
+  for (const path of [
+    "/api/v1/run/prepare",
+    "/api/v1/run/start",
+    "/api/v1/run/pause",
+    "/api/v1/run/resume",
+    "/api/v1/run/step",
+    "/api/v1/run/reset",
+    "/api/v1/run/stop",
+    "/api/v1/run/close",
+    "/api/v1/control/joint-paths",
+    "/api/v1/control/tracks",
+  ]) {
+    assert.equal(mutationRequestHeaders(path, "POST", active, 7).get("X-FastSim-Slot-Generation"), "7");
+  }
+  assert.equal(mutationRequestHeaders("/api/v1/run/launch", "POST", active).has("X-FastSim-Slot-Generation"), false);
+  assert.equal(mutationRequestHeaders("/api/v1/operations/op-1", "GET", active).has("X-FastSim-Slot-Generation"), false);
+  assert.equal(mutationRequestHeaders("/api/v1/operations/op-1", "DELETE", active).has("X-FastSim-Slot-Generation"), false);
+  assert.throws(
+    () => mutationRequestHeaders("/api/v1/run/pause", "POST", active),
+    /expected slot generation/,
+  );
+
+  let fetchCalls = 0;
+  const client = new DirectFastSimClient("https://sim.example", {
+    fetchImpl: async () => {
+      fetchCalls += 1;
+      return new Response(JSON.stringify({ operation_id: "operation-1" }), {
+        status: 202,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+  const guardedSubmit = (currentStatus, expectedGeneration) => client.request(
+    "/api/v1/control/tracks",
+    {
+      method: "POST",
+      headers: runMutationHeaders(currentStatus, expectedGeneration),
+      body: "{}",
+    },
+    [202],
+  );
+  assert.throws(
+    () => guardedSubmit({ slotState: "active", generation: 8 }, 7),
+    /changed from 7 to 8/,
+  );
+  assert.equal(fetchCalls, 0, "a stale generation must fail before any network submission");
+  await guardedSubmit(active, 7);
+  assert.equal(fetchCalls, 1);
+  client.close();
 });
 
 test("lifecycle gate composes local and remote operations and restores in finally", () => {
@@ -158,14 +338,48 @@ test("a stale lifecycle generation cannot resume data after disconnect", () => {
 
 test("normalizes a direct FastSim Server origin and rejects ambiguous or unsafe URLs", () => {
   assert.equal(normalizeBackendBaseUrl(" http://127.0.0.1:8000/ "), "http://127.0.0.1:8000");
+  assert.equal(normalizeBackendBaseUrl("http://localhost:8000"), "http://localhost:8000");
+  assert.equal(normalizeBackendBaseUrl("http://127.0.0.2:8000"), "http://127.0.0.2:8000");
+  assert.equal(normalizeBackendBaseUrl("http://127.1:8000"), "http://127.0.0.1:8000");
+  assert.equal(normalizeBackendBaseUrl("http://[::1]:8000"), "http://[::1]:8000");
+  assert.equal(isLoopbackBackendHostname("localhost"), true);
+  assert.equal(isLoopbackBackendHostname("127.255.255.255"), true);
+  assert.equal(isLoopbackBackendHostname("[::1]"), true);
   assert.equal(buildApiUrl("https://sim.example", "/health/live"), "https://sim.example/health/live");
+  assert.equal(normalizeBackendBaseUrl("https://sim.example"), "https://sim.example");
   assert.throws(() => normalizeBackendBaseUrl("/relative"), /absolute/);
   assert.throws(() => normalizeBackendBaseUrl("https://user:secret@sim.example"), /credentials/);
   assert.throws(() => normalizeBackendBaseUrl("https://sim.example/private"), /only scheme/);
   assert.throws(() => normalizeBackendBaseUrl("https://sim.example?token=secret"), /only scheme/);
-  assert.throws(() => normalizeBackendBaseUrl("http://sim.example", "https:"), /HTTPS FastSim Server/);
+  for (const remoteHttp of [
+    "http://sim.example",
+    "http://192.168.1.20:8000",
+    "http://0.0.0.0:8000",
+    "http://localhost.example:8000",
+    "http://[::ffff:127.0.0.1]:8000",
+  ]) {
+    assert.throws(() => normalizeBackendBaseUrl(remoteHttp, "http:"), /non-loopback.*https/);
+  }
+  assert.throws(() => normalizeBackendBaseUrl("http://127.0.0.1", "https:"), /HTTPS FastSim Server/);
   assert.throws(() => buildApiUrl("https://sim.example", "//attacker.example/state"), /canonical/);
   assert.throws(() => buildApiUrl("https://sim.example", "/api/v1/../private"), /canonical/);
+});
+
+test("rejects remote HTTP before a bearer can reach fetch", () => {
+  const tokenVault = new MemoryBearerToken();
+  tokenVault.set("session-secret-0123456789-abcdef");
+  let fetchCalls = 0;
+  assert.throws(
+    () => new DirectFastSimClient("http://sim.example", {
+      tokenVault,
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        throw new Error("fetch must not run");
+      },
+    }),
+    /non-loopback.*https/,
+  );
+  assert.equal(fetchCalls, 0);
 });
 
 test("persists only the validated backend URL", () => {
@@ -186,6 +400,187 @@ test("blocked local storage does not block URL normalization or connection setup
   };
   assert.equal(persistBackendBaseUrl(blockedStorage, "https://sim.example/"), "https://sim.example");
   assert.equal(loadPersistedBackendBaseUrl(blockedStorage), "http://127.0.0.1:8000");
+});
+
+test("normalizes the frozen launch discovery contract and five UI states", () => {
+  const status = normalizeLaunchStatus({
+    schema: "fastsim-launch-status/1",
+    slot_state: "idle",
+    generation: 4,
+    sources: {
+      server_path: { enabled: true, roots: ["projects", "team_assets"] },
+      upload: { enabled: true, formats: [".yaml", ".yml", ".json", ".toml"], max_bytes: 699_050 },
+    },
+  });
+  assert.deepEqual(status.serverPath.roots, ["projects", "team_assets"]);
+  assert.equal(status.upload.maxBytes, 699_050);
+  assert.equal(launchDisplayState(status).state, "idle");
+  assert.equal(launchDisplayState({ ...status, slotState: "launching" }).state, "launching");
+  assert.equal(launchDisplayState({ ...status, slotState: "active" }).state, "active");
+  assert.equal(launchDisplayState({ ...status, slotState: "closing" }).state, "closing");
+  assert.equal(launchDisplayState({ ...status, slotState: "quarantined" }).state, "error");
+  assert.equal(launchDisplayState(status, "compile rejected").state, "error");
+
+  assert.throws(() => normalizeLaunchStatus({
+    schema: "fastsim-launch-status/1",
+    slot_state: "idle",
+    generation: 0,
+    sources: {
+      server_path: { enabled: true, roots: ["team.assets"] },
+      upload: { enabled: true, formats: [".yaml"], max_bytes: 1024 },
+    },
+  }), /root aliases/);
+});
+
+test("disabled upload accepts a zero limit without disabling server-path launch", () => {
+  const status = normalizeLaunchStatus({
+    schema: "fastsim-launch-status/1",
+    slot_state: "idle",
+    generation: 0,
+    sources: {
+      server_path: { enabled: true, roots: ["projects"] },
+      upload: { enabled: false, formats: [".yaml", ".yml", ".json", ".toml"], max_bytes: 0 },
+    },
+  });
+  assert.equal(status.serverPath.enabled, true);
+  assert.deepEqual(status.serverPath.roots, ["projects"]);
+  assert.equal(status.upload.enabled, false);
+  assert.equal(status.upload.maxBytes, 0);
+  assert.deepEqual(
+    buildServerPathLaunchRequest("projects", "demo/run.yaml", "running", status.serverPath.roots, status.upload.formats),
+    {
+      schema: "fastsim-run-launch/1",
+      source: { kind: "server_path", root: "projects", config: "demo/run.yaml" },
+      target_state: "running",
+    },
+  );
+  assert.throws(() => normalizeLaunchStatus({
+    schema: "fastsim-launch-status/1",
+    slot_state: "idle",
+    generation: 0,
+    sources: {
+      server_path: { enabled: true, roots: ["projects"] },
+      upload: { enabled: true, formats: [".yaml"], max_bytes: 0 },
+    },
+  }), /valid upload size limit/);
+});
+
+test("Run replacement and closing-to-idle transitions invalidate every old per-Run cache", () => {
+  assert.equal(launchTransitionRequiresRunReset(
+    { slotState: "active", generation: 1 },
+    { slotState: "active", generation: 2 },
+  ), true);
+  assert.equal(launchTransitionRequiresRunReset(
+    { slotState: "closing", generation: 2 },
+    { slotState: "idle", generation: 2 },
+  ), true);
+  assert.equal(launchTransitionRequiresRunReset(
+    { slotState: "active", generation: 2 },
+    { slotState: "closing", generation: 2 },
+  ), false);
+  assert.equal(launchTransitionRequiresRunReset(
+    { slotState: "idle", generation: 2 },
+    { slotState: "launching", generation: 3 },
+  ), false);
+});
+
+test("builds exact server-path launch payload and rejects traversal or unauthorized roots", () => {
+  assert.deepEqual(
+    buildServerPathLaunchRequest(
+      "projects",
+      "fastsim-next/demo/fundamental/run.yaml",
+      "running",
+      ["projects"],
+      [".yaml", ".json"],
+    ),
+    {
+      schema: "fastsim-run-launch/1",
+      source: {
+        kind: "server_path",
+        root: "projects",
+        config: "fastsim-next/demo/fundamental/run.yaml",
+      },
+      target_state: "running",
+    },
+  );
+  for (const path of ["/etc/run.yaml", "../run.yaml", "demo/../run.yaml", "demo//run.yaml", "C:/run.yaml", "demo\\run.yaml", " run.yaml"] ) {
+    assert.throws(() => normalizeRelativeConfigPath(path), /path/);
+  }
+  assert.throws(
+    () => buildServerPathLaunchRequest("private", "run.yaml", "running", ["projects"]),
+    /not authorized/,
+  );
+  assert.throws(
+    () => buildServerPathLaunchRequest("team.assets", "run.yaml", "running", ["team.assets"]),
+    /authorized server root/,
+  );
+  assert.throws(() => normalizeRelativeConfigPath(`${"界".repeat(1365)}/run.yaml`), /4096 UTF-8 bytes/);
+});
+
+test("reads one bounded strict UTF-8 config and builds the exact upload launch payload", async () => {
+  const bytes = new TextEncoder().encode("schema: fastsim/2\nname: browser-demo\n");
+  const file = {
+    name: "run.yaml",
+    size: bytes.byteLength,
+    arrayBuffer: async () => bytes.buffer,
+  };
+  const uploaded = await readConfigUploadFile(file, { formats: [".yaml"], maxBytes: bytes.byteLength });
+  assert.equal(uploaded.filename, "run.yaml");
+  assert.equal(uploaded.byteLength, bytes.byteLength);
+  assert.deepEqual(
+    buildUploadLaunchRequest(uploaded.filename, uploaded.content, "running", {
+      formats: [".yaml"],
+      maxBytes: bytes.byteLength,
+    }),
+    {
+      schema: "fastsim-run-launch/1",
+      source: { kind: "upload", filename: "run.yaml", content: "schema: fastsim/2\nname: browser-demo\n" },
+      target_state: "running",
+    },
+  );
+});
+
+test("upload validation follows advertised byte limits and rejects invalid UTF-8, NUL, and unsafe names", async () => {
+  const file = (name, bytes, reportedSize = bytes.byteLength) => ({
+    name,
+    size: reportedSize,
+    arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+  });
+  await assert.rejects(
+    readConfigUploadFile(file("run.yaml", Uint8Array.from([0xc3, 0x28])), { formats: [".yaml"], maxBytes: 10 }),
+    /valid UTF-8/,
+  );
+  await assert.rejects(
+    readConfigUploadFile(file("run.yaml", Uint8Array.from([65, 0, 66])), { formats: [".yaml"], maxBytes: 10 }),
+    /NUL/,
+  );
+  await assert.rejects(
+    readConfigUploadFile(file("run.yaml", new TextEncoder().encode("abc"), 3), { formats: [".yaml"], maxBytes: 2 }),
+    /1 to 2 bytes/,
+  );
+  await assert.rejects(
+    readConfigUploadFile(file("../run.yaml", new TextEncoder().encode("abc")), { formats: [".yaml"], maxBytes: 10 }),
+    /basename/,
+  );
+  await assert.rejects(
+    readConfigUploadFile(file(`${"界".repeat(84)}a.yaml`, new TextEncoder().encode("abc")), { formats: [".yaml"], maxBytes: 10 }),
+    /basename/,
+  );
+  assert.throws(
+    () => buildUploadLaunchRequest("run.yaml", "a\0b", "running", { formats: [".yaml"], maxBytes: 10 }),
+    /NUL-free/,
+  );
+});
+
+test("launch operations use stable failure details and never offer invalid cancellation", () => {
+  assert.equal(operationCanCancel({ state: "running", cancellable: false }), false);
+  assert.equal(operationCanCancel({ state: "running", cancellable: true }), true);
+  assert.equal(operationCanCancel({ state: "succeeded", cancellable: true }), false);
+  assert.equal(operationFailureDetail({
+    error_code: "launch_configuration_invalid",
+    result: { diagnostics: [{ message: "Unknown component\ncheck schema" }] },
+  }), "launch_configuration_invalid: Unknown component check schema");
+  assert.equal(operationFailureDetail({ state: "failed" }), "operation_failed");
 });
 
 test("captures the bearer in memory, clears the input, and sends it only as Authorization", async () => {

@@ -69,12 +69,13 @@ robot、sensor、light、deformable、fluid 和 Scenario。案例 07 还会运�
 [`server/`](server/README.zh-CN.md) 通过版本化 HTTP API 讲解远程仿真。10 个无第三方
 客户端依赖的案例覆盖接口发现、异步生命周期、一致状态、控制目标、joint path、通用
 多资源 Track、operation 取消、规划几何、1280×720 场景相机、粒子流体、最终清理和
-安全的非 loopback 部署。每个 server 进程只持有一个不可变 Run；示例只连接它，不会
-自行启动或杀死服务进程。另有一个不编号、按需启用的
+安全的非 loopback 部署。每个 server 进程持有一个 Run 槽位，同一时刻最多运行一个
+不可变 Run；编号示例只连接预先选择的 Run，不会自行启动或杀死服务进程。另有一个
+不编号、按需启用的
 [浏览器控制面板](server/web_client/README.zh-CN.md)：它是独立部署的纯静态 Web
-Client，直接连接另行启动的 `fastsim-server`，覆盖生命周期、
-状态、通用控制、operation、插件、场景查看和 1280×720 场景相机图像；它不会启动或
-持有仿真器进程。
+Client，直接连接另行启动的 `fastsim-server`，可以要求 Server 从上传配置或授权路径
+创建 Run，再提供生命周期、状态、通用控制、operation、插件、场景查看和 1280×720
+场景相机图像；它不会创建或持有 Server 进程。
 
 ## 官方插件应用
 

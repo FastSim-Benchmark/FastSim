@@ -8,6 +8,24 @@ const CAMERA_REQUEST_DEADLINE_MS = 10_000;
 const QUERY_REQUEST_DEADLINE_MS = 40_000;
 const MUTATION_REQUEST_DEADLINE_MS = 3_605_000;
 const MAX_REQUEST_DEADLINE_MS = 86_405_000;
+const LAUNCH_STATUS_SCHEMA = "fastsim-launch-status/1";
+const LAUNCH_REQUEST_SCHEMA = "fastsim-run-launch/1";
+const LAUNCH_SLOT_STATES = new Set(["idle", "launching", "active", "closing", "quarantined"]);
+const LAUNCH_TARGET_STATES = new Set(["open", "prepared", "running"]);
+const CONFIG_FILE_FORMATS = new Set([".yaml", ".yml", ".json", ".toml"]);
+const LAUNCH_ROOT_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+const SLOT_GUARDED_POST_PATHS = new Set([
+  "/api/v1/run/prepare",
+  "/api/v1/run/start",
+  "/api/v1/run/pause",
+  "/api/v1/run/resume",
+  "/api/v1/run/step",
+  "/api/v1/run/reset",
+  "/api/v1/run/stop",
+  "/api/v1/run/close",
+  "/api/v1/control/joint-paths",
+  "/api/v1/control/tracks",
+]);
 
 export function isTopLevelBrowsingContext(browserWindow) {
   try {
@@ -24,19 +42,22 @@ export function dataPlanePollingAllowed({
   connected = false,
   serverLive = false,
   applicationOpened = false,
+  launchSlotState = "active",
   lifecycle = "cold",
   lifecycleBlocked = false,
 } = {}) {
-  return !hidden && connected && serverLive && applicationOpened && !lifecycleBlocked &&
+  return !hidden && connected && serverLive && applicationOpened && launchSlotState === "active" && !lifecycleBlocked &&
     DATA_READY_LIFECYCLE_STATES.has(lifecycle);
 }
 
 export function pollingLanePolicy(snapshot = {}) {
   const controlPlane = !snapshot.hidden && Boolean(snapshot.connected) && Boolean(snapshot.serverLive);
   const dataPlane = dataPlanePollingAllowed(snapshot);
+  const slotState = snapshot.launchSlotState ?? "active";
   return Object.freeze({
     health: !snapshot.hidden && Boolean(snapshot.connected),
-    run: controlPlane && !snapshot.lifecycleBlocked,
+    launch: controlPlane,
+    run: controlPlane && slotState === "active" && !snapshot.lifecycleBlocked,
     operations: controlPlane,
     simulation: dataPlane,
     plugins: dataPlane,
@@ -44,6 +65,101 @@ export function pollingLanePolicy(snapshot = {}) {
     scene: dataPlane,
     camera: dataPlane && snapshot.cameraEnabled !== false,
   });
+}
+
+export function lifecycleActionAllowed({
+  connected = false,
+  serverLive = false,
+  launchSlotState = "unknown",
+  launchGeneration = 0,
+  lifecycle = "cold",
+  lifecycleBlocked = false,
+  action = "",
+} = {}) {
+  if (
+    !connected || !serverLive || launchSlotState !== "active" ||
+    !Number.isSafeInteger(launchGeneration) || launchGeneration <= 0 ||
+    lifecycleBlocked || lifecycle === "closed"
+  ) {
+    return false;
+  }
+  if (lifecycle === "stopped" || lifecycle === "failed") return action === "close";
+  return true;
+}
+
+export function isLoopbackBackendHostname(hostname) {
+  if (typeof hostname !== "string") return false;
+  const normalized = hostname.toLowerCase();
+  if (normalized === "localhost" || normalized === "[::1]") return true;
+  const octets = normalized.split(".");
+  return octets.length === 4 && octets[0] === "127" && octets.every((octet) => (
+    /^\d{1,3}$/.test(octet) && Number(octet) >= 0 && Number(octet) <= 255
+  ));
+}
+
+export function connectionHealthPresentation(readyStatus, readyBody = {}) {
+  const applicationOpened = readyBody?.application_opened === true;
+  if (readyStatus === 200 && applicationOpened) {
+    return Object.freeze({
+      readyLabel: "Ready",
+      readyKind: "online",
+      connectionLabel: "Connected · ready",
+      connectionKind: "online",
+    });
+  }
+  if (readyStatus === 200) {
+    return Object.freeze({
+      readyLabel: "Run cold",
+      readyKind: "warning",
+      connectionLabel: "Connected · cold",
+      connectionKind: "warning",
+    });
+  }
+  return Object.freeze({
+    readyLabel: "Run not ready",
+    readyKind: "warning",
+    connectionLabel: "Connected · cold",
+    connectionKind: "warning",
+  });
+}
+
+export function requireActiveSlotGeneration(launchStatus, expectedGeneration = null) {
+  const generation = launchStatus?.generation;
+  if (
+    launchStatus?.slotState !== "active" ||
+    !Number.isSafeInteger(generation) || generation <= 0
+  ) {
+    throw new Error("Run writes require an active positive slot generation");
+  }
+  if (expectedGeneration !== null && generation !== expectedGeneration) {
+    throw new Error(`Run slot generation changed from ${expectedGeneration} to ${generation} before submission`);
+  }
+  return generation;
+}
+
+export function runMutationHeaders(launchStatus, expectedGeneration = null, suppliedHeaders = {}) {
+  const headers = new Headers(suppliedHeaders);
+  headers.set(
+    "X-FastSim-Slot-Generation",
+    String(requireActiveSlotGeneration(launchStatus, expectedGeneration)),
+  );
+  return headers;
+}
+
+export function mutationRequestHeaders(
+  path,
+  method,
+  launchStatus,
+  expectedGeneration = null,
+  suppliedHeaders = {},
+) {
+  if (String(method).toUpperCase() !== "POST" || !SLOT_GUARDED_POST_PATHS.has(path)) {
+    return new Headers(suppliedHeaders);
+  }
+  if (expectedGeneration === null) {
+    throw new Error("Run-dependent writes require an expected slot generation");
+  }
+  return runMutationHeaders(launchStatus, expectedGeneration, suppliedHeaders);
 }
 
 export function normalizeBackendBaseUrl(raw, pageProtocol = "") {
@@ -58,6 +174,9 @@ export function normalizeBackendBaseUrl(raw, pageProtocol = "") {
   }
   if (!["http:", "https:"].includes(parsed.protocol)) {
     throw new Error("FastSim Server URL must use http:// or https://");
+  }
+  if (parsed.protocol === "http:" && !isLoopbackBackendHostname(parsed.hostname)) {
+    throw new Error("A non-loopback FastSim Server must use https://; HTTP is allowed only for localhost, 127.0.0.0/8, or [::1]");
   }
   if (parsed.username || parsed.password) {
     throw new Error("FastSim Server URL must not contain credentials");
@@ -107,6 +226,202 @@ export function loadPersistedBackendBaseUrl(storage, fallback = "http://127.0.0.
   } catch {
     return normalizeBackendBaseUrl(fallback);
   }
+}
+
+function configSuffix(filename) {
+  const lower = String(filename).toLowerCase();
+  return [...CONFIG_FILE_FORMATS].find((suffix) => lower.endsWith(suffix)) ?? null;
+}
+
+function normalizeAdvertisedFormats(formats) {
+  if (!Array.isArray(formats) || formats.length === 0) {
+    throw new Error("FastSim Server did not advertise any upload configuration formats");
+  }
+  const normalized = formats.map((format) => String(format).toLowerCase());
+  if (new Set(normalized).size !== normalized.length || normalized.some((format) => !CONFIG_FILE_FORMATS.has(format))) {
+    throw new Error("FastSim Server advertised an invalid upload configuration format");
+  }
+  return normalized;
+}
+
+function normalizeUploadLimit(maxBytes) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) {
+    throw new Error("FastSim Server did not advertise a valid upload size limit");
+  }
+  return maxBytes;
+}
+
+export function normalizeLaunchStatus(payload) {
+  if (!payload || typeof payload !== "object" || payload.schema !== LAUNCH_STATUS_SCHEMA) {
+    throw new Error(`launch discovery must use schema ${LAUNCH_STATUS_SCHEMA}`);
+  }
+  if (!LAUNCH_SLOT_STATES.has(payload.slot_state)) {
+    throw new Error("launch discovery contains an invalid slot_state");
+  }
+  if (!Number.isInteger(payload.generation) || payload.generation < 0) {
+    throw new Error("launch discovery contains an invalid generation");
+  }
+
+  const serverPath = payload.sources?.server_path;
+  const upload = payload.sources?.upload;
+  if (typeof serverPath?.enabled !== "boolean" || !Array.isArray(serverPath?.roots)) {
+    throw new Error("launch discovery contains an invalid server_path source");
+  }
+  const roots = serverPath.roots.map((root) => String(root));
+  if (
+    new Set(roots).size !== roots.length ||
+    roots.some((root) => !LAUNCH_ROOT_PATTERN.test(root))
+  ) {
+    throw new Error("launch discovery contains invalid server root aliases");
+  }
+  if (typeof upload?.enabled !== "boolean") {
+    throw new Error("launch discovery contains an invalid upload source");
+  }
+  const formats = normalizeAdvertisedFormats(upload.formats);
+  let maxBytes;
+  if (upload.enabled) {
+    maxBytes = normalizeUploadLimit(upload.max_bytes);
+  } else if (Number.isSafeInteger(upload.max_bytes) && upload.max_bytes >= 0) {
+    maxBytes = upload.max_bytes;
+  } else {
+    throw new Error("FastSim Server advertised an invalid disabled upload size limit");
+  }
+
+  return Object.freeze({
+    schema: LAUNCH_STATUS_SCHEMA,
+    slotState: payload.slot_state,
+    generation: payload.generation,
+    serverPath: Object.freeze({ enabled: serverPath.enabled, roots: Object.freeze(roots) }),
+    upload: Object.freeze({ enabled: upload.enabled, formats: Object.freeze(formats), maxBytes }),
+  });
+}
+
+export function launchDisplayState(status, errorMessage = "") {
+  if (errorMessage) return Object.freeze({ state: "error", label: "Error", detail: errorMessage });
+  if (!status) return Object.freeze({ state: "idle", label: "Idle", detail: "Connect to discover launch sources." });
+  const slotState = status?.slotState ?? "idle";
+  if (slotState === "active") {
+    return Object.freeze({ state: "active", label: "Active", detail: `Run generation ${status.generation} is active.` });
+  }
+  if (slotState === "launching") {
+    return Object.freeze({ state: "launching", label: "Launching", detail: `Run slot generation ${status.generation} is launching.` });
+  }
+  if (slotState === "closing") {
+    return Object.freeze({ state: "closing", label: "Closing", detail: `Run slot generation ${status.generation} is closing.` });
+  }
+  if (slotState === "quarantined") {
+    return Object.freeze({ state: "error", label: "Error", detail: "The Server Run slot is quarantined and requires operator recovery." });
+  }
+  return Object.freeze({ state: "idle", label: "Idle", detail: `Run slot generation ${status?.generation ?? 0} is available.` });
+}
+
+export function launchTransitionRequiresRunReset(previousStatus, nextStatus) {
+  if (!previousStatus || !nextStatus) return false;
+  const previousOwnedRun = previousStatus.slotState === "active" || previousStatus.slotState === "closing";
+  const generationReplaced = previousOwnedRun && previousStatus.generation !== nextStatus.generation;
+  const runDeparted = ["idle", "quarantined"].includes(nextStatus.slotState) &&
+    !["idle", "quarantined"].includes(previousStatus.slotState);
+  return generationReplaced || runDeparted;
+}
+
+export function normalizeRelativeConfigPath(rawPath, formats = [...CONFIG_FILE_FORMATS]) {
+  if (
+    typeof rawPath !== "string" || rawPath.length === 0 ||
+    new TextEncoder().encode(rawPath).byteLength > 4096
+  ) {
+    throw new Error("relative configuration path is required and must be at most 4096 UTF-8 bytes");
+  }
+  if (
+    rawPath !== rawPath.trim() || rawPath.startsWith("/") || /^[A-Za-z]:/.test(rawPath) ||
+    rawPath.includes("\\") || /[\0-\x1f\x7f]/.test(rawPath)
+  ) {
+    throw new Error("configuration path must be a clean relative POSIX path");
+  }
+  const segments = rawPath.split("/");
+  if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) {
+    throw new Error("configuration path must not contain empty, dot, or parent segments");
+  }
+  const advertised = normalizeAdvertisedFormats(formats);
+  const suffix = configSuffix(rawPath);
+  if (suffix === null || !advertised.includes(suffix)) {
+    throw new Error(`configuration path must end in ${advertised.join(", ")}`);
+  }
+  return rawPath;
+}
+
+function normalizeLaunchTargetState(targetState) {
+  if (!LAUNCH_TARGET_STATES.has(targetState)) {
+    throw new Error("launch target_state must be open, prepared, or running");
+  }
+  return targetState;
+}
+
+function normalizeUploadFilename(rawFilename, formats) {
+  if (
+    typeof rawFilename !== "string" || rawFilename.length === 0 || new TextEncoder().encode(rawFilename).byteLength > 255 ||
+    rawFilename !== rawFilename.trim() || rawFilename === "." || rawFilename === ".." ||
+    rawFilename.includes("/") || rawFilename.includes("\\") || /[\0-\x1f\x7f]/.test(rawFilename)
+  ) {
+    throw new Error("upload filename must be a clean configuration basename");
+  }
+  const advertised = normalizeAdvertisedFormats(formats);
+  const suffix = configSuffix(rawFilename);
+  if (suffix === null || !advertised.includes(suffix)) {
+    throw new Error(`upload filename must end in ${advertised.join(", ")}`);
+  }
+  return rawFilename;
+}
+
+export function buildServerPathLaunchRequest(root, config, targetState = "running", allowedRoots = null, formats = [...CONFIG_FILE_FORMATS]) {
+  if (typeof root !== "string" || !LAUNCH_ROOT_PATTERN.test(root)) {
+    throw new Error("select an authorized server root");
+  }
+  if (Array.isArray(allowedRoots) && !allowedRoots.includes(root)) {
+    throw new Error("selected server root is not authorized by this Server");
+  }
+  return {
+    schema: LAUNCH_REQUEST_SCHEMA,
+    source: { kind: "server_path", root, config: normalizeRelativeConfigPath(config, formats) },
+    target_state: normalizeLaunchTargetState(targetState),
+  };
+}
+
+export function buildUploadLaunchRequest(filename, content, targetState = "running", { formats = [...CONFIG_FILE_FORMATS], maxBytes } = {}) {
+  const safeFilename = normalizeUploadFilename(filename, formats);
+  if (typeof content !== "string" || content.includes("\0")) {
+    throw new Error("uploaded configuration must be NUL-free UTF-8 text");
+  }
+  const limit = normalizeUploadLimit(maxBytes);
+  const byteLength = new TextEncoder().encode(content).byteLength;
+  if (byteLength === 0 || byteLength > limit) {
+    throw new Error(`uploaded configuration must contain 1 to ${limit} UTF-8 bytes`);
+  }
+  return {
+    schema: LAUNCH_REQUEST_SCHEMA,
+    source: { kind: "upload", filename: safeFilename, content },
+    target_state: normalizeLaunchTargetState(targetState),
+  };
+}
+
+export async function readConfigUploadFile(file, { formats = [...CONFIG_FILE_FORMATS], maxBytes } = {}) {
+  if (!file || typeof file.arrayBuffer !== "function") throw new Error("select exactly one configuration file");
+  const filename = normalizeUploadFilename(file.name, formats);
+  const limit = normalizeUploadLimit(maxBytes);
+  if (!Number.isSafeInteger(file.size) || file.size <= 0 || file.size > limit) {
+    throw new Error(`configuration file must contain 1 to ${limit} bytes`);
+  }
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (bytes.byteLength === 0 || bytes.byteLength > limit) {
+    throw new Error(`configuration file must contain 1 to ${limit} bytes`);
+  }
+  let content;
+  try {
+    content = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new Error("configuration file must contain valid UTF-8 text");
+  }
+  if (content.includes("\0")) throw new Error("configuration file must not contain NUL bytes");
+  return Object.freeze({ filename, content, byteLength: bytes.byteLength });
 }
 
 export class MemoryBearerToken {
@@ -384,6 +699,24 @@ export function hasActiveLifecycleOperation(operations) {
   ));
 }
 
+export function operationCanCancel(operation) {
+  return Boolean(operation) && ACTIVE_OPERATION_STATES.has(operation.state) && operation.cancellable !== false;
+}
+
+export function operationFailureDetail(operation) {
+  const rawCode = typeof operation?.error_code === "string" ? operation.error_code : "operation_failed";
+  const code = /^[A-Za-z0-9_.-]{1,128}$/.test(rawCode) ? rawCode : "operation_failed";
+  const diagnostics = operation?.result?.diagnostics;
+  const first = Array.isArray(diagnostics) ? diagnostics[0] : null;
+  const rawMessage = typeof first === "string"
+    ? first
+    : first && typeof first === "object" && typeof first.message === "string"
+      ? first.message
+      : "";
+  const message = rawMessage.replace(/[\0-\x1f\x7f]+/g, " ").trim().slice(0, 240);
+  return message ? `${code}: ${message}` : code;
+}
+
 export class LifecycleDataGate {
   constructor({ pauseData, resumeData }) {
     if (typeof pauseData !== "function" || typeof resumeData !== "function") {
@@ -552,14 +885,19 @@ async function jsonGet(path, accepted = [200], options = {}) {
   return (await request(path, options, accepted)).body;
 }
 
-async function jsonPost(path, body = null, idempotencyKey = null) {
-  const headers = {};
+async function jsonPost(path, body = null, idempotencyKey = null, expectedSlotGeneration = null) {
+  const headers = mutationRequestHeaders(
+    path,
+    "POST",
+    runtime.launchStatus,
+    expectedSlotGeneration,
+  );
   const options = { method: "POST", headers };
   if (body !== null) {
-    headers["Content-Type"] = "application/json";
+    headers.set("Content-Type", "application/json");
     options.body = JSON.stringify(body);
   }
-  if (idempotencyKey) headers["Idempotency-Key"] = idempotencyKey;
+  if (idempotencyKey) headers.set("Idempotency-Key", idempotencyKey);
   return (await request(path, options, [202])).body;
 }
 
@@ -594,6 +932,11 @@ const runtime = {
   pollCounter: 0,
   lastPluginInstances: [],
   lastConnectionError: null,
+  launchStatus: null,
+  launchSlotState: "unknown",
+  launchSubmitError: "",
+  launchDiscoveryError: "",
+  launchLocallySubmitting: false,
   lifecycleDataGate: null,
 };
 
@@ -603,11 +946,13 @@ runtime.lifecycleDataGate = new LifecycleDataGate({
   pauseData: () => {
     stopLifecycleSensitivePolling();
     updateControlAvailability();
+    updateLaunchAvailability();
   },
   resumeData: () => {
     ensureRunPolling();
     ensureDataPolling();
     updateControlAvailability();
+    updateLaunchAvailability();
   },
 });
 runtime.lifecycleDataGate.reset(runtime.connectionGeneration);
@@ -628,6 +973,7 @@ function dataPlaneRuntimeSnapshot() {
     connected: runtime.connected,
     serverLive: runtime.serverLive,
     applicationOpened: runtime.applicationOpened,
+    launchSlotState: runtime.launchSlotState,
     lifecycle: runtime.lifecycle,
     lifecycleBlocked: runtime.lifecycleDataGate.blocked,
   };
@@ -637,6 +983,7 @@ function getPollingLanes() {
   if (pollingLanes === null) {
     pollingLanes = {
       connection: new SingleFlightPollLane(pollConnection),
+      launch: new SingleFlightPollLane(pollLaunchStatus),
       run: new SingleFlightPollLane(pollRunStatus),
       operations: new SingleFlightPollLane(pollOperations),
       simulation: new SingleFlightPollLane(pollSimulation),
@@ -662,19 +1009,121 @@ function badge(element, text, kind) {
 
 function updateControlAvailability() {
   for (const button of document.querySelectorAll("[data-action]")) {
-    if (!runtime.connected || !runtime.serverLive) button.disabled = true;
-    else if (runtime.lifecycleDataGate.blocked) button.disabled = true;
-    else if (runtime.lifecycle === "closed") button.disabled = true;
-    else if (runtime.lifecycle === "stopped" || runtime.lifecycle === "failed") {
-      button.disabled = button.dataset.action !== "close";
-    } else button.disabled = false;
+    button.disabled = !lifecycleActionAllowed({
+      connected: runtime.connected,
+      serverLive: runtime.serverLive,
+      launchSlotState: runtime.launchSlotState,
+      launchGeneration: runtime.launchStatus?.generation ?? 0,
+      lifecycle: runtime.lifecycle,
+      lifecycleBlocked: runtime.lifecycleDataGate.blocked,
+      action: button.dataset.action,
+    });
   }
   byId("submitTrackButton").disabled = !(
-    runtime.connected && runtime.serverLive && runtime.applicationOpened &&
+    runtime.connected && runtime.serverLive && runtime.launchSlotState === "active" && runtime.applicationOpened &&
+    Number.isSafeInteger(runtime.launchStatus?.generation) && runtime.launchStatus.generation > 0 &&
     !runtime.lifecycleDataGate.blocked &&
     DATA_READY_LIFECYCLE_STATES.has(runtime.lifecycle) && runtime.targets.length &&
     byId("startValues").value.trim()
   );
+}
+
+function selectedLaunchSource() {
+  return byId("launchSourceUpload").checked ? "upload" : "server_path";
+}
+
+function clearLaunchInputs({ clearPath = true } = {}) {
+  byId("launchConfigFile").value = "";
+  if (clearPath) byId("launchConfigPath").value = "";
+}
+
+function syncLaunchSourceFields() {
+  const uploadSelected = selectedLaunchSource() === "upload";
+  byId("launchServerFields").hidden = uploadSelected;
+  byId("launchUploadFields").hidden = !uploadSelected;
+  runtime.launchSubmitError = "";
+  renderLaunchPresentation();
+  updateLaunchAvailability();
+}
+
+function renderLaunchPresentation() {
+  const error = runtime.launchSubmitError || runtime.launchDiscoveryError;
+  const status = runtime.launchLocallySubmitting && runtime.launchStatus
+    ? { ...runtime.launchStatus, slotState: "launching" }
+    : runtime.launchStatus;
+  const presentation = launchDisplayState(status, error);
+  const badgeKind = presentation.state === "active"
+    ? "online"
+    : presentation.state === "launching" || presentation.state === "closing"
+      ? "warning"
+      : presentation.state === "error"
+        ? "offline"
+        : "neutral";
+  badge(byId("launchState"), presentation.label, badgeKind);
+  byId("launchDetail").textContent = presentation.detail;
+}
+
+function renderLaunchSources() {
+  const status = runtime.launchStatus;
+  const rootSelect = byId("launchRoot");
+  const previousRoot = rootSelect.value;
+  rootSelect.replaceChildren();
+  for (const root of status?.serverPath.roots ?? []) rootSelect.add(new Option(root, root));
+  if (previousRoot && status?.serverPath.roots.includes(previousRoot)) rootSelect.value = previousRoot;
+  if (rootSelect.options.length === 0) rootSelect.add(new Option("No authorized roots", ""));
+
+  const formats = status?.upload.formats ?? [...CONFIG_FILE_FORMATS];
+  byId("launchConfigFile").accept = formats.join(",");
+  const maxBytes = status?.upload.maxBytes;
+  byId("launchUploadLimit").textContent = status?.upload.enabled === false
+    ? "Configuration upload is disabled by this Server."
+    : maxBytes
+      ? `${formats.join(", ")} · maximum ${(maxBytes / (1024 * 1024)).toFixed(1)} MiB · UTF-8 text only`
+      : "The Server advertises the accepted formats and size limit after connection.";
+
+  byId("launchSourceServer").disabled = status?.serverPath.enabled !== true;
+  byId("launchSourceUpload").disabled = status?.upload.enabled !== true;
+  if (selectedLaunchSource() === "server_path" && status?.serverPath.enabled !== true && status?.upload.enabled === true) {
+    byId("launchSourceUpload").checked = true;
+  } else if (selectedLaunchSource() === "upload" && status?.upload.enabled !== true && status?.serverPath.enabled === true) {
+    byId("launchSourceServer").checked = true;
+  }
+  const uploadSelected = selectedLaunchSource() === "upload";
+  byId("launchServerFields").hidden = uploadSelected;
+  byId("launchUploadFields").hidden = !uploadSelected;
+}
+
+function updateLaunchAvailability() {
+  const status = runtime.launchStatus;
+  const idle = status?.slotState === "idle";
+  const available = runtime.connected && runtime.serverLive && idle &&
+    !runtime.launchLocallySubmitting && !runtime.lifecycleDataGate.blocked;
+  byId("launchSourceFields").disabled = !available;
+
+  const uploadSelected = selectedLaunchSource() === "upload";
+  const sourceEnabled = uploadSelected ? status?.upload.enabled === true : status?.serverPath.enabled === true;
+  byId("launchRoot").disabled = !available || uploadSelected || status?.serverPath.enabled !== true;
+  byId("launchConfigPath").disabled = !available || uploadSelected || status?.serverPath.enabled !== true;
+  byId("launchConfigFile").disabled = !available || !uploadSelected || status?.upload.enabled !== true;
+  byId("launchTargetState").disabled = !available;
+  const hasInput = uploadSelected
+    ? byId("launchConfigFile").files?.length === 1
+    : Boolean(byId("launchRoot").value && byId("launchConfigPath").value);
+  byId("launchButton").disabled = !(available && sourceEnabled && hasInput);
+}
+
+function resetLaunchView() {
+  runtime.launchStatus = null;
+  runtime.launchSlotState = "unknown";
+  runtime.launchSubmitError = "";
+  runtime.launchDiscoveryError = "";
+  runtime.launchLocallySubmitting = false;
+  clearLaunchInputs();
+  byId("launchSourceServer").checked = true;
+  byId("launchTargetState").value = "running";
+  renderLaunchSources();
+  renderLaunchPresentation();
+  updateLaunchAvailability();
 }
 
 function clearSimulationView(message = "Connect to a FastSim Server to receive scene-camera frames.") {
@@ -687,6 +1136,8 @@ function clearSimulationView(message = "Connect to a FastSim Server to receive s
   runtime.sceneState = null;
   runtime.controlState = null;
   runtime.previousClock = null;
+  runtime.pollCounter = 0;
+  runtime.lastPluginInstances = [];
   byId("runName").textContent = "—";
   byId("backend").textContent = "backend —";
   byId("lifecycle").textContent = "cold";
@@ -695,12 +1146,16 @@ function clearSimulationView(message = "Connect to a FastSim Server to receive s
   byId("simTime").textContent = "sim time —";
   byId("fps").textContent = "—";
   byId("rtf").textContent = "—";
+  byId("rawState").textContent = "—";
   byId("pluginHostState").textContent = "—";
   byId("pluginCount").textContent = "0 instances";
   badge(byId("sceneState"), "Waiting", "neutral");
   badge(byId("controlSupport"), "Waiting", "neutral");
   replaceWithEmptyRow(byId("entityRows"), 3, "No live scene state.");
   replaceWithEmptyRow(byId("operationRows"), 4, "No operations.");
+  byId("startValues").value = "";
+  byId("targetValues").value = "";
+  renderTargets();
   updateControlAvailability();
   resetCamera(message);
 }
@@ -718,19 +1173,12 @@ async function pollConnection(ticket = null) {
     runtime.serverLive = live.response.status === 200;
     runtime.applicationOpened = ready.body?.application_opened === true;
     runtime.lastConnectionError = null;
+    const healthPresentation = connectionHealthPresentation(ready.response.status, ready.body);
     badge(byId("liveState"), "Live", "online");
-    badge(
-      byId("readyState"),
-      ready.response.status === 200 ? "Ready" : "Run not ready",
-      ready.response.status === 200 ? "online" : "warning",
-    );
-    badge(
-      byId("connectionBadge"),
-      ready.response.status === 200 ? "Connected · ready" : "Connected · cold",
-      ready.response.status === 200 ? "online" : "warning",
-    );
+    badge(byId("readyState"), healthPresentation.readyLabel, healthPresentation.readyKind);
+    badge(byId("connectionBadge"), healthPresentation.connectionLabel, healthPresentation.connectionKind);
     updateControlAvailability();
-    ensureControlPlanePolling();
+    if (pollingLanes?.connection.active) ensureControlPlanePolling();
     if (dataPlanePollingAllowed(dataPlaneRuntimeSnapshot())) ensureDataPolling();
     else stopDataPolling();
   } catch (error) {
@@ -752,10 +1200,51 @@ async function pollConnection(ticket = null) {
     badge(byId("connectionBadge"), connectionLabel, "offline");
     stopDataPolling();
     updateControlAvailability();
+    updateLaunchAvailability();
     if (wasLive || runtime.lastConnectionError !== error.message) {
       appendEvent(`${wasLive ? "Connection lost" : "Connection failed"}: ${error.message}`, "error");
     }
     runtime.lastConnectionError = error.message;
+  }
+}
+
+async function pollLaunchStatus(ticket = null, connectionGeneration = runtime.connectionGeneration) {
+  if (!runtime.connected || !runtime.serverLive) return null;
+  try {
+    const payload = await jsonGet("/api/v1/launch", [200], ticketRequestOptions(ticket));
+    if (!ticketCurrent(ticket) || !connectionCurrent(connectionGeneration)) return null;
+    const status = normalizeLaunchStatus(payload);
+    const previousStatus = runtime.launchStatus;
+    runtime.launchStatus = status;
+    runtime.launchSlotState = status.slotState;
+    runtime.launchDiscoveryError = "";
+    if (launchTransitionRequiresRunReset(previousStatus, status)) {
+      getPollingLanes().run.stop();
+      clearSimulationView(["idle", "quarantined"].includes(status.slotState)
+        ? status.slotState === "idle"
+          ? "The remote Run closed. Launch another configuration when ready."
+          : "The remote Run slot is quarantined; data polling remains disabled."
+        : `The remote Run changed to generation ${status.generation}; stale Run data was cleared.`);
+    }
+    if (status.slotState === "active") {
+      runtime.launchSubmitError = "";
+      ensureRunPolling();
+    } else {
+      runtime.applicationOpened = false;
+      getPollingLanes().run.stop();
+      stopDataPolling();
+    }
+    renderLaunchSources();
+    renderLaunchPresentation();
+    updateLaunchAvailability();
+    updateControlAvailability();
+    return status;
+  } catch (error) {
+    if (!ticketCurrent(ticket) || !connectionCurrent(connectionGeneration)) return null;
+    runtime.launchDiscoveryError = `Launch discovery failed: ${error.message}`;
+    renderLaunchPresentation();
+    updateLaunchAvailability();
+    return null;
   }
 }
 
@@ -975,6 +1464,7 @@ function refreshObservedStartValues() {
 async function submitTrack() {
   const connectionGeneration = runtime.connectionGeneration;
   try {
+    const expectedSlotGeneration = requireActiveSlotGeneration(runtime.launchStatus);
     const payload = buildTrackRequest(
       selectedTarget(),
       selectedSpace(),
@@ -983,7 +1473,12 @@ async function submitTrack() {
       byId("trackDuration").value,
       byId("preemptControl").checked,
     );
-    const submitted = await jsonPost("/api/v1/control/tracks", payload, `web-track-${crypto.randomUUID()}`);
+    const submitted = await jsonPost(
+      "/api/v1/control/tracks",
+      payload,
+      `web-track-${crypto.randomUUID()}`,
+      expectedSlotGeneration,
+    );
     if (!connectionCurrent(connectionGeneration)) return;
     appendEvent(`Track accepted as ${submitted.operation_id}`, "success");
     void watchOperation(submitted.operation_id, connectionGeneration);
@@ -993,24 +1488,109 @@ async function submitTrack() {
   }
 }
 
+async function launchRun() {
+  const connectionGeneration = runtime.connectionGeneration;
+  const status = runtime.launchStatus;
+  if (!status || status.slotState !== "idle") return;
+  const gateLease = runtime.lifecycleDataGate.begin(connectionGeneration);
+  if (gateLease === null) return;
+  runtime.launchLocallySubmitting = true;
+  runtime.launchSubmitError = "";
+  renderLaunchPresentation();
+  updateLaunchAvailability();
+
+  let acceptedKind = null;
+  let reachedTerminal = false;
+  let requestPayload = null;
+  try {
+    const targetState = byId("launchTargetState").value;
+    if (selectedLaunchSource() === "upload") {
+      const files = byId("launchConfigFile").files;
+      if (!files || files.length !== 1) throw new Error("select exactly one configuration file");
+      const uploaded = await readConfigUploadFile(files[0], {
+        formats: status.upload.formats,
+        maxBytes: status.upload.maxBytes,
+      });
+      if (!connectionCurrent(connectionGeneration)) return;
+      requestPayload = buildUploadLaunchRequest(uploaded.filename, uploaded.content, targetState, {
+        formats: status.upload.formats,
+        maxBytes: status.upload.maxBytes,
+      });
+      byId("launchConfigFile").value = "";
+    } else {
+      requestPayload = buildServerPathLaunchRequest(
+        byId("launchRoot").value,
+        byId("launchConfigPath").value,
+        targetState,
+        status.serverPath.roots,
+        status.upload.formats,
+      );
+    }
+
+    const submitted = await jsonPost(
+      "/api/v1/run/launch",
+      requestPayload,
+      `web-launch-${crypto.randomUUID()}`,
+    );
+    requestPayload = null;
+    if (!connectionCurrent(connectionGeneration)) return;
+    acceptedKind = "lifecycle.launch";
+    appendEvent(`Run launch accepted as ${submitted.operation_id}`, "success");
+    const operation = await watchOperation(submitted.operation_id, connectionGeneration);
+    if (operation !== null && connectionCurrent(connectionGeneration)) {
+      reachedTerminal = true;
+      await pollLaunchStatus(null, connectionGeneration);
+      if (!connectionCurrent(connectionGeneration)) return;
+      if (operation.state === "succeeded") {
+        if (runtime.launchSlotState === "active") await pollRunStatus(null, connectionGeneration);
+      } else {
+        runtime.launchSubmitError = `Run launch failed: ${operationFailureDetail(operation)}`;
+      }
+    }
+  } catch (error) {
+    if (!connectionCurrent(connectionGeneration)) return;
+    runtime.launchSubmitError = `Launch failed: ${error.message}`;
+    appendEvent(runtime.launchSubmitError, "error");
+  } finally {
+    requestPayload = null;
+    if (connectionCurrent(connectionGeneration)) {
+      byId("launchConfigFile").value = "";
+      if (acceptedKind !== null && !reachedTerminal) {
+        runtime.lifecycleDataGate.syncOperations(
+          [{ kind: acceptedKind, state: "running" }],
+          connectionGeneration,
+        );
+      }
+      runtime.launchLocallySubmitting = false;
+      runtime.lifecycleDataGate.end(gateLease, connectionGeneration);
+      renderLaunchPresentation();
+      updateLaunchAvailability();
+    } else {
+      runtime.lifecycleDataGate.end(gateLease, connectionGeneration);
+    }
+  }
+}
+
 async function lifecycleAction(action) {
-  if (action === "close" && !window.confirm("Terminally close this immutable Run? It cannot be reopened.")) return;
+  if (action === "close" && !window.confirm("Terminally close this Run and release its slot? This Run cannot be reopened, but another Run may be launched.")) return;
   const connectionGeneration = runtime.connectionGeneration;
   const gateLease = runtime.lifecycleDataGate.begin(connectionGeneration);
   if (gateLease === null) return;
   let acceptedKind = null;
   let reachedTerminal = false;
   try {
+    const expectedSlotGeneration = requireActiveSlotGeneration(runtime.launchStatus);
     const body = action === "step" ? { count: 1 } : null;
     const key = action === "close" ? `web-close-${crypto.randomUUID()}` : null;
-    const submitted = await jsonPost(`/api/v1/run/${action}`, body, key);
+    const submitted = await jsonPost(`/api/v1/run/${action}`, body, key, expectedSlotGeneration);
     if (!connectionCurrent(connectionGeneration)) return;
     runtime.applicationOpened = true;
     acceptedKind = `lifecycle.${action}`;
     appendEvent(`${action} accepted as ${submitted.operation_id}`, "success");
     const operation = await watchOperation(submitted.operation_id, connectionGeneration);
     if (operation !== null && connectionCurrent(connectionGeneration)) {
-      await pollRunStatus(null, connectionGeneration);
+      await pollLaunchStatus(null, connectionGeneration);
+      if (runtime.launchSlotState === "active") await pollRunStatus(null, connectionGeneration);
       reachedTerminal = true;
     }
   } catch (error) {
@@ -1066,8 +1646,12 @@ async function pollOperations(ticket = null, connectionGeneration = runtime.conn
       runtime.lifecycleDataGate.remoteActive && !runtime.lifecycleDataGate.localActive &&
       !hasActiveLifecycleOperation(operations)
     ) {
-      await pollRunStatus(null, connectionGeneration);
+      await pollLaunchStatus(null, connectionGeneration);
       if (!ticketCurrent(ticket) || !connectionCurrent(connectionGeneration)) return;
+      if (runtime.launchSlotState === "active") {
+        await pollRunStatus(null, connectionGeneration);
+        if (!ticketCurrent(ticket) || !connectionCurrent(connectionGeneration)) return;
+      }
     }
     runtime.lifecycleDataGate.syncOperations(operations, connectionGeneration);
     renderOperations(operations);
@@ -1093,7 +1677,7 @@ function renderOperations(operations) {
     code.textContent = `${operation.operation_id.slice(0, 12)}…`;
     identifier.append(code);
     const action = document.createElement("td");
-    if (ACTIVE_OPERATION_STATES.has(operation.state)) {
+    if (operationCanCancel(operation)) {
       const cancel = document.createElement("button");
       cancel.className = "compact danger secondary";
       cancel.textContent = "Cancel";
@@ -1214,6 +1798,7 @@ function stopLifecycleSensitivePolling() {
 function stopAllPolling() {
   if (pollingLanes === null) return;
   pollingLanes.connection.stop();
+  pollingLanes.launch.stop();
   pollingLanes.run.stop();
   pollingLanes.operations.stop();
   stopDataPolling();
@@ -1222,6 +1807,7 @@ function stopAllPolling() {
 function ensureControlPlanePolling() {
   if (document.hidden || !runtime.connected || !runtime.serverLive) return;
   const lanes = getPollingLanes();
+  if (!lanes.launch.active) lanes.launch.start(1000);
   ensureRunPolling();
   if (!lanes.operations.active) lanes.operations.start(250);
 }
@@ -1229,7 +1815,7 @@ function ensureControlPlanePolling() {
 function ensureRunPolling() {
   if (
     document.hidden || !runtime.connected || !runtime.serverLive ||
-    runtime.lifecycleDataGate.blocked
+    runtime.launchSlotState !== "active" || runtime.lifecycleDataGate.blocked
   ) return;
   const lanes = getPollingLanes();
   if (!lanes.run.active) lanes.run.start(1000);
@@ -1252,7 +1838,8 @@ function restartPolling() {
   const intervals = pollingIntervals();
   lanes.connection.start(1000);
   if (runtime.serverLive) {
-    if (!runtime.lifecycleDataGate.blocked) lanes.run.start(1000);
+    lanes.launch.start(1000);
+    if (runtime.launchSlotState === "active" && !runtime.lifecycleDataGate.blocked) lanes.run.start(1000);
     lanes.operations.start(250);
   }
   if (dataPlanePollingAllowed(dataPlaneRuntimeSnapshot())) {
@@ -1273,14 +1860,15 @@ function renderConnectionControls() {
     ? runtime.backendBaseUrl
     : "No FastSim Server selected";
   updateControlAvailability();
+  updateLaunchAvailability();
 }
 
 async function connectBackend() {
   stopAllPolling();
   runtime.client?.close();
   try {
-    captureBearerToken(byId("bearerToken"), runtime.tokenVault);
     const baseUrl = normalizeBackendBaseUrl(byId("backendUrl").value, window.location.protocol);
+    captureBearerToken(byId("bearerToken"), runtime.tokenVault);
     runtime.backendBaseUrl = persistBackendBaseUrl(window.localStorage, baseUrl);
     runtime.client = new DirectFastSimClient(baseUrl, { tokenVault: runtime.tokenVault });
     runtime.connected = true;
@@ -1288,20 +1876,25 @@ async function connectBackend() {
     runtime.applicationOpened = false;
     runtime.lifecycle = "cold";
     runtime.connectionGeneration += 1;
-    runtime.lifecycleDataGate.reset(runtime.connectionGeneration);
+    const connectionGeneration = runtime.connectionGeneration;
+    runtime.lifecycleDataGate.reset(connectionGeneration);
+    resetLaunchView();
     badge(byId("connectionBadge"), "Connecting…", "warning");
     badge(byId("liveState"), "Checking", "neutral");
     badge(byId("readyState"), "Checking", "neutral");
     renderConnectionControls();
     appendEvent(`Connecting directly to ${baseUrl}.`);
     await pollConnection();
-    if (runtime.connected) restartPolling();
+    if (!connectionCurrent(connectionGeneration)) return;
+    if (runtime.serverLive) await pollLaunchStatus(null, connectionGeneration);
+    if (connectionCurrent(connectionGeneration)) restartPolling();
   } catch (error) {
     runtime.client?.close();
     runtime.tokenVault.clear();
     runtime.client = null;
     runtime.connected = false;
     runtime.serverLive = false;
+    resetLaunchView();
     badge(byId("connectionBadge"), "Disconnected", "offline");
     appendEvent(`Connection rejected: ${error.message}`, "error");
     renderConnectionControls();
@@ -1321,6 +1914,7 @@ function disconnectBackend() {
   runtime.lastConnectionError = null;
   runtime.applicationOpened = false;
   runtime.client = null;
+  resetLaunchView();
   badge(byId("connectionBadge"), "Disconnected", "offline");
   badge(byId("liveState"), "Not connected", "neutral");
   badge(byId("readyState"), "Not connected", "neutral");
@@ -1331,10 +1925,34 @@ function disconnectBackend() {
 
 function bootstrap() {
   clearSimulationView();
+  resetLaunchView();
   byId("backendUrl").value = loadPersistedBackendBaseUrl(window.localStorage);
   renderConnectionControls();
   byId("connectButton").addEventListener("click", () => void connectBackend());
   byId("disconnectButton").addEventListener("click", disconnectBackend);
+  byId("launchSourceServer").addEventListener("change", syncLaunchSourceFields);
+  byId("launchSourceUpload").addEventListener("change", syncLaunchSourceFields);
+  byId("launchRoot").addEventListener("change", () => {
+    runtime.launchSubmitError = "";
+    renderLaunchPresentation();
+    updateLaunchAvailability();
+  });
+  byId("launchConfigPath").addEventListener("input", () => {
+    runtime.launchSubmitError = "";
+    renderLaunchPresentation();
+    updateLaunchAvailability();
+  });
+  byId("launchConfigFile").addEventListener("change", () => {
+    runtime.launchSubmitError = "";
+    renderLaunchPresentation();
+    updateLaunchAvailability();
+  });
+  byId("launchTargetState").addEventListener("change", () => {
+    runtime.launchSubmitError = "";
+    renderLaunchPresentation();
+    updateLaunchAvailability();
+  });
+  byId("launchButton").addEventListener("click", () => void launchRun());
   for (const button of document.querySelectorAll("[data-action]")) {
     button.addEventListener("click", () => void lifecycleAction(button.dataset.action));
   }
@@ -1360,6 +1978,7 @@ function bootstrap() {
     stopAllPolling();
     runtime.client?.close();
     runtime.tokenVault.clear();
+    clearLaunchInputs();
     if (runtime.cameraUrl) URL.revokeObjectURL(runtime.cameraUrl);
   });
 }

@@ -4,8 +4,10 @@ English | [简体中文](README.zh-CN.md) | [Server demos](../README.md)
 
 This Web Client is a standalone static application. It can be hosted by any static
 file server or CDN and talks directly to a separately running `fastsim-server` over
-its public HTTP API. The frontend does not import FastSim, start a simulator, own a
-server process, read a Run configuration, or proxy requests.
+its public HTTP API. The frontend does not import FastSim, start a local simulator,
+own a server process, or proxy requests. It can ask the persistent Server to launch a
+Run from an operator-authorized server path, or read one local configuration file as
+UTF-8 text and upload it for a single launch.
 
 ## Run it locally
 
@@ -14,10 +16,12 @@ second only serves HTML, CSS, and JavaScript.
 
 ### Terminal 1: start FastSim Server
 
-From the FastSim repository root:
+Start an empty persistent Server and authorize one directory. The alias `demos` is
+public; the absolute directory remains Server-side:
 
 ```bash
-fastsim-server demo/server/08_camera_rgb_and_png/run.yaml \
+fastsim-server \
+  --launch-root demos=/absolute/path/to/FastSim/demo \
   --host 127.0.0.1 \
   --port 8000 \
   --browser-origin http://127.0.0.1:8080
@@ -27,8 +31,9 @@ fastsim-server demo/server/08_camera_rgb_and_png/run.yaml \
 scheme, host, and port must match the frontend URL exactly. Do not use `*` for a
 control API.
 
-The Server command selects the immutable Run. The browser cannot send a config path,
-upload a Run, or change the backend selected by that Run.
+You may repeat `--launch-root alias=/absolute/directory` to expose more controlled
+roots. An existing positional startup remains supported, but it occupies the only Run
+slot until that Run is terminally closed.
 
 ### Terminal 2: serve the static frontend
 
@@ -41,6 +46,10 @@ python -m http.server 8080 --bind 127.0.0.1 --directory demo/server/web_client/s
 Any equivalent static host works. Open <http://127.0.0.1:8080>, keep the default
 Server URL `http://127.0.0.1:8000`, and press **Connect**.
 
+Keep this command running while the page is open. Pressing `Ctrl+C` stops the static
+site. If port 8080 is occupied, choose another port, such as 8081, and use that same
+origin in both `--browser-origin http://127.0.0.1:8081` and the browser URL.
+
 These commands are intentionally independent. Stopping the static server does not
 stop FastSim Server, and stopping FastSim Server does not affect how the frontend is
 hosted.
@@ -49,13 +58,22 @@ hosted.
 
 The Connection panel contains:
 
-- **FastSim Server URL** — an absolute `http://` or `https://` origin. This value may
-  be saved in browser local storage for convenience.
+- **FastSim Server URL** — an absolute `http://` or `https://` origin. Plain HTTP is
+  accepted only for the exact loopback hosts `localhost`, IPv4 addresses in
+  `127.0.0.0/8` (including shorthand normalized by the URL parser), and `[::1]`.
+  Every non-loopback Server must use HTTPS. URL validation runs before the page
+  captures a bearer token or sends a request. The validated origin may be saved in
+  browser local storage for convenience.
 - **Bearer token** — optional authentication for a secured Server. It is held only in
   module memory, cleared from the input after connection, cleared on disconnect, and
   never written to a URL, local storage, logs, or deployment config.
 - **Live** and **Ready** — separate results from `GET /health/live` and
-  `GET /health/ready`.
+  `GET /health/ready`. A `200` readiness response with
+  `application_opened: false` means the Server is accepting work but no Run is open;
+  the page displays **Run cold** and **Connected · cold**, not **Ready**.
+
+After the health check, the page reads `GET /api/v1/launch`. It does not guess which
+roots, formats, or upload size the Server permits.
 
 The page sends requests with omitted browser credentials, no referrer, and no
 redirect following. A connection failure remains visible; the page does not replace
@@ -88,6 +106,8 @@ silently destroy a Run.
 
 After connection, the client uses FastSim Server routes directly:
 
+- launch-source discovery plus asynchronous Run launch from an authorized path or a
+  bounded text upload;
 - lifecycle: prepare, start, pause, resume, step, reset, stop, and close;
 - Run identity, coherent state, simulation tick, observed FPS, and real-time factor;
 - scene entity poses plus robot and general-articulation joint state;
@@ -102,30 +122,92 @@ current axis values come from `/api/v1/control/targets` and
 robot. Camera frames are validated as 1280×720 PNG images and checked against the
 FastSim identity headers before display.
 
-Health, lightweight Run status, operation status, simulation data, and camera frames
-use independent single-flight lanes. A connected `cold`, `open`, or otherwise
-unprepared Run polls only health, low-rate `/api/v1/run`, and `/api/v1/operations`; it does not
-request plugin status, capabilities, targets, state, control state, scene state,
-scene catalogs, or camera frames. Those data-plane reads start only in `prepared`,
-`running`, or `paused`.
+Every Run-dependent lifecycle and control write carries
+`X-FastSim-Slot-Generation` from the latest active launch status. The Server rejects a
+write with `409 stale_slot_generation` if another client has already replaced that
+Run, preventing a delayed command for generation N from reaching generation N+1.
+Launch requests and operation queries or cancellation are supervisor-level calls and
+do not carry this header.
+
+Health, launch-slot status, lightweight Run status, operation status, simulation data,
+and camera frames use independent single-flight lanes. An idle slot polls only health,
+`/api/v1/launch`, and `/api/v1/operations`; it never calls Run data endpoints. An
+active but `cold`, `open`, or otherwise unprepared Run adds low-rate `/api/v1/run`, but
+does not request plugin status, capabilities, targets, state, control state, scene
+state, scene catalogs, or camera frames. Those data-plane reads start only in
+`prepared`, `running`, or `paused`.
 
 Every active `lifecycle.*` operation closes a runtime read gate. The client stops and
 aborts in-flight Run status, simulation, plugin, control, scene, and camera polls;
-only health and operation status remain active. This applies both to a
-lifecycle command submitted by this page and to one discovered from another client.
-After a terminal operation, the client reads `/api/v1/run` once before reopening the
-gate and restoring its low-rate Run-status lane. Submission errors restore the gate
-in `finally`, while disconnect and backend
+only health, launch-slot status, and operation status remain active. This applies both
+to a lifecycle command submitted by this page and to one discovered from another
+client. After a terminal operation, the client refreshes `/api/v1/launch`; it reads
+`/api/v1/run` once only when the slot remains active, then reopens the gate and restores
+the appropriate polling lanes. Submission errors restore the gate in `finally`, while
+disconnect and backend
 switches invalidate the old gate generation so a stale completion cannot restart
 polling on a new connection. Polling also pauses while the tab is hidden, and camera
 polling can be disabled independently.
+
+## Launch a Run
+
+The **Launch a simulation** panel offers two sources.
+
+### Option A: authorized server path
+
+1. Select **Server path**.
+2. Choose a root alias advertised by the Server.
+3. Enter a relative POSIX path below that root, for example
+   `server/08_camera_rgb_and_png/run.yaml`.
+4. Keep **Running**, or deliberately choose **Prepared** or **Open**.
+5. Press **Launch Run**.
+
+The browser sends `POST /api/v1/run/launch` with an `Idempotency-Key`, then watches
+the returned `lifecycle.launch` operation. Absolute paths, Windows separators, empty
+segments, `.` and `..` are rejected. The Server independently resolves the path below
+the selected root and rejects symlinks or escapes; browser validation is only early
+feedback, never the security boundary.
+
+`--launch-root` authorizes which configuration file a client may select; it is not a
+sandbox around the configuration's complete transitive asset graph. The selected file
+is compiled as a trusted FastSim Project and may resolve registries, installed
+packages, declared `trusted_roots`, and digest-pinned HTTPS resources. Operators must
+therefore expose only Project trees they control and that untrusted users cannot write.
+
+### Option B: upload one configuration
+
+1. Select **Upload one config**.
+2. Choose one `.yaml`, `.yml`, `.json`, or `.toml` file.
+3. Press **Launch Run**.
+
+The accepted suffixes and maximum UTF-8 byte count come from the Server. The browser
+checks the file size before reading it, decodes strict UTF-8, rejects NUL bytes, and
+sends `{filename, content}` in the launch JSON. It does not upload directories,
+archives, executables, project metadata, or lock files. A standalone uploaded Run must
+therefore resolve through installed catalogs or resources allowed by the isolated
+Server compiler; use an authorized server path when the Run depends on sibling local
+files.
+
+Launch state is shown as **Idle**, **Launching**, **Active**, **Closing**, or **Error**.
+Run, plugin, scene, control, and camera polling is stopped while launch work is active;
+health, launch status, and operation progress remain available. On success the normal
+lifecycle and data panels attach to the new Run.
+
+### Browser data boundary
+
+Only the normalized Server URL is stored in local storage. The bearer token, selected
+server path, uploaded filename, uploaded content, and launch request are not persisted.
+The token and selected inputs are cleared on disconnect; the upload input is also
+cleared after every submission attempt. Configuration content is never copied into
+the event log or diagnostic state panel.
 
 ## Bearer authentication
 
 Create a private token file and start the Server with the same browser-origin rule:
 
 ```bash
-fastsim-server demo/server/08_camera_rgb_and_png/run.yaml \
+fastsim-server \
+  --launch-root demos=/absolute/path/to/FastSim/demo \
   --host 127.0.0.1 \
   --port 8000 \
   --browser-origin http://127.0.0.1:8080 \
@@ -142,10 +224,12 @@ configured.
 
 ## Remote deployment
 
-For a non-loopback Server, enable TLS and bearer authentication:
+For a non-loopback Server, enable TLS and bearer authentication. The client rejects
+every non-loopback `http://` URL even when the frontend itself is served over HTTP:
 
 ```bash
-fastsim-server /srv/fastsim/run.yaml \
+fastsim-server \
+  --launch-root runs=/srv/fastsim \
   --host simulation.example.com \
   --port 8443 \
   --browser-origin https://control.example.com \
@@ -194,8 +278,10 @@ node --test demo/server/web_client/tests/test_state_parsing.mjs
 ```
 
 They cover URL validation, direct endpoint construction, memory-only bearer handling,
-forced fetch security options, HTTP error propagation, state parsing, generic Track
-construction, PNG validation, polling single-flight/generation behavior, cold-Run
-suppression, and lifecycle data-plane gating and cancellation.
+launch discovery and its five UI states, exact launch payloads, root/path traversal
+rejection, strict UTF-8 upload and advertised byte limits, forced fetch security
+options, HTTP error propagation, state parsing, generic Track construction, PNG
+validation, polling single-flight/generation behavior, idle/cold-Run suppression, and
+lifecycle data-plane gating and cancellation.
 
 Return to the [Server demo index](../README.md).

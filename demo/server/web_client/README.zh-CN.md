@@ -4,7 +4,9 @@
 
 这个 Web Client 是一个独立的纯静态应用。它可以部署到任意静态文件服务器或 CDN，
 并通过公开 HTTP API 直接连接另行运行的 `fastsim-server`。前端不导入 FastSim、不启动
-仿真器、不持有 Server 进程、不读取 Run 配置，也不存在中间代理。
+本地仿真器、不持有 Server 进程，也不存在中间代理。它可以请求常驻 Server 从运维者
+授权的服务端路径启动 Run；也可以把一个本地配置按 UTF-8 文本读取后，仅上传用于本次
+启动。
 
 ## 本地运行
 
@@ -13,10 +15,12 @@ JavaScript。
 
 ### 终端 1：启动 FastSim Server
 
-在 FastSim 仓库根目录执行：
+启动一个空的常驻 Server，并授权一个目录。`demos` 是对外显示的别名，绝对路径只留在
+服务端：
 
 ```bash
-fastsim-server demo/server/08_camera_rgb_and_png/run.yaml \
+fastsim-server \
+  --launch-root demos=/absolute/path/to/FastSim/demo \
   --host 127.0.0.1 \
   --port 8000 \
   --browser-origin http://127.0.0.1:8080
@@ -25,8 +29,8 @@ fastsim-server demo/server/08_camera_rgb_and_png/run.yaml \
 `--browser-origin` 声明允许浏览器访问该 Server 的唯一前端 Origin。协议、主机和端口
 必须和实际打开的前端地址完全一致。控制 API 不应使用 `*`。
 
-Run 配置由 Server 命令选择，并在本次 Server 生命周期内保持不变。浏览器不能发送
-配置路径、上传 Run，也不能改变该 Run 已选择的 backend。
+可以重复填写 `--launch-root 别名=/绝对目录`，有控制地开放多个根目录。原有的位置参数
+启动方式仍受支持，但预加载 Run 会占用唯一 Run 槽位，直到执行 terminal close。
 
 ### 终端 2：独立托管静态前端
 
@@ -39,6 +43,10 @@ python -m http.server 8080 --bind 127.0.0.1 --directory demo/server/web_client/s
 换成 Nginx、对象存储或 CDN 也一样。打开 <http://127.0.0.1:8080>，保留默认 Server
 地址 `http://127.0.0.1:8000`，点击 **Connect**。
 
+浏览器打开期间，这条命令必须保持运行；按 `Ctrl+C` 会停止静态站点。如果 8080 已被
+占用，可以改成 8081，并同时把 Server 参数改成
+`--browser-origin http://127.0.0.1:8081`，浏览器也访问 8081。
+
 两个命令互不依赖。关闭静态文件服务器不会终止 FastSim Server；停止 FastSim Server
 也不影响前端文件如何部署。
 
@@ -46,13 +54,21 @@ python -m http.server 8080 --bind 127.0.0.1 --directory demo/server/web_client/s
 
 Connection 面板包含：
 
-- **FastSim Server URL**：完整的 `http://` 或 `https://` Origin。为了方便再次使用，
-  该地址可以保存在浏览器 local storage 中。
+- **FastSim Server URL**：完整的 `http://` 或 `https://` Origin。明文 HTTP 只允许
+  精确的 loopback 主机：`localhost`、`127.0.0.0/8` 内的 IPv4 地址（包括 URL
+  解析器规范化后的简写）和 `[::1]`。所有非 loopback Server 都必须使用
+  HTTPS。页面会先校验 URL，然后才会读取 Bearer token 或发送请求。为了方便
+  再次使用，校验后的 Origin 可以保存在浏览器 local storage 中。
 - **Bearer token**：连接受保护 Server 时可填写。它只保存在当前模块内存中；连接后
   输入框会清空，断开时内存值会清除，绝不会进入 URL、local storage、日志或部署
   配置。
 - **Live** 与 **Ready**：分别显示 `GET /health/live` 和 `GET /health/ready` 的真实
-  结果。
+  结果。如果 readiness 返回 `200`，但 `application_opened: false`，表示 Server 可以
+  接收工作、但当前没有打开 Run；页面会显示 **Run cold** 和
+  **Connected · cold**，不会误显示为 **Ready**。
+
+健康检查后，页面会读取 `GET /api/v1/launch`，不会自行猜测 Server 允许的根目录、
+配置格式或上传大小。
 
 请求显式禁用浏览器凭据，不发送 referrer，也不跟随重定向。连接失败会直接显示，
 不会用模拟遥测数据掩盖问题。每个 HTTP 请求还有有限的传输期限：健康和相机请求为
@@ -79,6 +95,7 @@ Disconnect 还会中止浏览器中所有尚未完成的 HTTP 请求，因此即
 
 连接后，页面直接使用 FastSim Server 路由：
 
+- 启动源发现，以及从授权路径或受限文本上传异步启动 Run；
 - prepare、start、pause、resume、step、reset、stop、close 生命周期控制；
 - Run 身份、一致状态、仿真 tick、实测 FPS 和实时倍率；
 - 场景实体位姿，以及机器人和普通铰接物体的关节状态；
@@ -91,26 +108,78 @@ Disconnect 还会中止浏览器中所有尚未完成的 HTTP 请求，因此即
 来自 `/api/v1/control/targets` 与 `/api/v1/control/state`；页面不会假设所有铰接物体
 都是机器人。相机帧显示前会验证它是 1280×720 PNG，并检查 FastSim 身份响应头。
 
-健康状态、轻量 Run 状态、operation 状态、仿真数据和相机分别使用独立的
-single-flight 轮询通道。连接到 `cold`、`open` 或其他尚未 prepare 的 Run 时，页面只
-轮询健康接口、低频 `/api/v1/run` 和 `/api/v1/operations`，不会请求插件状态、capabilities、
-control targets、仿真状态、control state、scene state、scene catalog 或相机画面。只有
-生命周期进入 `prepared`、`running` 或 `paused` 后，数据面读取才会启动。
+所有依赖当前 Run 的生命周期写入与控制写入都会携带最新 active launch status 中的
+`X-FastSim-Slot-Generation`。如果另一个客户端已经替换了 Run，Server 会返回
+`409 stale_slot_generation`，从而避免本应发给第 N 代 Run 的延迟命令落到第 N+1 代。
+Launch 请求、operation 查询与 operation 取消属于 supervisor 层调用，不携带该请求头。
+
+健康状态、Run 槽位状态、轻量 Run 状态、operation 状态、仿真数据和相机分别使用独立
+的 single-flight 轮询通道。空槽位只轮询健康接口、`/api/v1/launch` 和
+`/api/v1/operations`，绝不会访问 Run 数据接口。槽位 active、但 Run 仍为 `cold`、
+`open` 或其他尚未 prepare 的状态时，才增加低频 `/api/v1/run`；此时仍不会请求插件
+状态、capabilities、control targets、仿真状态、control state、scene state、scene
+catalog 或相机画面。只有生命周期进入 `prepared`、`running` 或 `paused` 后，数据面
+读取才会启动。
 
 任意活跃的 `lifecycle.*` operation 都会关闭运行时读取门禁。页面会停止并取消尚未
-完成的 Run 状态、仿真、插件、控制、场景和相机轮询，只继续轮询健康和 operation
-状态。无论 lifecycle 命令来自当前页面，还是由其他客户端发起后被 operation 列表发现，
-规则都相同。operation 进入终态后，页面会单次读取 `/api/v1/run`，再重新开放数据面并
-恢复低频 Run 状态轮询。
+完成的 Run 状态、仿真、插件、控制、场景和相机轮询，只继续轮询健康、Run 槽位和
+operation 状态。无论 lifecycle 命令来自当前页面，还是由其他客户端发起后被 operation
+列表发现，规则都相同。operation 进入终态后，页面先刷新 `/api/v1/launch`；只有槽位
+仍为 active 时才单次读取 `/api/v1/run`，随后重新开放门禁并恢复相应轮询。
 提交异常通过 `finally` 恢复门禁；断开和切换 backend 会让旧门禁代次失效，因此旧操作
 完成后无法重启新连接的轮询。标签页隐藏时也会暂停轮询，相机轮询可以单独关闭。
+
+## 启动一次仿真
+
+**Launch a simulation** 面板提供两种配置来源。
+
+### 方式 A：服务端授权路径
+
+1. 选择 **Server path**；
+2. 从下拉框选择 Server 公布的根目录别名；
+3. 输入该根目录下的相对 POSIX 路径，例如
+   `server/08_camera_rgb_and_png/run.yaml`；
+4. 默认保持 **Running**，也可以明确选择 **Prepared** 或 **Open**；
+5. 点击 **Launch Run**。
+
+浏览器会携带 `Idempotency-Key` 调用 `POST /api/v1/run/launch`，再复用 operation 轮询
+跟踪返回的 `lifecycle.launch`。绝对路径、Windows 分隔符、空路径段、`.` 和 `..` 都会
+被拒绝。Server 还会独立检查真实路径始终位于授权根目录内，并拒绝符号链接和逃逸；
+浏览器校验只是提前反馈，安全边界始终在 Server。
+
+`--launch-root` 授权的是客户端可以选择哪一个配置文件，并不是对配置所传递引用的完整
+资产图进行沙箱隔离。被选配置会作为受信任 FastSim Project 编译，仍可解析 registry、
+已安装 package、声明的 `trusted_roots` 和带 digest 的 HTTPS 资源。因此，运维者只能
+暴露自己控制、且不允许不可信用户写入的 Project 目录树。
+
+### 方式 B：上传一个配置
+
+1. 选择 **Upload one config**；
+2. 选择一个 `.yaml`、`.yml`、`.json` 或 `.toml` 文件；
+3. 点击 **Launch Run**。
+
+后缀和 UTF-8 最大字节数以 Server 公布值为准。浏览器会先检查文件大小，再进行严格
+UTF-8 解码并拒绝 NUL，最后在启动 JSON 中发送 `{filename, content}`。此入口不接收
+目录、压缩包、可执行文件、project 元数据或 lock 文件。独立上传配置只能使用已安装
+catalog 或隔离编译器允许的资源；如果 Run 依赖相邻的本地文件，应改用服务端授权路径。
+
+界面用 **Idle**、**Launching**、**Active**、**Closing**、**Error** 显示槽位状态。启动
+operation 活跃期间，Run、plugin、scene、control 与 camera 的重型轮询都会停止；健康、槽位状态
+和 operation 进度仍会更新。成功后，生命周期与数据面板会自动接入新 Run。
+
+### 浏览器数据边界
+
+local storage 只保存规范化后的 Server URL。Bearer token、所选服务端路径、上传文件
+名、配置正文和启动请求都不会持久化。断开时会清除 token 与配置输入；每次上传提交
+结束也会立即清空文件输入。配置正文不会写入事件日志或原始状态诊断框。
 
 ## Bearer 认证
 
 创建私有 token 文件，并在启动 Server 时保留同一条 browser-origin 规则：
 
 ```bash
-fastsim-server demo/server/08_camera_rgb_and_png/run.yaml \
+fastsim-server \
+  --launch-root demos=/absolute/path/to/FastSim/demo \
   --host 127.0.0.1 \
   --port 8000 \
   --browser-origin http://127.0.0.1:8080 \
@@ -126,10 +195,12 @@ Unicode、NUL/控制字符、任意空白、内部 `=` 和其他标点都会被�
 
 ## 远程部署
 
-Server 监听非 loopback 地址时，必须同时启用 TLS 和 Bearer 认证：
+Server 监听非 loopback 地址时，必须同时启用 TLS 和 Bearer 认证。即使前端自身
+通过 HTTP 托管，客户端也会拒绝任何非 loopback 的 `http://` 地址：
 
 ```bash
-fastsim-server /srv/fastsim/run.yaml \
+fastsim-server \
+  --launch-root runs=/srv/fastsim \
   --host simulation.example.com \
   --port 8443 \
   --browser-origin https://control.example.com \
@@ -171,8 +242,10 @@ PNG 渲染工作。
 node --test demo/server/web_client/tests/test_state_parsing.mjs
 ```
 
-测试覆盖 URL 校验、直连端点构造、只驻留内存的 Bearer、强制 fetch 安全选项、HTTP
-错误传播、状态解析、通用 Track 构造、PNG 验证、轮询 single-flight/代次行为、cold
-Run 重型读取抑制，以及 lifecycle 数据面门禁和在途取消。
+测试覆盖 URL 校验、直连端点构造、只驻留内存的 Bearer、启动发现与五种 UI 状态、
+精确启动 payload、根目录/路径穿越拒绝、严格 UTF-8 上传与 Server 公布的字节限制、
+强制 fetch 安全选项、HTTP 错误传播、状态解析、通用 Track 构造、PNG 验证、轮询
+single-flight/代次行为、idle/cold Run 重型读取抑制，以及 lifecycle 数据面门禁和在途
+取消。
 
 返回 [Server 示例目录](../README.zh-CN.md)。

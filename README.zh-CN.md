@@ -236,6 +236,15 @@ fastsim-server run.yaml --host 127.0.0.1 --port 8000
 监听必须同时启用 HTTPS 与 Bearer Token 鉴权。精确传输 Schema 可在服务启动后通过
 `/api/v1/docs` 查看。
 
+如需常驻远程控制面，可以空载启动 Server，并授权一个可信 Project 目录。独立 Web
+Client 随后可以上传一份独立配置，或选择该命名目录下的配置，再要求 Server 启动：
+
+```bash
+fastsim-server \
+  --launch-root runs=/srv/fastsim-runs \
+  --browser-origin http://127.0.0.1:8080
+```
+
 ## 配置模型
 
 ### 文件格式与项目发现

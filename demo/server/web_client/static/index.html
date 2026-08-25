@@ -52,6 +52,59 @@
         </div>
       </section>
 
+      <section class="launch-panel panel" aria-label="Launch a FastSim Run">
+        <div class="launch-heading">
+          <div>
+            <p class="eyebrow">RUN SUPERVISOR</p>
+            <h2>Launch a simulation</h2>
+          </div>
+          <div class="launch-status" aria-live="polite">
+            <span id="launchState" class="badge neutral">Idle</span>
+            <span id="launchDetail" class="muted">Connect to discover launch sources.</span>
+          </div>
+        </div>
+
+        <fieldset id="launchSourceFields" class="source-picker" disabled>
+          <legend>Configuration source</legend>
+          <label class="source-option">
+            <input id="launchSourceServer" type="radio" name="launchSource" value="server_path" checked>
+            <span><strong>Server path</strong><small>Choose an authorized root and enter a relative config path.</small></span>
+          </label>
+          <label class="source-option">
+            <input id="launchSourceUpload" type="radio" name="launchSource" value="upload">
+            <span><strong>Upload one config</strong><small>YAML, JSON, or TOML is read in this tab and sent once.</small></span>
+          </label>
+        </fieldset>
+
+        <div id="launchServerFields" class="launch-source-fields">
+          <label>Authorized server root
+            <select id="launchRoot"><option value="">Connect to discover roots</option></select>
+          </label>
+          <label>Relative configuration path
+            <input id="launchConfigPath" type="text" placeholder="project/demo/run.yaml" autocomplete="off" spellcheck="false">
+          </label>
+        </div>
+
+        <div id="launchUploadFields" class="launch-source-fields" hidden>
+          <label>Configuration file <span class="optional">single file · memory only</span>
+            <input id="launchConfigFile" type="file" accept=".yaml,.yml,.json,.toml">
+          </label>
+          <p id="launchUploadLimit" class="hint">The Server advertises the accepted formats and size limit after connection.</p>
+        </div>
+
+        <div class="launch-actions">
+          <label>State after launch
+            <select id="launchTargetState">
+              <option value="running" selected>Running</option>
+              <option value="prepared">Prepared</option>
+              <option value="open">Open</option>
+            </select>
+          </label>
+          <button id="launchButton" class="primary" disabled>Launch Run</button>
+        </div>
+        <p class="hint">Disconnecting this page does not stop the launched Run. Use lifecycle controls to pause, stop, or close it.</p>
+      </section>
+
       <section class="toolbar panel">
         <div class="rates">
           <label>State polling
