@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import math
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import IntEnum
@@ -42,6 +44,7 @@ class ApplicationLifecycleError(RuntimeError):
 
 
 _Closer = Callable[[], object | Awaitable[object]]
+_DeadlineCloser = Callable[[float | None], object | Awaitable[object]]
 
 
 @dataclass(slots=True)
@@ -49,7 +52,8 @@ class _OwnedCloser:
     name: str
     order: CleanupOrder
     sequence: int
-    closer: _Closer
+    closer: _Closer | _DeadlineCloser
+    deadline_aware: bool
     attempted: bool = False
 
 
@@ -70,20 +74,36 @@ class OwnershipLedger:
         self._failures: tuple[ApplicationFailureRecord, ...] = ()
         self._lock = asyncio.Lock()
 
-    def register(self, name: str, order: CleanupOrder, closer: _Closer) -> None:
+    def register(
+        self,
+        name: str,
+        order: CleanupOrder,
+        closer: _Closer | _DeadlineCloser,
+        *,
+        deadline_aware: bool = False,
+    ) -> None:
         if type(name) is not str or not name:
             raise TypeError("owned closer name must be an exact non-empty string")
         if type(order) is not CleanupOrder:
             raise TypeError("owned closer order must be CleanupOrder")
         if not callable(closer):
             raise TypeError("owned closer must be callable")
+        if type(deadline_aware) is not bool:
+            raise TypeError("owned closer deadline_aware must be boolean")
         if self._closed:
             raise RuntimeError("cannot register a resource after ownership cleanup began")
         self._sequence += 1
-        self._records.append(_OwnedCloser(name, order, self._sequence, closer))
+        self._records.append(_OwnedCloser(name, order, self._sequence, closer, deadline_aware))
 
-    async def close_all(self) -> tuple[ApplicationFailureRecord, ...]:
-        """Attempt every registered closer once in the frozen terminal order."""
+    async def close_all(self, *, deadline: float | None = None) -> tuple[ApplicationFailureRecord, ...]:
+        """Attempt every closer once under one optional absolute wall deadline."""
+
+        if deadline is not None:
+            if type(deadline) not in {int, float} or not math.isfinite(float(deadline)):
+                raise TypeError("ownership cleanup deadline must be finite numeric or None")
+            absolute_deadline = float(deadline)
+        else:
+            absolute_deadline = None
 
         async with self._lock:
             if self._closed:
@@ -101,9 +121,23 @@ class OwnershipLedger:
                 record.attempted = True
                 error: BaseException | None = None
                 try:
-                    outcome = record.closer()
+                    if absolute_deadline is not None and time.monotonic() >= absolute_deadline:
+                        raise TimeoutError(f"owned closer {record.name!r} had no global terminal budget remaining")
+                    outcome = record.closer(absolute_deadline) if record.deadline_aware else record.closer()
                     if inspect.isawaitable(outcome):
-                        await outcome
+                        if absolute_deadline is None:
+                            await outcome
+                        else:
+                            task = asyncio.ensure_future(outcome)
+                            remaining = max(0.0, absolute_deadline - time.monotonic())
+                            done, _ = await asyncio.wait((task,), timeout=remaining)
+                            if not done:
+                                task.cancel()
+                                task.add_done_callback(_consume_cleanup_outcome)
+                                raise TimeoutError(
+                                    f"owned closer {record.name!r} exceeded the global terminal deadline"
+                                )
+                            task.result()
                 except BaseException as caught:
                     error = caught
                 if error is not None:
@@ -116,6 +150,15 @@ class OwnershipLedger:
                     )
             self._failures = tuple(failures)
             return self._failures
+
+
+def _consume_cleanup_outcome(task: asyncio.Future[object]) -> None:
+    if task.cancelled():
+        return
+    try:
+        task.exception()
+    except BaseException:
+        return
 
 
 __all__ = (

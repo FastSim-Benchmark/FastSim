@@ -143,9 +143,7 @@ class RuntimeEventSubscription:
             if self._closed or self._items:
                 raise RuntimeError("runtime event subscription cannot be bootstrapped")
             if len(events) > self._capacity:
-                raise RecordingHistoryUnavailableError(
-                    "runtime event replay exceeds subscription capacity"
-                )
+                raise RecordingHistoryUnavailableError("runtime event replay exceeds subscription capacity")
             self._items.extend(events)
             if events:
                 self._condition.notify_all()
@@ -193,9 +191,7 @@ class RuntimeKernel:
         run_id: str | None = None,
         authority_participants: Iterable[AuthorityParticipantSpec] = (),
         record_sequence_allocator: Callable[[], int] | None = None,
-        observation_record_sequence_allocator: Callable[[], int] | object | None = (
-            _INHERIT_RECORD_SEQUENCE_ALLOCATOR
-        ),
+        observation_record_sequence_allocator: Callable[[], int] | object | None = (_INHERIT_RECORD_SEQUENCE_ALLOCATOR),
     ):
         if not isinstance(backend, RuntimeBackend):
             raise TypeError("backend does not implement RuntimeBackend")
@@ -242,6 +238,7 @@ class RuntimeKernel:
         self._authority_guard = AuthorityGuard()
 
         self._mailbox: queue.Queue[_Envelope[Any]] = queue.Queue(self._options.mailbox_capacity)
+        self._deferred_mailbox: deque[_Envelope[Any]] = deque()
         self._pending_mutations: deque[_Envelope[Any]] = deque()
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
@@ -249,6 +246,9 @@ class RuntimeKernel:
         self._thread_exited = threading.Event()
         self._terminal_lock = threading.Lock()
         self._terminal: _Envelope[RuntimeSnapshot] | None = None
+        self._pause_lock = threading.Lock()
+        self._pause_barrier: _Envelope[RuntimeSnapshot] | None = None
+        self._physics_in_progress = False
         self._close_lock = threading.Lock()
         self._cleanup_retry_ready = threading.Event()
         self._cleanup_sequence = 0
@@ -363,7 +363,7 @@ class RuntimeKernel:
 
     @property
     def mailbox_size(self) -> int:
-        return self._mailbox.qsize()
+        return self._mailbox.qsize() + len(self._deferred_mailbox)
 
     @property
     def terminal_operation(self) -> str | None:
@@ -390,6 +390,32 @@ class RuntimeKernel:
             return tuple(self._events)
 
     @property
+    def last_event_sequence(self) -> int:
+        """Return the last allocated lifecycle sequence without copying history."""
+
+        with self._event_lock:
+            return self._event_sequence
+
+    def publish_application_event(
+        self,
+        kind: RuntimeEventKind,
+        details: Mapping[str, Any],
+    ) -> RuntimeEvent:
+        """Publish one Core-owned application marker on the lifecycle stream."""
+
+        allowed = {
+            RuntimeEventKind.COMPLETION_REQUESTED,
+            RuntimeEventKind.TERMINAL_SEMANTIC_CUT,
+            RuntimeEventKind.FINALIZER_RESULT,
+            RuntimeEventKind.FINAL_OUTCOME,
+        }
+        if kind not in allowed:
+            raise ValueError("application event kind is outside the Core-owned marker set")
+        if not isinstance(details, Mapping):
+            raise TypeError("application event details must be a mapping")
+        return self._record_event(kind, details)
+
+    @property
     def committed_tick(self) -> CommittedTickEnvelope | None:
         """Return the latest fully committed WorldState + Observation boundary."""
 
@@ -404,9 +430,7 @@ class RuntimeKernel:
     ) -> RuntimeEventSubscription:
         if type(replay_history) is not bool:
             raise TypeError("replay_history must be boolean")
-        if from_record_sequence is not None and (
-            type(from_record_sequence) is not int or from_record_sequence <= 0
-        ):
+        if from_record_sequence is not None and (type(from_record_sequence) is not int or from_record_sequence <= 0):
             raise ValueError("from_record_sequence must be a positive exact integer or None")
         if from_record_sequence is not None and not replay_history:
             raise ValueError("from_record_sequence requires replay_history=True")
@@ -422,20 +446,14 @@ class RuntimeKernel:
             if replay_history:
                 if self._record_sequence_allocator is None:
                     if from_record_sequence is not None:
-                        raise RecordingHistoryUnavailableError(
-                            "runtime event source has no ordered capture sequence"
-                        )
+                        raise RecordingHistoryUnavailableError("runtime event source has no ordered capture sequence")
                     if self._event_history_evicted:
-                        raise RecordingHistoryUnavailableError(
-                            "runtime event replay prefix has been evicted"
-                        )
+                        raise RecordingHistoryUnavailableError("runtime event replay prefix has been evicted")
                     replay = tuple(self._events)
                 else:
                     first = 1 if from_record_sequence is None else from_record_sequence
                     if self._event_history_evicted_record_sequence >= first:
-                        raise RecordingHistoryUnavailableError(
-                            "runtime event ordered replay prefix has been evicted"
-                        )
+                        raise RecordingHistoryUnavailableError("runtime event ordered replay prefix has been evicted")
                     replay = tuple(
                         event
                         for event in self._events
@@ -528,7 +546,38 @@ class RuntimeKernel:
         return self._request_lifecycle("start", self._do_start, RuntimeState.READY)
 
     def request_pause(self) -> RuntimeTicket[RuntimeSnapshot]:
-        return self._request_lifecycle("pause", self._do_pause, RuntimeState.RUNNING)
+        with self._pause_lock:
+            state = self.state
+            if state is not RuntimeState.RUNNING:
+                raise InvalidRuntimeStateError(
+                    operation="pause",
+                    current_state=state.value,
+                    allowed_states=(RuntimeState.RUNNING.value,),
+                )
+            existing = self._pause_barrier
+            if existing is not None and not existing.ticket.done:
+                return existing.ticket
+            with self._submission_lock:
+                self._ticket_sequence += 1
+                self._submission_sequence += 1
+                ticket: RuntimeTicket[RuntimeSnapshot] = RuntimeTicket(
+                    "pause",
+                    ticket_id=self._ticket_sequence,
+                    submission_sequence=self._submission_sequence,
+                    generation=self.snapshot.generation,
+                    on_terminal=self._on_ticket_terminal,
+                )
+                envelope = _Envelope(
+                    operation="pause",
+                    execute=self._do_pause,
+                    ticket=ticket,
+                    accepted_generation=self.snapshot.generation,
+                )
+                self._record_command_event(RuntimeEventKind.COMMAND_ACCEPTED, ticket)
+                envelope.accepted.set()
+                self._pause_barrier = envelope
+        self._wake.set()
+        return ticket
 
     def request_resume(self) -> RuntimeTicket[RuntimeSnapshot]:
         return self._request_lifecycle("resume", self._do_resume, RuntimeState.PAUSED)
@@ -996,10 +1045,15 @@ class RuntimeKernel:
                     self._execute_envelope(terminal, terminal=True)
                     continue
 
+                pause = self._take_pause_barrier()
+                if pause is not None:
+                    self._execute_pause_barrier(pause)
+                    continue
+
                 processed = 0
                 while processed < self._options.mailbox_batch_limit:
                     try:
-                        envelope = self._mailbox.get_nowait()
+                        envelope = self._next_mailbox_envelope()
                     except queue.Empty:
                         break
                     envelope.accepted.wait()
@@ -1018,11 +1072,17 @@ class RuntimeKernel:
                     self._wake.clear()
                     continue
                 if self.state is RuntimeState.RUNNING:
+                    pause = self._begin_physics_or_take_pause()
+                    if pause is not None:
+                        self._execute_pause_barrier(pause)
+                        continue
                     started = time.monotonic()
                     try:
                         self._do_step()
                     except BaseException as error:
                         self._fail(error, "step")
+                    finally:
+                        self._finish_physics_boundary()
                     pacing = self._options.step_pacing_seconds
                     if pacing is not None:
                         remaining = pacing - (time.monotonic() - started)
@@ -1055,6 +1115,66 @@ class RuntimeKernel:
             if self._terminal is None or self._terminal.ticket.done:
                 return None
             return self._terminal
+
+    def _take_pause_barrier(self) -> _Envelope[RuntimeSnapshot] | None:
+        with self._pause_lock:
+            if self._pause_barrier is None or self._pause_barrier.ticket.done:
+                return None
+            return self._pause_barrier
+
+    def _begin_physics_or_take_pause(self) -> _Envelope[RuntimeSnapshot] | None:
+        """Linearize a pause barrier against the next physics tick.
+
+        The authority loop calls this immediately before physics.  A pause that
+        acquired ``_pause_lock`` first owns the between-ticks boundary and must
+        run without another step.  Otherwise the current tick is considered in
+        progress before a concurrent pause can linearize and that one complete
+        tick is allowed to commit.
+        """
+
+        with self._pause_lock:
+            pause = self._pause_barrier
+            if pause is not None and not pause.ticket.done:
+                return pause
+            self._physics_in_progress = True
+            return None
+
+    def _finish_physics_boundary(self) -> None:
+        with self._pause_lock:
+            self._physics_in_progress = False
+
+    def _next_mailbox_envelope(self) -> _Envelope[Any]:
+        if self._deferred_mailbox:
+            return self._deferred_mailbox.popleft()
+        return self._mailbox.get_nowait()
+
+    def _execute_pause_barrier(self, pause: _Envelope[RuntimeSnapshot]) -> None:
+        """Execute every request accepted before pause, then pause without physics."""
+
+        boundary_sequence = pause.ticket.submission_sequence
+        while self._pending_mutations:
+            pending = self._pending_mutations[0]
+            if pending.ticket.submission_sequence >= boundary_sequence:
+                break
+            self._pending_mutations.popleft()
+            self._execute_envelope(pending, terminal=False)
+            if self.state is RuntimeState.FAILED:
+                pause.ticket._fail(RuntimeFailedError("runtime failed before the pause barrier"))
+                return
+        while True:
+            try:
+                envelope = self._next_mailbox_envelope()
+            except queue.Empty:
+                break
+            if envelope.ticket.submission_sequence >= boundary_sequence:
+                self._deferred_mailbox.appendleft(envelope)
+                break
+            envelope.accepted.wait()
+            self._execute_envelope(envelope, terminal=False)
+            if self.state is RuntimeState.FAILED:
+                pause.ticket._fail(RuntimeFailedError("runtime failed before the pause barrier"))
+                return
+        self._execute_envelope(pause, terminal=False)
 
     def _settle_pending_terminal_after_failure(self) -> None:
         """Resolve an accepted terminal that a winning runtime failure bypassed."""
@@ -1356,10 +1476,9 @@ class RuntimeKernel:
         return self.snapshot
 
     def _do_pause(self) -> RuntimeSnapshot:
+        if self.state is RuntimeState.PAUSED:
+            return self.snapshot
         self._require_state("pause", RuntimeState.RUNNING)
-        self._apply_pending_mutations()
-        if self.state is RuntimeState.FAILED:
-            raise RuntimeFailedError("runtime failed while applying pause-barrier mutations")
         self._set_state(RuntimeState.PAUSING)
         self._set_state(RuntimeState.PAUSED)
         self._emit(RuntimeEventKind.PAUSED, {})
@@ -1739,6 +1858,11 @@ class RuntimeKernel:
     def _fail_pending(self) -> None:
         error = RuntimeFailedError(f"runtime terminated in state {self.state.value}")
         self._fail_pending_mutations(error)
+        with self._pause_lock:
+            if self._pause_barrier is not None and not self._pause_barrier.ticket.done:
+                self._pause_barrier.ticket._fail(error)
+        while self._deferred_mailbox:
+            self._deferred_mailbox.popleft().ticket._fail(error)
         while True:
             try:
                 envelope = self._mailbox.get_nowait()
@@ -1848,9 +1972,7 @@ class RuntimeKernel:
                 committed=self._committed_ticks.latest,
                 published_monotonic_ns=time.monotonic_ns(),
                 record_sequence=(
-                    None
-                    if self._record_sequence_allocator is None
-                    else self._record_sequence_allocator()
+                    None if self._record_sequence_allocator is None else self._record_sequence_allocator()
                 ),
             )
             if len(self._events) == self._events.maxlen:

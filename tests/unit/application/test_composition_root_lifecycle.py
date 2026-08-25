@@ -3,18 +3,52 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import threading
+import time
 from dataclasses import replace
 from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
 import fastsim.application.composition as composition_implementation
-from fastsim.api import RunOutputPolicy, RunOutputValidationReceipt
+import fastsim.application.ownership as ownership_implementation
+from fastsim.api import (
+    FinalizerRegistrationRequest,
+    FinalizerResult,
+    RunCompletionRequest,
+    RunOutputPolicy,
+    RunOutputValidationReceipt,
+    RunTerminalPolicy,
+)
 from fastsim.api.snapshots import ApplicationState
 from fastsim.application.composition import CompositionRoot, CompositionStateError
-from fastsim.application.ownership import ApplicationLifecycleError
+from fastsim.application.ownership import ApplicationLifecycleError, CleanupOrder, OwnershipLedger
 from fastsim.application.services import ServiceBroker
-from fastsim.control import ControlService
+from fastsim.control import (
+    ActuatorResource,
+    AuthorityActuationPort,
+    ChunkExecutionPolicy,
+    ChunkStatus,
+    ControlAuditHub,
+    ControlAuditKind,
+    ControlAuthorityDriver,
+    ControlChunk,
+    ControlChunkExecutor,
+    ControlCompletionBoundaryReceipt,
+    ControlFrame,
+    ControlOperationTicket,
+    ControlRunCompletingError,
+    ControlService,
+    ControlTrack,
+    PreemptionPolicy,
+    ResourceCapability,
+    ResourceGroupId,
+    ResourceSet,
+    SessionPolicy,
+    TerminalPolicy,
+    WorldDependencyStamp,
+    default_passthrough_registry,
+)
+from fastsim.control.tickets import ControlRequest
 from fastsim.plan import ExecutionPlan, FrozenDict, ResolvedComponent, ScenarioPlan, content_digest, freeze, thaw
 from fastsim.plugins import (
     PLUGIN_API_VERSION,
@@ -23,11 +57,13 @@ from fastsim.plugins import (
     PluginFactoryProvenance,
     PluginHostState,
     PluginRuntimeContext,
+    PluginServiceRevokedError,
     PluginServices,
     PluginStopReason,
 )
 from fastsim.runtime import (
     BackendTick,
+    EntityId,
     RecordingCaptureContext,
     RecordingSource,
     RuntimeEvent,
@@ -55,6 +91,47 @@ from fastsim.runtime.participants import (
 
 class _InjectedFailure(RuntimeError):
     pass
+
+
+def test_ownership_ledger_uses_one_absolute_deadline_for_multiple_blocked_closers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        real_monotonic = time.monotonic
+        real_started = real_monotonic()
+
+        def fake_monotonic() -> float:
+            return 1000.0 + (real_monotonic() - real_started)
+
+        monkeypatch.setattr(ownership_implementation.time, "monotonic", fake_monotonic)
+        ledger = OwnershipLedger()
+        never = asyncio.Event()
+        entered: list[tuple[str, float | None]] = []
+
+        async def blocked(name: str, deadline: float | None) -> None:
+            entered.append((name, deadline))
+            await never.wait()
+
+        for name in ("first", "second", "third"):
+            ledger.register(
+                name,
+                CleanupOrder.BROKER_CLOSE,
+                lambda deadline, name=name: blocked(name, deadline),
+                deadline_aware=True,
+            )
+
+        deadline = fake_monotonic() + 0.03
+        wall_started = real_monotonic()
+        failures = await ledger.close_all(deadline=deadline)
+        elapsed = real_monotonic() - wall_started
+
+        assert elapsed < 0.15
+        assert entered == [("third", deadline)]
+        assert [failure.operation for failure in failures] == ["third", "second", "first"]
+        assert all(failure.error_type == "TimeoutError" for failure in failures)
+        assert await ledger.close_all(deadline=fake_monotonic() + 1.0) is failures
+
+    asyncio.run(scenario())
 
 
 class _TraceRuntime(RuntimeService):
@@ -413,6 +490,15 @@ class _TraceBroker:
         if self.fail_revoke_all:
             raise _InjectedFailure("broker revoke failed")
 
+    async def revoke_application(
+        self,
+        reason: str = "application terminal cleanup",
+        *,
+        deadline: float | None = None,
+    ) -> None:
+        del reason, deadline
+        self.trace.append("revoke:fastsim.application")
+
     def synchronize_planning_generation(
         self,
         generation: int,
@@ -635,6 +721,7 @@ async def _compose(
     broker: _TraceBroker | None = None,
     registry: _TraceRegistry | None = None,
     bundle: _TraceBundle | None = None,
+    terminal_policy: RunTerminalPolicy | None = None,
 ) -> tuple[CompositionRoot, _TraceBundle, _TraceBroker, _TraceRegistry]:
     run_id = "composition-test-run"
     selected_bundle = bundle or _TraceBundle(run_id, trace)
@@ -656,14 +743,53 @@ async def _compose(
         trace.append("broker.create")
         return selected_broker
 
+    open_options: dict[str, object] = {}
+    if terminal_policy is not None:
+        open_options["terminal_policy"] = terminal_policy
     root = await CompositionRoot.open_plan(
         plan,
         run_id=run_id,
         runtime_bundle_factory=bundle_factory,
         broker_factory=broker_factory,
         registry_factory=lambda: selected_registry,
+        **open_options,
     )
     return root, selected_bundle, selected_broker, selected_registry
+
+
+def test_terminal_policy_deadline_bounds_owned_cleanup_and_reports_failure() -> None:
+    async def scenario() -> None:
+        trace: list[str] = []
+
+        class BlockingBroker(_TraceBroker):
+            async def close(self, reason: str = "service broker closed") -> None:
+                del reason
+                self.trace.append("broker.close")
+                await asyncio.Event().wait()
+
+        root, _, _, _ = await _compose(
+            _plan({}),
+            trace,
+            broker=BlockingBroker(trace),
+            terminal_policy=RunTerminalPolicy(
+                global_deadline_s=0.03,
+                per_consumer_cap_s=0.01,
+                cleanup_reserve_s=0.005,
+            ),
+        )
+        await root.prepare()
+        started = time.monotonic()
+        with pytest.raises(ApplicationLifecycleError) as caught:
+            await root.close()
+        elapsed = time.monotonic() - started
+
+        assert elapsed < 0.15
+        assert tuple(failure.operation for failure in caught.value.failures) == ("service_broker.close",)
+        assert caught.value.failures[0].error_type == "TimeoutError"
+        assert root.snapshot.state is ApplicationState.FAILED
+        assert trace.count("broker.close") == 1
+
+    asyncio.run(scenario())
 
 
 def test_preflight_is_native_free_and_lifecycle_order_is_exact() -> None:
@@ -1470,12 +1596,15 @@ def test_async_runtime_authority_failure_triggers_exact_terminal_cleanup_without
             "broker.close",
         ]
 
-        await asyncio.sleep(0)
-        residual = {
-            task.get_name()
-            for task in asyncio.all_tasks()
-            if task is not asyncio.current_task() and not task.done() and task.get_name().startswith("fastsim-")
-        }
+        for _ in range(200):
+            await asyncio.sleep(0)
+            residual = {
+                task.get_name()
+                for task in asyncio.all_tasks()
+                if task is not asyncio.current_task() and not task.done() and task.get_name().startswith("fastsim-")
+            }
+            if not residual:
+                break
         assert residual == set()
 
         terminal_trace = tuple(trace)
@@ -1697,6 +1826,771 @@ def test_run_output_policy_is_preflighted_and_wired_to_a_real_broker(tmp_path) -
         finally:
             await root.close(timeout=1.0)
             policy.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("fail_after_successful_finalizer", (False, True))
+def test_completion_request_runs_boundary_cut_finalizer_and_outcome_vertical(
+    fail_after_successful_finalizer: bool,
+) -> None:
+    async def scenario() -> None:
+        trace: list[str] = []
+        plan = _with_plugin_services(
+            _plan({"record": "data_consumer"}),
+            {"record": ["run.lifecycle"]},
+        )
+        component = ResolvedComponent(
+            requested="plugin://test/record",
+            identity="plugin://test/record",
+            version="1.0.0",
+            kind="plugin",
+            manifest_sha256="a" * 64,
+            manifest_source="<terminal-vertical-test>",
+            variant="*",
+            capabilities=(),
+            requires=(),
+            semantics=freeze({"plugin": {}}),
+            defaults=FrozenDict(),
+            config_schema=FrozenDict(),
+            resources=(),
+        )
+        provisional = replace(plan, components=(component,), digest="0" * 64)
+        plan = replace(
+            provisional,
+            digest=content_digest(provisional.to_dict(include_digest=False, portable=True)),
+        )
+
+        class TerminalControl(ControlService):
+            __slots__ = ("_run_id", "_runtime")
+
+            def __init__(self, runtime: RuntimeService, run_id: str) -> None:
+                self._runtime = runtime
+                self._run_id = run_id
+
+            @property
+            def run_id(self) -> str:
+                return self._run_id
+
+            @property
+            def audit_sequence(self) -> int:
+                return 0
+
+            @property
+            def audit_subscriber_count(self) -> int:
+                return 0
+
+            def start(self, timeout: float | None = None) -> None:
+                del timeout
+
+            def request_completion_boundary(self):
+                committed = self._runtime.committed_tick
+                assert committed is not None
+                receipt = ControlCompletionBoundaryReceipt(
+                    run_id=self._run_id,
+                    generation=committed.generation,
+                    sim_tick=committed.sim_tick,
+                    sim_time_s=committed.sim_time_s,
+                    queued_cancelled=0,
+                    active_cancelled=0,
+                    held_resource_count=0,
+                    terminal_result_count=0,
+                    last_audit_sequence=0,
+                )
+                operation = ControlOperationTicket("test.completion")
+                operation._succeed(receipt)
+                return ControlRequest.completed(operation, "test.completion")
+
+            def close(self, timeout: float | None = None) -> None:
+                del timeout
+
+        class Bundle:
+            def __init__(self, run_id: str, capture: RecordingCaptureContext) -> None:
+                self.backend = _TickBackend()
+                self.kernel = RuntimeKernel(
+                    plan,
+                    self.backend,
+                    run_id=run_id,
+                    options=RuntimeOptions(step_pacing_seconds=1.0),
+                    record_sequence_allocator=capture.allocator_for(RecordingSource.LIFECYCLE),
+                )
+                self.runtime = RuntimeService(self.kernel)
+                self.control = TerminalControl(self.runtime, run_id)
+                self.recording_capture = capture
+
+            @property
+            def diagnostics(self):
+                return MappingProxyType({"kind": "terminal-vertical"})
+
+            def close(self, timeout: float | None = None) -> None:
+                self.runtime.close(timeout)
+                self.control.close(timeout)
+
+        class RecordPlugin:
+            def __init__(self) -> None:
+                self.lifecycle = None
+                self.finalizer = None
+
+            async def prepare(self, context: PluginRuntimeContext) -> None:
+                self.lifecycle = context.services.require("run.lifecycle")
+                self.finalizer = self.lifecycle.register_finalizer(FinalizerRegistrationRequest("record", True, 1.0))
+
+            async def start(self) -> None:
+                receipt = self.lifecycle.request_completion(
+                    RunCompletionRequest("done", "succeeded", "TASK_COMPLETED", {})
+                )
+                assert receipt.won
+
+            async def stop(self, reason: PluginStopReason) -> None:
+                trace.append(f"stop:{reason.value}")
+                self.finalizer.complete(FinalizerResult("record", "succeeded", "OUTPUT_COMMITTED", {}))
+                if fail_after_successful_finalizer:
+                    raise RuntimeError("record stop failed after committing its finalizer result")
+
+            async def close(self) -> None:
+                trace.append("close:record")
+
+        class RecordFactory:
+            descriptor = PluginFactoryDescriptor("plugin://test/record", "1.0.0")
+
+            def create(self, binding: PluginBinding) -> RecordPlugin:
+                del binding
+                return RecordPlugin()
+
+        capture_ref: list[RecordingCaptureContext] = []
+
+        def bundle_factory(
+            compiled: ExecutionPlan,
+            *,
+            run_id: str,
+            recording_capture: RecordingCaptureContext,
+        ) -> Bundle:
+            assert compiled is plan
+            capture_ref.append(recording_capture)
+            return Bundle(run_id, recording_capture)
+
+        root = await CompositionRoot.open_plan(
+            plan,
+            run_id="terminal-vertical-run",
+            runtime_bundle_factory=bundle_factory,
+            registry_factory=lambda: _TraceRegistry(
+                trace,
+                {"record": RecordFactory()},
+            ),
+        )
+        await root.start()
+        for _ in range(200):
+            if root.snapshot.state in {ApplicationState.STOPPED, ApplicationState.FAILED}:
+                break
+            await asyncio.sleep(0.005)
+        assert root.snapshot.state is (
+            ApplicationState.FAILED if fail_after_successful_finalizer else ApplicationState.STOPPED
+        )
+        coordinator = root._terminal_coordinator
+        assert coordinator is not None
+        completion = coordinator.snapshot()
+        assert completion.terminal_cut is not None
+        assert completion.terminal_cut.record_sequence > 0
+        assert completion.final_outcome is not None
+        assert completion.final_outcome.outcome.value == ("failed" if fail_after_successful_finalizer else "succeeded")
+        if fail_after_successful_finalizer:
+            assert completion.final_outcome.source == "runtime_core"
+            assert completion.final_outcome.reason_code == "DATA_CONSUMER_STOP_FAILED"
+        assert trace[-2:] == ["stop:completed", "close:record"]
+        cut_event = next(
+            event
+            for event in root._bundle.runtime.event_history
+            if event.kind is RuntimeEventKind.TERMINAL_SEMANTIC_CUT
+        )
+        assert set(cut_event.details) == {
+            "last_record_sequence",
+            "last_lifecycle_sequence",
+            "last_control_audit_sequence",
+            "last_plugin_event_sequence",
+            "last_observation_sequence",
+        }
+        if fail_after_successful_finalizer:
+            with pytest.raises(ApplicationLifecycleError):
+                await root.close()
+        else:
+            await root.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("fail_final_outcome_publish", (False, True))
+def test_real_control_completion_drains_priority_pause_barrier_at_one_committed_tick(
+    fail_final_outcome_publish: bool,
+) -> None:
+    async def scenario() -> None:
+        run_id = "terminal-real-control-run"
+        arm = ActuatorResource(EntityId("robots.droid"), ResourceGroupId("arm"))
+        trace: list[str] = []
+        plan = _with_plugin_services(
+            _plan(
+                {
+                    "record": "data_consumer",
+                    "terminal_ui": "interface",
+                    "extension": "extension",
+                    "driver": "control_producer",
+                }
+            ),
+            {
+                "record": ["run.lifecycle", "event.publish"],
+                "terminal_ui": ["run.lifecycle", "event.publish"],
+                "extension": ["event.publish"],
+            },
+        )
+        provisional_control = replace(
+            plan,
+            control=freeze({"default_robot": None, "precedence": []}),
+            digest="0" * 64,
+        )
+        plan = replace(
+            provisional_control,
+            digest=content_digest(provisional_control.to_dict(include_digest=False, portable=True)),
+        )
+        components = tuple(
+            ResolvedComponent(
+                requested=f"plugin://test/{instance}",
+                identity=f"plugin://test/{instance}",
+                version="1.0.0",
+                kind="plugin",
+                manifest_sha256="a" * 64,
+                manifest_source=f"<terminal-{instance}-test>",
+                variant="*",
+                capabilities=(),
+                requires=(),
+                semantics=freeze({"plugin": {}}),
+                defaults=FrozenDict(),
+                config_schema=FrozenDict(),
+                resources=(),
+            )
+            for instance in ("record", "terminal_ui", "extension", "driver")
+        )
+        provisional = replace(plan, components=components, digest="0" * 64)
+        plan = replace(
+            provisional,
+            digest=content_digest(provisional.to_dict(include_digest=False, portable=True)),
+        )
+
+        class GatedBackend:
+            def __init__(self) -> None:
+                self.tick = 0
+                self.sim_time_s = 0.0
+                self.step_count = 0
+                self.step_entered = threading.Event()
+                self.step_release = threading.Event()
+
+            def prepare(self, compiled: object, *, seed: int) -> BackendTick:
+                del compiled, seed
+                return BackendTick(0, 0.0)
+
+            def reset(self, *, seed: int) -> BackendTick:
+                del seed
+                self.tick = 0
+                self.sim_time_s = 0.0
+                return BackendTick(0, 0.0)
+
+            def step(self) -> BackendTick:
+                self.step_entered.set()
+                if not self.step_release.wait(2.0):
+                    raise TimeoutError("test did not release the in-flight physics tick")
+                self.step_count += 1
+                self.tick += 1
+                self.sim_time_s = self.tick * 0.01
+                return BackendTick(self.tick, self.sim_time_s)
+
+            def read_observation(self, entity_id: str, provider_key: str) -> object:
+                raise AssertionError((entity_id, provider_key))
+
+            def close(self) -> None:
+                return None
+
+        class DependencyProvider:
+            def current(self, *, generation: int, scopes: tuple[str, ...]) -> WorldDependencyStamp:
+                return WorldDependencyStamp(
+                    generation,
+                    "scene-static",
+                    "collision-static",
+                    tuple((scope, f"revision-{scope}") for scope in scopes),
+                )
+
+        class CapabilityProvider:
+            @property
+            def resources(self) -> tuple[ActuatorResource, ...]:
+                return (arm,)
+
+            def resolve(self, resource: ActuatorResource) -> ResourceCapability:
+                assert resource == arm
+                return ResourceCapability(
+                    resource=arm,
+                    command_spaces=frozenset({"joint.position@1"}),
+                    controllers=frozenset({"joint.passthrough@1"}),
+                    max_command_rate_hz=100.0,
+                    axis_units={"joint.position@1": {"joint1": frozenset({"rad"})}},
+                    ordered_axes={"joint.position@1": ("joint1",)},
+                )
+
+        class Actuation(AuthorityActuationPort):
+            def __init__(self) -> None:
+                self.frames = []
+                self.terminals: list[tuple[ResourceSet, TerminalPolicy]] = []
+
+            def apply_control(self, frame) -> None:
+                self.frames.append(frame)
+
+            def apply_terminal(self, resources: ResourceSet, policy: TerminalPolicy) -> None:
+                self.terminals.append((resources, policy))
+
+            def controller_converged(self, controller, resource) -> bool:
+                del controller, resource
+                return False
+
+        class ObservedControl(ControlService):
+            def __init__(self, executor: ControlChunkExecutor) -> None:
+                super().__init__(executor)
+                self.completion_outer = None
+
+            def request_completion_boundary(self):
+                outer = super().request_completion_boundary()
+                self.completion_outer = outer
+                return outer
+
+        class ObservedRuntime(RuntimeService):
+            __slots__ = ("final_outcome_attempts",)
+
+            def __init__(self, kernel: RuntimeKernel) -> None:
+                super().__init__(kernel)
+                self.final_outcome_attempts = 0
+
+            def _publish_application_event(self, kind, details):
+                if kind is RuntimeEventKind.FINAL_OUTCOME:
+                    self.final_outcome_attempts += 1
+                    if fail_final_outcome_publish:
+                        raise RuntimeError("injected final outcome publication failure")
+                return super()._publish_application_event(kind, details)
+
+        class Bundle:
+            def __init__(self, capture: RecordingCaptureContext) -> None:
+                self.backend = GatedBackend()
+                self.actuation = Actuation()
+                self.audit_hub = ControlAuditHub()
+                holder: dict[str, RuntimeKernel] = {}
+                self.executor = ControlChunkExecutor(
+                    run_id,
+                    controller_registry=default_passthrough_registry(),
+                    dependency_provider=DependencyProvider(),
+                    capability_provider=CapabilityProvider(),
+                    authority_submitter=lambda command, **kwargs: holder["kernel"].submit_authority(
+                        command,
+                        **kwargs,
+                    ),
+                    audit_hub=self.audit_hub,
+                )
+                self.kernel = RuntimeKernel(
+                    plan,
+                    self.backend,
+                    run_id=run_id,
+                    options=RuntimeOptions(
+                        mailbox_batch_limit=1,
+                        step_pacing_seconds=None,
+                    ),
+                    authority_participants=(ControlAuthorityDriver(self.executor, self.actuation).participant_spec(),),
+                    record_sequence_allocator=capture.allocator_for(RecordingSource.LIFECYCLE),
+                )
+                holder["kernel"] = self.kernel
+                self.runtime = ObservedRuntime(self.kernel)
+                self.control = ObservedControl(self.executor)
+                self.recording_capture = capture
+
+            @property
+            def diagnostics(self):
+                return MappingProxyType({"kind": "real-control-terminal-vertical"})
+
+            def close(self, timeout: float | None = None) -> None:
+                self.runtime.close(timeout)
+                self.control.close(timeout)
+
+        class MarkerCommand:
+            def __init__(self, name: str) -> None:
+                self.operation = f"tests.{name}"
+                self.name = name
+
+            def execute(self, backend: object, context: RuntimeSnapshot) -> None:
+                del backend
+                trace.append(f"marker:{self.name}:tick{context.tick}")
+
+        class DriverPlugin:
+            async def prepare(self, context: PluginRuntimeContext) -> None:
+                del context
+
+            async def start(self) -> None:
+                trace.append("driver:start")
+
+            async def stop(self, reason: PluginStopReason) -> None:
+                trace.append(f"driver:stop:{reason.value}")
+
+            async def close(self) -> None:
+                trace.append("driver:close")
+
+        class DriverFactory:
+            descriptor = PluginFactoryDescriptor("plugin://test/driver", "1.0.0")
+
+            def create(self, binding: PluginBinding) -> DriverPlugin:
+                del binding
+                return DriverPlugin()
+
+        class ExtensionPlugin:
+            def __init__(self) -> None:
+                self.publisher = None
+
+            async def prepare(self, context: PluginRuntimeContext) -> None:
+                self.publisher = context.services.require("event.publish")
+
+            async def start(self) -> None:
+                trace.append("extension:start")
+
+            async def stop(self, reason: PluginStopReason) -> None:
+                trace.append(f"extension:stop:{reason.value}")
+                self.publisher.publish("terminal", {"phase": "extension.stop"})
+
+            async def close(self) -> None:
+                trace.append("extension:close")
+
+        class ExtensionFactory:
+            descriptor = PluginFactoryDescriptor("plugin://test/extension", "1.0.0")
+
+            def create(self, binding: PluginBinding) -> ExtensionPlugin:
+                del binding
+                return ExtensionPlugin()
+
+        class InterfacePlugin:
+            def __init__(self) -> None:
+                self.lifecycle = None
+                self.publisher = None
+                self.observed_outcome = None
+
+            async def prepare(self, context: PluginRuntimeContext) -> None:
+                self.lifecycle = context.services.require("run.lifecycle")
+                self.publisher = context.services.require("event.publish")
+
+            async def start(self) -> None:
+                trace.append("interface:start")
+
+            async def stop(self, reason: PluginStopReason) -> None:
+                trace.append(f"interface:stop:{reason.value}")
+                with pytest.raises(PluginServiceRevokedError):
+                    self.publisher.publish("too-late", {})
+                with pytest.raises(PluginServiceRevokedError, match="read-only"):
+                    self.lifecycle.request_completion(RunCompletionRequest("too-late", "cancelled", "UI_CANCELLED"))
+                self.observed_outcome = self.lifecycle.snapshot.final_outcome
+
+            async def close(self) -> None:
+                trace.append("interface:close")
+
+        class InterfaceFactory:
+            descriptor = PluginFactoryDescriptor("plugin://test/terminal_ui", "1.0.0")
+
+            def __init__(self) -> None:
+                self.plugin: InterfacePlugin | None = None
+
+            def create(self, binding: PluginBinding) -> InterfacePlugin:
+                del binding
+                self.plugin = InterfacePlugin()
+                return self.plugin
+
+        class RecordPlugin:
+            def __init__(self) -> None:
+                self.lifecycle = None
+                self.finalizer = None
+                self.publisher = None
+
+            async def prepare(self, context: PluginRuntimeContext) -> None:
+                self.lifecycle = context.services.require("run.lifecycle")
+                self.publisher = context.services.require("event.publish")
+                self.finalizer = self.lifecycle.register_finalizer(FinalizerRegistrationRequest("record", True, 1.0))
+
+            async def start(self) -> None:
+                trace.append("record:start")
+
+            async def stop(self, reason: PluginStopReason) -> None:
+                trace.append(f"record:stop:{reason.value}")
+                with pytest.raises(PluginServiceRevokedError):
+                    self.publisher.publish("too-late", {})
+                self.finalizer.complete(FinalizerResult("record", "succeeded", "OUTPUT_COMMITTED"))
+
+            async def close(self) -> None:
+                trace.append("record:close")
+
+        class RecordFactory:
+            descriptor = PluginFactoryDescriptor("plugin://test/record", "1.0.0")
+
+            def __init__(self) -> None:
+                self.plugin: RecordPlugin | None = None
+
+            def create(self, binding: PluginBinding) -> RecordPlugin:
+                del binding
+                self.plugin = RecordPlugin()
+                return self.plugin
+
+        record_factory = RecordFactory()
+        interface_factory = InterfaceFactory()
+        bundles: list[Bundle] = []
+
+        def bundle_factory(
+            compiled: ExecutionPlan,
+            *,
+            run_id: str,
+            recording_capture: RecordingCaptureContext,
+            application_planning_reads: bool,
+        ) -> Bundle:
+            assert compiled is plan
+            assert run_id == "terminal-real-control-run"
+            assert not application_planning_reads
+            bundle = Bundle(recording_capture)
+            bundles.append(bundle)
+            return bundle
+
+        root = await CompositionRoot.open_plan(
+            plan,
+            run_id=run_id,
+            runtime_bundle_factory=bundle_factory,
+            registry_factory=lambda: _TraceRegistry(
+                trace,
+                {
+                    "record": record_factory,
+                    "terminal_ui": interface_factory,
+                    "extension": ExtensionFactory(),
+                    "driver": DriverFactory(),
+                },
+            ),
+            application_enabled=True,
+        )
+        bundle = bundles[0]
+        gate_errors: list[BaseException] = []
+        releaser: threading.Thread | None = None
+        audit = bundle.audit_hub.subscribe(256, 16 * 1024 * 1024)
+        try:
+            await root.prepare()
+            application = await root.application_services_async()
+            assert application.control is not None
+            bound = bundle.control.bind_session_factory(
+                SessionPolicy(
+                    principal_id="test:driver",
+                    source_id="driver",
+                    allowed_resources=ResourceSet((arm,)),
+                    observation_channels=(),
+                    precedence_tier=0,
+                )
+            )
+            session = bound.open_session()
+            context = session.observe(timeout=1.0)
+
+            def chunk(chunk_id: str) -> ControlChunk:
+                return ControlChunk(
+                    run_id=run_id,
+                    chunk_id=chunk_id,
+                    session_id=session.session_id,
+                    generation=context.generation,
+                    dependency=context.dependency,
+                    observation=context.observation_ref,
+                    tracks=(
+                        ControlTrack(
+                            track_id="arm",
+                            resource=arm,
+                            controller="joint.passthrough@1",
+                            command_space="joint.position@1",
+                            frames=(
+                                ControlFrame(0.0, ("joint1",), (0.1,), ("rad",)),
+                                ControlFrame(10.0, ("joint1",), (0.9,), ("rad",)),
+                            ),
+                        ),
+                    ),
+                    execution=ChunkExecutionPolicy(
+                        preemption=PreemptionPolicy.DENY,
+                        terminal=TerminalPolicy.ZERO,
+                    ),
+                )
+
+            active = session.submit(chunk("active"))
+            queued = session.submit(chunk("queued"))
+            active.wait_admitted(1.0)
+            queued.wait_admitted(1.0)
+
+            await root.start()
+            assert bundle.backend.step_entered.wait(1.0)
+            first_marker = bundle.kernel.submit_authority(MarkerCommand("before-completion-1"))
+            second_marker = bundle.kernel.submit_authority(MarkerCommand("before-completion-2"))
+
+            record_plugin = record_factory.plugin
+            assert record_plugin is not None and record_plugin.lifecycle is not None
+            admitted = record_plugin.lifecycle.request_completion(
+                RunCompletionRequest("done", "succeeded", "TASK_COMPLETED")
+            )
+            assert admitted.won
+
+            broker = root._broker
+            assert isinstance(broker, ServiceBroker)
+
+            def release_after_gate() -> None:
+                try:
+                    if not bundle.executor._completion_requested.wait(1.0):
+                        raise TimeoutError("control completion gate did not close")
+                    application_record = broker._application_record
+                    assert application_record is not None
+                    assert not application_record.token.active
+                    with pytest.raises(PluginServiceRevokedError):
+                        asyncio.run(application.control.open_session(1.0))
+                    with pytest.raises(ControlRunCompletingError, match=r"^RUN_COMPLETING$"):
+                        bound.open_session()
+                except BaseException as error:
+                    gate_errors.append(error)
+                finally:
+                    bundle.backend.step_release.set()
+
+            releaser = threading.Thread(target=release_after_gate, name="terminal-gate-releaser")
+            releaser.start()
+            for _ in range(400):
+                if root.snapshot.state in {ApplicationState.STOPPED, ApplicationState.FAILED}:
+                    break
+                await asyncio.sleep(0.005)
+            releaser.join(1.0)
+            assert not releaser.is_alive()
+            assert not gate_errors
+            expected_state = ApplicationState.FAILED if fail_final_outcome_publish else ApplicationState.STOPPED
+            assert root.snapshot.state is expected_state
+            terminal_stops = [
+                item
+                for item in trace
+                if item.startswith(("driver:stop", "extension:stop", "record:stop", "interface:stop"))
+            ]
+            assert terminal_stops == [
+                "driver:stop:completed",
+                "extension:stop:completed",
+                "record:stop:completed",
+                f"interface:stop:{'failed' if fail_final_outcome_publish else 'completed'}",
+            ]
+            interface_plugin = interface_factory.plugin
+            assert interface_plugin is not None
+            assert interface_plugin.observed_outcome["outcome"] == (
+                "failed" if fail_final_outcome_publish else "succeeded"
+            )
+            coordinator = root._terminal_coordinator
+            assert coordinator is not None and coordinator.final_outcome is not None
+            if fail_final_outcome_publish:
+                assert coordinator.final_outcome.reason_code == "FINAL_OUTCOME_EVENT_FAILED"
+                assert coordinator.final_outcome.source == "runtime_core"
+            assert bundle.runtime.final_outcome_attempts == 1
+            final_markers = [
+                event for event in bundle.kernel.event_history if event.kind is RuntimeEventKind.FINAL_OUTCOME
+            ]
+            assert len(final_markers) == (0 if fail_final_outcome_publish else 1)
+
+            first_marker.result(0.0)
+            second_marker.result(0.0)
+            marker_trace = [item for item in trace if item.startswith("marker:")]
+            assert marker_trace == [
+                "marker:before-completion-1:tick1",
+                "marker:before-completion-2:tick1",
+            ], marker_trace
+
+            outer = bundle.control.completion_outer
+            assert outer is not None
+            operation = outer.result(0.0)
+            receipt = operation.result(0.0)
+            committed = bundle.runtime.committed_tick
+            assert committed is not None
+            assert (
+                (receipt.generation, receipt.sim_tick, receipt.sim_time_s)
+                == (
+                    committed.generation,
+                    committed.sim_tick,
+                    committed.sim_time_s,
+                )
+                == (1, 1, 0.01)
+            )
+            assert bundle.backend.step_count == 1
+            assert active.wait_result(0.0).status is ChunkStatus.CANCELLED
+            assert queued.wait_result(0.0).status is ChunkStatus.CANCELLED
+            assert active.wait_result(0.0).finished_tick == queued.wait_result(0.0).finished_tick == 1
+            assert receipt.active_cancelled == receipt.queued_cancelled == 1
+            assert receipt.terminal_result_count == 2
+            assert len(bundle.actuation.terminals) == 1
+
+            accepted = {
+                event.details["operation"]: event.details["submission_sequence"]
+                for event in bundle.kernel.event_history
+                if event.kind is RuntimeEventKind.COMMAND_ACCEPTED
+                and event.details.get("operation")
+                in {
+                    "tests.before-completion-1",
+                    "tests.before-completion-2",
+                    "control.completion_boundary",
+                    "pause",
+                }
+            }
+            assert accepted["tests.before-completion-1"] < accepted["tests.before-completion-2"]
+            completion_mailbox_sequences = {
+                key: value for key, value in accepted.items() if key in {"control.completion_boundary", "pause"}
+            }
+            # If the completion gate is observed before the in-flight tick
+            # commits, ControlAuthorityDriver settles it in after_commit and
+            # requests the pause directly.  Otherwise the explicit mailbox
+            # boundary and pause requests must preserve submission order.
+            assert "pause" not in completion_mailbox_sequences or (
+                "control.completion_boundary" in completion_mailbox_sequences
+            )
+            if "control.completion_boundary" in completion_mailbox_sequences:
+                assert accepted["tests.before-completion-2"] < accepted["control.completion_boundary"]
+            if "pause" in completion_mailbox_sequences:
+                assert accepted["control.completion_boundary"] < accepted["pause"]
+            paused = [event for event in bundle.kernel.event_history if event.kind is RuntimeEventKind.PAUSED]
+            assert paused and paused[0].tick == 1
+            if "pause" not in completion_mailbox_sequences:
+                assert paused[0].details == {
+                    "reason": "authority_participant",
+                    "participant_ids": ("fastsim.control",),
+                }
+
+            completion_snapshot = coordinator.snapshot()
+            cut = completion_snapshot.terminal_cut
+            assert cut is not None
+            assert cut.run_id == run_id
+            assert cut.observation_sequence == committed.observation_sequence
+            assert cut.control_audit_sequence == receipt.last_audit_sequence
+            application_record = broker._application_record
+            assert application_record is not None
+            assert not application_record.token.active
+            cut_events = [
+                event for event in bundle.kernel.event_history if event.kind is RuntimeEventKind.TERMINAL_SEMANTIC_CUT
+            ]
+            assert len(cut_events) == 1
+            assert cut.lifecycle_sequence == cut_events[0].sequence
+            assert cut.record_sequence == cut_events[0].record_sequence
+
+            audit_items = []
+            while not audit_items or audit_items[-1].sequence < receipt.last_audit_sequence:
+                audit_items.append(audit.get(1.0))
+            results = [item.payload.chunk_id for item in audit_items if item.kind is ControlAuditKind.CHUNK_RESULT]
+            cancellations = [
+                item.payload.chunk_id
+                for item in audit_items
+                if item.kind is ControlAuditKind.CONTROL_EVENT and item.payload.kind.value == "chunk_cancelled"
+            ]
+            assert results[-2:] == ["active", "queued"]
+            assert cancellations[-2:] == ["active", "queued"]
+            assert audit_items[-1].sequence == receipt.last_audit_sequence
+        finally:
+            bundle.backend.step_release.set()
+            if releaser is not None:
+                releaser.join(1.0)
+            audit.close()
+            if fail_final_outcome_publish:
+                with pytest.raises(ApplicationLifecycleError):
+                    await root.close()
+            else:
+                await root.close()
 
     asyncio.run(scenario())
 

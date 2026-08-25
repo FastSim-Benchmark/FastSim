@@ -440,6 +440,51 @@ def test_direct_application_policy_tolerates_the_observe_submit_tick_race(monkey
     assert policy.max_observation_age_sim_s == pytest.approx(0.25)
 
 
+def test_application_revocation_synchronously_fences_live_session_writers_before_cleanup_completes() -> None:
+    async def scenario() -> None:
+        broker, kernel, executor = _broker(_plan({}), application_enabled=True)
+        kernel.prepare(1.0)
+        grant = broker.grant_application()
+        assert grant.control is not None
+        session = await grant.control.open_session()
+        executor.close_future = Future()
+
+        revoke = asyncio.create_task(
+            broker.revoke_application(
+                "terminal semantic cut",
+                deadline=time.monotonic() + 1.0,
+            )
+        )
+        for _ in range(100):
+            record = broker._application_record
+            assert record is not None
+            if not record.token.active:
+                break
+            await asyncio.sleep(0)
+        assert not record.token.active
+        assert not revoke.done()
+
+        with pytest.raises(PluginServiceRevokedError):
+            await session.heartbeat()
+        with pytest.raises(PluginServiceRevokedError):
+            await session.submit(
+                replace(
+                    _chunk(),
+                    chunk_id="racing-application-submit",
+                    session_id=session.session_id,
+                )
+            )
+        with pytest.raises(PluginServiceRevokedError):
+            await grant.control.open_session()
+
+        executor.close_future.set_result(_operation_ticket(None))
+        await revoke
+        await broker.close("application revocation test cleanup")
+        kernel.close(1.0)
+
+    asyncio.run(scenario())
+
+
 def test_artifact_read_is_explicit_exact_isolated_verified_and_revocable(tmp_path) -> None:
     first_path = tmp_path / "first.onnx"
     second_path = tmp_path / "second.onnx"

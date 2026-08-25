@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import inspect
 import math
 import re
 import threading
@@ -22,6 +23,9 @@ from fastsim.api.recording import (
     CONTROL_AUDIT_SERVICE_KEY,
     EVENT_SUBSCRIBE_SERVICE_KEY,
     RUN_LIFECYCLE_SERVICE_KEY,
+    RunCompletionOutcome,
+    RunTerminalPolicy,
+    TerminalSemanticCut,
 )
 from fastsim.api.services import PublishedPluginEvent
 from fastsim.api.snapshots import (
@@ -67,6 +71,7 @@ from .ownership import (
     OwnershipLedger,
 )
 from .services import ApplicationServiceGrant, ServiceBroker
+from .terminal import RunTerminalCoordinator
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _ROLE_ORDER = {
@@ -149,13 +154,40 @@ class _ServiceBroker(Protocol):
     @property
     def recording_capture(self) -> RecordingCaptureContext | None: ...
 
+    @property
+    def event_sequence(self) -> int: ...
+
     def grant(self, binding: PluginBinding) -> PluginServices: ...
 
     def grant_application(self, authority: ApplicationAuthority) -> ApplicationServiceGrant: ...
 
+    async def revoke_application(
+        self,
+        reason: str = "application terminal cleanup",
+        *,
+        deadline: float | None = None,
+    ) -> None: ...
+
     async def revoke(self, instance: str, reason: str = "plugin stopped") -> None: ...
 
-    async def revoke_all(self, reason: str = "plugin host stopped") -> None: ...
+    async def revoke_all(
+        self,
+        reason: str = "plugin host stopped",
+        *,
+        deadline: float | None = None,
+    ) -> None: ...
+
+    async def revoke_terminal_instance(self, instance: str, reason: str, deadline: float) -> None: ...
+
+    async def restrict_interfaces_to_terminal_observer(self, *, deadline: float | None = None) -> None: ...
+
+    async def revoke_role_service(
+        self,
+        role: str,
+        service: str,
+        *,
+        deadline: float | None = None,
+    ) -> None: ...
 
     def synchronize_planning_generation(
         self,
@@ -163,7 +195,12 @@ class _ServiceBroker(Protocol):
         timeout: float | None = None,
     ) -> None: ...
 
-    async def close(self, reason: str = "service broker closed") -> None: ...
+    async def close(
+        self,
+        reason: str = "service broker closed",
+        *,
+        deadline: float | None = None,
+    ) -> None: ...
 
 
 class _ServiceBrokerFactory(Protocol):
@@ -178,6 +215,8 @@ class _ServiceBrokerFactory(Protocol):
         application_planning_reads: bool = False,
         output_manager: RunOutputManager | None = None,
         recording_capture: RecordingCaptureContext | None = None,
+        terminal_coordinator: RunTerminalCoordinator | None = None,
+        application_state: Callable[[], str] | None = None,
     ) -> _ServiceBroker: ...
 
 
@@ -204,6 +243,7 @@ class CompositionRoot:
         "_broker",
         "_broker_factory",
         "_bundle",
+        "_completion_task",
         "_failures",
         "_host",
         "_host_factory",
@@ -225,8 +265,10 @@ class CompositionRoot:
         "_stop_reason",
         "_supervisor_tasks",
         "_terminal_complete",
+        "_terminal_coordinator",
         "_terminal_deadline_ref",
         "_terminal_failures",
+        "_terminal_policy",
         "_terminal_timeout",
         "_terminal_timeout_ref",
     )
@@ -249,12 +291,16 @@ class CompositionRoot:
         application_authority: ApplicationAuthority | None,
         output_manager: RunOutputManager | None,
         recording_capture: RecordingCaptureContext | None,
+        terminal_policy: RunTerminalPolicy,
     ) -> None:
         self._loop = asyncio.get_running_loop()
         self._application_thread_id = threading.get_ident()
         self._plan = plan
         self._output_manager = output_manager
         self._recording_capture = recording_capture
+        self._terminal_policy = terminal_policy
+        self._terminal_coordinator: RunTerminalCoordinator | None = None
+        self._completion_task: asyncio.Task[None] | None = None
         self._application_enabled = application_enabled
         self._application_planning_reads = application_planning_reads
         self._application_authority = application_authority
@@ -299,6 +345,7 @@ class CompositionRoot:
         application_planning_reads: bool = False,
         application_authority: ApplicationAuthority | str | None = None,
         output_policy: RunOutputPolicy | None = None,
+        terminal_policy: RunTerminalPolicy | None = None,
     ) -> CompositionRoot:
         """Preflight one immutable Plan without opening a native simulator."""
 
@@ -326,6 +373,9 @@ class CompositionRoot:
             canonical_application_authority = None
         if output_policy is not None and type(output_policy) is not RunOutputPolicy:
             raise TypeError("output_policy must be an exact RunOutputPolicy or None")
+        if terminal_policy is not None and type(terminal_policy) is not RunTerminalPolicy:
+            raise TypeError("terminal_policy must be an exact RunTerminalPolicy or None")
+        selected_terminal_policy = RunTerminalPolicy() if terminal_policy is None else terminal_policy
         output_demanded = _plan_requests_output(plan)
         selected_recording_sources = _plan_recording_sources(plan)
         if output_demanded and output_policy is None:
@@ -391,7 +441,8 @@ class CompositionRoot:
             ledger.register(
                 "runtime_bundle.close",
                 CleanupOrder.RUNTIME_BUNDLE_CLOSE,
-                lambda: bundle_close(timeout=terminal_timeout[0]),
+                lambda deadline: bundle_close(timeout=_remaining_cleanup_timeout(deadline)),
+                deadline_aware=True,
             )
 
         output_manager: RunOutputManager | None = None
@@ -414,7 +465,8 @@ class CompositionRoot:
             ledger.register(
                 "run_output.close",
                 CleanupOrder.BROKER_CLOSE,
-                lambda: output_manager.close(deadline=terminal_deadline[0]),
+                lambda deadline: output_manager.close(deadline=math.inf if deadline is None else deadline),
+                deadline_aware=True,
             )
 
         try:
@@ -441,6 +493,7 @@ class CompositionRoot:
                 application_authority=canonical_application_authority,
                 output_manager=output_manager,
                 recording_capture=recording_capture,
+                terminal_policy=selected_terminal_policy,
             )
             root._start_runtime_monitor()
             return root
@@ -631,7 +684,10 @@ class CompositionRoot:
                 self._internal_state = _CompositionState.FAILED
                 self._publish_snapshot()
                 raise ApplicationLifecycleError("stop", failures) from None
-            if any(failure.fatal for failure in self._failures):
+            terminal_outcome = None if self._terminal_coordinator is None else self._terminal_coordinator.final_outcome
+            if any(failure.fatal for failure in self._failures) or (
+                terminal_outcome is not None and terminal_outcome.outcome is RunCompletionOutcome.FAILED
+            ):
                 self._public_state = ApplicationState.FAILED
                 self._internal_state = _CompositionState.FAILED
             else:
@@ -667,6 +723,13 @@ class CompositionRoot:
             self._bundle.control.start(timeout=timeout)
             self._bundle.runtime.prepare(timeout=timeout)
             runtime_snapshot = self._bundle.runtime.snapshot
+            if self._terminal_coordinator is None and _plan_requests_lifecycle(self._plan):
+                self._terminal_coordinator = RunTerminalCoordinator(
+                    run_id=self._run_id,
+                    plan_digest=self._plan.digest,
+                    policy=self._terminal_policy,
+                    schedule_winner=self._schedule_completion_winner,
+                )
             raw_root = _bundle_planning_raw(self._bundle)
             demanded = self._application_planning_reads or planning_read_demand(self._plan)
             if demanded != (raw_root is not None):
@@ -702,6 +765,12 @@ class CompositionRoot:
                     broker_options["output_manager"] = self._output_manager
                 if self._recording_capture is not None:
                     broker_options["recording_capture"] = self._recording_capture
+                if self._terminal_coordinator is not None and _accepts_keyword(
+                    self._broker_factory,
+                    "terminal_coordinator",
+                ):
+                    broker_options["terminal_coordinator"] = self._terminal_coordinator
+                    broker_options["application_state"] = lambda: self._public_state.value
                 broker = self._broker_factory(
                     self._plan,
                     self._bundle.runtime,
@@ -714,6 +783,12 @@ class CompositionRoot:
                     broker_options["output_manager"] = self._output_manager
                 if self._recording_capture is not None:
                     broker_options["recording_capture"] = self._recording_capture
+                if self._terminal_coordinator is not None and _accepts_keyword(
+                    self._broker_factory,
+                    "terminal_coordinator",
+                ):
+                    broker_options["terminal_coordinator"] = self._terminal_coordinator
+                    broker_options["application_state"] = lambda: self._public_state.value
                 broker = self._broker_factory(
                     self._plan,
                     self._bundle.runtime,
@@ -725,17 +800,23 @@ class CompositionRoot:
                 require_planning_sync=planning_reads is not None,
                 require_application_grant=self._application_enabled,
                 recording_capture=self._recording_capture,
+                require_terminal=(
+                    self._terminal_coordinator is not None
+                    and _accepts_keyword(self._broker_factory, "terminal_coordinator")
+                ),
             )
             self._broker = broker
             self._ledger.register(
                 "service_broker.close",
                 CleanupOrder.BROKER_CLOSE,
-                lambda: broker.close("application terminal cleanup"),
+                lambda deadline: _broker_close_at(broker, "application terminal cleanup", deadline),
+                deadline_aware=True,
             )
             self._ledger.register(
                 "plugin_grants.revoke",
                 CleanupOrder.PLUGIN_GRANTS_REVOKE,
-                lambda: broker.revoke_all("application terminal cleanup"),
+                lambda deadline: _broker_revoke_all_at(broker, "application terminal cleanup", deadline),
+                deadline_aware=True,
             )
             if self._application_enabled:
                 if self._application_authority is None:
@@ -763,15 +844,19 @@ class CompositionRoot:
             self._ledger.register(
                 "plugin_host.close",
                 CleanupOrder.PLUGIN_HOST_CLOSE,
-                lambda: host.close(self._stop_reason),
+                lambda deadline: host.close(self._stop_reason, deadline=deadline),
+                deadline_aware=True,
             )
             self._ledger.register(
                 "plugin_host.stop",
                 CleanupOrder.PLUGIN_HOST_STOP,
-                lambda: host.stop(self._stop_reason),
+                lambda deadline: host.stop(self._stop_reason, deadline=deadline),
+                deadline_aware=True,
             )
             await host.create()
             await host.prepare(timeout_seconds=timeout)
+            if self._terminal_coordinator is not None:
+                self._terminal_coordinator.close_registration()
         except BaseException as error:
             lifecycle_error = error
         if lifecycle_error is not None:
@@ -874,13 +959,320 @@ class CompositionRoot:
         if self._terminal_complete:
             return self._terminal_failures
         self._terminal_timeout = timeout
-        self._terminal_timeout_ref[0] = timeout
-        self._terminal_deadline_ref[0] = math.inf if timeout is None else time.monotonic() + timeout
-        failures = await self._ledger.close_all()
+        coordinator = self._terminal_coordinator
+        protocol_failures: tuple[ApplicationFailureRecord, ...] = ()
+        if coordinator is not None and self._host is not None and self._broker is not None:
+            deadline = coordinator.begin_terminal(timeout)
+            self._terminal_deadline_ref[0] = deadline
+            self._terminal_timeout_ref[0] = max(0.0, deadline - time.monotonic())
+            protocol_failures = await self._terminal_protocol_locked(coordinator, deadline)
+        else:
+            budget = (
+                self._terminal_policy.global_deadline_s
+                if timeout is None
+                else min(
+                    self._terminal_policy.global_deadline_s,
+                    timeout,
+                )
+            )
+            self._terminal_deadline_ref[0] = time.monotonic() + budget
+            self._terminal_timeout_ref[0] = budget
+        cleanup_failures = await self._ledger.close_all(deadline=self._terminal_deadline_ref[0])
+        failures = (*protocol_failures, *cleanup_failures)
         self._terminal_complete = True
         self._terminal_failures = failures
         self._append_failures(failures)
         return failures
+
+    def _schedule_completion_winner(self) -> None:
+        if self._terminal_complete or self._completion_task is not None:
+            return
+        coroutine = self._supervise_completion_winner()
+        try:
+            task = self._loop.create_task(
+                coroutine,
+                name=f"fastsim-run-completion:{self._run_id}",
+                context=contextvars.Context(),
+            )
+        except BaseException:
+            coroutine.close()
+            return
+        self._completion_task = task
+        self._supervisor_tasks.add(task)
+        task.add_done_callback(self._supervisor_done)
+
+    async def _supervise_completion_winner(self) -> None:
+        async with self._lifecycle_lock:
+            if self._terminal_complete:
+                return
+            coordinator = self._terminal_coordinator
+            if coordinator is None or coordinator.winner is None:
+                return
+            self._internal_state = _CompositionState.STOPPING
+            self._stop_reason = _stop_reason_for_winner(coordinator.winner.outcome)
+            failures = await self._terminal_cleanup_locked(None)
+            outcome = coordinator.final_outcome
+            if failures or (outcome is not None and outcome.outcome is RunCompletionOutcome.FAILED):
+                self._internal_state = _CompositionState.FAILED
+                self._public_state = ApplicationState.FAILED
+            else:
+                self._internal_state = _CompositionState.STOPPED
+                self._public_state = ApplicationState.STOPPED
+            self._publish_snapshot()
+
+    async def _terminal_protocol_locked(
+        self,
+        coordinator: RunTerminalCoordinator,
+        deadline: float,
+    ) -> tuple[ApplicationFailureRecord, ...]:
+        """Execute the frozen role-segmented terminal sequence once."""
+
+        host = self._require_host()
+        broker = self._require_broker()
+        failures: list[ApplicationFailureRecord] = []
+
+        def capture(error: BaseException, operation: str, reason_code: str) -> None:
+            failures.append(ApplicationFailureRecord.from_exception(error, operation=operation, fatal=True))
+            coordinator.mark_fatal(reason_code)
+
+        winner = coordinator.winner
+        if winner is not None:
+            try:
+                self._bundle.runtime._publish_application_event(
+                    RuntimeEventKind.COMPLETION_REQUESTED,
+                    {
+                        "request_id": winner.request_id,
+                        "requester_instance": winner.requester_instance,
+                        "completion_sequence": winner.completion_sequence,
+                        "outcome": winner.outcome.value,
+                        "reason_code": winner.reason_code,
+                    },
+                )
+            except BaseException as error:
+                capture(error, "terminal.completion_event", "COMPLETION_EVENT_FAILED")
+
+        try:
+            await broker.revoke_application(
+                "application control fenced for terminal cut",
+                deadline=deadline,
+            )
+        except BaseException as error:
+            capture(error, "terminal.application_revoke", "APPLICATION_CONTROL_REVOKE_FAILED")
+
+        try:
+            await self._settle_control_completion_boundary(deadline)
+        except BaseException as error:
+            capture(error, "terminal.control_boundary", "CONTROL_BOUNDARY_FAILED")
+
+        for role in ("control_producer", "extension"):
+            try:
+                report = await host.stop_role(
+                    role,
+                    _stop_reason_for_coordinator(coordinator),
+                    deadline=deadline,
+                    cleanup_reserve_seconds=self._terminal_policy.cleanup_reserve_s,
+                )
+                for outcome in report.outcomes:
+                    if outcome.failure is not None:
+                        failures.append(
+                            ApplicationFailureRecord(
+                                operation=f"plugin.{role}.stop",
+                                error_type=outcome.failure.error_type,
+                                message=outcome.failure.message,
+                                fatal=True,
+                            )
+                        )
+                        coordinator.mark_fatal("PLUGIN_STOP_FAILED")
+                await self._revoke_role_in_host_order(role, "terminal role stopped", deadline)
+            except BaseException as error:
+                capture(error, f"terminal.{role}.stop", "PLUGIN_STOP_FAILED")
+
+        try:
+            await broker.restrict_interfaces_to_terminal_observer(deadline=deadline)
+        except BaseException as error:
+            capture(error, "terminal.interface_readonly", "TERMINAL_OBSERVER_RESTRICTION_FAILED")
+
+        try:
+            await broker.revoke_role_service(
+                "data_consumer",
+                "event.publish",
+                deadline=deadline,
+            )
+        except BaseException as error:
+            capture(error, "terminal.data_consumer_publish_revoke", "DATA_CONSUMER_RESTRICTION_FAILED")
+
+        try:
+            cut = self._publish_terminal_cut(coordinator)
+            coordinator.set_terminal_cut(cut)
+        except BaseException as error:
+            capture(error, "terminal.semantic_cut", "TERMINAL_CUT_FAILED")
+
+        coordinator.activate_finalizers()
+        data_report = None
+        try:
+            data_report = await host.stop_role(
+                "data_consumer",
+                _stop_reason_for_coordinator(coordinator),
+                timeout_by_instance=coordinator.finalizer_timeouts_by_instance(),
+                deadline=deadline,
+                cleanup_reserve_seconds=self._terminal_policy.cleanup_reserve_s,
+            )
+        except BaseException as error:
+            capture(error, "terminal.data_consumer.stop", "DATA_CONSUMER_STOP_FAILED")
+        if data_report is not None:
+            for outcome in data_report.outcomes:
+                if outcome.failure is None:
+                    coordinator.synthesize_unfinished(outcome.instance, "FINALIZER_RESULT_MISSING")
+                    continue
+                reason = (
+                    "FINALIZER_TIMEOUT"
+                    if outcome.failure.error_type == "PluginHookTimeoutError"
+                    else "FINALIZER_STOP_FAILED"
+                )
+                coordinator.synthesize_unfinished(outcome.instance, reason)
+                failures.append(
+                    ApplicationFailureRecord(
+                        operation="plugin.data_consumer.stop",
+                        error_type=outcome.failure.error_type,
+                        message=outcome.failure.message,
+                        fatal=True,
+                    )
+                )
+                coordinator.mark_fatal("DATA_CONSUMER_STOP_FAILED")
+        for finalizer in coordinator.snapshot().finalizers:
+            if finalizer.result is None:
+                coordinator.synthesize_unfinished(finalizer.instance, "FINALIZER_RESULT_MISSING")
+        try:
+            self._publish_finalizer_results(coordinator)
+        except BaseException as error:
+            capture(error, "terminal.finalizer_events", "FINALIZER_EVENT_FAILED")
+        try:
+            await self._revoke_role_in_host_order("data_consumer", "data consumer finalized", deadline)
+        except BaseException as error:
+            capture(error, "terminal.data_consumer.revoke", "DATA_CONSUMER_REVOKE_FAILED")
+
+        provisional_outcome = coordinator.preview_outcome()
+        final_outcome = provisional_outcome
+        try:
+            self._bundle.runtime._publish_application_event(
+                RuntimeEventKind.FINAL_OUTCOME,
+                {
+                    "outcome": provisional_outcome.outcome.value,
+                    "reason_code": provisional_outcome.reason_code,
+                    "stop_reason": provisional_outcome.stop_reason,
+                    "degraded": provisional_outcome.degraded,
+                    "source": provisional_outcome.source,
+                    "required_finalizer_failures": provisional_outcome.required_finalizer_failures,
+                    "optional_finalizer_failures": provisional_outcome.optional_finalizer_failures,
+                },
+            )
+        except BaseException as error:
+            capture(error, "terminal.final_outcome_event", "FINAL_OUTCOME_EVENT_FAILED")
+            final_outcome = coordinator.finalize_outcome()
+        else:
+            final_outcome = coordinator.finalize_outcome(expected=provisional_outcome)
+        self._stop_reason = PluginStopReason(final_outcome.stop_reason)
+
+        try:
+            interface_report = await host.stop_role(
+                "interface",
+                self._stop_reason,
+                deadline=deadline,
+                cleanup_reserve_seconds=self._terminal_policy.cleanup_reserve_s,
+            )
+            for outcome in interface_report.outcomes:
+                if outcome.failure is not None:
+                    failures.append(
+                        ApplicationFailureRecord(
+                            operation="plugin.interface.stop",
+                            error_type=outcome.failure.error_type,
+                            message=outcome.failure.message,
+                            fatal=True,
+                        )
+                    )
+            await self._revoke_role_in_host_order("interface", "terminal observer stopped", deadline)
+        except BaseException as error:
+            capture(error, "terminal.interface.stop", "TERMINAL_OBSERVER_STOP_FAILED")
+        return tuple(failures)
+
+    async def _settle_control_completion_boundary(self, deadline: float) -> object:
+        remaining = _semantic_remaining(deadline, self._terminal_policy.cleanup_reserve_s)
+        outer = self._bundle.control.request_completion_boundary()
+        operation = outer.result(remaining)
+        runtime = self._bundle.runtime
+        if runtime.state is RuntimeState.RUNNING:
+            runtime.pause(timeout=_semantic_remaining(deadline, self._terminal_policy.cleanup_reserve_s))
+        receipt = operation.result(_semantic_remaining(deadline, self._terminal_policy.cleanup_reserve_s))
+        if runtime.state is RuntimeState.RUNNING:
+            runtime.pause(timeout=_semantic_remaining(deadline, self._terminal_policy.cleanup_reserve_s))
+        if runtime.state not in {RuntimeState.READY, RuntimeState.PAUSED}:
+            raise RuntimeError("Runtime did not settle at READY/PAUSED after the control completion boundary")
+        committed = runtime.committed_tick
+        if committed is not None and (
+            committed.generation != receipt.generation
+            or committed.sim_tick != receipt.sim_tick
+            or committed.sim_time_s != receipt.sim_time_s
+        ):
+            raise RuntimeError("control completion receipt differs from the Runtime committed boundary")
+        return receipt
+
+    async def _revoke_role_in_host_order(self, role: str, reason: str, deadline: float) -> None:
+        broker = self._require_broker()
+        instances = tuple(
+            item.instance for item in reversed(self._require_host().snapshot.instances) if item.role == role
+        )
+        for instance in instances:
+            await broker.revoke_terminal_instance(instance, reason, deadline)
+
+    def _publish_terminal_cut(self, coordinator: RunTerminalCoordinator) -> TerminalSemanticCut:
+        runtime = self._bundle.runtime
+        capture = self._recording_capture
+        record_sequence = 0
+        if capture is not None:
+            record_sequence = capture.last_sequence
+            if capture.is_selected(RecordingSource.LIFECYCLE):
+                record_sequence += 1
+        lifecycle_sequence = runtime._last_event_sequence + 1
+        committed = runtime.committed_tick
+        observation_sequence = 0 if committed is None else committed.observation_sequence
+        control_audit_sequence = self._bundle.control.audit_sequence
+        plugin_event_sequence = self._require_broker().event_sequence
+        details = {
+            "last_record_sequence": record_sequence,
+            "last_lifecycle_sequence": lifecycle_sequence,
+            "last_control_audit_sequence": control_audit_sequence,
+            "last_plugin_event_sequence": plugin_event_sequence,
+            "last_observation_sequence": observation_sequence,
+        }
+        event = runtime._publish_application_event(RuntimeEventKind.TERMINAL_SEMANTIC_CUT, details)
+        actual_record_sequence = 0 if event.record_sequence is None else event.record_sequence
+        if event.sequence != lifecycle_sequence or actual_record_sequence != record_sequence:
+            raise RuntimeError("TerminalSemanticCut source sequences changed during publication")
+        return TerminalSemanticCut(
+            run_id=self._run_id,
+            record_sequence=actual_record_sequence,
+            lifecycle_sequence=event.sequence,
+            control_audit_sequence=control_audit_sequence,
+            plugin_event_sequence=plugin_event_sequence,
+            observation_sequence=observation_sequence,
+        )
+
+    def _publish_finalizer_results(self, coordinator: RunTerminalCoordinator) -> None:
+        for finalizer in coordinator.snapshot().finalizers:
+            result = finalizer.result
+            if result is None:
+                continue
+            self._bundle.runtime._publish_application_event(
+                RuntimeEventKind.FINALIZER_RESULT,
+                {
+                    "instance": finalizer.instance,
+                    "finalizer_id": finalizer.finalizer_id,
+                    "required": finalizer.required,
+                    "status": result.status.value,
+                    "reason_code": result.reason_code,
+                    "output_commit_count": len(result.output_commit_receipts),
+                },
+            )
 
     def _start_runtime_monitor(self) -> None:
         """Subscribe without opening native state and start one reader task."""
@@ -903,6 +1295,7 @@ class CompositionRoot:
                 "runtime_monitor.close",
                 CleanupOrder.RUNTIME_MONITOR_STOP,
                 self._close_runtime_monitor,
+                deadline_aware=True,
             )
         except BaseException:
             if coroutine is not None:
@@ -993,7 +1386,7 @@ class CompositionRoot:
             self._public_state = ApplicationState.FAILED
             self._publish_snapshot()
 
-    async def _close_runtime_monitor(self) -> None:
+    async def _close_runtime_monitor(self, deadline: float | None = None) -> None:
         self._runtime_monitor_stopping = True
         subscription = self._runtime_event_subscription
         failures: list[Exception] = []
@@ -1013,13 +1406,19 @@ class CompositionRoot:
             if not task.done():
                 done, _ = await asyncio.wait(
                     (task,),
-                    timeout=_RUNTIME_MONITOR_CLOSE_TIMEOUT_SECONDS,
+                    timeout=_remaining_cleanup_timeout(
+                        deadline,
+                        cap=_RUNTIME_MONITOR_CLOSE_TIMEOUT_SECONDS,
+                    ),
                 )
                 if not done:
                     task.cancel()
                     done, _ = await asyncio.wait(
                         (task,),
-                        timeout=_RUNTIME_MONITOR_CLOSE_TIMEOUT_SECONDS,
+                        timeout=_remaining_cleanup_timeout(
+                            deadline,
+                            cap=_RUNTIME_MONITOR_CLOSE_TIMEOUT_SECONDS,
+                        ),
                     )
                     if not done:
                         failures.append(
@@ -1225,6 +1624,47 @@ def _plan_requests_output(plan: ExecutionPlan) -> bool:
     return False
 
 
+def _plan_requests_lifecycle(plan: ExecutionPlan) -> bool:
+    for instance, record in plan.plugins.items():
+        if not isinstance(record, Mapping):
+            raise ValueError(f"compiled plugin {instance!r} is not a mapping")
+        access = record.get("access")
+        if not isinstance(access, Mapping):
+            raise ValueError(f"compiled plugin {instance!r} has no immutable access mapping")
+        services = access.get("services")
+        if not isinstance(services, tuple) or any(type(item) is not str for item in services):
+            raise ValueError(f"compiled plugin {instance!r} has malformed service access")
+        if RUN_LIFECYCLE_SERVICE_KEY in services:
+            return True
+    return False
+
+
+def _accepts_keyword(factory: object, name: str) -> bool:
+    """Inspect only the private factory seam; unknown callables fail closed."""
+
+    try:
+        signature = inspect.signature(factory)
+    except (TypeError, ValueError):
+        return factory is ServiceBroker
+    return name in signature.parameters or any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in signature.parameters.values()
+    )
+
+
+def _broker_revoke_all_at(broker: _ServiceBroker, reason: str, deadline: float | None) -> object:
+    revoke_all = broker.revoke_all
+    if _accepts_keyword(revoke_all, "deadline"):
+        return revoke_all(reason, deadline=deadline)
+    return revoke_all(reason)
+
+
+def _broker_close_at(broker: _ServiceBroker, reason: str, deadline: float | None) -> object:
+    close = broker.close
+    if _accepts_keyword(close, "deadline"):
+        return close(reason, deadline=deadline)
+    return close(reason)
+
+
 def _plan_recording_sources(plan: ExecutionPlan) -> frozenset[RecordingSource]:
     service_sources = {
         CONTROL_AUDIT_SERVICE_KEY: RecordingSource.CONTROL_AUDIT,
@@ -1295,12 +1735,21 @@ def _validate_broker(
     require_planning_sync: bool,
     require_application_grant: bool = False,
     recording_capture: RecordingCaptureContext | None = None,
+    require_terminal: bool = False,
 ) -> None:
     names = ["grant", "revoke", "revoke_all", "close"]
     if require_planning_sync:
         names.append("synchronize_planning_generation")
     if require_application_grant:
-        names.append("grant_application")
+        names.extend(("grant_application", "revoke_application"))
+    if require_terminal:
+        names.extend(
+            (
+                "restrict_interfaces_to_terminal_observer",
+                "revoke_role_service",
+                "revoke_terminal_instance",
+            )
+        )
     for name in names:
         try:
             value = getattr(broker, name)
@@ -1374,6 +1823,32 @@ def _timeout(value: object | None) -> float | None:
     if not math.isfinite(result) or result < 0.0:
         raise ValueError("application lifecycle timeout must be finite and non-negative")
     return result
+
+
+def _semantic_remaining(deadline: float, cleanup_reserve_s: float) -> float:
+    return max(0.0, deadline - time.monotonic() - cleanup_reserve_s)
+
+
+def _remaining_cleanup_timeout(deadline: float | None, *, cap: float | None = None) -> float | None:
+    remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+    if cap is None:
+        return remaining
+    return cap if remaining is None else min(cap, remaining)
+
+
+def _stop_reason_for_winner(outcome: RunCompletionOutcome) -> PluginStopReason:
+    return {
+        RunCompletionOutcome.SUCCEEDED: PluginStopReason.COMPLETED,
+        RunCompletionOutcome.FAILED: PluginStopReason.FAILED,
+        RunCompletionOutcome.CANCELLED: PluginStopReason.SUPERSEDED,
+    }[outcome]
+
+
+def _stop_reason_for_coordinator(coordinator: RunTerminalCoordinator) -> PluginStopReason:
+    if coordinator.fatal_reason is not None:
+        return PluginStopReason.FAILED
+    winner = coordinator.winner
+    return PluginStopReason.RUNTIME_STOPPED if winner is None else _stop_reason_for_winner(winner.outcome)
 
 
 __all__ = (

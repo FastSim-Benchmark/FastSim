@@ -106,6 +106,7 @@ from .recording_services import (
     ScopedRunLifecycleGrant,
     ScopedRunManifestGrant,
 )
+from .terminal import RunTerminalCoordinator
 
 _SUPPORTED_EXPLICIT_SERVICES = PLUGIN_PUBLIC_SERVICE_KEYS | {PLANNING_CAPTURE_SERVICE_KEY}
 _EVENT_TOPIC = re.compile(r"^[A-Za-z][A-Za-z0-9]*(?:[._:/-][A-Za-z0-9]+)*$")
@@ -276,7 +277,16 @@ class _ScopedControlSession:
 
 
 class _ControlGrant:
-    __slots__ = ("_bound", "_instance", "_lock", "_pending", "_revoked", "_sessions", "_token")
+    __slots__ = (
+        "_bound",
+        "_instance",
+        "_lock",
+        "_pending",
+        "_revocation_deadline",
+        "_revoked",
+        "_sessions",
+        "_token",
+    )
 
     def __init__(self, bound: BoundControlService, token: _RevocationToken, instance: str) -> None:
         self._bound: BoundControlService | None = bound
@@ -285,6 +295,7 @@ class _ControlGrant:
         self._lock = threading.Lock()
         self._pending: set[asyncio.Task[object]] = set()
         self._sessions: list[_ScopedControlSession] = []
+        self._revocation_deadline: float | None = None
         self._revoked = False
 
     @property
@@ -316,7 +327,7 @@ class _ControlGrant:
             with self._lock:
                 self._sessions.append(wrapper)
             if not self._token.active:
-                await wrapper._force_close(time.monotonic() + 1.0)
+                await wrapper._force_close(self._cleanup_deadline())
                 raise self._token.revoked_error(self.service_id) from None
             return wrapper
         except asyncio.CancelledError:
@@ -329,10 +340,15 @@ class _ControlGrant:
             if not self._token.active:
                 if wrapper is not None:
                     with suppress(Exception):
-                        await wrapper._force_close(time.monotonic() + 1.0)
+                        await wrapper._force_close(self._cleanup_deadline())
                 elif session is not None:
                     with suppress(Exception):
-                        await session.close_async(1.0)
+                        deadline = self._cleanup_deadline()
+                        remaining = _remaining(deadline)
+                        if remaining <= 0.0:
+                            await session.close_async(0.0)
+                        else:
+                            await asyncio.wait_for(session.close_async(remaining), timeout=remaining)
                 raise self._token.revoked_error(self.service_id) from None
             raise
         finally:
@@ -349,11 +365,17 @@ class _ControlGrant:
         with self._lock:
             return any(session.session_id == session_id and not session.closed for session in self._sessions)
 
+    def _cleanup_deadline(self) -> float:
+        with self._lock:
+            deadline = self._revocation_deadline
+        return time.monotonic() + 1.0 if deadline is None else deadline
+
     async def _revoke(self, deadline: float) -> None:
         with self._lock:
             if self._revoked:
                 return
             self._revoked = True
+            self._revocation_deadline = deadline
             self._bound = None
             pending = tuple(self._pending)
         for task in pending:
@@ -838,6 +860,11 @@ class _EventJournal:
         with self._lock:
             return tuple(self._events)
 
+    @property
+    def sequence(self) -> int:
+        with self._lock:
+            return self._sequence
+
     def publish(self, *, instance: str, topic: str, payload: Mapping[str, object] | None) -> PublishedPluginEvent:
         canonical_topic = _canonical_event_topic(topic)
         canonical_payload = _freeze_event_payload({} if payload is None else payload)
@@ -859,9 +886,7 @@ class _EventJournal:
             if self._record_sequence_allocator is not None or subscriptions:
                 envelope = PluginEventEnvelope(
                     record_sequence=(
-                        None
-                        if self._record_sequence_allocator is None
-                        else self._record_sequence_allocator()
+                        None if self._record_sequence_allocator is None else self._record_sequence_allocator()
                     ),
                     journal_sequence=event.sequence,
                     run_id=event.run_id,
@@ -901,9 +926,7 @@ class _EventJournal:
     ) -> PluginEventSubscription:
         if type(replay_history) is not bool:
             raise TypeError("replay_history must be boolean")
-        if from_record_sequence is not None and (
-            type(from_record_sequence) is not int or from_record_sequence <= 0
-        ):
+        if from_record_sequence is not None and (type(from_record_sequence) is not int or from_record_sequence <= 0):
             raise ValueError("from_record_sequence must be a positive exact integer or None")
         if from_record_sequence is not None and not replay_history:
             raise ValueError("from_record_sequence requires replay_history=True")
@@ -913,20 +936,15 @@ class _EventJournal:
             if replay_history:
                 history = self._capture_history
                 if history is None:
-                    raise RecordingHistoryUnavailableError(
-                        "plugin event source has no ordered capture sequence"
-                    )
+                    raise RecordingHistoryUnavailableError("plugin event source has no ordered capture sequence")
                 first = 1 if from_record_sequence is None else from_record_sequence
                 if self._capture_history_evicted_record_sequence >= first:
-                    raise RecordingHistoryUnavailableError(
-                        "plugin event ordered replay prefix has been evicted"
-                    )
+                    raise RecordingHistoryUnavailableError("plugin event ordered replay prefix has been evicted")
                 subscription._bootstrap(
                     tuple(
                         envelope
                         for envelope in history
-                        if envelope.record_sequence is not None
-                        and envelope.record_sequence >= first
+                        if envelope.record_sequence is not None and envelope.record_sequence >= first
                     )
                 )
             self._subscriptions.add(subscription)
@@ -1050,8 +1068,10 @@ class _ScenarioReadGrant:
 @dataclass(slots=True)
 class _GrantRecord:
     instance: str
+    role: str
     token: _RevocationToken
     resources: tuple[_RevocableGrant, ...]
+    resources_by_service: tuple[tuple[str, _RevocableGrant], ...]
     services: object
     revoke_task: asyncio.Task[None] | None = field(default=None, repr=False)
 
@@ -1079,6 +1099,7 @@ class ServiceBroker:
 
     __slots__ = (
         "_application_record",
+        "_application_state",
         "_closed",
         "_control",
         "_journal",
@@ -1093,6 +1114,7 @@ class ServiceBroker:
         "_revoke_timeout_seconds",
         "_run_info",
         "_runtime",
+        "_terminal_coordinator",
     )
 
     def __init__(
@@ -1106,6 +1128,8 @@ class ServiceBroker:
         application_planning_reads: bool = False,
         output_manager: RunOutputManager | None = None,
         recording_capture: RecordingCaptureContext | None = None,
+        terminal_coordinator: RunTerminalCoordinator | None = None,
+        application_state: Callable[[], str] | None = None,
         event_history_capacity: int = 1024,
         revoke_timeout_seconds: float = 5.0,
     ) -> None:
@@ -1127,6 +1151,10 @@ class ServiceBroker:
             raise TypeError("output_manager must be an exact RunOutputManager or None")
         if recording_capture is not None and type(recording_capture) is not RecordingCaptureContext:
             raise TypeError("recording_capture must be an exact RecordingCaptureContext or None")
+        if terminal_coordinator is not None and type(terminal_coordinator) is not RunTerminalCoordinator:
+            raise TypeError("terminal_coordinator must be an exact RunTerminalCoordinator or None")
+        if application_state is not None and not callable(application_state):
+            raise TypeError("application_state must be callable or None")
         revoke_timeout = _positive_seconds(revoke_timeout_seconds, "revoke_timeout_seconds")
         run_id = runtime.snapshot.run_id
         if control.run_id != run_id:
@@ -1145,6 +1173,8 @@ class ServiceBroker:
 
         self._plan = plan
         self._runtime = runtime
+        self._terminal_coordinator = terminal_coordinator
+        self._application_state = application_state
         self._closed = False
         self._observations = runtime.observations
         self._output = output_manager
@@ -1165,9 +1195,7 @@ class ServiceBroker:
             capacity=event_history_capacity,
             committed=lambda: runtime.committed_tick,
             record_sequence_allocator=(
-                None
-                if recording_capture is None
-                else recording_capture.allocator_for(RecordingSource.PLUGIN_EVENT)
+                None if recording_capture is None else recording_capture.allocator_for(RecordingSource.PLUGIN_EVENT)
             ),
         )
         self._application_record: _GrantRecord | None = None
@@ -1185,6 +1213,12 @@ class ServiceBroker:
         """Return the exact optional ordered-capture identity retained by the broker."""
 
         return self._recording_capture
+
+    @property
+    def event_sequence(self) -> int:
+        """Last committed plugin-event source sequence (zero before publish)."""
+
+        return self._journal.sequence
 
     def grant(self, binding: PluginBinding) -> PluginServices:
         """Build the least-privilege catalog for one canonical compiled binding."""
@@ -1389,6 +1423,9 @@ class ServiceBroker:
                     self._plan.digest,
                     token,
                     binding.instance,
+                    role=binding.role,
+                    coordinator=self._terminal_coordinator,
+                    application_state=self._application_state,
                 )
                 catalog[RUN_LIFECYCLE_SERVICE_KEY] = lifecycle_grant
                 resources.append(lifecycle_grant)
@@ -1417,10 +1454,17 @@ class ServiceBroker:
                 resources.append(output_grant)
 
             services = PluginServices(catalog)
+            resource_ids = {id(resource) for resource in resources}
             self._records[binding.instance] = _GrantRecord(
                 instance=binding.instance,
+                role=binding.role,
                 token=token,
                 resources=tuple(resources),
+                resources_by_service=tuple(
+                    (name, cast(_RevocableGrant, resource))
+                    for name, resource in catalog.items()
+                    if id(resource) in resource_ids
+                ),
                 services=services,
             )
             return services
@@ -1511,17 +1555,126 @@ class ServiceBroker:
             )
             self._application_record = _GrantRecord(
                 instance=instance,
+                role="application",
                 token=token,
                 resources=tuple(revocables),
+                resources_by_service=(),
                 services=grant,
             )
             return grant
 
-    async def revoke(self, instance: str, reason: str = "plugin stopped") -> None:
+    async def revoke_application(
+        self,
+        reason: str = "application terminal cleanup",
+        *,
+        deadline: float | None = None,
+    ) -> None:
+        """Fence and revoke the exact core-owned direct-application principal."""
+
+        canonical_reason = _revoke_reason(reason)
+        absolute = _absolute_deadline(deadline, self._revoke_timeout_seconds, "application revocation deadline")
+        with self._lock:
+            record = self._application_record
+            if record is None:
+                return
+            if record.revoke_task is None:
+                # Token transition is synchronous: after this lock is released,
+                # no new scoped application operation can pass its authority gate.
+                record.token.begin(canonical_reason)
+                record.revoke_task = asyncio.create_task(
+                    self._revoke_record(record, absolute),
+                    name="fastsim-service-revoke:fastsim.application",
+                )
+                record.revoke_task.add_done_callback(_consume_revoke_outcome)
+            task = record.revoke_task
+        await _await_revoke_task(task, absolute, "application service revocation")
+
+    async def revoke_role(
+        self,
+        role: str,
+        reason: str,
+        *,
+        deadline: float | None = None,
+    ) -> None:
+        """Revoke every instance of one role in reverse ASCII startup order."""
+
+        canonical_reason = _revoke_reason(reason)
+        absolute = _absolute_deadline(deadline, self._revoke_timeout_seconds, "role revocation deadline")
+        with self._lock:
+            instances = tuple(
+                sorted(
+                    (record.instance for record in self._records.values() if record.role == role),
+                    key=str.encode,
+                    reverse=True,
+                )
+            )
+        failures: list[Exception] = []
+        for instance in instances:
+            try:
+                await self._revoke_instance_at(instance, canonical_reason, absolute)
+            except Exception as error:
+                failures.append(error)
+        if failures:
+            raise ExceptionGroup(f"role {role!r} service revocation failed", failures)
+
+    async def revoke_terminal_instance(self, instance: str, reason: str, deadline: float) -> None:
+        """Terminal-only exact-instance revocation in Host-provided order."""
+
+        absolute = _absolute_deadline(deadline, self._revoke_timeout_seconds, "terminal revocation deadline")
+        await self._revoke_instance_at(instance, _revoke_reason(reason), absolute)
+
+    async def restrict_interfaces_to_terminal_observer(self, *, deadline: float | None = None) -> None:
+        """Drop mutation/nonterminal services while retaining declared read lanes."""
+
+        retained = frozenset(
+            {
+                "observations",
+                CONTROL_AUDIT_SERVICE_KEY,
+                EVENT_SUBSCRIBE_SERVICE_KEY,
+                RUN_LIFECYCLE_SERVICE_KEY,
+                RUN_MANIFEST_SERVICE_KEY,
+            }
+        )
+        await self._revoke_role_services(
+            "interface",
+            lambda name: name not in retained,
+            deadline=deadline,
+        )
+        with self._lock:
+            lifecycle_grants = tuple(
+                resource
+                for record in self._records.values()
+                if record.role == "interface"
+                for name, resource in record.resources_by_service
+                if name == RUN_LIFECYCLE_SERVICE_KEY
+            )
+        for grant in lifecycle_grants:
+            if not isinstance(grant, ScopedRunLifecycleGrant):
+                raise RuntimeError("interface run.lifecycle grant has an invalid terminal projection")
+            grant._restrict_to_readonly()
+
+    async def revoke_role_service(
+        self,
+        role: str,
+        service: str,
+        *,
+        deadline: float | None = None,
+    ) -> None:
+        """Revoke one already-declared service from every instance of a role."""
+
+        await self._revoke_role_services(role, lambda name: name == service, deadline=deadline)
+
+    async def revoke(
+        self,
+        instance: str,
+        reason: str = "plugin stopped",
+        *,
+        deadline: float | None = None,
+    ) -> None:
         """Irrevocably close one instance's services inside a total wall budget."""
 
         canonical_reason = _revoke_reason(reason)
-        deadline = time.monotonic() + self._revoke_timeout_seconds
+        absolute = _absolute_deadline(deadline, self._revoke_timeout_seconds, "service revocation deadline")
         with self._lock:
             record = self._records.get(instance)
             if record is None:
@@ -1533,7 +1686,7 @@ class ServiceBroker:
             if record.revoke_task is None:
                 record.token.begin(canonical_reason)
                 record.revoke_task = asyncio.create_task(
-                    self._revoke_record(record, deadline),
+                    self._revoke_record(record, absolute),
                     name=f"fastsim-service-revoke:{instance}",
                 )
                 record.revoke_task.add_done_callback(_consume_revoke_outcome)
@@ -1541,13 +1694,66 @@ class ServiceBroker:
         if task.done():
             task.result()
             return
-        await asyncio.shield(task)
+        try:
+            await _await_revoke_task(task, absolute, f"service grant {instance!r} revocation")
+        except ExceptionGroup:
+            raise
+        except Exception as error:
+            raise ExceptionGroup(f"service grant {instance!r} revocation failed", [error]) from None
 
-    async def revoke_all(self, reason: str = "plugin host stopped") -> None:
+    async def _revoke_instance_at(self, instance: str, reason: str, deadline: float) -> None:
+        with self._lock:
+            record = self._records.get(instance)
+            if record is None:
+                return
+            if record.revoke_task is None:
+                record.token.begin(reason)
+                record.revoke_task = asyncio.create_task(
+                    self._revoke_record(record, deadline),
+                    name=f"fastsim-service-revoke:{instance}",
+                )
+                record.revoke_task.add_done_callback(_consume_revoke_outcome)
+            task = record.revoke_task
+        await _await_revoke_task(task, deadline, f"service grant {instance!r} revocation")
+
+    async def _revoke_role_services(
+        self,
+        role: str,
+        selected: Callable[[str], bool],
+        *,
+        deadline: float | None,
+    ) -> None:
+        absolute = _absolute_deadline(deadline, self._revoke_timeout_seconds, "partial role revocation deadline")
+        with self._lock:
+            records = tuple(
+                sorted(
+                    (record for record in self._records.values() if record.role == role),
+                    key=lambda item: item.instance.encode(),
+                    reverse=True,
+                )
+            )
+        failures: list[Exception] = []
+        for record in records:
+            for name, resource in reversed(record.resources_by_service):
+                if not selected(name):
+                    continue
+                try:
+                    await _await_revocable(resource, absolute, f"role {role!r} service {name!r} revocation")
+                except Exception as error:
+                    failures.append(error)
+        if failures:
+            raise ExceptionGroup(f"role {role!r} partial service revocation failed", failures)
+
+    async def revoke_all(
+        self,
+        reason: str = "plugin host stopped",
+        *,
+        deadline: float | None = None,
+    ) -> None:
         """Revoke every catalog in reverse grant order under one wall budget."""
 
         canonical_reason = _revoke_reason(reason)
-        deadline = time.monotonic() + self._revoke_timeout_seconds
+        absolute = _absolute_deadline(deadline, self._revoke_timeout_seconds, "revoke_all deadline")
         tasks: list[asyncio.Task[None]] = []
         failures: list[Exception] = []
         predecessor: asyncio.Task[None] | None = None
@@ -1560,7 +1766,7 @@ class ServiceBroker:
                 if record.revoke_task is None:
                     record.token.begin(canonical_reason)
                     record.revoke_task = asyncio.create_task(
-                        self._revoke_after(record, predecessor, deadline),
+                        self._revoke_after(record, predecessor, absolute),
                         name=f"fastsim-service-revoke:{record.instance}",
                     )
                     record.revoke_task.add_done_callback(_consume_revoke_outcome)
@@ -1574,8 +1780,16 @@ class ServiceBroker:
                 predecessor = task
                 tasks.append(task)
         if tasks:
-            results = await asyncio.gather(*(asyncio.shield(task) for task in tasks), return_exceptions=True)
-            failures.extend(result for result in results if isinstance(result, Exception))
+            done, pending = await asyncio.wait(tasks, timeout=_remaining(absolute))
+            for task in done:
+                try:
+                    task.result()
+                except Exception as error:
+                    failures.append(error)
+            if pending:
+                for task in pending:
+                    task.cancel()
+                failures.append(TimeoutError("service revocation exceeded the shared absolute deadline"))
         if failures:
             raise ExceptionGroup("one or more plugin service revocations failed", failures)
 
@@ -1612,22 +1826,31 @@ class ServiceBroker:
         if failures:
             raise ExceptionGroup("planning generation synchronization failed", failures)
 
-    async def close(self, reason: str = "service broker closed") -> None:
+    async def close(
+        self,
+        reason: str = "service broker closed",
+        *,
+        deadline: float | None = None,
+    ) -> None:
+        absolute = _absolute_deadline(deadline, self._revoke_timeout_seconds, "service broker close deadline")
         with self._lock:
             if self._closed:
                 return
             self._closed = True
         failures: list[Exception] = []
         try:
-            await self.revoke_all(reason)
+            await self.revoke_all(reason, deadline=absolute)
         except Exception as error:
             failures.append(error)
         provider = self._planning_reads
         if provider is not None:
-            try:
-                provider.close()
-            except Exception as error:
-                failures.append(error)
+            if _remaining(absolute) <= 0.0:
+                failures.append(TimeoutError("planning provider close had no global terminal budget remaining"))
+            else:
+                try:
+                    provider.close()
+                except Exception as error:
+                    failures.append(error)
         if failures:
             raise ExceptionGroup("service broker close failed", failures)
 
@@ -1939,9 +2162,7 @@ def _validate_requested_services(
         ) from None
     restricted_record_services = {CONTROL_AUDIT_SERVICE_KEY, EVENT_SUBSCRIBE_SERVICE_KEY}
     disallowed = (
-        sorted(set(requested) & restricted_record_services)
-        if role not in {"data_consumer", "interface"}
-        else []
+        sorted(set(requested) & restricted_record_services) if role not in {"data_consumer", "interface"} else []
     )
     if disallowed:
         raise PluginServiceAccessError(
@@ -2296,6 +2517,37 @@ def _revoke_reason(reason: object) -> str:
 
 def _remaining(deadline: float) -> float:
     return max(0.0, deadline - time.monotonic())
+
+
+def _absolute_deadline(value: object, default_timeout: float, label: str) -> float:
+    if value is None:
+        return time.monotonic() + default_timeout
+    if type(value) not in {int, float}:
+        raise TypeError(f"{label} must be finite numeric or None")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"{label} must be finite numeric or None")
+    return result
+
+
+async def _await_revoke_task(task: asyncio.Task[None], deadline: float, label: str) -> None:
+    if task.done():
+        task.result()
+        return
+    done, _ = await asyncio.wait((task,), timeout=_remaining(deadline))
+    if not done:
+        raise TimeoutError(f"{label} exceeded the shared absolute deadline")
+    task.result()
+
+
+async def _await_revocable(resource: _RevocableGrant, deadline: float, label: str) -> None:
+    task = asyncio.create_task(resource._revoke(deadline), name="fastsim-partial-service-revoke")
+    task.add_done_callback(_consume_revoke_outcome)
+    done, _ = await asyncio.wait((task,), timeout=_remaining(deadline))
+    if not done:
+        task.cancel()
+        raise TimeoutError(f"{label} exceeded the shared absolute deadline")
+    task.result()
 
 
 def _consume_revoke_outcome(task: asyncio.Task[None]) -> None:

@@ -113,8 +113,11 @@ class FastSimRun:
 
             primary: BaseException | None = None
             try:
+                # ``timeout`` bounds this synchronous caller's wait.  The root
+                # keeps owning terminal cleanup under its RunTerminalPolicy
+                # deadline if the caller returns early and a later close joins.
                 self.__snapshot_cache = self.__application_loop.run(
-                    self.__root.close(timeout),
+                    self.__root.close(None),
                     timeout,
                 )
             except ApplicationLoopThreadAffinityError:

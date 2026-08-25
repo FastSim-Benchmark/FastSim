@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 
 import pytest
 from test_service_broker import _Backend, _broker, _Executor, _plan, _plugin
@@ -251,3 +252,69 @@ def test_record_subscription_limits_match_the_frozen_contract() -> None:
         lifecycle.subscribe(capacity=65_537)
     with pytest.raises(ValueError, match="1048576"):
         lifecycle.subscribe(max_item_bytes=1_048_577)
+
+
+def test_terminal_observer_restriction_revokes_mutation_and_retains_declared_reads() -> None:
+    async def scenario() -> None:
+        plan = _plan(
+            {
+                "dashboard": _plugin(
+                    "plugin://example/dashboard",
+                    role="interface",
+                    services=["event.publish", "run.lifecycle", "run.manifest"],
+                )
+            }
+        )
+        broker, kernel, _ = _broker(plan)
+        services = broker.grant(PluginBinding.from_plan(plan, "dashboard"))
+        publisher = services.require("event.publish")
+        lifecycle = services.require("run.lifecycle")
+        manifest = services.require("run.manifest")
+        kernel.prepare()
+        publisher.publish("before-cut", {"ok": True})
+
+        await broker.restrict_interfaces_to_terminal_observer(deadline=time.monotonic() + 1.0)
+        with pytest.raises(PluginServiceRevokedError):
+            publisher.publish("after-readonly", {})
+        with pytest.raises(PluginServiceRevokedError, match="read-only"):
+            lifecycle.request_completion(object())
+        assert lifecycle.snapshot.runtime_state == "ready"
+        assert manifest.get().plan_digest == plan.digest
+
+        await broker.revoke("dashboard", "observer stopped")
+        kernel.close()
+
+    asyncio.run(scenario())
+
+
+def test_data_consumer_event_publish_is_closed_before_semantic_cut_reads_remain_live() -> None:
+    async def scenario() -> None:
+        plan = _plan(
+            {
+                "record": _plugin(
+                    "plugin://example/record",
+                    role="data_consumer",
+                    services=["event.publish", "run.lifecycle"],
+                )
+            }
+        )
+        broker, kernel, _ = _broker(plan)
+        services = broker.grant(PluginBinding.from_plan(plan, "record"))
+        publisher = services.require("event.publish")
+        lifecycle = services.require("run.lifecycle")
+        kernel.prepare()
+        publisher.publish("before-cut", {"ok": True})
+
+        await broker.revoke_role_service(
+            "data_consumer",
+            "event.publish",
+            deadline=time.monotonic() + 1.0,
+        )
+        with pytest.raises(PluginServiceRevokedError):
+            publisher.publish("after-cut", {})
+        assert lifecycle.snapshot.runtime_state == "ready"
+
+        await broker.revoke("record", "consumer stopped")
+        kernel.close()
+
+    asyncio.run(scenario())

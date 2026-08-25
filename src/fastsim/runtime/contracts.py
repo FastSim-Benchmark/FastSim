@@ -65,6 +65,10 @@ class RuntimeEventKind(StrEnum):
     PARTICIPANT_GENERATION_ENDED = "participant_generation_ended"
     PARTICIPANT_FAILED = "participant_failed"
     PARTICIPANT_CLOSED = "participant_closed"
+    COMPLETION_REQUESTED = "completion_requested"
+    TERMINAL_SEMANTIC_CUT = "terminal_semantic_cut"
+    FINALIZER_RESULT = "finalizer_result"
+    FINAL_OUTCOME = "final_outcome"
 
 
 class CallbackFailurePolicy(StrEnum):

@@ -121,6 +121,23 @@ class PluginHostRegistration:
             raise PluginHostError("PluginHost registration role is invalid")
 
 
+@dataclass(frozen=True, slots=True)
+class PluginRoleStopOutcome:
+    """One deterministic per-instance stop result for terminal coordination."""
+
+    instance: str
+    role: str
+    failure: PluginFailureRecord | None
+
+
+@dataclass(frozen=True, slots=True)
+class PluginRoleStopReport:
+    """Ordered outcomes for one role, in the exact order hooks were invoked."""
+
+    role: str
+    outcomes: tuple[PluginRoleStopOutcome, ...]
+
+
 @dataclass(slots=True)
 class _ManagedInstance:
     registration: PluginHostRegistration
@@ -362,20 +379,26 @@ class PluginHost:
             self._publish_snapshot()
             return self.snapshot
 
-    async def stop(self, reason: PluginStopReason = PluginStopReason.RUNTIME_STOPPED) -> PluginHostSnapshot:
+    async def stop(
+        self,
+        reason: PluginStopReason = PluginStopReason.RUNTIME_STOPPED,
+        *,
+        deadline: float | None = None,
+    ) -> PluginHostSnapshot:
         """Stop entered plugins in reverse order and cancel residual managed tasks."""
 
         self._require_owner_loop()
         if not isinstance(reason, PluginStopReason):
             raise PluginHostError("PluginHost stop reason must be PluginStopReason")
+        absolute_deadline = _optional_absolute_deadline(deadline, "stop deadline")
         async with self._lifecycle_lock:
             if self._state is PluginHostState.CLOSED or all(
                 not item.start_entered or item.stop_attempted for item in self._instances
             ):
                 return self.snapshot
             failure_start = len(self._failures)
-            await self._stop_instances(reason)
-            await self._cancel_residual_tasks()
+            await self._stop_instances(reason, deadline=absolute_deadline)
+            await self._cancel_residual_tasks(deadline=absolute_deadline)
             if self._new_failures(failure_start):
                 self._state = PluginHostState.FAILED
                 self._publish_snapshot()
@@ -384,21 +407,87 @@ class PluginHost:
             self._publish_snapshot()
             return self.snapshot
 
-    async def close(self, reason: PluginStopReason = PluginStopReason.RUNTIME_STOPPED) -> PluginHostSnapshot:
+    async def stop_role(
+        self,
+        role: str,
+        reason: PluginStopReason,
+        *,
+        timeout_by_instance: dict[str, float] | None = None,
+        deadline: float | None = None,
+        cleanup_reserve_seconds: float = 0.0,
+    ) -> PluginRoleStopReport:
+        """Stop exactly one role without disturbing later terminal observers.
+
+        Unlike :meth:`stop`, this operation reports failures instead of raising
+        so the application can attempt every finalizer under one global budget.
+        """
+
+        self._require_owner_loop()
+        if role not in _ROLE_ORDER:
+            raise PluginHostError("PluginHost stop_role role is invalid")
+        if not isinstance(reason, PluginStopReason):
+            raise PluginHostError("PluginHost stop_role reason must be PluginStopReason")
+        normalized: dict[str, float] | None = None
+        if deadline is not None and (type(deadline) not in {int, float} or not math.isfinite(float(deadline))):
+            raise PluginHostError("stop_role deadline must be finite numeric or None")
+        if type(cleanup_reserve_seconds) not in {int, float}:
+            raise PluginHostError("cleanup_reserve_seconds must be numeric")
+        reserve = float(cleanup_reserve_seconds)
+        if not math.isfinite(reserve) or reserve < 0.0:
+            raise PluginHostError("cleanup_reserve_seconds must be finite and non-negative")
+        if timeout_by_instance is not None:
+            if type(timeout_by_instance) is not dict:
+                raise PluginHostError("timeout_by_instance must be an exact dict or None")
+            normalized = {}
+            for instance, value in timeout_by_instance.items():
+                if type(instance) is not str or not instance:
+                    raise PluginHostError("timeout_by_instance keys must be non-empty strings")
+                if type(value) not in {int, float}:
+                    raise PluginHostError("timeout_by_instance values must be numeric")
+                timeout = float(value)
+                if not math.isfinite(timeout) or timeout < 0.0:
+                    raise PluginHostError("timeout_by_instance values must be finite and non-negative")
+                normalized[instance] = timeout
+        async with self._lifecycle_lock:
+            outcomes = await self._stop_instances(
+                reason,
+                roles=frozenset({role}),
+                timeout_by_instance=normalized,
+                deadline=None if deadline is None else float(deadline),
+                cleanup_reserve_seconds=reserve,
+            )
+            await self._cancel_residual_tasks(
+                roles=frozenset({role}),
+                deadline=None if deadline is None else float(deadline),
+            )
+            if all(not item.start_entered or item.stop_attempted for item in self._instances):
+                self._state = PluginHostState.FAILED if self._failures else PluginHostState.STOPPED
+            elif self._failures:
+                self._state = PluginHostState.FAILED
+            self._publish_snapshot()
+            return PluginRoleStopReport(role=role, outcomes=outcomes)
+
+    async def close(
+        self,
+        reason: PluginStopReason = PluginStopReason.RUNTIME_STOPPED,
+        *,
+        deadline: float | None = None,
+    ) -> PluginHostSnapshot:
         """Boundedly release all Host-owned tasks and instances exactly once."""
 
         self._require_owner_loop()
         if not isinstance(reason, PluginStopReason):
             raise PluginHostError("PluginHost close reason must be PluginStopReason")
+        absolute_deadline = _optional_absolute_deadline(deadline, "close deadline")
         async with self._lifecycle_lock:
             if self._state is PluginHostState.CLOSED:
                 return self.snapshot
             failure_start = len(self._failures)
             if any(item.start_entered and not item.stop_attempted for item in self._instances):
-                await self._stop_instances(reason)
-            await self._cancel_residual_tasks()
-            await self._close_instances()
-            await self._cancel_residual_tasks()
+                await self._stop_instances(reason, deadline=absolute_deadline)
+            await self._cancel_residual_tasks(deadline=absolute_deadline)
+            await self._close_instances(deadline=absolute_deadline)
+            await self._cancel_residual_tasks(deadline=absolute_deadline)
             active = self._active_task_count()
             if active == 0:
                 self._restore_task_factory()
@@ -461,8 +550,19 @@ class PluginHost:
         invoke: Callable[[], Awaitable[None]],
         *,
         timeout_seconds: float | None = None,
+        deadline: float | None = None,
     ) -> PluginFailureRecord | None:
         hook_timeout = self._hook_timeout(phase) if timeout_seconds is None else timeout_seconds
+        if deadline is not None:
+            hook_timeout = min(hook_timeout, max(0.0, deadline - time.monotonic()))
+        if hook_timeout <= 0.0:
+            return timeout_failure(
+                instance=managed.binding.instance,
+                plugin_id=managed.binding.plugin_id,
+                phase=phase,
+                timeout_seconds=1e-9,
+                message=f"plugin {phase.value} hook had no global cleanup budget remaining",
+            )
         token = _TASK_OWNER.set((self._owner_token, managed.binding.instance))
         task: asyncio.Task[Any] | None = None
         try:
@@ -490,15 +590,21 @@ class PluginHost:
             _TASK_OWNER.reset(token)
 
         assert task is not None
+        cancel_timeout = self._options.task_cancel_timeout_seconds
+        if deadline is not None:
+            cancel_timeout = min(cancel_timeout, max(0.0, deadline - time.monotonic()))
         try:
             done, _ = await asyncio.wait((task,), timeout=hook_timeout)
         except asyncio.CancelledError:
             task.cancel()
-            await asyncio.wait((task,), timeout=self._options.task_cancel_timeout_seconds)
+            await asyncio.wait((task,), timeout=cancel_timeout)
             raise
         if not done:
             task.cancel()
-            await asyncio.wait((task,), timeout=self._options.task_cancel_timeout_seconds)
+            cancel_timeout = self._options.task_cancel_timeout_seconds
+            if deadline is not None:
+                cancel_timeout = min(cancel_timeout, max(0.0, deadline - time.monotonic()))
+            await asyncio.wait((task,), timeout=cancel_timeout)
             return timeout_failure(
                 instance=managed.binding.instance,
                 plugin_id=managed.binding.plugin_id,
@@ -527,24 +633,65 @@ class PluginHost:
             return self._options.cleanup_hook_timeout_seconds
         raise PluginContractError(f"plugin phase {phase.value} has no asynchronous hook timeout")
 
-    async def _stop_instances(self, reason: PluginStopReason) -> None:
+    async def _stop_instances(
+        self,
+        reason: PluginStopReason,
+        *,
+        roles: frozenset[str] | None = None,
+        timeout_by_instance: dict[str, float] | None = None,
+        deadline: float | None = None,
+        cleanup_reserve_seconds: float = 0.0,
+    ) -> tuple[PluginRoleStopOutcome, ...]:
+        outcomes: list[PluginRoleStopOutcome] = []
         for managed in reversed(self._instances):
+            if roles is not None and managed.binding.role not in roles:
+                continue
             if not managed.start_entered or managed.stop_attempted or managed.plugin is None:
                 continue
             managed.stop_attempted = True
             self._emit(PluginEventKind.PLUGIN_STOP_STARTED, PluginLifecyclePhase.STOP, managed)
-            failure = await self._invoke_hook(
-                managed,
-                PluginLifecyclePhase.STOP,
-                lambda managed=managed: managed.plugin.stop(reason),
-            )
+            timeout = None if timeout_by_instance is None else timeout_by_instance.get(managed.binding.instance)
+            if deadline is not None:
+                live = max(0.0, deadline - time.monotonic() - cleanup_reserve_seconds)
+                timeout = live if timeout is None else min(timeout, live)
+            if timeout is not None and timeout <= 0.0:
+                failure = timeout_failure(
+                    instance=managed.binding.instance,
+                    plugin_id=managed.binding.plugin_id,
+                    phase=PluginLifecyclePhase.STOP,
+                    timeout_seconds=max(timeout, 1e-9),
+                    message="plugin stop hook had no terminal budget remaining",
+                )
+            else:
+                failure = await self._invoke_hook(
+                    managed,
+                    PluginLifecyclePhase.STOP,
+                    lambda managed=managed: managed.plugin.stop(reason),
+                    timeout_seconds=timeout,
+                    deadline=deadline,
+                )
             if failure is not None:
                 self._record_failure(failure, managed, self._failure_event_kind(failure))
+                outcomes.append(
+                    PluginRoleStopOutcome(
+                        instance=managed.binding.instance,
+                        role=managed.binding.role,
+                        failure=failure,
+                    )
+                )
                 continue
             managed.state = PluginInstanceState.STOPPED
             self._emit(PluginEventKind.PLUGIN_STOPPED, PluginLifecyclePhase.STOP, managed)
+            outcomes.append(
+                PluginRoleStopOutcome(
+                    instance=managed.binding.instance,
+                    role=managed.binding.role,
+                    failure=None,
+                )
+            )
+        return tuple(outcomes)
 
-    async def _close_instances(self) -> None:
+    async def _close_instances(self, *, deadline: float | None = None) -> None:
         for managed in reversed(self._instances):
             if managed.plugin is None or managed.close_attempted:
                 continue
@@ -554,6 +701,7 @@ class PluginHost:
                 managed,
                 PluginLifecyclePhase.CLOSE,
                 lambda managed=managed: managed.plugin.close(),
+                deadline=deadline,
             )
             if failure is not None:
                 self._close_hook_failed = True
@@ -577,13 +725,27 @@ class PluginHost:
         )
         self._publish_snapshot()
 
-    async def _cancel_residual_tasks(self) -> None:
-        pending = tuple(task for managed in self._instances for task in tuple(managed.active_tasks) if not task.done())
+    async def _cancel_residual_tasks(
+        self,
+        *,
+        roles: frozenset[str] | None = None,
+        deadline: float | None = None,
+    ) -> None:
+        pending = tuple(
+            task
+            for managed in self._instances
+            if roles is None or managed.binding.role in roles
+            for task in tuple(managed.active_tasks)
+            if not task.done()
+        )
         if not pending:
             return
         for task in pending:
             task.cancel()
-        _, still_pending = await asyncio.wait(pending, timeout=self._options.task_cancel_timeout_seconds)
+        wait_timeout = self._options.task_cancel_timeout_seconds
+        if deadline is not None:
+            wait_timeout = min(wait_timeout, max(0.0, deadline - time.monotonic()))
+        _, still_pending = await asyncio.wait(pending, timeout=wait_timeout)
         for task in still_pending:
             managed = self._managed_for_task(task)
             if managed is None:
@@ -592,11 +754,8 @@ class PluginHost:
                 instance=managed.binding.instance,
                 plugin_id=managed.binding.plugin_id,
                 phase=PluginLifecyclePhase.TASK_CLEANUP,
-                timeout_seconds=self._options.task_cancel_timeout_seconds,
-                message=(
-                    "managed plugin task did not finish after cancellation within "
-                    f"{self._options.task_cancel_timeout_seconds:g} seconds"
-                ),
+                timeout_seconds=max(wait_timeout, 1e-9),
+                message=(f"managed plugin task did not finish after cancellation within {wait_timeout:g} seconds"),
             )
             if managed.failure != failure:
                 self._record_failure(failure, managed, PluginEventKind.PLUGIN_LIFECYCLE_TIMEOUT)
@@ -874,6 +1033,17 @@ def _optional_positive_seconds(value: object, name: str) -> float | None:
     if value is None:
         return None
     return _positive_seconds(value, name)
+
+
+def _optional_absolute_deadline(value: object, name: str) -> float | None:
+    if value is None:
+        return None
+    if type(value) not in {int, float}:
+        raise PluginHostError(f"{name} must be finite numeric or None")
+    result = float(value)
+    if not math.isfinite(result):
+        raise PluginHostError(f"{name} must be finite numeric or None")
+    return result
 
 
 def _consume_task(task: asyncio.Task[Any]) -> None:

@@ -13,7 +13,7 @@ import math
 import threading
 import urllib.parse
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from importlib import metadata
 from types import MappingProxyType
@@ -23,6 +23,10 @@ from fastsim.api.recording import (
     EVENT_SUBSCRIBE_SERVICE_ID,
     RUN_LIFECYCLE_SERVICE_ID,
     RUN_MANIFEST_SERVICE_ID,
+    FinalizerRegistrationRequest,
+    RunCompletionRequest,
+    RunCompletionSnapshot,
+    ScopedFinalizerHandle,
 )
 from fastsim.control import ControlService
 from fastsim.plan import ExecutionPlan, FrozenDict, content_digest, freeze, thaw
@@ -48,6 +52,22 @@ class _RevocationPort(Protocol):
     def revoked_error(self, service_id: str) -> PluginServiceRevokedError: ...
 
 
+class _RunTerminalPort(Protocol):
+    def snapshot(self) -> RunCompletionSnapshot: ...
+
+    def request_completion(self, instance: str, request: RunCompletionRequest) -> object: ...
+
+    def register_finalizer(
+        self,
+        instance: str,
+        role: str,
+        request: FinalizerRegistrationRequest,
+        *,
+        token: _RevocationPort,
+        service_id: str,
+    ) -> ScopedFinalizerHandle: ...
+
+
 @dataclass(frozen=True, slots=True)
 class RunLifecycleSnapshot:
     run_id: str
@@ -58,6 +78,7 @@ class RunLifecycleSnapshot:
     completion_state: str = "open"
     winning_request: FrozenDict[str, object] | None = None
     final_outcome: FrozenDict[str, object] | None = None
+    completion: RunCompletionSnapshot | None = None
     schema: str = field(default="fastsim-run-lifecycle-snapshot/1", init=False)
 
     def __post_init__(self) -> None:
@@ -71,6 +92,8 @@ class RunLifecycleSnapshot:
         for label, value in (("winning_request", self.winning_request), ("final_outcome", self.final_outcome)):
             if value is not None and not isinstance(value, FrozenDict):
                 raise TypeError(f"lifecycle {label} must be an immutable portable mapping or None")
+        if self.completion is not None and type(self.completion) is not RunCompletionSnapshot:
+            raise TypeError("lifecycle completion must be an exact RunCompletionSnapshot or None")
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,13 +235,39 @@ class ScopedRunLifecycleSubscription:
 
 
 class ScopedRunLifecycleGrant:
-    __slots__ = ("_instance", "_plan_digest", "_runtime", "_subscriptions", "_token")
+    __slots__ = (
+        "_application_state",
+        "_coordinator",
+        "_instance",
+        "_mutation_lock",
+        "_mutations_open",
+        "_plan_digest",
+        "_role",
+        "_runtime",
+        "_subscriptions",
+        "_token",
+    )
 
-    def __init__(self, runtime: RuntimeService, plan_digest: str, token: _RevocationPort, instance: str) -> None:
+    def __init__(
+        self,
+        runtime: RuntimeService,
+        plan_digest: str,
+        token: _RevocationPort,
+        instance: str,
+        *,
+        role: str = "interface",
+        coordinator: _RunTerminalPort | None = None,
+        application_state: Callable[[], str] | None = None,
+    ) -> None:
         self._runtime: RuntimeService | None = runtime
         self._plan_digest = plan_digest
         self._token = token
         self._instance = instance
+        self._role = role
+        self._mutation_lock = threading.Lock()
+        self._mutations_open = True
+        self._coordinator = coordinator
+        self._application_state = application_state
         self._subscriptions: set[ScopedRunLifecycleSubscription] = set()
 
     @property
@@ -232,13 +281,82 @@ class ScopedRunLifecycleGrant:
         if runtime is None:
             raise self._token.revoked_error(self.service_id) from None
         snapshot = runtime.snapshot
+        coordinator = self._coordinator
+        completion = None if coordinator is None else coordinator.snapshot()
+        winner = None if completion is None else completion.winner
+        outcome = None if completion is None else completion.final_outcome
         return RunLifecycleSnapshot(
             run_id=snapshot.run_id,
             plan_digest=self._plan_digest,
             runtime_state=snapshot.state.value,
-            application_state="unavailable",
+            application_state=("unavailable" if self._application_state is None else self._application_state()),
             committed=runtime.committed_tick,
+            completion_state="open" if completion is None else completion.state,
+            winning_request=(
+                None
+                if winner is None
+                else freeze(
+                    {
+                        "request_id": winner.request_id,
+                        "requester_instance": winner.requester_instance,
+                        "completion_sequence": winner.completion_sequence,
+                        "outcome": winner.outcome.value,
+                        "reason_code": winner.reason_code,
+                        "summary": winner.summary,
+                    }
+                )
+            ),
+            final_outcome=(
+                None
+                if outcome is None
+                else freeze(
+                    {
+                        "outcome": outcome.outcome.value,
+                        "reason_code": outcome.reason_code,
+                        "stop_reason": outcome.stop_reason,
+                        "degraded": outcome.degraded,
+                        "source": outcome.source,
+                        "required_finalizer_failures": outcome.required_finalizer_failures,
+                        "optional_finalizer_failures": outcome.optional_finalizer_failures,
+                    }
+                )
+            ),
+            completion=completion,
         )
+
+    def request_completion(self, request: RunCompletionRequest) -> object:
+        self._token.require_active(self.service_id)
+        with self._mutation_lock:
+            if not self._mutations_open:
+                raise PluginServiceRevokedError(
+                    service_id=self.service_id,
+                    instance=self._instance,
+                    reason="terminal observer mode is read-only",
+                ) from None
+            coordinator = self._coordinator
+            if coordinator is None:
+                raise RuntimeError("Run completion coordination is unavailable")
+            return coordinator.request_completion(self._instance, request)
+
+    def register_finalizer(self, request: FinalizerRegistrationRequest) -> ScopedFinalizerHandle:
+        self._token.require_active(self.service_id)
+        with self._mutation_lock:
+            if not self._mutations_open:
+                raise PluginServiceRevokedError(
+                    service_id=self.service_id,
+                    instance=self._instance,
+                    reason="terminal observer mode is read-only",
+                ) from None
+            coordinator = self._coordinator
+            if coordinator is None:
+                raise RuntimeError("Run finalizer coordination is unavailable")
+            return coordinator.register_finalizer(
+                self._instance,
+                self._role,
+                request,
+                token=self._token,
+                service_id=self.service_id,
+            )
 
     def subscribe(
         self,
@@ -267,12 +385,21 @@ class ScopedRunLifecycleGrant:
         self._subscriptions.add(scoped)
         return scoped
 
+    def _restrict_to_readonly(self) -> None:
+        """Linearize terminal-observer mutation revocation without closing reads."""
+
+        with self._mutation_lock:
+            self._mutations_open = False
+
     async def _revoke(self, deadline: float) -> None:
         del deadline
+        self._restrict_to_readonly()
         for subscription in tuple(self._subscriptions):
             subscription.close()
         self._subscriptions.clear()
         self._runtime = None
+        with self._mutation_lock:
+            self._coordinator = None
 
 
 class PluginEventSubscription:
@@ -344,17 +471,12 @@ class PluginEventSubscription:
         selected = tuple(
             envelope
             for envelope in envelopes
-            if not self._topics
-            or any(envelope.qualified_topic.startswith(prefix) for prefix in self._topics)
+            if not self._topics or any(envelope.qualified_topic.startswith(prefix) for prefix in self._topics)
         )
         if any(_portable_size(envelope.payload) > self._max_item_bytes for envelope in selected):
-            raise RecordingHistoryUnavailableError(
-                "plugin event replay contains an item exceeding max_item_bytes"
-            )
+            raise RecordingHistoryUnavailableError("plugin event replay contains an item exceeding max_item_bytes")
         if len(selected) > self._capacity:
-            raise RecordingHistoryUnavailableError(
-                "plugin event replay exceeds subscription capacity"
-            )
+            raise RecordingHistoryUnavailableError("plugin event replay exceeds subscription capacity")
         with self._condition:
             if self._closed or self._items:
                 raise RuntimeError("plugin event subscription cannot be bootstrapped")
@@ -524,9 +646,7 @@ class ScopedRunManifestGrant:
 def build_run_manifest(plan: ExecutionPlan, runtime: RuntimeService, control: ControlService) -> RunManifestSnapshot:
     runtime_values = thaw(plan.runtime)
     rates = {
-        key: value
-        for key, value in sorted(runtime_values.items())
-        if key.endswith("_hz") or key in {"rate_policy"}
+        key: value for key, value in sorted(runtime_values.items()) if key.endswith("_hz") or key in {"rate_policy"}
     }
     launch_profile = str(runtime_values.get("launch_profile", "default"))
     components = tuple(
@@ -586,8 +706,7 @@ def build_run_manifest(plan: ExecutionPlan, runtime: RuntimeService, control: Co
         for descriptor in runtime.observations.descriptors
     )
     control_targets = tuple(
-        freeze(_portable_control_target(control.describe_target(resource)))
-        for resource in control.target_resources()
+        freeze(_portable_control_target(control.describe_target(resource))) for resource in control.target_resources()
     )
     entity_contract = _portable_entity_contract(thaw(plan.entities))
     simulation_contract = {
@@ -664,9 +783,7 @@ def _portable_entity_contract(entities: Mapping[str, object]) -> dict[str, objec
         component = entity.get("component")
         if isinstance(component, Mapping):
             entity["component"] = {
-                key: component[key]
-                for key in ("identity", "manifest_sha256", "version")
-                if key in component
+                key: component[key] for key in ("identity", "manifest_sha256", "version") if key in component
             }
         result[entity_id] = entity
     return result

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import TypeVar, final
 
 from ._validation import bounded_exception_text, bounded_type_name, canonical_string, normalize_timeout
-from .contracts import ObservationKey, RuntimeEvent, RuntimeSnapshot, RuntimeState
+from .contracts import ObservationKey, RuntimeEvent, RuntimeEventKind, RuntimeSnapshot, RuntimeState
 from .kernel import RuntimeEventSubscription, RuntimeKernel
 from .observations import (
     ObservationDescriptor,
@@ -217,6 +217,10 @@ class RuntimeService:
         return self.__kernel.event_history
 
     @property
+    def _last_event_sequence(self) -> int:
+        return self.__kernel.last_event_sequence
+
+    @property
     def committed_tick(self) -> CommittedTickEnvelope | None:
         return self.__kernel.committed_tick
 
@@ -264,6 +268,15 @@ class RuntimeService:
             replay_history=replay_history,
             from_record_sequence=from_record_sequence,
         )
+
+    def _publish_application_event(
+        self,
+        kind: RuntimeEventKind,
+        details: dict[str, object],
+    ) -> RuntimeEvent:
+        """Trusted Core marker used by application terminal coordination."""
+
+        return self.__kernel.publish_application_event(kind, details)
 
     def prepare(self, timeout: float | None = None) -> RuntimeSnapshot:
         timeout = normalize_timeout(timeout, "runtime prepare timeout")

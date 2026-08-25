@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import FrozenInstanceError, dataclass
 
 import pytest
@@ -357,6 +358,89 @@ def test_concurrent_and_repeated_stop_close_have_one_terminal_hook_owner() -> No
         for phase in ("stop", "close"):
             for instance in ("alpha", "beta"):
                 assert trace.count(f"{phase}:{instance}") == 1
+
+    asyncio.run(scenario())
+
+
+def test_role_segmented_stop_preserves_other_roles_and_uses_reverse_startup_order() -> None:
+    async def scenario() -> None:
+        trace: list[str] = []
+        host = _host(
+            [
+                _registration("producer", "control_producer", trace),
+                _registration("extension_b", "extension", trace),
+                _registration("consumer", "data_consumer", trace),
+                _registration("extension_a", "extension", trace),
+                _registration("interface", "interface", trace),
+            ]
+        )
+        await host.create()
+        await host.prepare()
+        await host.start()
+        before = len(trace)
+
+        report = await host.stop_role("extension", PluginStopReason.RUNTIME_STOPPED)
+        assert report.role == "extension"
+        assert [item.instance for item in report.outcomes] == ["extension_b", "extension_a"]
+        assert trace[before:] == ["stop:extension_b", "stop:extension_a"]
+        assert all(item.failure is None for item in report.outcomes)
+        assert all(trace.count(f"stop:{instance}") == 0 for instance in ("producer", "consumer", "interface"))
+
+        await host.stop_role("control_producer", PluginStopReason.RUNTIME_STOPPED)
+        await host.stop_role("data_consumer", PluginStopReason.RUNTIME_STOPPED)
+        await host.stop_role("interface", PluginStopReason.RUNTIME_STOPPED)
+        await host.close()
+        for instance in ("producer", "extension_b", "consumer", "extension_a", "interface"):
+            assert trace.count(f"stop:{instance}") == 1
+            assert trace.count(f"close:{instance}") == 1
+
+    asyncio.run(scenario())
+
+
+def test_role_stop_uses_live_global_deadline_and_never_lends_cleanup_reserve() -> None:
+    class SlowPlugin(_TracePlugin):
+        async def stop(self, reason: PluginStopReason) -> None:
+            assert reason is PluginStopReason.RUNTIME_STOPPED
+            self.trace.append(f"stop-enter:{self.instance}")
+            await asyncio.sleep(10.0)
+
+    class SlowFactory(_TraceFactory):
+        def create(self, binding: PluginBinding) -> SlowPlugin:
+            plugin = SlowPlugin(binding.instance, self.trace)
+            self.created.append(plugin)
+            return plugin
+
+    async def scenario() -> None:
+        trace: list[str] = []
+        factory = SlowFactory("plugin://example/slow", trace)
+        host = _host(
+            [
+                _registration("first", "data_consumer", trace, factory=factory),
+                _registration("second", "data_consumer", trace, factory=factory),
+            ]
+        )
+        await host.create()
+        await host.prepare()
+        await host.start()
+
+        started = time.monotonic()
+        report = await host.stop_role(
+            "data_consumer",
+            PluginStopReason.RUNTIME_STOPPED,
+            deadline=started + 0.04,
+            cleanup_reserve_seconds=0.02,
+        )
+        elapsed = time.monotonic() - started
+        assert elapsed < 0.15
+        assert [item.instance for item in report.outcomes] == ["second", "first"]
+        assert all(item.failure is not None for item in report.outcomes)
+        assert report.outcomes[0].failure.error_type == "PluginHookTimeoutError"
+        assert report.outcomes[1].failure.error_type == "PluginHookTimeoutError"
+        # The first reverse-order hook consumed the semantic budget.  Core did
+        # not invoke the next hook inside the reserved cleanup slice.
+        assert trace.count("stop-enter:second") == 1
+        assert trace.count("stop-enter:first") == 0
+        await host.close()
 
     asyncio.run(scenario())
 
