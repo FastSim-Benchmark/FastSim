@@ -5,8 +5,10 @@ English | [简体中文](README.zh-CN.md)
 These demos teach FastSim from the smallest useful example upward. Start with the
 [Fundamentals learning path](fundamentals/README.md), then use the
 [Components learning path](components/README.md) when adding reusable simulation
-assets and Scenarios. Every numbered case is independent and contains its own Python
-program, Run configuration, English README, and Chinese README.
+assets and Scenarios. Continue with the [Server learning path](server/README.md) when
+another process or machine must inspect and control a Run. Every numbered case is
+independent and contains its own Python program, Run configuration, English README,
+and Chinese README.
 
 ## Before you start
 
@@ -67,6 +69,18 @@ instance overrides, and immutable ExecutionPlan. The configuration-first cases c
 environment, object, articulation, robot, sensor, light, deformable, fluid, and
 Scenario authoring. Case 07 also demonstrates a real visible Isaac Particle Fluid
 while keeping its compile-only Deformable declaration disabled.
+
+## Server
+
+[`server/`](server/README.md) teaches remote simulation through the versioned HTTP
+API. Ten dependency-free clients cover discovery, asynchronous lifecycle, coherent
+state, control targets, joint paths, generic multi-resource Tracks, operation
+cancellation, planning geometry, 1280×720 scene-camera images, particle fluid,
+terminal cleanup, and secured non-loopback deployment. Each server process owns one
+immutable Run; the numbered examples connect to it but never start or kill it. The
+optional, unnumbered [browser control plane](server/web_client/README.md) is a
+loopback-only trusted launcher and real web client for lifecycle, state, generic
+control, operations, plugins, scene inspection, and 1280×720 scene-camera images.
 
 ## Official plugin applications
 

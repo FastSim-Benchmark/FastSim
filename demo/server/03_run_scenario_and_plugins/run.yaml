@@ -1,0 +1,30 @@
+schema: fastsim/2
+name: server-demo-run-scenario-plugins
+backend: isaaclab
+
+runtime:
+  launch_profile: visible
+  physics_hz: 60
+  control_hz: 60
+  seed: 107
+
+scenario:
+  scene:
+    robots:
+      arm:
+        use: robot://fastsim/demo-two-joint-arm
+        pose:
+          xyz_m: [0.0, 0.0, 0.0]
+          quat_xyzw: [0.0, 0.0, 0.0, 1.0]
+    objects:
+      target:
+        use: object://fastsim/demo-cube
+        pose:
+          xyz_m: [0.7, 0.0, 0.2]
+          quat_xyzw: [0.0, 0.0, 0.0, 1.0]
+  behavior:
+    tutorial:
+      instruction: inspect the target cube
+  evaluation:
+    tutorial:
+      success_condition: target remains in the workspace

@@ -1,0 +1,18 @@
+schema: fastsim/2
+name: server-demo-discovery
+backend: isaaclab
+
+runtime:
+  launch_profile: visible
+  physics_hz: 60
+  control_hz: 60
+  seed: 101
+
+scenario:
+  scene:
+    objects:
+      cube:
+        use: object://fastsim/demo-cube
+        pose:
+          xyz_m: [0.0, 0.0, 0.3]
+          quat_xyzw: [0.0, 0.0, 0.0, 1.0]

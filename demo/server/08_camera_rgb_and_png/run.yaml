@@ -1,0 +1,24 @@
+schema: fastsim/2
+name: server-demo-camera-rgb-and-png
+backend: isaaclab
+
+runtime:
+  launch_profile: visible
+  physics_hz: 60
+  control_hz: 30
+  seed: 137
+
+scenario:
+  scene:
+    objects:
+      red_cube:
+        use: object://fastsim/demo-cube
+        pose:
+          xyz_m: [0.0, 0.0, 0.3]
+          quat_xyzw: [0.0, 0.0, 1.0, 0.0]
+    sensors:
+      overview:
+        use: sensor://fastsim/demo-rgb-camera
+        pose:
+          xyz_m: [1.4, -1.4, 1.0]
+          quat_xyzw: [0.5334021, 0.22094238, 0.31245971, 0.75434448]

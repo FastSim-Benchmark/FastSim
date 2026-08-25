@@ -21,6 +21,8 @@ ROOT = Path(__file__).resolve().parents[2]
 DEMO = ROOT / "demo"
 FUNDAMENTALS = DEMO / "fundamentals"
 COMPONENT_CASES = DEMO / "components"
+SERVER_CASES = DEMO / "server"
+WEB_CLIENT = SERVER_CASES / "web_client"
 SHARED_COMPONENTS = DEMO / "_shared" / "components"
 COMPONENT_CATALOG = COMPONENT_CASES / "catalog"
 
@@ -31,15 +33,17 @@ def _case_directories(section: Path = FUNDAMENTALS) -> tuple[Path, ...]:
     )
 
 
-def test_demo_library_has_three_unumbered_sections_and_numbered_cases() -> None:
+def test_demo_library_has_four_unumbered_sections_and_numbered_cases() -> None:
     assert (DEMO / "fundamentals").is_dir()
     assert (DEMO / "components").is_dir()
+    assert (DEMO / "server").is_dir()
     assert (DEMO / "official_plugins").is_dir()
     assert not (DEMO / "01_fundamentals").exists()
     assert not (DEMO / "02_components").exists()
-    assert not (DEMO / "03_official_plugins").exists()
+    assert not (DEMO / "03_server").exists()
+    assert not (DEMO / "04_official_plugins").exists()
 
-    sections = ((FUNDAMENTALS, 17), (COMPONENT_CASES, 12))
+    sections = ((FUNDAMENTALS, 17), (COMPONENT_CASES, 12), (SERVER_CASES, 10))
     for section, minimum_count in sections:
         cases = _case_directories(section)
         assert len(cases) >= minimum_count
@@ -67,7 +71,11 @@ def test_demo_python_is_syntax_valid_and_uses_public_boundaries() -> None:
         "pybullet",
     )
     violations: dict[str, list[str]] = {}
-    for case in (*_case_directories(FUNDAMENTALS), *_case_directories(COMPONENT_CASES)):
+    for case in (
+        *_case_directories(FUNDAMENTALS),
+        *_case_directories(COMPONENT_CASES),
+        *_case_directories(SERVER_CASES),
+    ):
         source_file = case / "main.py"
         source = source_file.read_text(encoding="utf-8")
         assert "/home/" not in source
@@ -86,7 +94,11 @@ def test_demo_python_is_syntax_valid_and_uses_public_boundaries() -> None:
 
 def test_every_demo_run_compiles_from_its_project_context() -> None:
     failures: dict[str, list[str]] = {}
-    for case in (*_case_directories(FUNDAMENTALS), *_case_directories(COMPONENT_CASES)):
+    for case in (
+        *_case_directories(FUNDAMENTALS),
+        *_case_directories(COMPONENT_CASES),
+        *_case_directories(SERVER_CASES),
+    ):
         run = case / "run.yaml"
         try:
             load_project(run).compiler().compile_file(run)
@@ -164,6 +176,112 @@ def test_component_demo_programs_execute_without_a_native_backend() -> None:
         if result.returncode != 0:
             failures[str(case.relative_to(ROOT))] = result.stdout + result.stderr
     assert failures == {}
+
+
+def test_server_demo_clients_are_stdlib_only_and_help_never_connects() -> None:
+    environment = os.environ.copy()
+    allowed_roots = set(sys.stdlib_module_names) | {"_shared"}
+    failures: dict[str, object] = {}
+    for case in _case_directories(SERVER_CASES):
+        source_file = case / "main.py"
+        source = source_file.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(source_file))
+        imported_roots: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported_roots.update(alias.name.partition(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported_roots.add(node.module.partition(".")[0])
+        external = sorted(imported_roots - allowed_roots)
+        if external:
+            failures[f"{case.relative_to(ROOT)} imports"] = external
+        if "fastsim-server" in source or "subprocess" in imported_roots:
+            failures[f"{case.relative_to(ROOT)} process ownership"] = "server demos must connect to an existing process"
+
+        result = subprocess.run(
+            [sys.executable, "main.py", "--help"],
+            cwd=case,
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if result.returncode != 0:
+            failures[f"{case.relative_to(ROOT)} --help"] = result.stdout + result.stderr
+    assert failures == {}
+
+
+def test_server_demo_index_registers_every_case_and_remote_safety_boundary() -> None:
+    english = (SERVER_CASES / "README.md").read_text(encoding="utf-8")
+    chinese = (SERVER_CASES / "README.zh-CN.md").read_text(encoding="utf-8")
+    for case in _case_directories(SERVER_CASES):
+        assert f"{case.name}/README.md" in english
+        assert f"{case.name}/README.zh-CN.md" in chinese
+    for document in (english, chinese):
+        assert "fastsim-plugin-server==0.2.0" in document
+        assert "1280" in document and "720" in document
+        assert "TLS" in document
+        assert "token-file" in document
+        assert "immutable Run" in document or "不可变 Run" in document
+        assert "/api/v1/run/close" in document
+    assert "web_client/README.md" in english
+    assert "web_client/README.zh-CN.md" in chinese
+
+
+def test_server_frozen_contract_is_reflected_by_clients_and_docs() -> None:
+    case_01 = (SERVER_CASES / "01_discovery_and_capabilities" / "main.py").read_text(encoding="utf-8")
+    case_03 = (SERVER_CASES / "03_run_scenario_and_plugins" / "main.py").read_text(encoding="utf-8")
+    case_07 = (SERVER_CASES / "07_scene_frames_and_geometry" / "main.py").read_text(encoding="utf-8")
+    case_08 = (SERVER_CASES / "08_camera_rgb_and_png" / "main.py").read_text(encoding="utf-8")
+    case_09 = (SERVER_CASES / "09_particle_fluid" / "main.py").read_text(encoding="utf-8")
+
+    assert '"application_opened"' in case_01
+    assert '"accepting_work"' in case_01
+    assert "/api/v1/plugins/{encoded}/status" in case_03
+    assert "after_sequence=0&limit=" in case_03
+    assert '"Range"' in case_07
+    assert '("offset", 0)' in case_07
+    assert '("limit", 25)' in case_07
+    for binary_case in (case_08, case_09):
+        assert "x-fastsim-run-id" in binary_case
+        assert "x-fastsim-entity-id" in binary_case
+
+
+def test_optional_web_client_is_real_bounded_and_help_is_offline() -> None:
+    expected = {
+        "README.md",
+        "README.zh-CN.md",
+        "__init__.py",
+        "application.py",
+        "launcher.py",
+        "main.py",
+        "proxy.py",
+        "static",
+        "tests",
+    }
+    assert expected <= {path.name for path in WEB_CLIENT.iterdir()}
+    assert {"index.html", "styles.css", "app.mjs"} <= {path.name for path in (WEB_CLIENT / "static").iterdir()}
+
+    launcher = (WEB_CLIENT / "launcher.py").read_text(encoding="utf-8")
+    browser = (WEB_CLIENT / "static" / "app.mjs").read_text(encoding="utf-8")
+    for source in (launcher, browser):
+        assert "/home/" not in source
+    assert "shell=False" in launcher
+    assert "/api/v1/control/targets" in browser
+    assert "/api/v1/control/state" in browser
+    assert "1280" in browser and "720" in browser
+    assert "getDisplayMedia" not in browser
+
+    result = subprocess.run(
+        [sys.executable, "main.py", "--help"],
+        cwd=WEB_CLIENT,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_component_fluid_demo_lowers_the_real_catalog_before_native_startup() -> None:
@@ -251,6 +369,7 @@ def test_demo_is_retained_by_source_and_wheel_build_configuration() -> None:
     assert "/demo/fundamentals/*/output/" in build["exclude"]
     assert "/demo/fundamentals/06_camera_rgb_screenshot/overview-1280x720.png" in build["exclude"]
     assert "/demo/components/*/output/" in build["exclude"]
+    assert "/demo/server/*/output/" in build["exclude"]
     assert "/demo/**/*.lock.yaml" in build["exclude"]
     targets = build["targets"]
     assert "/demo" in targets["sdist"]["include"]

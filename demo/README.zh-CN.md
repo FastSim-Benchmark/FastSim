@@ -4,8 +4,9 @@
 
 这些示例从最小可用案例开始讲解 FastSim。建议从
 [基础学习路径](fundamentals/README.zh-CN.md) 开始；需要添加可复用仿真资产或 Scenario
-时，再进入[组件学习路径](components/README.zh-CN.md)。每个编号案例都彼此独立，并带有
-Python 程序、Run 配置、英文 README 和中文 README。
+时，再进入[组件学习路径](components/README.zh-CN.md)；需要让另一进程或远程机器查看、
+控制 Run 时，继续学习 [Server 路径](server/README.zh-CN.md)。每个编号案例都彼此独立，
+并带有 Python 程序、Run 配置、英文 README 和中文 README。
 
 ## 开始之前
 
@@ -62,6 +63,17 @@ Project、Registry index、组件 manifest、后端 variant、可信资源、实
 ExecutionPlan 的解析链路。配置优先的案例覆盖 environment、object、articulation、
 robot、sensor、light、deformable、fluid 和 Scenario。案例 07 还会运行真实可见 Isaac
 粒子流体，同时保持只能编译的 Deformable 声明处于关闭状态。
+
+## Server
+
+[`server/`](server/README.zh-CN.md) 通过版本化 HTTP API 讲解远程仿真。10 个无第三方
+客户端依赖的案例覆盖接口发现、异步生命周期、一致状态、控制目标、joint path、通用
+多资源 Track、operation 取消、规划几何、1280×720 场景相机、粒子流体、最终清理和
+安全的非 loopback 部署。每个 server 进程只持有一个不可变 Run；示例只连接它，不会
+自行启动或杀死服务进程。另有一个不编号、按需启用的
+[浏览器控制面板](server/web_client/README.zh-CN.md)：它是仅限 loopback 的可信启动器
+和真实 Web 客户端，覆盖生命周期、状态、通用控制、operation、插件、场景查看和
+1280×720 场景相机图像。
 
 ## 官方插件应用
 

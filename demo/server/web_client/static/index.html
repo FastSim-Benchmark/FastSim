@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <title>FastSim Remote Control Plane</title>
+    <link rel="stylesheet" href="/assets/styles.css">
+  </head>
+  <body>
+    <header class="topbar">
+      <div>
+        <p class="eyebrow">FASTSIM / REMOTE RUN</p>
+        <h1>Simulation control plane</h1>
+      </div>
+      <div class="connection-block">
+        <span id="connectionBadge" class="badge offline">Disconnected</span>
+        <span id="processSummary" class="muted">Server process stopped</span>
+      </div>
+    </header>
+
+    <main>
+      <section class="toolbar panel">
+        <div class="button-row">
+          <button id="launchButton" class="primary">Launch FastSim Server</button>
+          <button id="stopProcessButton" class="danger secondary">Stop process</button>
+        </div>
+        <div class="rates">
+          <label>State polling
+            <span><input id="stateRate" type="number" min="0.2" max="10" step="0.2" value="2"> Hz</span>
+          </label>
+          <label>Camera polling
+            <span><input id="cameraRate" type="number" min="0.1" max="5" step="0.1" value="1"> Hz</span>
+          </label>
+          <label class="camera-toggle"><input id="cameraEnabled" type="checkbox" checked> Camera enabled</label>
+        </div>
+      </section>
+
+      <section class="metrics-grid" aria-label="Live metrics">
+        <article class="metric"><span>Run</span><strong id="runName">—</strong><small id="backend">backend —</small></article>
+        <article class="metric"><span>Lifecycle</span><strong id="lifecycle">cold</strong><small id="runId">Run ID —</small></article>
+        <article class="metric"><span>Simulation tick</span><strong id="tick">—</strong><small id="simTime">sim time —</small></article>
+        <article class="metric"><span>Observed tick FPS</span><strong id="fps">—</strong><small>Δtick / wall second</small></article>
+        <article class="metric"><span>Real-time factor</span><strong id="rtf">—</strong><small>Δsimulation / Δwall</small></article>
+        <article class="metric"><span>Plugin host</span><strong id="pluginHostState">—</strong><small id="pluginCount">0 instances</small></article>
+      </section>
+
+      <section class="workspace-grid">
+        <article class="panel lifecycle-panel">
+          <div class="section-heading">
+            <div><p class="eyebrow">CONTROL PLANE</p><h2>Run lifecycle</h2></div>
+          </div>
+          <div id="lifecycleButtons" class="button-grid">
+            <button data-action="prepare">Prepare</button>
+            <button data-action="start" class="primary">Start</button>
+            <button data-action="pause">Pause</button>
+            <button data-action="resume">Resume</button>
+            <button data-action="step">Step ×1</button>
+            <button data-action="reset">Reset</button>
+            <button data-action="stop" class="danger secondary">Stop Run</button>
+            <button data-action="close" class="danger">Terminal close</button>
+          </div>
+          <p class="hint">Writes are asynchronous. The accepted operation is polled below; closing this page never cancels work.</p>
+        </article>
+
+        <article class="panel control-panel">
+          <div class="section-heading">
+            <div><p class="eyebrow">PORTABLE CONTROL</p><h2>Generic target command</h2></div>
+            <span id="controlSupport" class="badge neutral">Waiting</span>
+          </div>
+          <label>Target
+            <select id="targetSelect"><option value="">No discovered targets</option></select>
+          </label>
+          <label>Command space
+            <select id="spaceSelect"><option value="">Select a target first</option></select>
+          </label>
+          <div class="two-column">
+            <label>Start axis values
+              <input id="startValues" type="text" placeholder="latest observed values">
+            </label>
+            <label>Final axis values
+              <input id="targetValues" type="text" placeholder="0.0, -0.4, 0.2">
+            </label>
+          </div>
+          <div class="two-column">
+            <label>Duration
+              <span><input id="trackDuration" type="number" min="0.02" max="60" step="0.05" value="0.8"> s</span>
+            </label>
+            <label class="camera-toggle"><input id="preemptControl" type="checkbox"> Preempt current control</label>
+          </div>
+          <button id="submitTrackButton" class="primary full">Submit generic Track</button>
+          <pre id="targetDescriptor" class="codebox">A robot, articulation, or object appears here when its backend exposes a physical control target.</pre>
+        </article>
+
+        <article class="panel camera-panel">
+          <div class="section-heading">
+            <div><p class="eyebrow">DATA PLANE</p><h2>Scene camera</h2></div>
+            <span id="cameraState" class="badge neutral">Idle</span>
+          </div>
+          <div class="camera-input">
+            <label>Sensor entity <input id="cameraEntity" type="text" value="sensors.overview"></label>
+          </div>
+          <div class="camera-frame">
+            <img id="cameraImage" alt="Real FastSim scene-camera frame; no desktop or window capture">
+            <div id="cameraPlaceholder">Start the Run to receive real 1280×720 scene-camera PNG frames.</div>
+          </div>
+          <p id="cameraMeta" class="hint">No frame received.</p>
+        </article>
+
+        <article class="panel entities-panel">
+          <div class="section-heading">
+            <div><p class="eyebrow">WORLD</p><h2>Entities and articulations</h2></div>
+            <span id="sceneState" class="badge neutral">Waiting</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Kind / entity</th><th>Pose XYZ (m)</th><th>Joint state</th></tr></thead>
+              <tbody id="entityRows"><tr><td colspan="3" class="empty">No live scene state.</td></tr></tbody>
+            </table>
+          </div>
+        </article>
+
+        <article class="panel operations-panel">
+          <div class="section-heading">
+            <div><p class="eyebrow">ASYNC WORK</p><h2>Operations</h2></div>
+            <button id="refreshOperationsButton" class="compact">Refresh</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Kind</th><th>State</th><th>Operation</th><th></th></tr></thead>
+              <tbody id="operationRows"><tr><td colspan="4" class="empty">No operations.</td></tr></tbody>
+            </table>
+          </div>
+        </article>
+
+        <article class="panel diagnostics-panel">
+          <div class="section-heading">
+            <div><p class="eyebrow">DIAGNOSTICS</p><h2>Status and errors</h2></div>
+            <button id="clearEventsButton" class="compact">Clear</button>
+          </div>
+          <ol id="eventLog" class="event-log"><li class="muted">The control plane is ready. Launching remains explicit.</li></ol>
+          <details>
+            <summary>Latest public state</summary>
+            <pre id="rawState" class="codebox">—</pre>
+          </details>
+        </article>
+      </section>
+    </main>
+
+    <footer>
+      Demo-only, loopback-only, and pay-for-play. Browser traffic is restricted to a fixed FastSim API allowlist.
+    </footer>
+    <script type="module" src="/assets/app.mjs"></script>
+  </body>
+</html>

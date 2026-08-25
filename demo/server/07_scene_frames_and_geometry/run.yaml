@@ -1,0 +1,18 @@
+schema: fastsim/2
+name: server-demo-scene-frames-geometry
+backend: isaaclab
+
+runtime:
+  launch_profile: visible
+  physics_hz: 60
+  control_hz: 60
+  seed: 131
+
+scenario:
+  scene:
+    objects:
+      wedge:
+        use: object://fastsim/demo-mesh-wedge
+        pose:
+          xyz_m: [0.0, 0.0, 0.2]
+          quat_xyzw: [0.0, 0.0, 0.0, 1.0]
