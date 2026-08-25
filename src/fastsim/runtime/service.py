@@ -14,7 +14,6 @@ from typing import TypeVar, final
 from ._validation import bounded_exception_text, bounded_type_name, canonical_string, normalize_timeout
 from .contracts import ObservationKey, RuntimeEvent, RuntimeSnapshot, RuntimeState
 from .kernel import RuntimeEventSubscription, RuntimeKernel
-from .recording import CommittedTickEnvelope
 from .observations import (
     ObservationDescriptor,
     ObservationHub,
@@ -23,6 +22,7 @@ from .observations import (
     ObservationSubscription,
     SubscriptionOverflowPolicy,
 )
+from .recording import CommittedTickEnvelope
 from .world_state import WorldStateHub, WorldStateSnapshot, WorldStateSubscription, WorldStateValue
 
 _FAILURE_CHAIN_LIMIT = 16
@@ -115,8 +115,16 @@ class ObservationService:
         self,
         capacity: int = 16,
         overflow: SubscriptionOverflowPolicy = SubscriptionOverflowPolicy.DROP_OLDEST,
+        *,
+        replay_history: bool = False,
+        from_record_sequence: int | None = None,
     ) -> ObservationSubscription:
-        return self.__hub.subscribe(capacity, overflow)
+        return self.__hub.subscribe(
+            capacity,
+            overflow,
+            replay_history=replay_history,
+            from_record_sequence=from_record_sequence,
+        )
 
 
 @final
@@ -244,8 +252,18 @@ class RuntimeService:
     def world_states(self) -> WorldStateService:
         return self.__world_state
 
-    def subscribe_events(self, capacity: int = 64) -> RuntimeEventSubscription:
-        return self.__kernel.subscribe_events(capacity)
+    def subscribe_events(
+        self,
+        capacity: int = 64,
+        *,
+        replay_history: bool = False,
+        from_record_sequence: int | None = None,
+    ) -> RuntimeEventSubscription:
+        return self.__kernel.subscribe_events(
+            capacity,
+            replay_history=replay_history,
+            from_record_sequence=from_record_sequence,
+        )
 
     def prepare(self, timeout: float | None = None) -> RuntimeSnapshot:
         timeout = normalize_timeout(timeout, "runtime prepare timeout")

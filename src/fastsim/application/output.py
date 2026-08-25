@@ -21,6 +21,8 @@ from fastsim.api.output import (
     RunOutputError,
     RunOutputFileLease,
     RunOutputPolicy,
+    RunOutputReadbackLease,
+    RunOutputValidationReceipt,
 )
 
 _FORMAT = "fastsim-recording/1"
@@ -41,6 +43,8 @@ class _TransactionState(StrEnum):
     NEW = "new"
     OPEN = "open"
     SEALED = "sealed"
+    READBACK_OPEN = "readback_open"
+    VALIDATED = "validated"
     COMMITTING = "committing"
     COMMITTED = "committed"
     ABORTING = "aborting"
@@ -270,9 +274,11 @@ class _PrimaryTransaction:
         "_part_name",
         "_policy",
         "_published",
-        "_state",
+        "_readback_lease",
         "_staging_identity",
+        "_state",
         "_token",
+        "_validation_receipt",
         "_written",
         "format",
         "idempotency_key",
@@ -312,6 +318,7 @@ class _PrimaryTransaction:
         self._part_name = f".{basename}.{self.transaction_id}.part"
         self._core_fd: int | None = None
         self._lease: _RunOutputFileLease | None = None
+        self._readback_lease: _RunOutputReadbackLease | None = None
         self._state = _TransactionState.NEW
         self._staging_identity: tuple[int, int] | None = None
         self._written = 0
@@ -319,6 +326,7 @@ class _PrimaryTransaction:
         self._published = False
         self._commit_receipt: RunOutputCommitReceipt | None = None
         self._abort_receipt: RunOutputAbortReceipt | None = None
+        self._validation_receipt: RunOutputValidationReceipt | None = None
         self._lock = threading.RLock()
 
     def open_stream(self) -> _RunOutputFileLease:
@@ -333,7 +341,10 @@ class _PrimaryTransaction:
             try:
                 core_fd = os.open(self._part_name, flags, 0o600, dir_fd=self._parent_fd)
             except OSError as error:
-                raise RunOutputError("OUTPUT_STAGING_CREATE_FAILED", "private staging file cannot be created") from error
+                raise RunOutputError(
+                    "OUTPUT_STAGING_CREATE_FAILED",
+                    "private staging file cannot be created",
+                ) from error
             try:
                 os.set_inheritable(core_fd, False)
                 staging_stat = os.fstat(core_fd)
@@ -368,23 +379,199 @@ class _PrimaryTransaction:
             assert self._lease is not None
             if not self._lease.closed:
                 raise RunOutputError("OUTPUT_LEASE_STILL_OPEN", "writer lease must be closed before seal")
+            core_fd = self._core_fd
+            parent_fd = self._parent_fd
+            if core_fd is None or parent_fd < 0:
+                raise RunOutputError("OUTPUT_TRANSACTION_STATE", "primary output descriptors are unavailable")
+            _require_staging_identity(
+                parent_fd,
+                self._part_name,
+                self._staging_identity,
+                expected_links=1,
+                expected_size=self._written,
+            )
+            _require_open_file_identity(
+                core_fd,
+                self._staging_identity,
+                expected_links=1,
+                expected_size=self._written,
+            )
             self._state = _TransactionState.SEALED
+
+    def open_readback(self) -> _RunOutputReadbackLease:
+        self._require_active_owner()
+        with self._lock:
+            if (
+                self._state in {_TransactionState.READBACK_OPEN, _TransactionState.VALIDATED}
+                and self._readback_lease is not None
+            ):
+                raise RunOutputError(
+                    "OUTPUT_READBACK_ALREADY_OPENED",
+                    "primary output readback can be opened exactly once",
+                )
+            if self._state is not _TransactionState.SEALED:
+                raise RunOutputError(
+                    "OUTPUT_READBACK_NOT_SEALED",
+                    "readback requires an exact closed writer lease and sealed output",
+                )
+            if self._readback_lease is not None:  # pragma: no cover - state invariant defense
+                raise RuntimeError("sealed transaction retained an unexpected readback lease")
+            core_fd = self._core_fd
+            parent_fd = self._parent_fd
+            if core_fd is None or parent_fd < 0:
+                raise RunOutputError("OUTPUT_TRANSACTION_STATE", "primary output descriptors are unavailable")
+            _require_staging_identity(
+                parent_fd,
+                self._part_name,
+                self._staging_identity,
+                expected_links=1,
+                expected_size=self._written,
+            )
+            _require_open_file_identity(
+                core_fd,
+                self._staging_identity,
+                expected_links=1,
+                expected_size=self._written,
+            )
+            assert self._staging_identity is not None
+            worker_fd = os.dup(core_fd)
+            try:
+                os.set_inheritable(worker_fd, False)
+                os.lseek(worker_fd, 0, os.SEEK_SET)
+                readback = _RunOutputReadbackLease(
+                    self,
+                    worker_fd,
+                    self._token,
+                    self._owner_thread_id,
+                    staging_identity=self._staging_identity,
+                    size_bytes=self._written,
+                )
+            except BaseException:
+                os.close(worker_fd)
+                raise
+            self._readback_lease = readback
+            self._state = _TransactionState.READBACK_OPEN
+            return readback
+
+    def confirm_validation(
+        self,
+        readback_lease: RunOutputReadbackLease,
+        validation_receipt: RunOutputValidationReceipt,
+    ) -> None:
+        self._require_active_owner()
+        if type(validation_receipt) is not RunOutputValidationReceipt:
+            raise TypeError("validation_receipt must be an exact RunOutputValidationReceipt")
+        with self._lock:
+            if readback_lease is not self._readback_lease:
+                raise RunOutputError(
+                    "OUTPUT_READBACK_LEASE_MISMATCH",
+                    "validation confirmation requires this transaction's exact readback lease",
+                )
+            if self._state is _TransactionState.VALIDATED:
+                if validation_receipt != self._validation_receipt:
+                    raise RunOutputError(
+                        "OUTPUT_IDEMPOTENCY_CONFLICT",
+                        "validation confirmation retry changed its receipt",
+                    )
+                return
+            if self._state is not _TransactionState.READBACK_OPEN:
+                raise RunOutputError(
+                    "OUTPUT_TRANSACTION_STATE",
+                    "validation confirmation requires one opened readback lease",
+                )
+            assert self._readback_lease is not None
+            if not self._readback_lease.closed:
+                raise RunOutputError(
+                    "OUTPUT_READBACK_STILL_OPEN",
+                    "readback lease must be closed before validation confirmation",
+                )
+            if not self._readback_lease._closed_successfully:
+                raise RunOutputError(
+                    "OUTPUT_READBACK_FORCED_CLOSED",
+                    "forced readback closure cannot confirm validation",
+                )
+            if validation_receipt.validated_bytes != self._written:
+                raise RunOutputError(
+                    "OUTPUT_VALIDATION_SIZE_MISMATCH",
+                    "validation receipt byte count does not match sealed output",
+                )
+            if validation_receipt.content_sha256 != self._digest.hexdigest():
+                raise RunOutputError(
+                    "OUTPUT_VALIDATION_DIGEST_MISMATCH",
+                    "validation receipt digest does not match sealed output",
+                )
+            core_fd = self._core_fd
+            parent_fd = self._parent_fd
+            if core_fd is None or parent_fd < 0:
+                raise RunOutputError("OUTPUT_TRANSACTION_STATE", "primary output descriptors are unavailable")
+            _require_staging_identity(
+                parent_fd,
+                self._part_name,
+                self._staging_identity,
+                expected_links=1,
+                expected_size=self._written,
+            )
+            _require_open_file_identity(
+                core_fd,
+                self._staging_identity,
+                expected_links=1,
+                expected_size=self._written,
+            )
+            self._validation_receipt = validation_receipt
+            self._state = _TransactionState.VALIDATED
 
     def commit(self) -> RunOutputCommitReceipt:
         self._require_active_owner()
         with self._lock:
             if self._commit_receipt is not None:
                 return self._commit_receipt
-            if self._state is not _TransactionState.SEALED:
-                raise RunOutputError("OUTPUT_TRANSACTION_NOT_SEALED", "primary output must be sealed before commit")
+            if self._state is not _TransactionState.VALIDATED:
+                raise RunOutputError(
+                    "OUTPUT_VALIDATION_REQUIRED",
+                    "primary output requires exact closed readback validation before commit",
+                )
             self._state = _TransactionState.COMMITTING
             core_fd = self._core_fd
             parent_fd = self._parent_fd
+            validation_receipt = self._validation_receipt
         if core_fd is None or parent_fd < 0:
             raise RunOutputError("OUTPUT_TRANSACTION_STATE", "primary output descriptors are unavailable")
+        if validation_receipt is None:  # pragma: no cover - state invariant defense
+            raise RuntimeError("validated output has no retained validation receipt")
 
         try:
+            _require_staging_identity(
+                parent_fd,
+                self._part_name,
+                self._staging_identity,
+                expected_links=1,
+                expected_size=self._written,
+            )
+            _require_open_file_identity(
+                core_fd,
+                self._staging_identity,
+                expected_links=1,
+                expected_size=self._written,
+            )
             actual_digest = _hash_open_file(core_fd)
+            if actual_digest != validation_receipt.content_sha256 or actual_digest != self._digest.hexdigest():
+                raise RunOutputError(
+                    "OUTPUT_VALIDATION_DIGEST_MISMATCH",
+                    "staging content changed after validation",
+                )
+            _require_staging_identity(
+                parent_fd,
+                self._part_name,
+                self._staging_identity,
+                expected_links=1,
+                expected_size=self._written,
+            )
+            _require_open_file_identity(
+                core_fd,
+                self._staging_identity,
+                expected_links=1,
+                expected_size=self._written,
+            )
             os.fchmod(core_fd, self._policy.file_mode)
             os.fdatasync(core_fd)
             os.close(core_fd)
@@ -411,6 +598,7 @@ class _PrimaryTransaction:
                 self._part_name,
                 self._basename,
                 self._staging_identity,
+                expected_size=self._written,
             )
             os.fsync(parent_fd)
             os.unlink(self._part_name, dir_fd=parent_fd)
@@ -466,7 +654,10 @@ class _PrimaryTransaction:
 
     def _abort_from_owner(self, reason_code: str, *, deadline: float) -> RunOutputAbortReceipt:
         if type(reason_code) is not str or _REASON_CODE.fullmatch(reason_code) is None:
-            raise RunOutputError("OUTPUT_ABORT_REASON_INVALID", "abort reason_code must be a stable uppercase identifier")
+            raise RunOutputError(
+                "OUTPUT_ABORT_REASON_INVALID",
+                "abort reason_code must be a stable uppercase identifier",
+            )
         with self._lock:
             if self._abort_receipt is not None:
                 if self._abort_receipt.reason_code != reason_code:
@@ -478,8 +669,11 @@ class _PrimaryTransaction:
                 raise RunOutputError("OUTPUT_COMMIT_IN_PROGRESS", "published primary output cannot be aborted")
             self._state = _TransactionState.ABORTING
             lease = self._lease
+            readback_lease = self._readback_lease
         if lease is not None and not lease._force_close(deadline):
             raise TimeoutError("output writer lease did not close before the revocation deadline")
+        if readback_lease is not None and not readback_lease._force_close(deadline):
+            raise TimeoutError("output readback lease did not close before the revocation deadline")
         preserved = False
         incomplete_name: str | None = None
         with self._lock:
@@ -719,6 +913,192 @@ class _RunOutputFileLease:
         raise TypeError("run.output file leases are process-local capabilities and cannot be pickled")
 
 
+class _RunOutputReadbackLease:
+    """Opaque read-only view pinned to one sealed staging inode and size."""
+
+    __slots__ = (
+        "_application_thread_id",
+        "_closed",
+        "_fd",
+        "_forced",
+        "_identity",
+        "_lock",
+        "_size_bytes",
+        "_token",
+        "_transaction",
+        "_worker_identity",
+        "_worker_native_id",
+        "_worker_thread",
+    )
+
+    def __init__(
+        self,
+        transaction: _PrimaryTransaction,
+        worker_fd: int,
+        token: _RevocationPort,
+        application_thread_id: int,
+        *,
+        staging_identity: tuple[int, int],
+        size_bytes: int,
+    ) -> None:
+        self._transaction = transaction
+        self._fd = worker_fd
+        self._token = token
+        self._application_thread_id = application_thread_id
+        self._identity = staging_identity
+        self._size_bytes = size_bytes
+        self._worker_identity: int | None = None
+        self._worker_native_id: int | None = None
+        self._worker_thread: threading.Thread | None = None
+        self._closed = False
+        self._forced = False
+        self._lock = threading.Lock()
+
+    @property
+    def closed(self) -> bool:
+        with self._lock:
+            return self._closed
+
+    @property
+    def size_bytes(self) -> int:
+        return self._size_bytes
+
+    @property
+    def _closed_successfully(self) -> bool:
+        with self._lock:
+            return self._closed and not self._forced
+
+    def handoff_to_worker(self, worker_identity: int) -> None:
+        self._token.require_active(RUN_OUTPUT_SERVICE_ID)
+        if type(worker_identity) is not int or worker_identity <= 0:
+            raise RunOutputError("OUTPUT_WORKER_IDENTITY_INVALID", "worker identity must be a positive exact integer")
+        current = threading.get_ident()
+        if worker_identity != current or current == self._application_thread_id:
+            raise RunOutputError(
+                "OUTPUT_WORKER_IDENTITY_MISMATCH",
+                "readback handoff must be claimed by the dedicated worker thread itself",
+            )
+        with self._lock:
+            if self._closed:
+                raise RunOutputError("OUTPUT_READBACK_CLOSED", "output readback lease is closed")
+            if self._worker_identity is not None:
+                raise RunOutputError(
+                    "OUTPUT_READBACK_ALREADY_HANDED_OFF",
+                    "output readback handoff is allowed exactly once",
+                )
+            self._worker_identity = worker_identity
+            self._worker_native_id = threading.get_native_id()
+            self._worker_thread = threading.current_thread()
+
+    def readinto(self, buffer: memoryview) -> int:
+        self._token.require_active(RUN_OUTPUT_SERVICE_ID)
+        if type(buffer) is not memoryview:
+            raise TypeError("output readback readinto requires an exact memoryview")
+        try:
+            if buffer.readonly or not buffer.c_contiguous:
+                raise ValueError("output readback buffer must be writable and C-contiguous")
+            target = buffer.cast("B")
+        except (TypeError, ValueError) as error:
+            raise ValueError(
+                "output readback requires a live writable contiguous byte-compatible memoryview"
+            ) from error
+        with self._lock:
+            self._require_worker_locked()
+            self._require_pinned_locked()
+            if target.nbytes == 0:
+                return 0
+            position = os.lseek(self._fd, 0, os.SEEK_CUR)
+            remaining = self._size_bytes - position
+            if remaining <= 0:
+                return 0
+            return os.readv(self._fd, (target[: min(target.nbytes, remaining)],))
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        self._token.require_active(RUN_OUTPUT_SERVICE_ID)
+        if type(offset) is not int or type(whence) is not int:
+            raise TypeError("output readback seek offset and whence must be exact integers")
+        if whence not in {os.SEEK_SET, os.SEEK_CUR, os.SEEK_END}:
+            raise ValueError("output readback whence must be SEEK_SET, SEEK_CUR or SEEK_END")
+        with self._lock:
+            self._require_worker_locked()
+            self._require_pinned_locked()
+            current = os.lseek(self._fd, 0, os.SEEK_CUR)
+            base = 0 if whence == os.SEEK_SET else current if whence == os.SEEK_CUR else self._size_bytes
+            target = base + offset
+            if target < 0 or target > self._size_bytes:
+                raise RunOutputError(
+                    "OUTPUT_READBACK_SEEK_BOUNDS",
+                    "output readback seek must remain within the sealed byte range",
+                )
+            return os.lseek(self._fd, target, os.SEEK_SET)
+
+    def tell(self) -> int:
+        self._token.require_active(RUN_OUTPUT_SERVICE_ID)
+        with self._lock:
+            self._require_worker_locked()
+            self._require_pinned_locked()
+            return os.lseek(self._fd, 0, os.SEEK_CUR)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._token.require_active(RUN_OUTPUT_SERVICE_ID)
+            self._require_worker_locked()
+            self._require_pinned_locked()
+            os.close(self._fd)
+            self._fd = -1
+            self._closed = True
+
+    def _force_close(self, deadline: float) -> bool:
+        timeout = None if math.isinf(deadline) else max(0.0, deadline - time.monotonic())
+        acquired = self._lock.acquire(timeout=timeout) if timeout is not None else self._lock.acquire()
+        if not acquired:
+            return False
+        try:
+            if not self._closed:
+                os.close(self._fd)
+                self._fd = -1
+                self._closed = True
+                self._forced = True
+            return True
+        finally:
+            self._lock.release()
+
+    def _require_worker_locked(self) -> None:
+        if self._closed:
+            raise RunOutputError("OUTPUT_READBACK_CLOSED", "output readback lease is closed")
+        if self._worker_identity is None:
+            raise RunOutputError(
+                "OUTPUT_READBACK_NOT_HANDED_OFF",
+                "output readback lease has not been handed to a worker",
+            )
+        if (
+            threading.get_ident() != self._worker_identity
+            or threading.get_native_id() != self._worker_native_id
+            or threading.current_thread() is not self._worker_thread
+        ):
+            raise RunOutputError(
+                "OUTPUT_WORKER_THREAD_MISMATCH",
+                "output readback operation requires its worker thread",
+            )
+
+    def _require_pinned_locked(self) -> None:
+        _require_open_file_identity(
+            self._fd,
+            self._identity,
+            expected_links=1,
+            expected_size=self._size_bytes,
+        )
+
+    def __reduce__(self):
+        raise TypeError("run.output readback leases are process-local capabilities and cannot be pickled")
+
+    def __reduce_ex__(self, protocol: int):
+        del protocol
+        raise TypeError("run.output readback leases are process-local capabilities and cannot be pickled")
+
+
 class _suppress_os_error:
     def __enter__(self) -> None:
         return None
@@ -761,7 +1141,10 @@ def _require_final_absent(parent_fd: int, basename: str) -> None:
     except FileNotFoundError:
         return
     except OSError as error:
-        raise RunOutputError("OUTPUT_FINAL_INSPECTION_FAILED", "final output name cannot be inspected safely") from error
+        raise RunOutputError(
+            "OUTPUT_FINAL_INSPECTION_FAILED",
+            "final output name cannot be inspected safely",
+        ) from error
     raise RunOutputError("OUTPUT_FINAL_EXISTS", "final output name already exists")
 
 
@@ -780,6 +1163,7 @@ def _require_staging_identity(
     identity: tuple[int, int] | None,
     *,
     expected_links: int,
+    expected_size: int | None = None,
 ) -> None:
     if identity is None:
         raise RunOutputError("OUTPUT_STAGING_UNSAFE", "private staging identity is unavailable")
@@ -788,8 +1172,28 @@ def _require_staging_identity(
         not stat.S_ISREG(staging_stat.st_mode)
         or (staging_stat.st_dev, staging_stat.st_ino) != identity
         or staging_stat.st_nlink != expected_links
+        or (expected_size is not None and staging_stat.st_size != expected_size)
     ):
         raise RunOutputError("OUTPUT_STAGING_UNSAFE", "private staging inode identity changed")
+
+
+def _require_open_file_identity(
+    file_fd: int,
+    identity: tuple[int, int] | None,
+    *,
+    expected_links: int,
+    expected_size: int,
+) -> None:
+    if identity is None:
+        raise RunOutputError("OUTPUT_STAGING_UNSAFE", "private staging identity is unavailable")
+    opened_stat = os.fstat(file_fd)
+    if (
+        not stat.S_ISREG(opened_stat.st_mode)
+        or (opened_stat.st_dev, opened_stat.st_ino) != identity
+        or opened_stat.st_nlink != expected_links
+        or opened_stat.st_size != expected_size
+    ):
+        raise RunOutputError("OUTPUT_STAGING_UNSAFE", "private staging inode identity or size changed")
 
 
 def _require_published_identity(
@@ -797,11 +1201,23 @@ def _require_published_identity(
     staging_name: str,
     final_name: str,
     identity: tuple[int, int] | None,
+    *,
+    expected_size: int,
 ) -> None:
-    _require_staging_identity(parent_fd, staging_name, identity, expected_links=2)
+    _require_staging_identity(
+        parent_fd,
+        staging_name,
+        identity,
+        expected_links=2,
+        expected_size=expected_size,
+    )
     assert identity is not None
     final_stat = os.stat(final_name, dir_fd=parent_fd, follow_symlinks=False)
-    if not stat.S_ISREG(final_stat.st_mode) or (final_stat.st_dev, final_stat.st_ino) != identity:
+    if (
+        not stat.S_ISREG(final_stat.st_mode)
+        or (final_stat.st_dev, final_stat.st_ino) != identity
+        or final_stat.st_size != expected_size
+    ):
         raise RunOutputError("OUTPUT_PUBLISH_IDENTITY_MISMATCH", "published output inode differs from staging")
 
 

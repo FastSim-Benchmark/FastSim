@@ -30,6 +30,7 @@ from .errors import (
     ObservationMissingError,
     ObservationSchemaError,
     ObservationStaleError,
+    RecordingHistoryUnavailableError,
 )
 
 OBSERVATION_SCHEMA_VERSION = "fastsim.observation/1"
@@ -567,6 +568,20 @@ class ObservationSubscription:
                 self._condition.notify()
         return not disconnect
 
+    def _bootstrap(self, items: tuple[ObservationStreamItem, ...]) -> None:
+        """Install one exact retained prefix before the subscription goes live."""
+
+        with self._condition:
+            if self._closed or self._items:
+                raise RuntimeError("observation subscription cannot be bootstrapped")
+            if len(items) > self._capacity:
+                raise RecordingHistoryUnavailableError(
+                    "observation replay exceeds subscription capacity"
+                )
+            self._items.extend(items)
+            if items:
+                self._condition.notify_all()
+
     def get(self, timeout: float | None = None) -> ObservationStreamItem:
         timeout = normalize_timeout(timeout, "observation subscription timeout")
         with self._condition:
@@ -622,6 +637,10 @@ class ObservationHub:
         self._owned_providers: list[_RegisteredProvider] = []
         self._closed = False
         self._record_sequence_allocator = record_sequence_allocator
+        self._capture_history: deque[ObservationStreamItem] | None = (
+            deque(maxlen=history_capacity) if record_sequence_allocator is not None else None
+        )
+        self._capture_history_evicted_record_sequence = 0
         self._lock = threading.RLock()
         self._collection_lock = threading.Lock()
 
@@ -724,6 +743,7 @@ class ObservationHub:
                             else self._record_sequence_allocator()
                         ),
                     )
+                    self._append_capture_history_locked(barrier)
                 self._generation = generation
                 self._latest = None
             if barrier is not None:
@@ -888,6 +908,7 @@ class ObservationHub:
             self._by_tick[(snapshot.generation, snapshot.sim_tick)] = snapshot
             self._latest = snapshot
             self._sequence = snapshot.sequence
+            self._append_capture_history_locked(snapshot)
         disconnected: list[ObservationSubscription] = []
         for subscription in subscriptions:
             if not subscription._publish(snapshot):
@@ -954,14 +975,56 @@ class ObservationHub:
         self,
         capacity: int = 16,
         overflow: SubscriptionOverflowPolicy = SubscriptionOverflowPolicy.DROP_OLDEST,
+        *,
+        replay_history: bool = False,
+        from_record_sequence: int | None = None,
     ) -> ObservationSubscription:
+        if type(replay_history) is not bool:
+            raise TypeError("replay_history must be boolean")
+        if from_record_sequence is not None and (
+            type(from_record_sequence) is not int or from_record_sequence <= 0
+        ):
+            raise ValueError("from_record_sequence must be a positive exact integer or None")
+        if from_record_sequence is not None and not replay_history:
+            raise ValueError("from_record_sequence requires replay_history=True")
         with self._lock:
             if self._closed:
                 raise RuntimeError("observation hub is closed")
             self._subscriptions = {subscription for subscription in self._subscriptions if not subscription.closed}
             subscription = ObservationSubscription(capacity, overflow, self._generation)
+            if replay_history:
+                history = self._capture_history
+                if history is None:
+                    raise RecordingHistoryUnavailableError(
+                        "observation source has no ordered capture sequence"
+                    )
+                first = 1 if from_record_sequence is None else from_record_sequence
+                if self._capture_history_evicted_record_sequence >= first:
+                    raise RecordingHistoryUnavailableError(
+                        "observation ordered replay prefix has been evicted"
+                    )
+                subscription._bootstrap(
+                    tuple(
+                        item
+                        for item in history
+                        if item.record_sequence is not None and item.record_sequence >= first
+                    )
+                )
             self._subscriptions.add(subscription)
         return subscription
+
+    def _append_capture_history_locked(self, item: ObservationStreamItem) -> None:
+        history = self._capture_history
+        if history is None:
+            return
+        if len(history) == history.maxlen:
+            evicted = history[0]
+            assert evicted.record_sequence is not None
+            self._capture_history_evicted_record_sequence = max(
+                self._capture_history_evicted_record_sequence,
+                evicted.record_sequence,
+            )
+        history.append(item)
 
     def close(self) -> None:
         with self._lock:

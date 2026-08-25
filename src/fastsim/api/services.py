@@ -529,6 +529,9 @@ class ScopedObservationService(Protocol):
         self,
         capacity: int = 16,
         overflow: SubscriptionOverflowPolicy = SubscriptionOverflowPolicy.DROP_OLDEST,
+        *,
+        replay_history: bool = False,
+        from_record_sequence: int | None = None,
     ) -> ScopedObservationSubscription: ...
 
 

@@ -3,16 +3,23 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+from test_service_broker import _Backend, _broker, _Executor, _plan, _plugin
 
 from fastsim.application.recording_services import (
     PluginEventEnvelope,
     RunLifecycleEnvelope,
     RunManifestSnapshot,
 )
+from fastsim.application.services import ServiceBroker
+from fastsim.control import ControlService
 from fastsim.plugins import PluginBinding, PluginServiceRevokedError
-from fastsim.runtime import RuntimeEventKind
-
-from test_service_broker import _broker, _plan, _plugin
+from fastsim.runtime import (
+    RecordingCaptureContext,
+    RecordingSource,
+    RuntimeEventKind,
+    RuntimeKernel,
+    RuntimeService,
+)
 
 
 def test_lifecycle_projection_uses_the_runtime_committed_source_and_revokes_subscription() -> None:
@@ -90,6 +97,76 @@ def test_event_subscribe_filters_qualified_topics_and_stamps_the_latest_commit()
     assert subscription.closed
     with pytest.raises(PluginServiceRevokedError, match="event stream revoked"):
         subscription.get(0.0)
+    kernel.close()
+
+
+def test_scoped_event_subscription_can_atomically_bootstrap_pre_prepare_history() -> None:
+    plan = _plan(
+        {
+            "publisher": _plugin("plugin://example/publisher", services=["event.publish"]),
+            "recorder": _plugin(
+                "plugin://example/recorder",
+                role="data_consumer",
+                services=["event.subscribe"],
+            ),
+        }
+    )
+    capture = RecordingCaptureContext("run-1", {RecordingSource.PLUGIN_EVENT})
+    broker, kernel, _ = _broker(plan, recording_capture=capture)
+    publisher = broker.grant(PluginBinding.from_plan(plan, "publisher")).require("event.publish")
+    event_service = broker.grant(PluginBinding.from_plan(plan, "recorder")).require("event.subscribe")
+    publisher.publish("ready", {"before": "subscribe"})
+    subscription = event_service.subscribe(
+        capacity=4,
+        max_item_bytes=4096,
+        overload="fail_run",
+        replay_history=True,
+        from_record_sequence=1,
+    )
+    envelope = subscription.get(0)
+    assert envelope.qualified_topic == "plugin/publisher/ready"
+    assert envelope.record_sequence == 1
+    subscription.close()
+    kernel.close()
+
+
+def test_scoped_lifecycle_subscription_can_bootstrap_runtime_prepare_history() -> None:
+    plan = _plan(
+        {
+            "recorder": _plugin(
+                "plugin://example/recorder",
+                role="data_consumer",
+                services=["run.lifecycle"],
+            )
+        }
+    )
+    capture = RecordingCaptureContext("run-1", {RecordingSource.LIFECYCLE})
+    kernel = RuntimeKernel(
+        plan,
+        _Backend(),
+        run_id=capture.run_id,
+        record_sequence_allocator=capture.allocator_for(RecordingSource.LIFECYCLE),
+        observation_record_sequence_allocator=None,
+    )
+    runtime = RuntimeService(kernel)
+    broker = ServiceBroker(
+        plan,
+        runtime,
+        ControlService(_Executor()),
+        recording_capture=capture,
+    )
+    lifecycle = broker.grant(PluginBinding.from_plan(plan, "recorder")).require("run.lifecycle")
+    kernel.prepare()
+    subscription = lifecycle.subscribe(
+        capacity=64,
+        max_item_bytes=4096,
+        replay_history=True,
+        from_record_sequence=1,
+    )
+    first = subscription.get(0)
+    assert first.record_sequence == 1
+    assert first.event_kind == RuntimeEventKind.COMMAND_ACCEPTED.value
+    subscription.close()
     kernel.close()
 
 

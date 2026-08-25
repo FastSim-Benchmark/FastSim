@@ -83,6 +83,8 @@ from fastsim.runtime import (
     ObservationStreamItem,
     ObservationSubscription,
     RecordingCaptureContext,
+    RecordingHistoryUnavailableError,
+    RecordingSource,
     RuntimeService,
     SubscriptionOverflowPolicy,
 )
@@ -641,6 +643,9 @@ class _ObservationGrant:
         self,
         capacity: int = 16,
         overflow: SubscriptionOverflowPolicy = SubscriptionOverflowPolicy.DROP_OLDEST,
+        *,
+        replay_history: bool = False,
+        from_record_sequence: int | None = None,
     ) -> _ScopedObservationSubscription:
         with self._lock:
             self._token.require_active(self.service_id)
@@ -648,7 +653,12 @@ class _ObservationGrant:
             if root is None:
                 raise self._token.revoked_error(self.service_id) from None
             subscription = _ScopedObservationSubscription(
-                root.subscribe(capacity, overflow),
+                root.subscribe(
+                    capacity,
+                    overflow,
+                    replay_history=replay_history,
+                    from_record_sequence=from_record_sequence,
+                ),
                 self._token,
                 self,
                 self._allowed,
@@ -787,6 +797,8 @@ class _RunInfoGrant:
 
 class _EventJournal:
     __slots__ = (
+        "_capture_history",
+        "_capture_history_evicted_record_sequence",
         "_committed",
         "_events",
         "_lock",
@@ -813,6 +825,10 @@ class _EventJournal:
         self._committed = committed
         self._record_sequence_allocator = record_sequence_allocator
         self._events: deque[PublishedPluginEvent] = deque(maxlen=capacity)
+        self._capture_history: deque[PluginEventEnvelope] | None = (
+            deque(maxlen=capacity) if record_sequence_allocator is not None else None
+        )
+        self._capture_history_evicted_record_sequence = 0
         self._sequence = 0
         self._lock = threading.Lock()
         self._subscriptions: set[PluginEventSubscription] = set()
@@ -839,8 +855,9 @@ class _EventJournal:
             self._events.append(event)
             subscriptions = tuple(item for item in self._subscriptions if not item.closed)
             self._subscriptions = set(subscriptions)
-            envelope = (
-                PluginEventEnvelope(
+            envelope = None
+            if self._record_sequence_allocator is not None or subscriptions:
+                envelope = PluginEventEnvelope(
                     record_sequence=(
                         None
                         if self._record_sequence_allocator is None
@@ -856,9 +873,16 @@ class _EventJournal:
                     committed=self._committed(),
                     payload=event.payload,
                 )
-                if subscriptions
-                else None
-            )
+                history = self._capture_history
+                if history is not None:
+                    if len(history) == history.maxlen:
+                        evicted = history[0]
+                        assert evicted.record_sequence is not None
+                        self._capture_history_evicted_record_sequence = max(
+                            self._capture_history_evicted_record_sequence,
+                            evicted.record_sequence,
+                        )
+                    history.append(envelope)
         if envelope is None:
             return event
         for subscription in subscriptions:
@@ -871,10 +895,40 @@ class _EventJournal:
         max_item_bytes: int,
         overload: str,
         topics: tuple[str, ...],
+        *,
+        replay_history: bool = False,
+        from_record_sequence: int | None = None,
     ) -> PluginEventSubscription:
+        if type(replay_history) is not bool:
+            raise TypeError("replay_history must be boolean")
+        if from_record_sequence is not None and (
+            type(from_record_sequence) is not int or from_record_sequence <= 0
+        ):
+            raise ValueError("from_record_sequence must be a positive exact integer or None")
+        if from_record_sequence is not None and not replay_history:
+            raise ValueError("from_record_sequence requires replay_history=True")
         subscription = PluginEventSubscription(capacity, max_item_bytes, overload, topics)
         with self._lock:
             self._subscriptions = {item for item in self._subscriptions if not item.closed}
+            if replay_history:
+                history = self._capture_history
+                if history is None:
+                    raise RecordingHistoryUnavailableError(
+                        "plugin event source has no ordered capture sequence"
+                    )
+                first = 1 if from_record_sequence is None else from_record_sequence
+                if self._capture_history_evicted_record_sequence >= first:
+                    raise RecordingHistoryUnavailableError(
+                        "plugin event ordered replay prefix has been evicted"
+                    )
+                subscription._bootstrap(
+                    tuple(
+                        envelope
+                        for envelope in history
+                        if envelope.record_sequence is not None
+                        and envelope.record_sequence >= first
+                    )
+                )
             self._subscriptions.add(subscription)
         return subscription
 
@@ -1111,7 +1165,9 @@ class ServiceBroker:
             capacity=event_history_capacity,
             committed=lambda: runtime.committed_tick,
             record_sequence_allocator=(
-                None if recording_capture is None else recording_capture.next_sequence
+                None
+                if recording_capture is None
+                else recording_capture.allocator_for(RecordingSource.PLUGIN_EVENT)
             ),
         )
         self._application_record: _GrantRecord | None = None

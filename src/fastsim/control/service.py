@@ -563,6 +563,12 @@ class ControlService:
             raise ControlValidationError("control audit is unavailable")
         return audit
 
+    @property
+    def audit_subscriber_count(self) -> int:
+        """Return the trusted live audit subscriber count for startup gating."""
+
+        return self.audit_hub.subscriber_count
+
     def start(self, timeout: float | None = None) -> None:
         self._executor.request_start().result(timeout)
 

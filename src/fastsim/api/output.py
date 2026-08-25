@@ -99,9 +99,7 @@ class RunOutputPolicy:
             not isinstance(per_data_consumer_finalize_cap_s, (int, float))
             or isinstance(per_data_consumer_finalize_cap_s, bool)
             or not math.isfinite(per_data_consumer_finalize_cap_s)
-            or not _MIN_FINALIZE_SECONDS
-            <= float(per_data_consumer_finalize_cap_s)
-            <= _MAX_FINALIZE_SECONDS
+            or not _MIN_FINALIZE_SECONDS <= float(per_data_consumer_finalize_cap_s) <= _MAX_FINALIZE_SECONDS
         ):
             raise ValueError("output finalize cap must be finite and between 0.001 and 86400 seconds")
         if durability != "required":
@@ -239,6 +237,38 @@ class RunOutputAbortReceipt:
             raise ValueError("output abort incomplete identity must match preservation state")
 
 
+@dataclass(frozen=True, slots=True)
+class RunOutputValidationReceipt:
+    """Small format-neutral proof produced by an independent validator worker."""
+
+    validator_schema: str
+    validation_profile: str
+    validated_bytes: int
+    content_sha256: str
+    footer_identity: str
+    schema: str = field(default="fastsim-run-output-validation/1", init=False)
+
+    def __post_init__(self) -> None:
+        for label in ("validator_schema", "validation_profile", "footer_identity"):
+            value = getattr(self, label)
+            if type(value) is not str or not value:
+                raise TypeError(f"output validation {label} must be a bounded non-empty exact string")
+            try:
+                encoded = value.encode("utf-8", "strict")
+            except UnicodeError as error:
+                raise TypeError(f"output validation {label} must be a bounded non-empty exact string") from error
+            if len(encoded) > 256:
+                raise TypeError(f"output validation {label} must be a bounded non-empty exact string")
+        if type(self.validated_bytes) is not int or self.validated_bytes < 0:
+            raise TypeError("output validation validated_bytes must be a non-negative exact integer")
+        if (
+            type(self.content_sha256) is not str
+            or len(self.content_sha256) != 64
+            or any(item not in _SHA256 for item in self.content_sha256)
+        ):
+            raise TypeError("output validation content_sha256 must be a lowercase SHA-256 string")
+
+
 @runtime_checkable
 class RunOutputFileLease(Protocol):
     @property
@@ -257,6 +287,25 @@ class RunOutputFileLease(Protocol):
 
 
 @runtime_checkable
+class RunOutputReadbackLease(Protocol):
+    @property
+    def closed(self) -> bool: ...
+
+    @property
+    def size_bytes(self) -> int: ...
+
+    def handoff_to_worker(self, worker_identity: int) -> None: ...
+
+    def readinto(self, buffer: memoryview) -> int: ...
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int: ...
+
+    def tell(self) -> int: ...
+
+    def close(self) -> None: ...
+
+
+@runtime_checkable
 class RunOutputTransaction(Protocol):
     @property
     def transaction_id(self) -> str: ...
@@ -267,6 +316,14 @@ class RunOutputTransaction(Protocol):
     def open_stream(self) -> RunOutputFileLease: ...
 
     def seal(self, lease: RunOutputFileLease) -> None: ...
+
+    def open_readback(self) -> RunOutputReadbackLease: ...
+
+    def confirm_validation(
+        self,
+        readback_lease: RunOutputReadbackLease,
+        validation_receipt: RunOutputValidationReceipt,
+    ) -> None: ...
 
     def commit(self) -> RunOutputCommitReceipt: ...
 
@@ -294,6 +351,8 @@ __all__ = (
     "RunOutputError",
     "RunOutputFileLease",
     "RunOutputPolicy",
+    "RunOutputReadbackLease",
     "RunOutputService",
     "RunOutputTransaction",
+    "RunOutputValidationReceipt",
 )

@@ -15,6 +15,7 @@ def test_public_exports_are_explicit() -> None:
         "ApplicationAuthority",
         "FastSimApplication",
         "FastSimRun",
+        "RunOutputPolicy",
         "__version__",
         "app",
         "application_plan",

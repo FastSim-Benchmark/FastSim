@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import threading
 from dataclasses import replace
 from types import MappingProxyType, SimpleNamespace
@@ -8,7 +9,7 @@ from types import MappingProxyType, SimpleNamespace
 import pytest
 
 import fastsim.application.composition as composition_implementation
-from fastsim.api import RunOutputPolicy
+from fastsim.api import RunOutputPolicy, RunOutputValidationReceipt
 from fastsim.api.snapshots import ApplicationState
 from fastsim.application.composition import CompositionRoot, CompositionStateError
 from fastsim.application.ownership import ApplicationLifecycleError
@@ -28,6 +29,7 @@ from fastsim.plugins import (
 from fastsim.runtime import (
     BackendTick,
     RecordingCaptureContext,
+    RecordingSource,
     RuntimeEvent,
     RuntimeEventKind,
     RuntimeEventSubscription,
@@ -227,6 +229,16 @@ class _TraceControl(ControlService):
         del timeout
         self._trace.append("control.close")
         self._closed = True
+
+
+class _AuditGateControl(_TraceControl):
+    def __init__(self, run_id: str, trace: list[str], subscriber_count: int) -> None:
+        super().__init__(run_id, trace)
+        self._subscriber_count = subscriber_count
+
+    @property
+    def audit_subscriber_count(self) -> int:
+        return self._subscriber_count
 
 
 class _FailingPrepareRuntime(_TraceRuntime):
@@ -742,6 +754,10 @@ def test_ordered_capture_context_exists_before_bundle_and_identity_is_retained()
             assert compiled is plan
             assert recording_capture.run_id == run_id
             assert recording_capture.last_sequence == 0
+            assert recording_capture.selected_sources == {
+                RecordingSource.LIFECYCLE,
+                RecordingSource.PLUGIN_EVENT,
+            }
             received.append(recording_capture)
             return CaptureBundle(run_id, recording_capture)
 
@@ -751,10 +767,7 @@ def test_ordered_capture_context_exists_before_bundle_and_identity_is_retained()
             runtime_bundle_factory=bundle_factory,
             registry_factory=lambda: _TraceRegistry(
                 trace,
-                {
-                    instance: _TraceFactory(f"plugin://test/{instance.lower()}", trace)
-                    for instance in plan.plugins
-                },
+                {instance: _TraceFactory(f"plugin://test/{instance.lower()}", trace) for instance in plan.plugins},
             ),
         )
         assert len(received) == 1
@@ -819,6 +832,70 @@ def test_interface_only_ordered_service_preserves_legacy_bundle_factory_signatur
             ),
         )
         await root.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("subscriber_count", [0, 1])
+def test_ordered_control_capture_gates_producer_start_until_prepare_subscribes(
+    subscriber_count: int,
+) -> None:
+    async def scenario() -> None:
+        trace: list[str] = []
+        plan = _with_plugin_services(
+            _plan({"record": "data_consumer"}),
+            {"record": ["control.audit"]},
+        )
+        capture_ref: list[RecordingCaptureContext] = []
+
+        def bundle_factory(
+            compiled: ExecutionPlan,
+            *,
+            run_id: str,
+            recording_capture: RecordingCaptureContext,
+        ) -> _TraceBundle:
+            assert compiled is plan
+            bundle = _TraceBundle(run_id, trace)
+            bundle.control = _AuditGateControl(run_id, trace, subscriber_count)
+            bundle.recording_capture = recording_capture
+            capture_ref.append(recording_capture)
+            return bundle
+
+        broker = _TraceBroker(trace)
+
+        def broker_factory(
+            compiled: ExecutionPlan,
+            runtime: RuntimeService,
+            control: ControlService,
+            *,
+            planning_reads: object,
+            recording_capture: RecordingCaptureContext,
+        ) -> _TraceBroker:
+            del runtime, control, planning_reads
+            assert compiled is plan
+            assert recording_capture is capture_ref[0]
+            broker.recording_capture = recording_capture
+            return broker
+
+        root = await CompositionRoot.open_plan(
+            plan,
+            run_id="ordered-control-gate",
+            runtime_bundle_factory=bundle_factory,
+            broker_factory=broker_factory,
+            registry_factory=lambda: _TraceRegistry(
+                trace,
+                {"record": _TraceFactory("plugin://test/record", trace)},
+            ),
+        )
+        await root.prepare()
+        if subscriber_count == 0:
+            with pytest.raises(ApplicationLifecycleError, match="prepared subscriber"):
+                await root.start()
+            assert "start:record" not in trace
+        else:
+            assert (await root.start()).state is ApplicationState.RUNNING
+            assert "start:record" in trace
+            await root.close()
 
     asyncio.run(scenario())
 
@@ -1526,9 +1603,7 @@ def test_run_output_policy_is_preflighted_and_wired_to_a_real_broker(tmp_path) -
 
         trace: list[str] = []
         bundle = _TraceBundle("composition-test-run", trace)
-        bundle.runtime = RuntimeService(
-            RuntimeKernel(plan, _TickBackend(), run_id="composition-test-run")
-        )
+        bundle.runtime = RuntimeService(RuntimeKernel(plan, _TickBackend(), run_id="composition-test-run"))
         registry = _TraceRegistry(trace, {"record": _TraceFactory("plugin://test/record", trace)})
         captured: list[ServiceBroker] = []
 
@@ -1586,6 +1661,35 @@ def test_run_output_policy_is_preflighted_and_wired_to_a_real_broker(tmp_path) -
             assert not worker.is_alive()
             assert worker_errors == []
             transaction.seal(lease)
+            readback = transaction.open_readback()
+            validation_receipts: list[RunOutputValidationReceipt] = []
+
+            def validate_recording() -> None:
+                try:
+                    readback.handoff_to_worker(threading.get_ident())
+                    buffer = bytearray(readback.size_bytes)
+                    count = readback.readinto(memoryview(buffer))
+                    assert count == len(buffer)
+                    assert readback.readinto(memoryview(bytearray(1))) == 0
+                    readback.close()
+                    validation_receipts.append(
+                        RunOutputValidationReceipt(
+                            validator_schema="composition-validator/1",
+                            validation_profile="full",
+                            validated_bytes=count,
+                            content_sha256=hashlib.sha256(buffer).hexdigest(),
+                            footer_identity="composition-footer-v1",
+                        )
+                    )
+                except BaseException as error:
+                    worker_errors.append(error)
+
+            validator = threading.Thread(target=validate_recording, name="record-validator")
+            validator.start()
+            validator.join(timeout=1.0)
+            assert not validator.is_alive()
+            assert worker_errors == []
+            transaction.confirm_validation(readback, validation_receipts[0])
             receipt = transaction.commit()
             assert receipt.logical_name == "record.fsr"
             assert receipt.bytes_written == len(b"fastsim-recording")

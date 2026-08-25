@@ -13,7 +13,7 @@ import math
 import threading
 import urllib.parse
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from importlib import metadata
 from types import MappingProxyType
@@ -27,7 +27,13 @@ from fastsim.api.recording import (
 from fastsim.control import ControlService
 from fastsim.plan import ExecutionPlan, FrozenDict, content_digest, freeze, thaw
 from fastsim.plugins.errors import PluginServiceRevokedError
-from fastsim.runtime import CommittedTickEnvelope, RuntimeEvent, RuntimeEventSubscription, RuntimeService
+from fastsim.runtime import (
+    CommittedTickEnvelope,
+    RecordingHistoryUnavailableError,
+    RuntimeEvent,
+    RuntimeEventSubscription,
+    RuntimeService,
+)
 
 _SHA256 = frozenset("0123456789abcdef")
 _MAX_SUBSCRIPTION_CAPACITY = 65_536
@@ -234,14 +240,25 @@ class ScopedRunLifecycleGrant:
             committed=runtime.committed_tick,
         )
 
-    def subscribe(self, capacity: int = 64, max_item_bytes: int = 1_048_576) -> ScopedRunLifecycleSubscription:
+    def subscribe(
+        self,
+        capacity: int = 64,
+        max_item_bytes: int = 1_048_576,
+        *,
+        replay_history: bool = False,
+        from_record_sequence: int | None = None,
+    ) -> ScopedRunLifecycleSubscription:
         self._token.require_active(self.service_id)
         capacity, max_item_bytes = _validate_subscription_limits(capacity, max_item_bytes)
         runtime = self._runtime
         if runtime is None:
             raise self._token.revoked_error(self.service_id) from None
         scoped = ScopedRunLifecycleSubscription(
-            runtime.subscribe_events(capacity),
+            runtime.subscribe_events(
+                capacity,
+                replay_history=replay_history,
+                from_record_sequence=from_record_sequence,
+            ),
             self._token,
             instance=self._instance,
             plan_digest=self._plan_digest,
@@ -321,6 +338,30 @@ class PluginEventSubscription:
             self._items.append(envelope)
             self._condition.notify()
 
+    def _bootstrap(self, envelopes: tuple[PluginEventEnvelope, ...]) -> None:
+        """Install an exact topic-filtered prefix before live publication begins."""
+
+        selected = tuple(
+            envelope
+            for envelope in envelopes
+            if not self._topics
+            or any(envelope.qualified_topic.startswith(prefix) for prefix in self._topics)
+        )
+        if any(_portable_size(envelope.payload) > self._max_item_bytes for envelope in selected):
+            raise RecordingHistoryUnavailableError(
+                "plugin event replay contains an item exceeding max_item_bytes"
+            )
+        if len(selected) > self._capacity:
+            raise RecordingHistoryUnavailableError(
+                "plugin event replay exceeds subscription capacity"
+            )
+        with self._condition:
+            if self._closed or self._items:
+                raise RuntimeError("plugin event subscription cannot be bootstrapped")
+            self._items.extend(selected)
+            if selected:
+                self._condition.notify_all()
+
     def _disconnect(self, reason: str) -> None:
         self._failure = RuntimeError(reason)
         self._closed = True
@@ -380,12 +421,25 @@ class ScopedPluginEventSubscription:
         self._subscription.close()
 
 
+class _EventSubscribePort(Protocol):
+    def __call__(
+        self,
+        capacity: int,
+        max_item_bytes: int,
+        overload: str,
+        topics: tuple[str, ...],
+        *,
+        replay_history: bool = False,
+        from_record_sequence: int | None = None,
+    ) -> PluginEventSubscription: ...
+
+
 class ScopedEventSubscribeGrant:
     __slots__ = ("_instance", "_subscribe", "_subscriptions", "_token")
 
     def __init__(
         self,
-        subscribe: Callable[[int, int, str, tuple[str, ...]], PluginEventSubscription],
+        subscribe: _EventSubscribePort,
         token: _RevocationPort,
         instance: str,
     ) -> None:
@@ -404,10 +458,20 @@ class ScopedEventSubscribeGrant:
         max_item_bytes: int = 1_048_576,
         overload: str = "drop_oldest",
         topics: tuple[str, ...] = (),
+        *,
+        replay_history: bool = False,
+        from_record_sequence: int | None = None,
     ) -> ScopedPluginEventSubscription:
         self._token.require_active(self.service_id)
         scoped = ScopedPluginEventSubscription(
-            self._subscribe(capacity, max_item_bytes, overload, topics),
+            self._subscribe(
+                capacity,
+                max_item_bytes,
+                overload,
+                topics,
+                replay_history=replay_history,
+                from_record_sequence=from_record_sequence,
+            ),
             self._token,
         )
         self._subscriptions.add(scoped)

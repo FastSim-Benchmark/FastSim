@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import pickle
 import threading
@@ -10,7 +11,11 @@ from pathlib import Path
 import pytest
 
 import fastsim.application.output as output_module
-from fastsim.api.output import RunOutputError, RunOutputPolicy
+from fastsim.api.output import (
+    RunOutputError,
+    RunOutputPolicy,
+    RunOutputValidationReceipt,
+)
 from fastsim.application.output import RunOutputManager
 from fastsim.plugins.errors import PluginServiceRevokedError
 
@@ -48,6 +53,64 @@ def _write_and_close(lease, payload: bytes, errors: list[BaseException] | None =
         errors.append(error)
 
 
+def _readback_validate_and_confirm(transaction, expected: bytes):
+    lease = transaction.open_readback()
+    receipts: list[RunOutputValidationReceipt] = []
+    errors: list[BaseException] = []
+
+    def validate() -> None:
+        try:
+            lease.handoff_to_worker(threading.get_ident())
+            assert lease.size_bytes == len(expected)
+            digest = hashlib.sha256()
+            validated = 0
+            buffer = bytearray(3)
+            while True:
+                count = lease.readinto(memoryview(buffer))
+                if count == 0:
+                    break
+                digest.update(buffer[:count])
+                validated += count
+            assert lease.tell() == len(expected)
+            assert lease.seek(0) == 0
+            assert lease.tell() == 0
+            lease.close()
+            receipts.append(
+                RunOutputValidationReceipt(
+                    validator_schema="test-validator/1",
+                    validation_profile="full",
+                    validated_bytes=validated,
+                    content_sha256=digest.hexdigest(),
+                    footer_identity="test-footer-v1",
+                )
+            )
+        except BaseException as error:
+            errors.append(error)
+
+    worker = threading.Thread(target=validate, name="record-validator")
+    worker.start()
+    worker.join(2.0)
+    assert not worker.is_alive()
+    assert errors == []
+    assert len(receipts) == 1
+    transaction.confirm_validation(lease, receipts[0])
+    return lease, receipts[0]
+
+
+def _sealed_output(tmp_path: Path, payload: bytes, *, logical_name: str = "sealed.fsr"):
+    policy, manager, token, grant = _output(tmp_path)
+    transaction = grant.begin_primary(logical_name, "fastsim-recording/1", "sealed-primary")
+    writer = transaction.open_stream()
+    errors: list[BaseException] = []
+    worker = threading.Thread(target=_write_and_close, args=(writer, payload, errors))
+    worker.start()
+    worker.join(2.0)
+    assert not worker.is_alive()
+    assert errors == []
+    transaction.seal(writer)
+    return policy, manager, token, grant, transaction, writer
+
+
 def test_successful_primary_transaction_publishes_exact_bytes(tmp_path: Path) -> None:
     policy, manager, _, grant = _output(tmp_path)
     # Parent traversal is intentionally existing-only.
@@ -59,6 +122,7 @@ def test_successful_primary_transaction_publishes_exact_bytes(tmp_path: Path) ->
     worker.join(2.0)
     assert not worker.is_alive()
     transaction.seal(lease)
+    _readback_validate_and_confirm(transaction, b"FSR payload")
     receipt = transaction.commit()
 
     assert (tmp_path / "records" / "demo.fsr").read_bytes() == b"FSR payload"
@@ -66,6 +130,304 @@ def test_successful_primary_transaction_publishes_exact_bytes(tmp_path: Path) ->
     assert receipt.bytes_written == len(b"FSR payload")
     assert not tuple((tmp_path / "records").glob("*.part"))
     manager.close()
+    policy.close()
+
+
+def test_readback_requires_seal_validation_and_exact_closed_lease(tmp_path: Path) -> None:
+    policy, manager, _, grant = _output(tmp_path)
+    transaction = grant.begin_primary("order-gate.fsr", "fastsim-recording/1", "order-gate")
+    writer = transaction.open_stream()
+    errors: list[BaseException] = []
+    worker = threading.Thread(target=_write_and_close, args=(writer, b"validated", errors))
+    worker.start()
+    worker.join(2.0)
+    assert errors == []
+
+    with pytest.raises(RunOutputError) as before_seal:
+        transaction.open_readback()
+    assert before_seal.value.code == "OUTPUT_READBACK_NOT_SEALED"
+    with pytest.raises(RunOutputError) as wrong_writer:
+        transaction.seal(object())
+    assert wrong_writer.value.code == "OUTPUT_LEASE_MISMATCH"
+    transaction.seal(writer)
+    with pytest.raises(RunOutputError) as before_readback:
+        transaction.commit()
+    assert before_readback.value.code == "OUTPUT_VALIDATION_REQUIRED"
+
+    readback = transaction.open_readback()
+    with pytest.raises(RunOutputError) as duplicate:
+        transaction.open_readback()
+    assert duplicate.value.code == "OUTPUT_READBACK_ALREADY_OPENED"
+    receipt = RunOutputValidationReceipt(
+        validator_schema="test-validator/1",
+        validation_profile="full",
+        validated_bytes=len(b"validated"),
+        content_sha256=hashlib.sha256(b"validated").hexdigest(),
+        footer_identity="footer-v1",
+    )
+    with pytest.raises(RunOutputError) as still_open:
+        transaction.confirm_validation(readback, receipt)
+    assert still_open.value.code == "OUTPUT_READBACK_STILL_OPEN"
+    with pytest.raises(RunOutputError) as wrong_identity:
+        transaction.confirm_validation(object(), receipt)
+    assert wrong_identity.value.code == "OUTPUT_READBACK_LEASE_MISMATCH"
+
+    read_errors: list[BaseException] = []
+
+    def close_readback() -> None:
+        try:
+            readback.handoff_to_worker(threading.get_ident())
+            readback.close()
+        except BaseException as error:
+            read_errors.append(error)
+
+    validator = threading.Thread(target=close_readback)
+    validator.start()
+    validator.join(2.0)
+    assert read_errors == []
+    transaction.confirm_validation(readback, receipt)
+    transaction.confirm_validation(readback, receipt)
+    committed = transaction.commit()
+    assert transaction.commit() is committed
+    with pytest.raises(RunOutputError) as after_commit:
+        transaction.open_readback()
+    assert after_commit.value.code == "OUTPUT_READBACK_NOT_SEALED"
+    manager.close()
+    policy.close()
+
+
+def test_readback_is_opaque_non_picklable_worker_affine_and_bounded(tmp_path: Path) -> None:
+    payload = b"0123456789"
+    policy, manager, _, _, transaction, _ = _sealed_output(tmp_path, payload)
+    readback = transaction.open_readback()
+    assert readback.size_bytes == len(payload)
+    for forbidden in ("fileno", "name", "path", "read", "write", "truncate"):
+        assert not hasattr(readback, forbidden)
+    with pytest.raises(TypeError, match="cannot be pickled"):
+        pickle.dumps(readback)
+    with pytest.raises(RunOutputError, match="dedicated worker"):
+        readback.handoff_to_worker(threading.get_ident())
+    with pytest.raises(RunOutputError) as before_handoff:
+        readback.readinto(memoryview(bytearray()))
+    assert before_handoff.value.code == "OUTPUT_READBACK_NOT_HANDED_OFF"
+
+    ready = threading.Event()
+    release = threading.Event()
+    errors: list[BaseException] = []
+    observed: list[bytes] = []
+
+    def validate() -> None:
+        try:
+            readback.handoff_to_worker(threading.get_ident())
+            with pytest.raises(RunOutputError) as duplicate_handoff:
+                readback.handoff_to_worker(threading.get_ident())
+            assert duplicate_handoff.value.code == "OUTPUT_READBACK_ALREADY_HANDED_OFF"
+            first = bytearray(4)
+            assert readback.readinto(memoryview(first)) == 4
+            assert readback.tell() == 4
+            assert readback.seek(-2, os.SEEK_CUR) == 2
+            second = bytearray(32)
+            assert readback.readinto(memoryview(second)) == 8
+            observed.append(bytes(first) + bytes(second[:8]))
+            assert readback.readinto(memoryview(bytearray(1))) == 0
+            with pytest.raises(RunOutputError) as before_start:
+                readback.seek(-1, os.SEEK_SET)
+            assert before_start.value.code == "OUTPUT_READBACK_SEEK_BOUNDS"
+            with pytest.raises(RunOutputError) as beyond_end:
+                readback.seek(1, os.SEEK_END)
+            assert beyond_end.value.code == "OUTPUT_READBACK_SEEK_BOUNDS"
+            with pytest.raises(ValueError, match="writable"):
+                readback.readinto(memoryview(b"readonly"))
+            with pytest.raises(ValueError, match="contiguous"):
+                readback.readinto(memoryview(bytearray(4))[::2])
+            assert readback.seek(0) == 0
+            ready.set()
+            release.wait(2.0)
+            readback.close()
+        except BaseException as error:
+            errors.append(error)
+
+    validator = threading.Thread(target=validate, name="bounded-validator")
+    validator.start()
+    assert ready.wait(1.0)
+    with pytest.raises(RunOutputError, match="worker thread"):
+        readback.tell()
+    release.set()
+    validator.join(2.0)
+    assert errors == []
+    assert observed == [b"012323456789"]
+    transaction.confirm_validation(
+        readback,
+        RunOutputValidationReceipt(
+            validator_schema="test-validator/1",
+            validation_profile="full",
+            validated_bytes=len(payload),
+            content_sha256=hashlib.sha256(payload).hexdigest(),
+            footer_identity="footer-v1",
+        ),
+    )
+    transaction.abort("BOUNDED_READ_TEST")
+    manager.close()
+    policy.close()
+
+
+@pytest.mark.parametrize("mismatch", ["bytes", "digest"])
+def test_validation_receipt_must_match_sealed_bytes(
+    tmp_path: Path,
+    mismatch: str,
+) -> None:
+    payload = b"receipt-check"
+    policy, manager, _, _, transaction, _ = _sealed_output(tmp_path, payload)
+    readback = transaction.open_readback()
+
+    def close_readback() -> None:
+        readback.handoff_to_worker(threading.get_ident())
+        readback.close()
+
+    worker = threading.Thread(target=close_readback)
+    worker.start()
+    worker.join(2.0)
+    receipt = RunOutputValidationReceipt(
+        validator_schema="test-validator/1",
+        validation_profile="full",
+        validated_bytes=len(payload) + (1 if mismatch == "bytes" else 0),
+        content_sha256=("0" * 64 if mismatch == "digest" else hashlib.sha256(payload).hexdigest()),
+        footer_identity="footer-v1",
+    )
+    with pytest.raises(RunOutputError) as rejected:
+        transaction.confirm_validation(readback, receipt)
+    assert rejected.value.code == (
+        "OUTPUT_VALIDATION_SIZE_MISMATCH" if mismatch == "bytes" else "OUTPUT_VALIDATION_DIGEST_MISMATCH"
+    )
+    with pytest.raises(RunOutputError) as commit_rejected:
+        transaction.commit()
+    assert commit_rejected.value.code == "OUTPUT_VALIDATION_REQUIRED"
+    transaction.abort("RECEIPT_MISMATCH")
+    manager.close()
+    policy.close()
+
+
+@pytest.mark.parametrize("mutation", ["size", "inode", "symlink"])
+def test_readback_open_fails_closed_when_staging_identity_or_size_changes(
+    tmp_path: Path,
+    mutation: str,
+) -> None:
+    payload = b"sealed-staging"
+    policy, manager, _, _, transaction, _ = _sealed_output(tmp_path, payload)
+    (part_path,) = tuple(tmp_path.glob("*.part"))
+    if mutation == "size":
+        with part_path.open("ab") as stream:
+            stream.write(b"x")
+    else:
+        part_path.unlink()
+        if mutation == "inode":
+            part_path.write_bytes(payload)
+        else:
+            target = tmp_path / "outside"
+            target.write_bytes(payload)
+            part_path.symlink_to(target)
+    with pytest.raises(RunOutputError) as unsafe:
+        transaction.open_readback()
+    assert unsafe.value.code == "OUTPUT_STAGING_UNSAFE"
+    transaction.abort("STAGING_MUTATION")
+    manager.close()
+    policy.close()
+
+
+def test_same_size_corruption_after_validation_fails_commit_digest_recheck(tmp_path: Path) -> None:
+    payload = b"valid-footer-v1"
+    policy, manager, _, _, transaction, _ = _sealed_output(tmp_path, payload)
+    _readback_validate_and_confirm(transaction, payload)
+    (part_path,) = tuple(tmp_path.glob("*.part"))
+    part_path.write_bytes(b"broken-footer!!")
+    assert len(part_path.read_bytes()) == len(payload)
+    with pytest.raises(RunOutputError) as corrupted:
+        transaction.commit()
+    assert corrupted.value.code == "OUTPUT_VALIDATION_DIGEST_MISMATCH"
+    assert not (tmp_path / "sealed.fsr").exists()
+    manager.close()
+    policy.close()
+
+
+def test_semantic_validator_rejection_leaves_corrupted_footer_unpublishable(tmp_path: Path) -> None:
+    payload = b"FSR-body-corrupt-footer"
+    policy, manager, _, _, transaction, _ = _sealed_output(tmp_path, payload)
+    readback = transaction.open_readback()
+    validator_errors: list[str] = []
+
+    def reject_corrupt_footer() -> None:
+        readback.handoff_to_worker(threading.get_ident())
+        buffer = bytearray(readback.size_bytes)
+        assert readback.readinto(memoryview(buffer)) == len(buffer)
+        if not bytes(buffer).endswith(b"valid-footer"):
+            validator_errors.append("footer rejected")
+        readback.close()
+
+    worker = threading.Thread(target=reject_corrupt_footer)
+    worker.start()
+    worker.join(2.0)
+    assert validator_errors == ["footer rejected"]
+    with pytest.raises(RunOutputError) as unconfirmed:
+        transaction.commit()
+    assert unconfirmed.value.code == "OUTPUT_VALIDATION_REQUIRED"
+    transaction.abort("SEMANTIC_VALIDATION_FAILED")
+    assert not (tmp_path / "sealed.fsr").exists()
+    manager.close()
+    policy.close()
+
+
+def test_abort_rejects_future_readback_and_force_closes_an_open_readback(tmp_path: Path) -> None:
+    payload = b"abort-readback"
+    policy, manager, _, _, transaction, _ = _sealed_output(tmp_path, payload)
+    readback = transaction.open_readback()
+    receipt = transaction.abort("READBACK_ABORTED")
+    assert receipt.reason_code == "READBACK_ABORTED"
+    assert readback.closed
+    with pytest.raises(RunOutputError) as after_abort:
+        transaction.open_readback()
+    assert after_abort.value.code == "OUTPUT_READBACK_NOT_SEALED"
+    manager.close()
+    policy.close()
+
+
+def test_readback_revocation_race_obeys_one_bounded_deadline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = b"slow-readback"
+    policy, manager, _, grant, transaction, _ = _sealed_output(tmp_path, payload)
+    readback = transaction.open_readback()
+    entered = threading.Event()
+    release = threading.Event()
+    errors: list[BaseException] = []
+    original_readv = output_module.os.readv
+
+    def slow_readv(fd, buffers):
+        entered.set()
+        release.wait(2.0)
+        return original_readv(fd, buffers)
+
+    monkeypatch.setattr(output_module.os, "readv", slow_readv)
+
+    def validate() -> None:
+        try:
+            readback.handoff_to_worker(threading.get_ident())
+            readback.readinto(memoryview(bytearray(len(payload))))
+            readback.close()
+        except BaseException as error:
+            errors.append(error)
+
+    worker = threading.Thread(target=validate, name="slow-validator")
+    worker.start()
+    assert entered.wait(1.0)
+    with pytest.raises(TimeoutError, match="readback lease"):
+        asyncio.run(grant._revoke(time.monotonic() + 0.01))
+    release.set()
+    worker.join(2.0)
+    assert not worker.is_alive()
+    assert errors == []
+    manager.close(deadline=time.monotonic() + 1.0)
+    assert not tuple(tmp_path.glob("*.part"))
     policy.close()
 
 
@@ -204,6 +566,7 @@ def test_existing_and_racing_final_never_get_overwritten(tmp_path: Path) -> None
     worker.start()
     worker.join(2.0)
     transaction.seal(lease)
+    _readback_validate_and_confirm(transaction, b"ours")
     (tmp_path / "race.fsr").write_bytes(b"competitor")
     with pytest.raises(RunOutputError) as raced:
         transaction.commit()
@@ -224,6 +587,7 @@ def test_commit_durability_order_is_fdatasync_dirsync_link_dirsync_unlink_dirsyn
     worker.start()
     worker.join(2.0)
     transaction.seal(lease)
+    _readback_validate_and_confirm(transaction, b"ordered")
 
     trace: list[str] = []
     fdatasync, fsync, link, unlink = os.fdatasync, os.fsync, os.link, os.unlink

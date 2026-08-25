@@ -44,6 +44,7 @@ from fastsim.plugins.spi import PluginBinding, PluginFactory, PluginServices, Pl
 from fastsim.runtime import (
     ObservationSnapshot,
     RecordingCaptureContext,
+    RecordingSource,
     RuntimeEvent,
     RuntimeEventKind,
     RuntimeEventSubscription,
@@ -326,14 +327,14 @@ class CompositionRoot:
         if output_policy is not None and type(output_policy) is not RunOutputPolicy:
             raise TypeError("output_policy must be an exact RunOutputPolicy or None")
         output_demanded = _plan_requests_output(plan)
-        ordered_capture_demanded = _plan_requests_ordered_capture(plan)
+        selected_recording_sources = _plan_recording_sources(plan)
         if output_demanded and output_policy is None:
             raise ValueError("run.output requires a trusted deployment RunOutputPolicy")
 
         ledger = OwnershipLedger()
         recording_capture = (
-            RecordingCaptureContext(canonical_run_id)
-            if ordered_capture_demanded
+            RecordingCaptureContext(canonical_run_id, selected_recording_sources)
+            if selected_recording_sources
             else None
         )
         bundle_error: BaseException | None = None
@@ -571,6 +572,14 @@ class CompositionRoot:
             lifecycle_error: BaseException | None = None
             try:
                 host = self._require_host()
+                if (
+                    self._recording_capture is not None
+                    and self._recording_capture.is_selected(RecordingSource.CONTROL_AUDIT)
+                    and self._bundle.control.audit_subscriber_count <= 0
+                ):
+                    raise RuntimeError(
+                        "ordered control.audit capture requires a prepared subscriber before producers start"
+                    )
                 await host.start(timeout_seconds=normalized_timeout)
                 self._bundle.runtime.start(timeout=normalized_timeout)
             except BaseException as error:
@@ -1216,13 +1225,14 @@ def _plan_requests_output(plan: ExecutionPlan) -> bool:
     return False
 
 
-def _plan_requests_ordered_capture(plan: ExecutionPlan) -> bool:
-    ordered_sources = {
-        CONTROL_AUDIT_SERVICE_KEY,
-        EVENT_SUBSCRIBE_SERVICE_KEY,
-        RUN_LIFECYCLE_SERVICE_KEY,
-        "observations",
+def _plan_recording_sources(plan: ExecutionPlan) -> frozenset[RecordingSource]:
+    service_sources = {
+        CONTROL_AUDIT_SERVICE_KEY: RecordingSource.CONTROL_AUDIT,
+        EVENT_SUBSCRIBE_SERVICE_KEY: RecordingSource.PLUGIN_EVENT,
+        RUN_LIFECYCLE_SERVICE_KEY: RecordingSource.LIFECYCLE,
+        "observations": RecordingSource.OBSERVATION,
     }
+    selected: set[RecordingSource] = set()
     for instance, record in plan.plugins.items():
         if not isinstance(record, Mapping):
             raise ValueError(f"compiled plugin {instance!r} is not a mapping")
@@ -1234,9 +1244,8 @@ def _plan_requests_ordered_capture(plan: ExecutionPlan) -> bool:
         services = access.get("services")
         if not isinstance(services, tuple) or any(type(item) is not str for item in services):
             raise ValueError(f"compiled plugin {instance!r} has malformed service access")
-        if ordered_sources.intersection(services):
-            return True
-    return False
+        selected.update(service_sources[service] for service in services if service in service_sources)
+    return frozenset(selected)
 
 
 def _validate_plan(plan: object) -> None:

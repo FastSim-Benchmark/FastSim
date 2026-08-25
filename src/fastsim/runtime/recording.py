@@ -4,12 +4,26 @@ from __future__ import annotations
 
 import math
 import threading
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from enum import StrEnum
 
 from ._validation import canonical_float, canonical_int, canonical_string
 from .errors import RuntimeInvariantError
 
 COMMITTED_TICK_SCHEMA = "fastsim-committed-tick/1"
+
+
+class RecordingSource(StrEnum):
+    """Identity-neutral publishers that may join one ordered capture."""
+
+    LIFECYCLE = "lifecycle"
+    CONTROL_AUDIT = "control.audit"
+    PLUGIN_EVENT = "plugin.event"
+    OBSERVATION = "observation"
+
+
+_ALL_RECORDING_SOURCES = frozenset(RecordingSource)
 
 
 class RecordingSequencer:
@@ -42,10 +56,24 @@ class RecordingSequencer:
 class RecordingCaptureContext:
     """Composition-owned identity for one globally ordered recording capture."""
 
-    __slots__ = ("_run_id", "_sequencer")
+    __slots__ = ("_run_id", "_selected_sources", "_sequencer")
 
-    def __init__(self, run_id: str) -> None:
+    def __init__(
+        self,
+        run_id: str,
+        selected_sources: Iterable[RecordingSource | str] = _ALL_RECORDING_SOURCES,
+    ) -> None:
         self._run_id = canonical_string(run_id, "recording capture run_id")
+        try:
+            selected = frozenset(
+                source if isinstance(source, RecordingSource) else RecordingSource(source)
+                for source in selected_sources
+            )
+        except (TypeError, ValueError) as error:
+            raise ValueError("recording selected_sources contains an unknown source") from error
+        if not selected:
+            raise ValueError("recording selected_sources must not be empty")
+        self._selected_sources = selected
         self._sequencer = RecordingSequencer()
 
     @property
@@ -55,6 +83,20 @@ class RecordingCaptureContext:
     @property
     def last_sequence(self) -> int:
         return self._sequencer.last_sequence
+
+    @property
+    def selected_sources(self) -> frozenset[RecordingSource]:
+        return self._selected_sources
+
+    def is_selected(self, source: RecordingSource | str) -> bool:
+        try:
+            canonical = source if isinstance(source, RecordingSource) else RecordingSource(source)
+        except (TypeError, ValueError) as error:
+            raise ValueError("recording source is unknown") from error
+        return canonical in self._selected_sources
+
+    def allocator_for(self, source: RecordingSource | str) -> Callable[[], int] | None:
+        return self.next_sequence if self.is_selected(source) else None
 
     def next_sequence(self) -> int:
         return self._sequencer.allocate()
@@ -163,4 +205,5 @@ __all__ = (
     "CommittedTickEnvelope",
     "RecordingCaptureContext",
     "RecordingSequencer",
+    "RecordingSource",
 )

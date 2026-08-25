@@ -26,6 +26,7 @@ from fastsim.control import (
 from fastsim.plan import ExecutionPlan
 from fastsim.runtime import (
     RecordingCaptureContext,
+    RecordingSource,
     RuntimeKernel,
     RuntimeOptions,
     RuntimeService,
@@ -225,9 +226,14 @@ def _compose_unirobosim_runtime(
     simulation_root = _SimulationQueryRoot(run_id=run_id, projection=projection)
     capabilities = PlanControlCapabilities(projection)
     dependencies = PlanWorldDependencies(projection, generation=lambda: adapter.generation)
+    control_audit_allocator = (
+        None
+        if recording_capture is None
+        else recording_capture.allocator_for(RecordingSource.CONTROL_AUDIT)
+    )
     audit_hub = (
-        ControlAuditHub(record_sequence_allocator=recording_capture.next_sequence)
-        if recording_capture is not None and _plan_requests_control_audit(plan)
+        ControlAuditHub(record_sequence_allocator=control_audit_allocator)
+        if _plan_requests_control_audit(plan)
         else None
     )
     executor = ControlChunkExecutor(
@@ -263,7 +269,14 @@ def _compose_unirobosim_runtime(
         options=runtime_options,
         authority_participants=tuple(participants),
         record_sequence_allocator=(
-            None if recording_capture is None else recording_capture.next_sequence
+            None
+            if recording_capture is None
+            else recording_capture.allocator_for(RecordingSource.LIFECYCLE)
+        ),
+        observation_record_sequence_allocator=(
+            None
+            if recording_capture is None
+            else recording_capture.allocator_for(RecordingSource.OBSERVATION)
         ),
     )
     if planning_raw is not None:

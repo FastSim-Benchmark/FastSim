@@ -72,6 +72,76 @@ class ControlAuditService(Protocol):
         overload: ControlAuditOverloadPolicy | str = ControlAuditOverloadPolicy.FAIL_RUN,
     ) -> ScopedControlAuditSubscription: ...
 
+
+@runtime_checkable
+class RunLifecycleSubscription(Protocol):
+    """Bounded, revocable stream of portable run-lifecycle envelopes."""
+
+    @property
+    def closed(self) -> bool: ...
+
+    @property
+    def dropped(self) -> int: ...
+
+    def get(self, timeout: float | None = None) -> object: ...
+
+    async def get_async(self, timeout: float | None = None) -> object: ...
+
+    def close(self) -> None: ...
+
+
+@runtime_checkable
+class RunLifecycleService(Protocol):
+    """Read-only run lifecycle view with optional ordered-history bootstrap."""
+
+    @property
+    def service_id(self) -> str: ...
+
+    def subscribe(
+        self,
+        capacity: int = 64,
+        max_item_bytes: int = 1_048_576,
+        *,
+        replay_history: bool = False,
+        from_record_sequence: int | None = None,
+    ) -> RunLifecycleSubscription: ...
+
+
+@runtime_checkable
+class PluginEventSubscriptionService(Protocol):
+    """Bounded, revocable stream of portable plugin-event envelopes."""
+
+    @property
+    def closed(self) -> bool: ...
+
+    @property
+    def dropped(self) -> int: ...
+
+    def get(self, timeout: float | None = None) -> object: ...
+
+    async def get_async(self, timeout: float | None = None) -> object: ...
+
+    def close(self) -> None: ...
+
+
+@runtime_checkable
+class EventSubscribeService(Protocol):
+    """Topic-filtered event view with optional ordered-history bootstrap."""
+
+    @property
+    def service_id(self) -> str: ...
+
+    def subscribe(
+        self,
+        capacity: int = 64,
+        max_item_bytes: int = 1_048_576,
+        overload: str = "drop_oldest",
+        topics: tuple[str, ...] = (),
+        *,
+        replay_history: bool = False,
+        from_record_sequence: int | None = None,
+    ) -> PluginEventSubscriptionService: ...
+
 __all__ = (
     "CONTROL_AUDIT_SERVICE_ID",
     "CONTROL_AUDIT_SERVICE_KEY",
@@ -85,5 +155,9 @@ __all__ = (
     "RUN_OUTPUT_SERVICE_ID",
     "RUN_OUTPUT_SERVICE_KEY",
     "ControlAuditService",
+    "EventSubscribeService",
+    "PluginEventSubscriptionService",
+    "RunLifecycleService",
+    "RunLifecycleSubscription",
     "ScopedControlAuditSubscription",
 )

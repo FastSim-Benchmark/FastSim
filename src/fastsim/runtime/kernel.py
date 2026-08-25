@@ -48,6 +48,7 @@ from .errors import (
     InvalidRuntimeStateError,
     MailboxFullError,
     MailboxSubmitTimeoutError,
+    RecordingHistoryUnavailableError,
     RequiredObservationError,
     RuntimeFailedError,
     RuntimeGenerationChangedError,
@@ -75,6 +76,7 @@ from .tickets import RuntimeTicket
 from .world_state import WorldStateFieldSchema, WorldStateHub, WorldStateSnapshot, WorldStateValue
 
 T = TypeVar("T")
+_INHERIT_RECORD_SEQUENCE_ALLOCATOR = object()
 
 
 def _bounded_exception_text(error: BaseException) -> str:
@@ -136,6 +138,18 @@ class RuntimeEventSubscription:
             self._items.append(event)
             self._condition.notify()
 
+    def _bootstrap(self, events: tuple[RuntimeEvent, ...]) -> None:
+        with self._condition:
+            if self._closed or self._items:
+                raise RuntimeError("runtime event subscription cannot be bootstrapped")
+            if len(events) > self._capacity:
+                raise RecordingHistoryUnavailableError(
+                    "runtime event replay exceeds subscription capacity"
+                )
+            self._items.extend(events)
+            if events:
+                self._condition.notify_all()
+
     def get(self, timeout: float | None = None) -> RuntimeEvent:
         timeout = normalize_timeout(timeout, "runtime event subscription timeout")
         with self._condition:
@@ -179,6 +193,9 @@ class RuntimeKernel:
         run_id: str | None = None,
         authority_participants: Iterable[AuthorityParticipantSpec] = (),
         record_sequence_allocator: Callable[[], int] | None = None,
+        observation_record_sequence_allocator: Callable[[], int] | object | None = (
+            _INHERIT_RECORD_SEQUENCE_ALLOCATOR
+        ),
     ):
         if not isinstance(backend, RuntimeBackend):
             raise TypeError("backend does not implement RuntimeBackend")
@@ -192,6 +209,12 @@ class RuntimeKernel:
             raise TypeError("seed_hook must be callable")
         if record_sequence_allocator is not None and not callable(record_sequence_allocator):
             raise TypeError("record_sequence_allocator must be callable or None")
+        if observation_record_sequence_allocator is _INHERIT_RECORD_SEQUENCE_ALLOCATOR:
+            observation_allocator = record_sequence_allocator
+        elif observation_record_sequence_allocator is None or callable(observation_record_sequence_allocator):
+            observation_allocator = observation_record_sequence_allocator
+        else:
+            raise TypeError("observation_record_sequence_allocator must be callable or None")
         self._seed_hook = seed_hook
         self._physics_dt = self._plan_physics_dt(plan)
         self._thread_name = thread_name or f"fastsim-authority-{id(self):x}"
@@ -239,6 +262,8 @@ class RuntimeKernel:
         self._submission_sequence = 0
         self._execution_sequence = 0
         self._events: deque[RuntimeEvent] = deque(maxlen=self._options.event_history_capacity)
+        self._event_history_evicted = False
+        self._event_history_evicted_record_sequence = 0
         self._event_subscriptions: set[RuntimeEventSubscription] = set()
         self._event_stream_closed = False
         self._callbacks: list[_RegisteredCallback] = []
@@ -248,7 +273,7 @@ class RuntimeKernel:
         self.observations = ObservationHub(
             self._options.observation_history_capacity,
             run_id=self._run_id,
-            record_sequence_allocator=record_sequence_allocator,
+            record_sequence_allocator=observation_allocator,
         )
         self.world_state = WorldStateHub(
             self._options.observation_history_capacity,
@@ -370,8 +395,21 @@ class RuntimeKernel:
 
         return self._committed_ticks.latest
 
-    def subscribe_events(self, capacity: int = 64) -> RuntimeEventSubscription:
-        subscription = RuntimeEventSubscription(capacity)
+    def subscribe_events(
+        self,
+        capacity: int = 64,
+        *,
+        replay_history: bool = False,
+        from_record_sequence: int | None = None,
+    ) -> RuntimeEventSubscription:
+        if type(replay_history) is not bool:
+            raise TypeError("replay_history must be boolean")
+        if from_record_sequence is not None and (
+            type(from_record_sequence) is not int or from_record_sequence <= 0
+        ):
+            raise ValueError("from_record_sequence must be a positive exact integer or None")
+        if from_record_sequence is not None and not replay_history:
+            raise ValueError("from_record_sequence requires replay_history=True")
         with self._event_lock:
             if self._event_stream_closed or self.state in {
                 RuntimeState.FAILED,
@@ -380,6 +418,30 @@ class RuntimeKernel:
             }:
                 raise RuntimeError("runtime event stream is closed")
             self._event_subscriptions = {item for item in self._event_subscriptions if not item.closed}
+            subscription = RuntimeEventSubscription(capacity)
+            if replay_history:
+                if self._record_sequence_allocator is None:
+                    if from_record_sequence is not None:
+                        raise RecordingHistoryUnavailableError(
+                            "runtime event source has no ordered capture sequence"
+                        )
+                    if self._event_history_evicted:
+                        raise RecordingHistoryUnavailableError(
+                            "runtime event replay prefix has been evicted"
+                        )
+                    replay = tuple(self._events)
+                else:
+                    first = 1 if from_record_sequence is None else from_record_sequence
+                    if self._event_history_evicted_record_sequence >= first:
+                        raise RecordingHistoryUnavailableError(
+                            "runtime event ordered replay prefix has been evicted"
+                        )
+                    replay = tuple(
+                        event
+                        for event in self._events
+                        if event.record_sequence is not None and event.record_sequence >= first
+                    )
+                subscription._bootstrap(replay)
             self._event_subscriptions.add(subscription)
         return subscription
 
@@ -1791,6 +1853,14 @@ class RuntimeKernel:
                     else self._record_sequence_allocator()
                 ),
             )
+            if len(self._events) == self._events.maxlen:
+                evicted = self._events[0]
+                self._event_history_evicted = True
+                if evicted.record_sequence is not None:
+                    self._event_history_evicted_record_sequence = max(
+                        self._event_history_evicted_record_sequence,
+                        evicted.record_sequence,
+                    )
             self._events.append(event)
             subscriptions = tuple(live_subscriptions)
         for subscription in subscriptions:

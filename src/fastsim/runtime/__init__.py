@@ -35,6 +35,7 @@ from .errors import (
     ObservationMissingError,
     ObservationSchemaError,
     ObservationStaleError,
+    RecordingHistoryUnavailableError,
     RequiredObservationError,
     RuntimeCommandError,
     RuntimeFailedError,
@@ -92,6 +93,7 @@ from .recording import (
     CommittedTickEnvelope,
     RecordingCaptureContext,
     RecordingSequencer,
+    RecordingSource,
 )
 from .service import (
     ObservationService,
@@ -184,7 +186,9 @@ __all__ = [
     "ProviderFailurePolicy",
     "ProviderLifecycleContext",
     "RecordingCaptureContext",
+    "RecordingHistoryUnavailableError",
     "RecordingSequencer",
+    "RecordingSource",
     "RequiredObservationError",
     "RuntimeBackend",
     "RuntimeCommandError",

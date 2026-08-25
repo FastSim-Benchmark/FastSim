@@ -89,6 +89,10 @@ class RuntimeInvariantError(RuntimeKernelError):
     """The backend violated a required tick or lifecycle invariant."""
 
 
+class RecordingHistoryUnavailableError(RuntimeKernelError):
+    """A requested ordered-capture bootstrap prefix is no longer complete."""
+
+
 class AuthorityParticipantError(RuntimeKernelError):
     """Base class for trusted authority-participant failures."""
 
