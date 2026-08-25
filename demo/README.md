@@ -16,7 +16,7 @@ Fundamentals cases 01, 11, and 16 and the default `main.py` path in Components c
 do not start a native simulator. Components case 07 additionally offers an explicit
 visible Isaac Particle Fluid run. Native Isaac cases use this current stack:
 
-- FastSim `0.1.0a3`;
+- FastSim `0.1.0a4`;
 - UniRoboSim Core `0.10.0`;
 - UniRoboSim Isaac Lab Adapter `0.10.1`;
 - Isaac Lab 3.0 / Isaac Sim 6.0 in their compatible Python 3.12 environment;

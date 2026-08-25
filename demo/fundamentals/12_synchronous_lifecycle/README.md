@@ -9,7 +9,7 @@ application lifecycle operations.
 ## Prerequisites
 
 - Python 3.11
-- FastSim `0.1.0a3`
+- FastSim `0.1.0a4`
 - UniRoboSim Core `0.10.0`
 - UniRoboSim Isaac Lab adapter `0.10.1`
 - A working Isaac Lab 3.0 / Isaac Sim 6.0 installation

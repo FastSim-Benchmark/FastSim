@@ -9,7 +9,7 @@ Isaac Lab 计划。它不会启动仿真器。
 ## 环境要求
 
 - Python 3.11 或 3.12
-- FastSim `0.1.0a3`
+- FastSim `0.1.0a4`
 - UniRoboSim Core `0.10.0`
 - 这个纯编译示例不需要原生仿真器
 

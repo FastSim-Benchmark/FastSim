@@ -15,7 +15,7 @@ screenshot does not satisfy this level.
 ## Prerequisites
 
 - Isaac Lab 3.0 and Isaac Sim 6.0 in their compatible Python 3.12 environment.
-- FastSim `0.1.0a3`, `unirobosim==0.10.0`, and
+- FastSim `0.1.0a4`, `unirobosim==0.10.0`, and
   `unirobosim-isaaclab==0.10.1` installed there.
 - Pillow (`python -m pip install Pillow`) only for encoding returned RGB bytes as PNG.
 - A working NVIDIA GPU and display. Run this acceptance with the native application

@@ -11,7 +11,7 @@ FastSim 可以暂时停止物理推进而不销毁后端世界。这是交互式
 
 ## 前置条件
 
-- 同一 Python 3.12 环境中的 FastSim `0.1.0a3`、UniRoboSim Core `0.10.0` 和
+- 同一 Python 3.12 环境中的 FastSim `0.1.0a4`、UniRoboSim Core `0.10.0` 和
   `unirobosim-isaaclab==0.10.1`。
 - Isaac Lab 3.0 / Isaac Sim 6.0、NVIDIA GPU 和可用的显示环境。
 

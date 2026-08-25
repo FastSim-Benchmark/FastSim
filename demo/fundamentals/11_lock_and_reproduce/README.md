@@ -19,7 +19,7 @@ The lock is generated output. Do not edit it by hand.
 ## Prerequisites
 
 - Python 3.11 or 3.12
-- FastSim `0.1.0a3`
+- FastSim `0.1.0a4`
 - No simulator is started by this example
 
 From this directory, run:
