@@ -98,6 +98,32 @@ scenario:
 目录 identity。编译器会在 plan 中把无版本请求固定为
 `object://fastsim/component-demo-cube@1.0.0`。
 
+## `enabled` 是什么意思
+
+所有场景实体都支持 `enabled: true` 或 `enabled: false`。像本案例一样省略该字段时，
+默认值是 `true`。
+
+```yaml
+objects:
+  optional_cube:
+    use: object://fastsim/component-demo-cube
+    enabled: false
+```
+
+设置为 `enabled: false` 后，FastSim 仍会解析并校验组件，并在 Scenario、
+`ExecutionPlan` 和 Run Lock 中保留完整实体声明。因此，读取 Scenario 的插件仍能知道
+这个实体被声明过，但当前处于关闭状态。不过在 Runtime 阶段，FastSim 不会把它投影到
+UniRoboSim 物理世界：
+
+- 不会创建对应的原生物体、铰接体、机器人、环境、流体或传感器；
+- 不会产生实时物理、渲染或传感器状态，也不能作为控制目标；
+- 不会进入实时规划几何，也不能作为要求实体已启用的默认机器人或 Mount 目标。
+
+它是编译场景时的开关，不是运行过程中的动态显隐或暂停命令。修改该值需要生成新的
+Plan，并启动新的应用组合；普通 Runtime Reset 仍然使用原来的 Plan，不会改变它。该
+开关也不会跳过配置编译阶段的 Manifest 和资源解析。一个可复用 Scenario 需要保留
+可选实体时可以使用它；如果连组件和资源都不应解析，则应从场景配置中彻底删除该实体。
+
 ## 阅读 `main.py`
 
 1. `Path(__file__).with_name("run.yaml")` 从脚本位置寻找相邻 Run，不依赖当前工作目录。
@@ -114,13 +140,41 @@ scenario:
 cd demo/components/01_loading_pipeline
 fastsim config validate run.yaml --json
 fastsim config expand run.yaml
-fastsim config explain run.yaml scenario.scene.objects.cube.use
+fastsim config explain run.yaml scenario.scene.objects.cube.component.identity
 fastsim config lock run.yaml --output run.lock.yaml
 fastsim config verify-lock run.lock.yaml --json
 python main.py
 ```
 
-`lock` 会创建本地生成文件；完成练习后可安全删除。
+`config explain` 查询的是编译后的有效 Plan。仅用于编写阶段的 `use` 此时已经完成解析，
+所以有效路径是 `component.identity`；选中的 `version` 和 `variant` 位于同一个
+`component` 映射中。
+
+## `run.lock.yaml` 是什么
+
+`run.yaml` 是便于人编写的仿真意图，其中可以选择 Registry 的 stable 组件、继承
+Manifest 默认值并使用资源 URI。`fastsim config lock` 会先编译这些意图，再把精确结果
+写成生成的快照，其中包括：
+
+- 完整且不可变的 `ExecutionPlan`，包括后端、Runtime 参数、Seed、实体、插件和 Plan
+  摘要；
+- 每个组件的精确 identity、版本、后端 Variant 和 Manifest 摘要；
+- 每个已解析资源的位置和 SHA-256 摘要；
+- 保护规范化 Plan 与资源位置列表的 `lock_digest`。
+
+`fastsim config verify-lock` 会检查 Lock 结构与摘要，并逐个读取本地资源，确认文件字节
+仍与记录一致。使用 `fastsim run run.yaml --lock run.lock.yaml` 启动时，还会重新编译
+`run.yaml`；如果当前有效 Plan 与已接受的 Lock 不一致，就会拒绝启动。因此 stable 版本
+变化、Pose 被修改、后端 Variant 不同或资产内容变化都会显式失败，而不会悄悄改变实验。
+
+Run Lock **不会**冻结原生仿真器、Provider 包、GPU 驱动、操作系统，也不能冻结外部
+模型或硬件服务的行为。正式生产时仍需在证据中单独记录这些版本。
+
+请把 Lock 当作生成的验收证据，而不是第二份需要手工编辑的配置。只有明确接受配置
+变化后才重新生成。本教程会忽略 `run.lock.yaml`，练习后可以删除；正式数据生产则应将
+它与本次 Run 的输出和来源信息一起归档。对外发布前还应检查其中的本地资源路径。
+
+案例 12 会进一步展示一个多文件组件，并校验它锁定的全部资源。
 
 ## 预期输出
 

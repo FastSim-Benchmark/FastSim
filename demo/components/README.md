@@ -83,6 +83,17 @@ A Scenario component is the deliberate exception to the leaf rule: its
 boundary. A Plugin is a separately installed code component and follows the Plugin
 runtime contract rather than the asset-authoring path taught here.
 
+## `enabled: false` versus removing an entity
+
+All scene entity kinds default to `enabled: true`. A disabled entity remains resolved,
+validated, and recorded in the Scenario, ExecutionPlan, and Lock, but it is omitted
+from the Runtime physical projection. It is not spawned and has no live control,
+observation, sensor, or planning-geometry presence. This is useful for optional
+members of a reusable Scenario, but it is not a dynamic visibility switch and does
+not avoid compile-time Manifest/resource resolution. Remove the declaration entirely
+if the component should not be resolved at all. See
+[case 01](01_loading_pipeline/README.md#what-enabled-means) for the full boundary.
+
 ## Manifest anatomy
 
 | Field | Responsibility |
@@ -126,5 +137,18 @@ python main.py
 These commands verify project discovery, Registry resolution, manifest integrity,
 backend variant selection, trusted resource access, defaults, parameters, and the
 final immutable plan without paying simulator startup cost.
+
+## Run locks in one paragraph
+
+`fastsim config lock run.yaml --output run.lock.yaml` records the exact compiled Plan,
+component releases, backend Variants, resolved resource locations, and content
+digests. `fastsim config verify-lock run.lock.yaml` detects changed Lock content,
+missing resources, and changed resource bytes. `fastsim run run.yaml --lock
+run.lock.yaml` additionally requires the current Run to compile to that exact Plan
+before starting. A Lock is generated acceptance evidence; it does not replace the
+human-written Run or environment records for the simulator, Provider, driver, and
+external services. [Case 01](01_loading_pipeline/README.md#what-runlockyaml-is)
+explains the lifecycle, and [case 12](12_resource_bundle_and_integrity/README.md)
+demonstrates multi-resource integrity.
 
 Next: [01 — Follow the loading pipeline](01_loading_pipeline/README.md).

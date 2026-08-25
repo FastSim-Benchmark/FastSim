@@ -200,12 +200,41 @@ def test_documented_demo_cli_commands_match_the_current_parser() -> None:
             parser.parse_args(command)
 
 
+def test_documented_component_explain_commands_execute() -> None:
+    environment = os.environ.copy()
+    environment["PYTHONPATH"] = str(ROOT / "src")
+    commands: set[tuple[Path, tuple[str, ...]]] = set()
+    for readme in sorted(COMPONENT_CASES.glob("[0-9][0-9]_*/README*.md")):
+        for line in readme.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if stripped.startswith("fastsim config explain "):
+                commands.add((readme.parent, tuple(shlex.split(stripped)[1:])))
+
+    assert commands
+    failures: dict[str, str] = {}
+    for case, command in sorted(commands, key=lambda item: (str(item[0]), item[1])):
+        result = subprocess.run(
+            [sys.executable, "-m", "fastsim.cli", *command],
+            cwd=case,
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if result.returncode != 0:
+            key = f"{case.relative_to(ROOT)}: fastsim {' '.join(command)}"
+            failures[key] = result.stdout + result.stderr
+    assert failures == {}
+
+
 def test_demo_is_retained_by_source_and_wheel_build_configuration() -> None:
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     build = project["tool"]["hatch"]["build"]
     assert "/demo/fundamentals/*/output/" in build["exclude"]
     assert "/demo/fundamentals/06_camera_rgb_screenshot/overview-1280x720.png" in build["exclude"]
     assert "/demo/components/*/output/" in build["exclude"]
+    assert "/demo/**/*.lock.yaml" in build["exclude"]
     targets = build["targets"]
     assert "/demo" in targets["sdist"]["include"]
     assert targets["wheel"]["shared-data"]["demo"] == "share/fastsim/demo"

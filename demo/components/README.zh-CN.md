@@ -78,6 +78,15 @@ Scenario 组件是叶子规则的明确例外：它的 `defaults.scene` 可以�
 因为 Scenario 本身就是组合边界。Plugin 是需要单独安装的代码组件，遵循 Plugin
 Runtime 契约，不属于本路径讲解的资产编写逻辑。
 
+## `enabled: false` 与删除实体的区别
+
+所有场景实体类型都默认使用 `enabled: true`。关闭后的实体仍会被解析、校验，并记录在
+Scenario、ExecutionPlan 和 Lock 中，但不会进入 Runtime 物理投影，因此不会生成原生
+实体，也没有实时控制、观测、传感器或规划几何状态。它适合在可复用 Scenario 中保留
+可选实体，但不是动态显隐开关，也不会省掉编译阶段的 Manifest 和资源解析。如果连
+组件都不应解析，应从配置中彻底删除实体声明。完整边界见
+[案例 01](01_loading_pipeline/README.zh-CN.md#enabled-是什么意思)。
+
 ## Manifest 结构
 
 | 字段 | 职责 |
@@ -117,5 +126,15 @@ python main.py
 
 这些命令不支付仿真器启动成本，就能验证 Project 发现、Registry 解析、manifest
 完整性、后端 variant、可信资源、默认值、参数以及最终不可变 Plan。
+
+## 用一段话理解 Run Lock
+
+`fastsim config lock run.yaml --output run.lock.yaml` 会记录精确的编译 Plan、组件版本、
+后端 Variant、已解析资源位置和内容摘要；`fastsim config verify-lock run.lock.yaml` 能发现
+Lock 内容变化、资源缺失或文件字节变化；`fastsim run run.yaml --lock run.lock.yaml` 还会
+要求当前 Run 编译成完全相同的 Plan 后才允许启动。Lock 是生成的验收证据，不替代人工
+编写的 Run，也不替代原生仿真器、Provider、驱动和外部服务的环境版本记录。
+[案例 01](01_loading_pipeline/README.zh-CN.md#runlockyaml-是什么)讲解完整生命周期，
+[案例 12](12_resource_bundle_and_integrity/README.zh-CN.md)演示多资源完整性校验。
 
 下一步：[01 — 跟踪组件加载链路](01_loading_pipeline/README.zh-CN.md)。

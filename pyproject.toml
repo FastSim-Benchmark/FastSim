@@ -43,6 +43,7 @@ exclude = [
   "/demo/fundamentals/*/output/",
   "/demo/fundamentals/06_camera_rgb_screenshot/overview-1280x720.png",
   "/demo/components/*/output/",
+  "/demo/**/*.lock.yaml",
   "/demo/**/__pycache__/",
   "/demo/**/*.pyc",
   "/demo/**/*.pyo",

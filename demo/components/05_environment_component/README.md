@@ -91,11 +91,14 @@ The script reads metadata only; importing `fastsim.config` does not boot Isaac S
 cd demo/components/05_environment_component
 fastsim config validate run.yaml --json
 fastsim config expand run.yaml
-fastsim config explain run.yaml scenario.scene.environment.use
+fastsim config explain run.yaml scenario.scene.environment.component.identity
 fastsim config lock run.yaml --output run.lock.yaml
 fastsim config verify-lock run.lock.yaml --json
 python main.py
 ```
+
+As in case 01, `explain` reads the compiled effective plan. The source `use` selector
+has become `component.identity`, `component.version`, and `component.variant`.
 
 ## Expected output
 

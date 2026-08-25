@@ -85,11 +85,14 @@ scenario:
 cd demo/components/05_environment_component
 fastsim config validate run.yaml --json
 fastsim config expand run.yaml
-fastsim config explain run.yaml scenario.scene.environment.use
+fastsim config explain run.yaml scenario.scene.environment.component.identity
 fastsim config lock run.yaml --output run.lock.yaml
 fastsim config verify-lock run.lock.yaml --json
 python main.py
 ```
+
+与案例 01 相同，`explain` 读取编译后的有效 Plan。源配置中的 `use` 选择器已经变为
+`component.identity`、`component.version` 和 `component.variant`。
 
 ## 预期输出
 

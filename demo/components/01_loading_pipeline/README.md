@@ -103,6 +103,35 @@ scenario:
 portable catalog identity. The compiler rewrites the unversioned request to the
 exact release `object://fastsim/component-demo-cube@1.0.0` in the plan.
 
+## What `enabled` means
+
+Every scene entity supports `enabled: true` or `enabled: false`. Omitting the field,
+as this Run does, means `true`.
+
+```yaml
+objects:
+  optional_cube:
+    use: object://fastsim/component-demo-cube
+    enabled: false
+```
+
+With `enabled: false`, FastSim still resolves and validates the component and keeps
+the complete entity declaration in the Scenario, `ExecutionPlan`, and Run Lock. A
+Scenario-reading plugin can therefore see that the entity was declared and disabled.
+At Runtime, however, FastSim excludes it from the UniRoboSim physical projection:
+
+- no native object, articulation, robot, environment, fluid, or sensor is created;
+- it has no live physics/render/sensor state and is not a control target;
+- it is absent from live planning geometry and cannot be a default robot or mount
+  target that requires an enabled entity.
+
+This is a compile-time scene switch, not a dynamic visibility or pause command.
+Changing it requires compiling a new Plan and starting a new application composition;
+an ordinary Runtime reset continues to use the existing Plan. It also does not skip
+Manifest/resource resolution during configuration compilation. Use it when one
+reusable Scenario needs optional entities; remove the entity entirely when even its
+component and resources should not be resolved.
+
 ## Read `main.py`
 
 1. `Path(__file__).with_name("run.yaml")` locates the sibling Run from any current
@@ -121,13 +150,47 @@ Only public `fastsim.config` API is used.
 cd demo/components/01_loading_pipeline
 fastsim config validate run.yaml --json
 fastsim config expand run.yaml
-fastsim config explain run.yaml scenario.scene.objects.cube.use
+fastsim config explain run.yaml scenario.scene.objects.cube.component.identity
 fastsim config lock run.yaml --output run.lock.yaml
 fastsim config verify-lock run.lock.yaml --json
 python main.py
 ```
 
-`lock` creates a generated local file; it is safe to remove after the exercise.
+`config explain` queries the compiled effective plan. The authoring-only `use` field
+has already been resolved there, so its effective path is `component.identity`; the
+selected `version` and `variant` are available beside it under `component`.
+
+## What `run.lock.yaml` is
+
+`run.yaml` is the human-written intent. It may select a Registry's stable component,
+inherit Manifest defaults, and use resource URIs. `fastsim config lock` compiles that
+intent and writes a generated snapshot of the exact result:
+
+- the complete immutable `ExecutionPlan`, including backend, runtime values, seed,
+  entities, plugins, and the Plan digest;
+- each selected component's exact identity, version, backend Variant, and Manifest
+  digest;
+- every resolved resource location and its SHA-256 digest;
+- a `lock_digest` protecting the canonical Plan and resource-location list.
+
+`fastsim config verify-lock` checks the Lock structure and digests, then reads every
+listed local resource and confirms that its bytes still match. Starting with
+`fastsim run run.yaml --lock run.lock.yaml` also recompiles `run.yaml` and refuses to
+start if the current effective Plan differs from the accepted Lock. A changed stable
+release, edited pose, different backend Variant, or modified asset therefore fails
+explicitly instead of silently changing an experiment.
+
+A Run Lock does **not** freeze the native simulator, Provider package, GPU driver,
+operating system, or behavior of an external model/device service. Record those
+versions separately with production evidence.
+
+Treat the Lock as generated evidence, not a second configuration to edit. Regenerate
+it only after deliberately accepting a configuration change. This tutorial ignores
+`run.lock.yaml`, so it is safe to delete after the exercise. For an accepted data run,
+archive it with that Run's outputs and provenance; review local resource paths before
+publishing it outside your environment.
+
+Case 12 shows a multi-file component and verifies all of its locked resources.
 
 ## Expected output
 
