@@ -2777,6 +2777,7 @@ def materialize_plugin_requirements(
     control_discovery: dict[str, str],
     control_capable: bool,
     bindings: dict[str, str],
+    default_robot: str | None,
     scene: dict[str, Any],
     scenario_sections: frozenset[str],
     artifacts: dict[str, dict[str, Any]],
@@ -2805,12 +2806,13 @@ def materialize_plugin_requirements(
     compiled_observation_demand = _materialize_plugin_observation_demand(
         config,
         observation_demand,
+        default_robot=default_robot,
         scene=scene,
         path=path,
         diagnostics=diagnostics,
     )
     observation_channels = (
-        _discover_plugin_observation_channels(scene)
+        _discover_plugin_observation_channels(scene, default_robot=default_robot)
         if compiled_observation_demand is None
         else compiled_observation_demand
     )
@@ -2868,13 +2870,14 @@ def _materialize_plugin_observation_demand(
     config: dict[str, Any],
     declaration: dict[str, Any] | None,
     *,
+    default_robot: str | None,
     scene: dict[str, Any],
     path: str,
     diagnostics: list[Diagnostic],
 ) -> list[str] | None:
     if declaration is None:
         return None
-    catalog = _scene_observation_channel_descriptors(scene)
+    catalog = _scene_observation_channel_descriptors(scene, default_robot=default_robot)
     selected: set[str] = set()
     for index, selector in enumerate(declaration.get("selectors", ())):
         if not isinstance(selector, str):
@@ -2942,7 +2945,11 @@ def _materialize_plugin_observation_demand(
     return sorted(selected)
 
 
-def _scene_observation_channel_descriptors(scene: dict[str, Any]) -> dict[str, dict[str, Any]]:
+def _scene_observation_channel_descriptors(
+    scene: dict[str, Any],
+    *,
+    default_robot: str | None,
+) -> dict[str, dict[str, Any]]:
     descriptors: dict[str, dict[str, Any]] = {}
     for group in sorted(_ENTITY_GROUPS_BY_KIND.values()):
         group_value = scene.get(group)
@@ -2966,6 +2973,7 @@ def _scene_observation_channel_descriptors(scene: dict[str, Any]) -> dict[str, d
                     and isinstance(descriptor, dict)
                 ):
                     descriptors[f"{qualified}.{channel}"] = descriptor
+    descriptors.update(_default_robot_joint_observation_descriptors(scene, default_robot=default_robot))
     return descriptors
 
 
@@ -2992,7 +3000,7 @@ def _is_finite_numeric_non_media_channel(channel: str, descriptor: dict[str, Any
     return leaf not in {"rgb", "rgba", "depth", "normals", "segmentation"}
 
 
-def _discover_plugin_observation_channels(scene: dict[str, Any]) -> list[str]:
+def _discover_plugin_observation_channels(scene: dict[str, Any], *, default_robot: str | None) -> list[str]:
     channels: set[str] = set()
     for group in sorted(_ENTITY_GROUPS_BY_KIND.values()):
         group_value = scene.get(group)
@@ -3013,7 +3021,80 @@ def _discover_plugin_observation_channels(scene: dict[str, Any]) -> list[str]:
             for channel in declared:
                 if isinstance(channel, str) and _SCOPE_NAME_RE.fullmatch(channel) is not None:
                     channels.add(f"{name}.{channel}")
+    channels.update(_default_robot_joint_observation_descriptors(scene, default_robot=default_robot))
     return sorted(channels)
+
+
+def _default_robot_joint_observation_descriptors(
+    scene: dict[str, Any],
+    *,
+    default_robot: str | None,
+) -> dict[str, dict[str, Any]]:
+    """Mirror the canonical providers emitted by the UniRoboSim projection.
+
+    The alias is safe only after the compiler has selected an enabled
+    ``control.default_robot``.  In particular, this helper never picks the
+    first robot in a multi-robot scene and never treats a non-robot
+    articulation as the implicit ``robot`` provider.
+    """
+
+    if not isinstance(default_robot, str):
+        return {}
+    robots = scene.get("robots")
+    robot = robots.get(default_robot) if isinstance(robots, dict) else None
+    if not isinstance(robot, dict) or not robot.get("enabled", True):
+        return {}
+    semantics = robot.get("semantics")
+    if not isinstance(semantics, dict):
+        return {}
+    joints = semantics.get("joints")
+    units = semantics.get("joint_units")
+    if (
+        not isinstance(joints, list)
+        or not joints
+        or any(not isinstance(joint, str) or _SCOPE_NAME_RE.fullmatch(joint) is None for joint in joints)
+        or len(set(joints)) != len(joints)
+        or not isinstance(units, dict)
+        or set(units) != set(joints)
+    ):
+        return {}
+    position_units = [units[joint] for joint in joints]
+    if any(unit not in {"m", "rad"} for unit in position_units):
+        return {}
+
+    common = {"dtype": "float64", "frame": "none"}
+    if len(set(position_units)) == 1:
+        position_unit = position_units[0]
+        return {
+            "robot.joint_position": {
+                **common,
+                "schema": "robot.joint-position@1",
+                "shape": [len(joints)],
+                "unit": position_unit,
+            },
+            "robot.joint_velocity": {
+                **common,
+                "schema": "robot.joint-velocity@1",
+                "shape": [len(joints)],
+                "unit": f"{position_unit}/s",
+            },
+        }
+
+    descriptors: dict[str, dict[str, Any]] = {}
+    for joint, position_unit in zip(joints, position_units, strict=True):
+        descriptors[f"robot.joint_position.{joint}"] = {
+            **common,
+            "schema": "robot.joint-position-axis@1",
+            "shape": [1],
+            "unit": position_unit,
+        }
+        descriptors[f"robot.joint_velocity.{joint}"] = {
+            **common,
+            "schema": "robot.joint-velocity-axis@1",
+            "shape": [1],
+            "unit": f"{position_unit}/s",
+        }
+    return descriptors
 
 
 def compile_plugin_access(

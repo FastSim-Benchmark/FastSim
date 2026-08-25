@@ -1982,6 +1982,7 @@ class ConfigCompiler:
                 control_discovery=semantics["control"],
                 control_capable=semantics["control_capable"],
                 bindings=bindings,
+                default_robot=control.get("default_robot"),
                 scene=scene,
                 scenario_sections=scenario_sections,
                 artifacts=artifacts,
