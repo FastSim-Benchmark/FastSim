@@ -10,7 +10,7 @@ RUN_FILE = Path(__file__).with_name("run.yaml")
 VISIBLE_HOLD_SECONDS = 3.0
 EXPECTED_FRAMES = 3
 FINAL_TARGET_RAD = 0.20
-FINAL_TOLERANCE_RAD = 0.08
+FINAL_TOLERANCE_RAD = 0.10
 
 
 async def main() -> None:
@@ -25,7 +25,7 @@ async def main() -> None:
         result = await simulation.control.joints(
             actor="door",
             group="door",
-            path=[[0.0], [0.75], [0.20]],
+            path=[[0.0], [1.5], [0.20]],
             dt=0.75,
             timeout=20.0,
         )

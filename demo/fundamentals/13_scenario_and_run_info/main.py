@@ -20,8 +20,8 @@ async def main() -> None:
         print(f"Plan digest: {info.plan_digest}")
         print(f"Scenario digest: {scenario.digest}")
         print(f"Scene sections: {sorted(scenario.scene)}")
-        print(f"Behavior contract: {scenario.behavior['contract']}")
-        print(f"Evaluation contract: {scenario.evaluation['contract']}")
+        print(f"Behavior custom config: {scenario.behavior['plugin_custom_test']}")
+        print(f"Evaluation custom config: {scenario.evaluation['plugin_custom_test']}")
 
 
 if __name__ == "__main__":

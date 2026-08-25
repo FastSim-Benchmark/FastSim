@@ -24,10 +24,7 @@ scenario:
           quat_xyzw: [0.0, 0.0, 0.0, 1.0]
 
   behavior:
-    contract: tutorial.joint-sequence/1
-    actor: arm
-    target_joint_rad: [0.4, -0.2]
+    plugin_custom_test: this_is_a_custom_behavior_config
 
   evaluation:
-    contract: tutorial.final-joint-error/1
-    max_abs_error_rad: 0.05
+    plugin_custom_test: this_is_a_custom_evaluation_config

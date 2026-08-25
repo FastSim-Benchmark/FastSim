@@ -44,8 +44,8 @@ info = await simulation.run_info()
 manifest 可用这些字段准确标识数据来自哪一次仿真。
 
 ```python
-scenario.behavior['contract']
-scenario.evaluation['contract']
+scenario.behavior['plugin_custom_test']
+scenario.evaluation['plugin_custom_test']
 ```
 
 读取插件自己定义的配置，而不会让 FastSim 核心负责抓取、导航或评分语义。

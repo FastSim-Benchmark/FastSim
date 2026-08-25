@@ -47,8 +47,8 @@ digest. Logs and output manifests can use these fields to identify exactly
 which simulation produced a result.
 
 ```python
-scenario.behavior['contract']
-scenario.evaluation['contract']
+scenario.behavior['plugin_custom_test']
+scenario.evaluation['plugin_custom_test']
 ```
 
 Reads plugin-owned configuration without making FastSim responsible for
