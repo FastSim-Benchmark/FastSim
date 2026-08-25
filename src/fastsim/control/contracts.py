@@ -28,6 +28,7 @@ _UNIT = re.compile(r"^[A-Za-z][A-Za-z0-9*/^_.-]*$")
 _HARD_MAX_METADATA_DEPTH = 32
 _HARD_MAX_METADATA_ENTRIES = 65_536
 _HARD_MAX_STRING_BYTES = 1_048_576
+CONTROL_COMPLETION_BOUNDARY_SCHEMA_VERSION = "fastsim-control-completion-boundary/1"
 
 
 def _identifier(value: object, label: str) -> str:
@@ -923,6 +924,50 @@ class ChunkResult:
 
 
 @dataclass(frozen=True, slots=True)
+class ControlCompletionBoundaryReceipt:
+    """Proof that admitted control reached one complete terminal boundary.
+
+    Construction happens only on Runtime authority after every affected
+    ``ChunkResult`` has been synchronously offered to ``control.audit``.  It is
+    therefore a small coordination value, not a second control-event stream.
+    """
+
+    run_id: str
+    generation: int
+    sim_tick: int
+    sim_time_s: float
+    queued_cancelled: int
+    active_cancelled: int
+    held_resource_count: int
+    terminal_result_count: int
+    last_audit_sequence: int
+    schema_version: str = CONTROL_COMPLETION_BOUNDARY_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        _identifier(self.run_id, "completion-boundary run ID")
+        _integer(self.generation, "completion-boundary generation", minimum=1)
+        _integer(self.sim_tick, "completion-boundary tick")
+        object.__setattr__(
+            self,
+            "sim_time_s",
+            _finite(self.sim_time_s, "completion-boundary simulation time", minimum=0.0),
+        )
+        queued = _integer(self.queued_cancelled, "completion-boundary queued count")
+        active = _integer(self.active_cancelled, "completion-boundary active count")
+        held = _integer(self.held_resource_count, "completion-boundary held-resource count")
+        terminal = _integer(self.terminal_result_count, "completion-boundary terminal-result count")
+        _integer(self.last_audit_sequence, "completion-boundary audit sequence")
+        if terminal != queued + active:
+            raise ControlValidationError(
+                "completion-boundary terminal-result count must equal queued plus active cancellations"
+            )
+        if active == 0 and held != 0:
+            raise ControlValidationError("a completion boundary without active chunks cannot hold resources")
+        if self.schema_version != CONTROL_COMPLETION_BOUNDARY_SCHEMA_VERSION:
+            raise ControlValidationError("unsupported control completion-boundary schema")
+
+
+@dataclass(frozen=True, slots=True)
 class ControlEvent:
     sequence: int
     kind: ControlEventKind
@@ -1300,6 +1345,7 @@ def uniform_track(
 
 
 __all__ = (
+    "CONTROL_COMPLETION_BOUNDARY_SCHEMA_VERSION",
     "ActuatorResource",
     "AppliedControlFrame",
     "AppliedFrameRecord",
@@ -1314,6 +1360,7 @@ __all__ = (
     "CompletionPolicy",
     "ControlCapabilityProvider",
     "ControlChunk",
+    "ControlCompletionBoundaryReceipt",
     "ControlContext",
     "ControlEvent",
     "ControlEventKind",

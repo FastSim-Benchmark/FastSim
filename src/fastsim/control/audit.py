@@ -431,6 +431,13 @@ class ControlAuditHub:
         return self._published_count
 
     @property
+    def last_sequence(self) -> int:
+        """Return the last synchronously published source sequence, or zero."""
+
+        with self._publish_lock:
+            return self._sequence
+
+    @property
     def closed(self) -> bool:
         with self._lock:
             return self._closed

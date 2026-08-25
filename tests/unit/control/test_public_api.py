@@ -12,9 +12,11 @@ def test_public_control_exports_are_unique_and_resolvable() -> None:
     assert control.ControlChunkExecutor.__module__ == "fastsim.control.executor"
     assert control.ControlChunkExecutorOptions.__module__ == "fastsim.control.executor"
     assert service_module.ControlChunkExecutorPort.__module__ == "fastsim.control.service"
+    assert service_module.ControlCompletionBoundaryPort.__module__ == "fastsim.control.service"
     assert "ControlChunkExecutor" in executor_module.__all__
     assert "ControlChunkExecutorOptions" in executor_module.__all__
     assert "ControlChunkExecutorPort" in service_module.__all__
+    assert "ControlCompletionBoundaryPort" in service_module.__all__
     legacy_name = "Task" + "Executor"
     assert not hasattr(control, legacy_name)
     assert not hasattr(executor_module, legacy_name)

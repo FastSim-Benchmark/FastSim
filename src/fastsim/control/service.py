@@ -24,6 +24,7 @@ from .contracts import (
     ActuatorResource,
     ChunkResult,
     ControlChunk,
+    ControlCompletionBoundaryReceipt,
     ControlContext,
     ResourceGroupId,
     ResourceSet,
@@ -201,6 +202,15 @@ class ControlChunkExecutorPort(Protocol):
     ) -> ControlRequest[ChunkTicket]: ...
 
     def request_close(self) -> ControlRequest[None]: ...
+
+
+@runtime_checkable
+class ControlCompletionBoundaryPort(Protocol):
+    """Additive trusted seam implemented by completion-aware executors."""
+
+    def request_completion_boundary(
+        self,
+    ) -> ControlRequest[ControlOperationTicket[ControlCompletionBoundaryReceipt]]: ...
 
 
 class ControlPolicyFactory:
@@ -569,8 +579,24 @@ class ControlService:
 
         return self.audit_hub.subscriber_count
 
+    @property
+    def audit_sequence(self) -> int:
+        """Return the trusted last control-audit source sequence, or zero."""
+
+        return self.audit_hub.last_sequence
+
     def start(self, timeout: float | None = None) -> None:
         self._executor.request_start().result(timeout)
+
+    def request_completion_boundary(
+        self,
+    ) -> ControlRequest[ControlOperationTicket[ControlCompletionBoundaryReceipt]]:
+        """Atomically close control admission and request its terminal cut."""
+
+        executor = self._executor
+        if not isinstance(executor, ControlCompletionBoundaryPort):
+            raise ControlValidationError("control completion boundary is unavailable")
+        return executor.request_completion_boundary()
 
     async def start_async(self, timeout: float | None = None) -> None:
         await self._executor.request_start().async_result(timeout)
@@ -991,6 +1017,7 @@ __all__ = (
     "BoundControlService",
     "ChunkAdmission",
     "ControlChunkExecutorPort",
+    "ControlCompletionBoundaryPort",
     "ControlPolicyFactory",
     "ControlService",
     "ControlSession",

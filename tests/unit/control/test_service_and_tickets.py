@@ -177,6 +177,13 @@ def test_bound_service_has_fixed_policy_surface_and_plugin_service_facade() -> N
     assert not hasattr(bound, "policy")
 
 
+def test_completion_boundary_is_an_additive_trusted_executor_capability() -> None:
+    service = ControlService(FakeExecutor())
+
+    with pytest.raises(ControlValidationError, match="completion boundary is unavailable"):
+        service.request_completion_boundary()
+
+
 def test_open_timeout_retains_request_and_later_recovers_same_session() -> None:
     executor = FakeExecutor()
     executor.open_future = Future()

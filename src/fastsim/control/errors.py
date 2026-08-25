@@ -90,6 +90,10 @@ class ControlRuntimeClosedError(ControlError):
     """The Runtime terminated before control work could finish."""
 
 
+class ControlRunCompletingError(ControlError):
+    """The Run completion gate no longer admits sessions or chunks."""
+
+
 class ControlBackendError(ControlError):
     """The narrow authority actuation port rejected or failed an application."""
 
@@ -132,6 +136,7 @@ _SIMPLE_PUBLIC_ERROR_TYPES = (
     ControlGenerationError,
     ControlLeaseError,
     ControlQueueFullError,
+    ControlRunCompletingError,
     ControlRuntimeClosedError,
     ControlSessionError,
     ControlTicketTimeoutError,
@@ -236,6 +241,7 @@ __all__ = (
     "ControlGenerationError",
     "ControlLeaseError",
     "ControlQueueFullError",
+    "ControlRunCompletingError",
     "ControlRuntimeClosedError",
     "ControlServiceError",
     "ControlSessionError",

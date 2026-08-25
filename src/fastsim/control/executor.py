@@ -54,6 +54,7 @@ from .contracts import (
     CompletionPolicy,
     ControlCapabilityProvider,
     ControlChunk,
+    ControlCompletionBoundaryReceipt,
     ControlContext,
     ControlEvent,
     ControlEventKind,
@@ -67,6 +68,7 @@ from .contracts import (
     PreemptionPolicy,
     ResourceSet,
     SessionPolicy,
+    TerminalPolicy,
     TrackResult,
     WorldChangePolicy,
     WorldDependencyProvider,
@@ -82,10 +84,12 @@ from .errors import (
     ChunkExpiredError,
     ControlAuditOverflowError,
     ControlBackendError,
+    ControlError,
     ControlGenerationError,
     ControlLeaseError,
     ControllerLifecycleError,
     ControlQueueFullError,
+    ControlRunCompletingError,
     ControlRuntimeClosedError,
     ControlSessionError,
     ControlValidationError,
@@ -116,7 +120,11 @@ _EXPECTED_CONTROL_REJECTIONS = (
     WorldDependencyError,
     ChunkExpiredError,
     ControlRuntimeClosedError,
+    ControlRunCompletingError,
 )
+
+_RUN_COMPLETING = "RUN_COMPLETING"
+_COMPLETION_REASON = "control.run_completing"
 
 
 class _ExpectedControlRejection(Exception):
@@ -347,6 +355,15 @@ class ControlChunkExecutor(ChunkCompletionSink):
         self._started = False
         self._closed = False
         self._lifecycle_lock = threading.Lock()
+        self._completion_gate_lock = threading.Lock()
+        self._completion_requested = threading.Event()
+        self._completion_request: ControlRequest[
+            ControlOperationTicket[ControlCompletionBoundaryReceipt]
+        ] | None = None
+        self._completion_operation: ControlOperationTicket[ControlCompletionBoundaryReceipt] | None = None
+        self._completion_receipt: ControlCompletionBoundaryReceipt | None = None
+        self._completion_failure: ControlError | None = None
+        self._completion_boundary_attempted = False
         self._coordination_thread: threading.Thread | None = None
         self._authority_watches: list[_AuthorityWatch] = []
         self._abandoned_session_reclaims: dict[str, _AbandonedSessionReclaim] = {}
@@ -534,6 +551,8 @@ class ControlChunkExecutor(ChunkCompletionSink):
     ) -> ControlRequest[ControlOperationTicket[ExecutorSessionHandle]]:
         if not isinstance(policy, SessionPolicy):
             return _failed_request(TypeError("session policy must be SessionPolicy"))
+        if self._completion_requested.is_set():
+            return _failed_request(ControlRunCompletingError(_RUN_COMPLETING))
         return self._enqueue_control_operation(
             "control.open_session",
             lambda outcome: _OpenSessionCommand(self, policy, outcome),
@@ -570,6 +589,11 @@ class ControlChunkExecutor(ChunkCompletionSink):
         if audit is not None and audit.has_subscribers:
             audit.publish_submission(chunk)
 
+        if self._completion_requested.is_set():
+            error = ControlRunCompletingError(_RUN_COMPLETING)
+            self._finish_unadmitted(chunk, ticket, _RUN_COMPLETING, error)
+            return _failed_request(error)
+
         return self._enqueue_control_operation(
             "control.submit",
             lambda outcome: _SubmitChunkCommand(
@@ -583,6 +607,55 @@ class ControlChunkExecutor(ChunkCompletionSink):
             chunk=chunk,
             ticket=ticket,
         )
+
+    def request_completion_boundary(
+        self,
+    ) -> ControlRequest[ControlOperationTicket[ControlCompletionBoundaryReceipt]]:
+        """Close admission and request the fixed committed-boundary terminal cut.
+
+        The gate transition is synchronous and one-way.  The outer request
+        resolves once the private authority command has been submitted; the
+        returned operation resolves only after HOLD, terminal results, and
+        audit publication have linearized on Runtime authority.
+        """
+
+        with self._completion_gate_lock:
+            existing = self._completion_request
+            if existing is not None:
+                return existing
+            outcome: ControlOperationTicket[ControlCompletionBoundaryReceipt] = ControlOperationTicket(
+                "control.completion_boundary"
+            )
+            # Publish the operation before making the one-way gate observable.
+            # Authority may see the gate at after_commit immediately, including
+            # before the coordination command is enqueued.  In that race it
+            # must always have an operation to settle with the receipt or the
+            # portable HOLD failure.
+            self._completion_operation = outcome
+            self._completion_requested.set()
+
+            def submit() -> ControlOperationTicket[ControlCompletionBoundaryReceipt]:
+                if outcome.done:
+                    return outcome
+                try:
+                    runtime_ticket = self._submit_authority(_CompletionBoundaryCommand(self, outcome))
+                except BaseException as error:
+                    outcome._fail(error)
+                else:
+                    self._authority_watches.append(
+                        _AuthorityWatch(
+                            runtime_ticket,
+                            cast(ControlOperationTicket[object], outcome),
+                        )
+                    )
+                return outcome
+
+            def abandon(error: BaseException) -> None:
+                outcome._fail(error)
+
+            request = self._enqueue("control.completion_boundary", submit, abandon=abandon)
+            self._completion_request = request
+            return request
 
     def request_cancel(
         self,
@@ -691,10 +764,10 @@ class ControlChunkExecutor(ChunkCompletionSink):
         try:
             self._ingress.put_nowait(envelope)
         except queue.Full:
-            error = ControlQueueFullError(f"control ingress is full for {operation!r}")
+            queue_error = ControlQueueFullError(f"control ingress is full for {operation!r}")
             if abandon is not None:
-                abandon(error)
-            _settle_coordination_failure(future, error, operation=operation)
+                abandon(queue_error)
+            _settle_coordination_failure(future, queue_error, operation=operation)
         else:
             self._wake.set()
         return request
@@ -1086,6 +1159,8 @@ class ControlChunkExecutor(ChunkCompletionSink):
         self._assert_authority()
         with self._state_lock:
             self._runtime_snapshot = context.runtime
+            if self._completion_requested.is_set() and not self._completion_boundary_attempted:
+                self._complete_at_committed_boundary_locked(context.runtime)
             if context.reason is AuthorityGenerationEndReason.RESET:
                 status = ChunkStatus.GENERATION_CHANGED
                 reason = "control.generation_changed"
@@ -1190,18 +1265,23 @@ class ControlChunkExecutor(ChunkCompletionSink):
                     },
                 )
 
-            for pending in tuple(self._pending_terminals):
+            for pending_terminal in tuple(self._pending_terminals):
                 self._finish_state_locked(
-                    pending.state,
-                    pending.status,
-                    pending.reason_code,
+                    pending_terminal.state,
+                    pending_terminal.status,
+                    pending_terminal.reason_code,
                     final_observation=observation,
                     finished_tick=context.runtime.tick,
-                    diagnostics=pending.diagnostics,
+                    diagnostics=pending_terminal.diagnostics,
                 )
 
             self._pending_applications.clear()
             self._pending_terminals.clear()
+
+            if self._completion_requested.is_set():
+                self._complete_at_committed_boundary_locked(context.runtime)
+                self._complete_session_close_waiters_locked()
+                return True
 
             for state in tuple(sorted(self._active.values(), key=lambda item: item.accepted_sequence)):
                 completion = self._completion_after_commit_locked(state, context)
@@ -1241,6 +1321,8 @@ class ControlChunkExecutor(ChunkCompletionSink):
     def _open_session_authority(self, policy: SessionPolicy, runtime: RuntimeSnapshot) -> ExecutorSessionHandle:
         self._assert_authority()
         with self._state_lock:
+            if self._completion_requested.is_set():
+                raise _ExpectedControlRejection(ControlRunCompletingError(_RUN_COMPLETING))
             # Closed-session metadata is not part of capacity accounting, but
             # it must still be reclaimed on every open.  Waiting until live
             # capacity is full leaks one closed entry per open/close cycle when
@@ -1279,6 +1361,8 @@ class ControlChunkExecutor(ChunkCompletionSink):
         self._raise_latched_audit_failure()
         with self._state_lock:
             try:
+                if self._completion_requested.is_set():
+                    raise ControlRunCompletingError(_RUN_COMPLETING)
                 validate_chunk_limits(chunk, self._limits)
                 session = self._require_session_locked(handle)
                 planning_observation_authorized = False
@@ -1890,6 +1974,124 @@ class ControlChunkExecutor(ChunkCompletionSink):
                 )
 
     # Terminal, liveness, and bookkeeping --------------------------------
+
+    def _completion_boundary_authority(
+        self,
+        runtime: RuntimeSnapshot,
+    ) -> ControlCompletionBoundaryReceipt:
+        self._assert_authority()
+        with self._state_lock:
+            self._runtime_snapshot = runtime
+            return self._complete_at_committed_boundary_locked(runtime)
+
+    def _complete_at_committed_boundary_locked(
+        self,
+        runtime: RuntimeSnapshot,
+    ) -> ControlCompletionBoundaryReceipt:
+        """Cancel every admitted chunk and apply one Core-owned HOLD.
+
+        This method is authority-affine and idempotent.  It is called either by
+        the explicit Runtime mutation at an already committed boundary or by
+        ``after_commit`` when completion raced a physics tick in progress.
+        """
+
+        receipt = self._completion_receipt
+        if receipt is not None:
+            return receipt
+        failure = self._completion_failure
+        if failure is not None:
+            raise failure
+        if self._completion_boundary_attempted:
+            raise ControlBackendError("completion boundary did not settle")
+        self._completion_boundary_attempted = True
+
+        queued = tuple(sorted(self._queued, key=lambda item: item.accepted_sequence))
+        active = tuple(sorted(self._active.values(), key=lambda item: item.accepted_sequence))
+        selected = tuple(sorted((*queued, *active), key=lambda item: item.accepted_sequence))
+        active_ids = {id(state) for state in active}
+        self._queued.clear()
+        for state in active:
+            self._active.pop(_state_key(state), None)
+            state.termination = (
+                ChunkStatus.CANCELLED,
+                _COMPLETION_REASON,
+                MappingProxyType(
+                    {
+                        "completion_policy": "cancel_at_committed_boundary",
+                        "terminal_policy": TerminalPolicy.HOLD.value,
+                    }
+                ),
+            )
+
+        held_resources = tuple(
+            sorted(
+                {resource for state in active for resource in state.chunk.resources},
+                key=str,
+            )
+        )
+        errors: list[BaseException] = []
+        if held_resources:
+            try:
+                self._required_actuation_locked().apply_terminal(
+                    ResourceSet(held_resources),
+                    TerminalPolicy.HOLD,
+                )
+            except BaseException as error:
+                errors.append(error)
+
+        final_observation = self._latest_context.observation_ref if self._latest_context is not None else None
+        for state in selected:
+            if id(state) in active_ids:
+                try:
+                    self._release_lease_locked(state, runtime)
+                except BaseException as error:
+                    errors.append(error)
+            try:
+                self._finish_state_locked(
+                    state,
+                    ChunkStatus.CANCELLED,
+                    _COMPLETION_REASON,
+                    final_observation=final_observation,
+                    finished_tick=runtime.tick,
+                    diagnostics={
+                        "completion_policy": "cancel_at_committed_boundary",
+                        "terminal_policy": TerminalPolicy.HOLD.value,
+                    },
+                )
+            except BaseException as error:
+                errors.append(error)
+
+        self._complete_session_close_waiters_locked()
+        try:
+            self._raise_latched_audit_failure()
+        except BaseException as error:
+            errors.append(error)
+        if errors:
+            first = errors[0]
+            portable = _portable_control_error(first, operation="control.completion_boundary")
+            self._completion_failure = portable
+            operation = self._completion_operation
+            if operation is not None:
+                operation._fail(portable)
+            raise portable
+
+        audit = self._audit_hub
+        receipt = ControlCompletionBoundaryReceipt(
+            run_id=self._run_id,
+            generation=runtime.generation,
+            sim_tick=runtime.tick,
+            sim_time_s=runtime.sim_time_seconds,
+            queued_cancelled=len(queued),
+            active_cancelled=len(active),
+            held_resource_count=len(held_resources),
+            terminal_result_count=len(selected),
+            last_audit_sequence=0 if audit is None else audit.last_sequence,
+        )
+        self._completion_receipt = receipt
+        operation = self._completion_operation
+        if operation is not None:
+            operation._succeed(receipt)
+        return receipt
 
     def _flush_requested_terminations_locked(self, context: AuthorityTickStart) -> None:
         for state in tuple(sorted(self._active.values(), key=lambda item: item.accepted_sequence)):
@@ -2706,6 +2908,23 @@ class _CloseExecutorCommand:
         self.executor._close_executor_authority(context)
 
 
+@dataclass(frozen=True, slots=True)
+class _CompletionBoundaryCommand:
+    executor: ControlChunkExecutor
+    outcome: ControlOperationTicket[ControlCompletionBoundaryReceipt]
+
+    @property
+    def operation(self) -> str:
+        return "control.completion_boundary"
+
+    def execute(self, backend: RuntimeBackend, context: RuntimeSnapshot) -> None:
+        del backend
+        _complete_control_operation(
+            self.outcome,
+            lambda: self.executor._completion_boundary_authority(context),
+        )
+
+
 def _completed_request(value: T) -> ControlRequest[T]:
     request, future = ControlRequest[T].pending("control.completed")
     _settle_coordination_result(future, value)
@@ -2807,6 +3026,8 @@ def _terminal_event_kind(status: ChunkStatus) -> ControlEventKind:
 
 
 def _rejection_reason(error: BaseException) -> str:
+    if isinstance(error, ControlRunCompletingError):
+        return _RUN_COMPLETING
     if isinstance(error, ControlGenerationError):
         return "control.generation_changed"
     if isinstance(error, ControlSessionError):
