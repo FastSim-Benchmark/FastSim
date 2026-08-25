@@ -1,0 +1,19 @@
+schema: fastsim-component/1
+id: sensor://fastsim/component-demo-camera
+version: 1.0.0
+kind: sensor
+defaults:
+  params:
+    width_px: 1280
+    height_px: 720
+    modalities: [rgb]
+semantics:
+  sensor_type: camera
+  channels:
+    rgb:
+      dtype: uint8
+      shape: [1, 720, 1280, 3]
+      unit: pixel
+      frame: sensor
+variants:
+  '*': {}

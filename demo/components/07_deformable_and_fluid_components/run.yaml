@@ -1,0 +1,23 @@
+schema: fastsim/2
+name: component-demo-deformable-and-fluid
+backend: isaaclab
+
+runtime:
+  physics_hz: 60
+  control_hz: 30
+  seed: 107
+
+scenario:
+  scene:
+    deformables:
+      cloth:
+        use: deformable://fastsim/component-demo-cloth
+        pose:
+          xyz_m: [0.0, 0.0, 1.2]
+          quat_xyzw: [0.0, 0.0, 0.0, 1.0]
+    fluids:
+      water:
+        use: fluid://fastsim/component-demo-water
+        pose:
+          xyz_m: [0.0, 0.0, 0.8]
+          quat_xyzw: [0.0, 0.0, 0.0, 1.0]

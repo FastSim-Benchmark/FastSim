@@ -1,0 +1,29 @@
+schema: fastsim-component/1
+id: object://fastsim/component-demo-tunable-box
+version: 1.0.0
+kind: object
+defaults:
+  scale: [0.2, 0.2, 0.2]
+  params:
+    density_kg_m3: 500.0
+    label: default-box
+config_schema:
+  type: object
+  properties:
+    density_kg_m3:
+      type: number
+      minimum: 1.0
+    label:
+      type: string
+  required: [density_kg_m3, label]
+  additionalProperties: false
+variants:
+  pybullet:
+    defaults:
+      params:
+        density_kg_m3: 750.0
+    resources:
+      model:
+        uri: assets/cube.urdf
+        format: model/vnd.urdf+xml
+        role: simulation

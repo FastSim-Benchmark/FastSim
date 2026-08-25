@@ -171,6 +171,11 @@ fastsim run examples/quickstart/run.yaml --duration 2 --json
 [`01_config_validation_and_compilation`](demo/fundamentals/01_config_validation_and_compilation/README.zh-CN.md)
 开始。
 
+[`demo/components`](demo/components/README.zh-CN.md) 是面向仿真平台使用者的组件编写
+课程。它沿真实 Project 和 Registry 解析链路，提供 environment、object、articulation、
+robot、sensor、light、deformable、fluid、Scenario、版本选择、后端 variant、默认值和
+资源完整性的可复制案例。
+
 [`demo/official_plugins`](demo/official_plugins/README.zh-CN.md) 用于由正式发布的官方插件
 组成、以配置为主的应用管线。只有插件包和原生验收门禁均已公开后才会加入可运行
 案例，不会把占位内容描述成已经可用的产品。
@@ -299,8 +304,8 @@ scenario:
 ```
 
 配置 Schema 为环境、刚体、普通铰接体、机器人、柔性体、流体、传感器和灯光都保留
-了分组；但当前 UniRoboSim Runtime Lowering 更窄，只能运行启用的 Environment、
-Object、Articulation 和 Robot。启用柔性体、流体、传感器或灯光时，在相应 Lowering
+了分组。当前 UniRoboSim Runtime Lowering 可以运行启用的 Environment、Object、
+Articulation、Robot、Fluid 和受支持的 Sensor。启用柔性体或灯光时，在相应 Lowering
 契约实现前会在 Runtime Composition 阶段 Fail Closed；仅有 Provider 支持还不够。
 
 场景布局必须是物理数据。不能用 `inside: refrigerator` 这样的语义关系代替位姿；
@@ -698,8 +703,9 @@ fastsim config validate examples/quickstart/run.yaml --json
 - 当前应用门面采用一进程一世界，不提供环境级 Vectorization。
 - 后端选择已统一，但资产支持、物理精度、渲染、传感器、流体、柔性体与性能仍属于
   Provider 能力。
-- 当前 Runtime Lowering 只接收单位缩放的 Environment、Rigid Object、Articulation
-  与 Robot；FastSim Composition 尚未实现 Sensor/Light/Soft-matter Lowering 和命名
-  Sensor Rate。
+- 当前 Runtime Lowering 可以接收 Environment、Rigid Object、Articulation、Robot、
+  Particle Fluid 和受支持的 Camera Sensor。FastSim Composition 尚未实现 Deformable、
+  Light Lowering 和命名 Sensor Rate；具体缩放限制取决于实体类型、资产形式和 Provider
+  能力。
 - `fastsim doctor` 尚未检查原生后端健康状态。
 - License 元数据当前为 `LicenseRef-Pending`；源码公开可读不代表已经声明开源许可证。

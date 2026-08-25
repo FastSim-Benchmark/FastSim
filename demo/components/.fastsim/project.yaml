@@ -1,0 +1,7 @@
+schema: fastsim-project/1
+installed_packages: false
+trusted_roots:
+  - ../_shared
+registries:
+  - name: component-demos
+    path: catalog/index.yaml

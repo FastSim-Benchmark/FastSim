@@ -1,0 +1,11 @@
+schema: fastsim-component/1
+id: light://fastsim/component-demo-sun
+version: 1.0.0
+kind: light
+defaults:
+  params:
+    light_type: distant
+    intensity: 3000.0
+    color_rgb: [1.0, 0.95, 0.85]
+variants:
+  '*': {}

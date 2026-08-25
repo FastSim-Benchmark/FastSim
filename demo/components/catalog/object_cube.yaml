@@ -1,0 +1,28 @@
+schema: fastsim-component/1
+id: object://fastsim/component-demo-cube
+version: 1.0.0
+kind: object
+semantics:
+  category: primitive
+variants:
+  pybullet:
+    resources:
+      model:
+        uri: assets/cube.urdf
+        format: model/vnd.urdf+xml
+        role: simulation
+        sha256: 29d00308222cd7a5a3d5ae241a94cd63fb70d2ee4c91a34b3aa56073eddfa7f5
+  mujoco:
+    resources:
+      model:
+        uri: assets/cube.urdf
+        format: model/vnd.urdf+xml
+        role: simulation
+        sha256: 29d00308222cd7a5a3d5ae241a94cd63fb70d2ee4c91a34b3aa56073eddfa7f5
+  isaaclab:
+    resources:
+      model:
+        uri: ../../_shared/assets/red_cube.usda
+        format: model/vnd.usd
+        role: simulation
+        sha256: a60ebcfe388db06884c87a2037fa30d12c7a38a1ae9e9262cfa089fdbdd0be91

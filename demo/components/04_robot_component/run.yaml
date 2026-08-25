@@ -1,0 +1,21 @@
+schema: fastsim/2
+name: robot-component
+backend: pybullet
+
+runtime:
+  physics_hz: 60
+  control_hz: 30
+  seed: 104
+
+scenario:
+  scene:
+    robots:
+      arm:
+        use: robot://fastsim/component-demo-arm
+        pose:
+          xyz_m: [0.0, 0.0, 0.0]
+          quat_xyzw: [0.0, 0.0, 0.0, 1.0]
+        initial_state:
+          joints:
+            joint_1: 0.20
+            joint_2: -0.40

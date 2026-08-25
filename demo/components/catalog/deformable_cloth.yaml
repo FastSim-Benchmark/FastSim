@@ -1,0 +1,17 @@
+schema: fastsim-component/1
+id: deformable://fastsim/component-demo-cloth
+version: 1.0.0
+kind: deformable
+capabilities: [soft_body]
+defaults:
+  params:
+    source:
+      type: surface_grid
+      size_xy_m: [0.4, 0.4]
+      resolution_xy: [12, 12]
+    material:
+      density_kg_m3: 200.0
+semantics:
+  model: surface_deformable
+variants:
+  '*': {}

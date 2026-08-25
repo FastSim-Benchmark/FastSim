@@ -1,0 +1,17 @@
+schema: fastsim/2
+name: environment-component
+backend: isaaclab
+
+runtime:
+  physics_hz: 60
+  control_hz: 30
+  seed: 105
+
+scenario:
+  scene:
+    environment:
+      use: scene://fastsim/component-demo-room
+      pose:
+        xyz_m: [0.0, 0.0, 0.0]
+        quat_xyzw: [0.0, 0.0, 0.0, 1.0]
+      scale: [1.0, 1.0, 1.0]

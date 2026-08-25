@@ -3,12 +3,14 @@
 [English](README.md) | 简体中文
 
 这些示例从最小可用案例开始讲解 FastSim。建议从
-[基础学习路径](fundamentals/README.zh-CN.md) 开始：每个编号案例都彼此独立，并带有
+[基础学习路径](fundamentals/README.zh-CN.md) 开始；需要添加可复用仿真资产或 Scenario
+时，再进入[组件学习路径](components/README.zh-CN.md)。每个编号案例都彼此独立，并带有
 Python 程序、Run 配置、英文 README 和中文 README。
 
 ## 开始之前
 
-案例 01、11、16 不启动原生仿真器。需要原生 Isaac 的案例使用以下当前技术栈：
+基础案例 01、11、16 以及全部组件案例都不启动原生仿真器。需要原生 Isaac 的案例使用
+以下当前技术栈：
 
 - FastSim `0.1.0a3`；
 - UniRoboSim Core `0.10.0`；
@@ -23,9 +25,10 @@ fastsim --version
 fastsim doctor --json
 ```
 
-案例只共享 `_shared/` 中的小型资产和 Registry manifest。
-`fundamentals/.fastsim/project.yaml` 会让所有基础案例都能解析这些组件。运行前请打开
-对应案例的 README；其中会明确验证等级和预期结果。
+基础案例只共享 `_shared/` 中的小型资产和 Registry manifest，
+`fundamentals/.fastsim/project.yaml` 会让它们可见。组件案例使用独立且显式的
+`components/catalog/` 和 `components/.fastsim/project.yaml`，便于直接查看完整编写
+链路。运行前请打开对应案例的 README；其中会明确验证等级和预期结果。
 
 `通过` 表示对应门禁已经实际执行；`等待真机验证` 和
 `REQUIRED_NATIVE_VALIDATION` 都是明确的未通过状态。依赖这些能力前请阅读案例 README。
@@ -51,6 +54,13 @@ fastsim doctor --json
 | [15 · 多资源 ControlTrack](fundamentals/15_multi_resource_tracks/README.zh-CN.md) | 在同一 operation 提交机械臂和门的 Track | 可见 Isaac | 真实可见 Isaac 已通过 |
 | [16 · 选择后端](fundamentals/16_backend_selection/README.zh-CN.md) | 为三个后端编译同一 Run | 不启动仿真器 | 纯编译通过 |
 | [17 · 粒子流体状态](fundamentals/17_particle_fluid_state/README.zh-CN.md) | 比较推进 60 步前后的流体快照 | 可见 Isaac | 真实可见 Isaac 已通过 |
+
+## 组件
+
+[`components/`](components/README.zh-CN.md) 从 Run 中的 `use` URI 开始，完整讲解
+Project、Registry index、组件 manifest、后端 variant、可信资源、实例覆盖和不可变
+ExecutionPlan 的解析链路。纯配置案例覆盖 environment、object、articulation、robot、
+sensor、light、deformable、fluid 和 Scenario，无需启动仿真器。
 
 ## 官方插件应用
 

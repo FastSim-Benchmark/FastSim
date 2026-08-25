@@ -1,0 +1,8 @@
+schema: fastsim-component/1
+id: object://fastsim/component-demo-versioned-prop
+version: 1.0.0
+kind: object
+semantics:
+  revision_label: legacy
+variants:
+  '*': {}

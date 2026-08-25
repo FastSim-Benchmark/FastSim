@@ -1,0 +1,31 @@
+schema: fastsim-component/1
+id: object://fastsim/component-demo-portable-prop
+version: 1.0.0
+kind: object
+semantics:
+  purpose: demonstrate-backend-selection
+variants:
+  pybullet:
+    semantics:
+      selected_asset: urdf
+    resources:
+      model:
+        uri: assets/cube.urdf
+        format: model/vnd.urdf+xml
+        role: simulation
+  mujoco:
+    semantics:
+      selected_asset: urdf
+    resources:
+      model:
+        uri: assets/cube.urdf
+        format: model/vnd.urdf+xml
+        role: simulation
+  isaaclab:
+    semantics:
+      selected_asset: usd
+    resources:
+      model:
+        uri: ../../_shared/assets/red_cube.usda
+        format: model/vnd.usd
+        role: simulation

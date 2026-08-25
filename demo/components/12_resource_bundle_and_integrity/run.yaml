@@ -1,0 +1,14 @@
+schema: fastsim/2
+name: component-demo-resource-bundle
+backend: pybullet
+
+runtime:
+  physics_hz: 60
+  control_hz: 30
+  seed: 112
+
+scenario:
+  scene:
+    objects:
+      bundled_prop:
+        use: object://fastsim/component-demo-resource-bundle

@@ -1,0 +1,14 @@
+schema: fastsim/2
+name: component-demo-backend-variants
+backend: pybullet
+
+runtime:
+  physics_hz: 60
+  control_hz: 30
+  seed: 111
+
+scenario:
+  scene:
+    objects:
+      prop:
+        use: object://fastsim/component-demo-portable-prop

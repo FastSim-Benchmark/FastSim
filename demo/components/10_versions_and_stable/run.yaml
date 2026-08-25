@@ -1,0 +1,16 @@
+schema: fastsim/2
+name: component-demo-versions-and-stable
+backend: pybullet
+
+runtime:
+  physics_hz: 60
+  control_hz: 30
+  seed: 110
+
+scenario:
+  scene:
+    objects:
+      current:
+        use: object://fastsim/component-demo-versioned-prop
+      legacy:
+        use: object://fastsim/component-demo-versioned-prop@1.0.0

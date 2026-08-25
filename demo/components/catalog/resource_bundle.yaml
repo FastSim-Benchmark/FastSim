@@ -1,0 +1,23 @@
+schema: fastsim-component/1
+id: object://fastsim/component-demo-resource-bundle
+version: 1.0.0
+kind: object
+variants:
+  pybullet:
+    resources:
+      material:
+        uri: assets/bundle/visual.mtl
+        format: model/mtl
+        role: material
+        sha256: 02dd356c9b990d8c197af7693f18790948e15f5088268c0b060f432fb6ab6510
+      visual:
+        uri: assets/bundle/visual.obj
+        format: model/obj
+        role: visual
+        sha256: 6016cbe49d711476fa54845db068b3f644e588f8fbd9893e38d95261f5e9403f
+        dependencies: [material]
+      collision:
+        uri: assets/bundle/collision.obj
+        format: model/obj
+        role: collision
+        sha256: 70d361c38c33f7477069c98f85966229c2ac0dc2823e6c0004e8dd0815e60925

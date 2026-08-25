@@ -1,0 +1,17 @@
+schema: fastsim/2
+name: component-loading-pipeline
+backend: pybullet
+
+runtime:
+  physics_hz: 60
+  control_hz: 30
+  seed: 101
+
+scenario:
+  scene:
+    objects:
+      cube:
+        use: object://fastsim/component-demo-cube
+        pose:
+          xyz_m: [0.0, 0.0, 0.5]
+          quat_xyzw: [0.0, 0.0, 0.0, 1.0]

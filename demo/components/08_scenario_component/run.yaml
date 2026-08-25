@@ -1,0 +1,11 @@
+schema: fastsim/2
+name: component-demo-scenario-reference
+backend: pybullet
+
+runtime:
+  physics_hz: 60
+  control_hz: 30
+  seed: 108
+
+scenario:
+  use: scenario://fastsim/component-demo-tabletop

@@ -1,0 +1,19 @@
+schema: fastsim/2
+name: object-component
+backend: pybullet
+
+runtime:
+  physics_hz: 60
+  control_hz: 30
+  seed: 102
+
+scenario:
+  scene:
+    objects:
+      workpiece:
+        use: object://fastsim/component-demo-cube
+        pose:
+          xyz_m: [0.35, -0.10, 0.20]
+          quat_xyzw: [0.0, 0.0, 0.0, 1.0]
+        scale: [0.25, 0.25, 0.25]
+        enabled: true

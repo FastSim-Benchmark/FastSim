@@ -1,0 +1,83 @@
+schema: fastsim-registry-index/1
+components:
+  object://fastsim/component-demo-cube:
+    stable: 1.0.0
+    releases:
+      1.0.0:
+        manifest: object_cube.yaml
+        sha256: df81158b1bfeec81fff233964e7ab08fa2f90cf9f1a6c8fd9984534bcc02ee1a
+  articulation://fastsim/component-demo-door:
+    stable: 1.0.0
+    releases:
+      1.0.0:
+        manifest: articulation_door.yaml
+        sha256: b2ea4c37386d36de87f4e9316759441df31a6e27bec8258e8727aef1a7585584
+  robot://fastsim/component-demo-arm:
+    stable: 1.0.0
+    releases:
+      1.0.0:
+        manifest: robot_arm.yaml
+        sha256: 5cc3e14639822a5d1668c1bce47c3574e19069ed3ffdee4c1dfc96474cba3568
+  scene://fastsim/component-demo-room:
+    stable: 1.0.0
+    releases:
+      1.0.0:
+        manifest: environment_room.yaml
+        sha256: a65e19215972e098e4178ba48b7a4ebe3a798e1a1630b5519efed66aa95a807a
+  sensor://fastsim/component-demo-camera:
+    stable: 1.0.0
+    releases:
+      1.0.0:
+        manifest: sensor_camera.yaml
+        sha256: cd6b19816f7e0e0707ff5835658045c2fcd90af5e2f885be37790f3a25c32ea9
+  light://fastsim/component-demo-sun:
+    stable: 1.0.0
+    releases:
+      1.0.0:
+        manifest: light_sun.yaml
+        sha256: 343e864c697dc012dec5a5b570c963d303a781cb4e182de5a6acdab41fd8e677
+  deformable://fastsim/component-demo-cloth:
+    stable: 1.0.0
+    releases:
+      1.0.0:
+        manifest: deformable_cloth.yaml
+        sha256: 5bb1ff7363e7b45677701b86fc2d902d362b00f6fbce903d4269ed8a89da05c4
+  fluid://fastsim/component-demo-water:
+    stable: 1.0.0
+    releases:
+      1.0.0:
+        manifest: fluid_water.yaml
+        sha256: 4eb3fd429809b6d2ea51d1ab049356d9dcacfba8a1d5d6362164122e51ff5360
+  scenario://fastsim/component-demo-tabletop:
+    stable: 1.0.0
+    releases:
+      1.0.0:
+        manifest: scenario_tabletop.yaml
+        sha256: 52ae6ec065c28fcb32724217b9bce5182a57b5b99c5abde53a052353eeb03bd6
+  object://fastsim/component-demo-tunable-box:
+    stable: 1.0.0
+    releases:
+      1.0.0:
+        manifest: tunable_box.yaml
+        sha256: 8a0d16703e69d32e0a645cda02ba3878cb0cd935d89d988d8187099452279832
+  object://fastsim/component-demo-versioned-prop:
+    stable: 2.0.0
+    releases:
+      1.0.0:
+        manifest: versioned_prop_v1.yaml
+        sha256: 7c6c985bc2dc468a1d0ccf2e791a3a8b8ef2b8f4f449bf0e3ca963ec30268035
+      2.0.0:
+        manifest: versioned_prop_v2.yaml
+        sha256: 0f2dfb86050007a871ed30605cfbe7650f14f212b5a884de03529f3c6e22e86e
+  object://fastsim/component-demo-portable-prop:
+    stable: 1.0.0
+    releases:
+      1.0.0:
+        manifest: portable_prop.yaml
+        sha256: eb415cb785fce86d6b9a26f37af23e77944f4ee4ece67126f282e78db93286d3
+  object://fastsim/component-demo-resource-bundle:
+    stable: 1.0.0
+    releases:
+      1.0.0:
+        manifest: resource_bundle.yaml
+        sha256: 3add7c2e6906497bdedb698b66f4be2aea5bf7d39e82d059453175bb824e45a9

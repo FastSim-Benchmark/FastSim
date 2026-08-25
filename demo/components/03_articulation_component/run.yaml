@@ -1,0 +1,20 @@
+schema: fastsim/2
+name: articulation-component
+backend: pybullet
+
+runtime:
+  physics_hz: 60
+  control_hz: 30
+  seed: 103
+
+scenario:
+  scene:
+    articulations:
+      cabinet_door:
+        use: articulation://fastsim/component-demo-door
+        pose:
+          xyz_m: [0.60, 0.0, 0.0]
+          quat_xyzw: [0.0, 0.0, 0.0, 1.0]
+        initial_state:
+          joints:
+            door_hinge: 0.35

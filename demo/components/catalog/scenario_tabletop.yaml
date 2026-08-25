@@ -1,0 +1,18 @@
+schema: fastsim-component/1
+id: scenario://fastsim/component-demo-tabletop
+version: 1.0.0
+kind: scenario
+defaults:
+  scene:
+    objects:
+      cube:
+        use: object://fastsim/component-demo-cube
+        pose:
+          xyz_m: [0.45, 0.0, 0.5]
+          quat_xyzw: [0.0, 0.0, 0.0, 1.0]
+  behavior:
+    description: Move the cube to a requested target.
+  evaluation:
+    target_xyz_m: [0.65, 0.0, 0.5]
+variants:
+  '*': {}

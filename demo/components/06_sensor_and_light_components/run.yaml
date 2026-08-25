@@ -1,0 +1,23 @@
+schema: fastsim/2
+name: sensor-and-light-components
+backend: pybullet
+
+runtime:
+  physics_hz: 60
+  control_hz: 30
+  seed: 106
+
+scenario:
+  scene:
+    sensors:
+      overview:
+        use: sensor://fastsim/component-demo-camera
+        pose:
+          xyz_m: [1.2, -1.2, 1.0]
+          quat_xyzw: [0.0, 0.0, 0.0, 1.0]
+    lights:
+      key:
+        use: light://fastsim/component-demo-sun
+        pose:
+          xyz_m: [0.0, 0.0, 2.5]
+          quat_xyzw: [0.0, 0.0, 0.0, 1.0]

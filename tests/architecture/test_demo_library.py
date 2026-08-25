@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import os
 import re
 import shlex
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -16,32 +19,39 @@ from fastsim.config import load_project
 ROOT = Path(__file__).resolve().parents[2]
 DEMO = ROOT / "demo"
 FUNDAMENTALS = DEMO / "fundamentals"
-COMPONENTS = DEMO / "_shared" / "components"
+COMPONENT_CASES = DEMO / "components"
+SHARED_COMPONENTS = DEMO / "_shared" / "components"
+COMPONENT_CATALOG = COMPONENT_CASES / "catalog"
 
 
-def _case_directories() -> tuple[Path, ...]:
+def _case_directories(section: Path = FUNDAMENTALS) -> tuple[Path, ...]:
     return tuple(
-        path
-        for path in sorted(FUNDAMENTALS.iterdir())
-        if path.is_dir() and re.fullmatch(r"\d{2}_[a-z0-9_]+", path.name)
+        path for path in sorted(section.iterdir()) if path.is_dir() and re.fullmatch(r"\d{2}_[a-z0-9_]+", path.name)
     )
 
 
-def test_demo_library_has_two_unumbered_sections_and_numbered_cases() -> None:
+def test_demo_library_has_three_unumbered_sections_and_numbered_cases() -> None:
     assert (DEMO / "fundamentals").is_dir()
+    assert (DEMO / "components").is_dir()
     assert (DEMO / "official_plugins").is_dir()
     assert not (DEMO / "01_fundamentals").exists()
-    assert not (DEMO / "02_official_plugins").exists()
+    assert not (DEMO / "02_components").exists()
+    assert not (DEMO / "03_official_plugins").exists()
 
-    cases = _case_directories()
-    assert len(cases) >= 17
-    assert [int(path.name[:2]) for path in cases] == list(range(1, len(cases) + 1))
-    for case in cases:
-        assert {"README.md", "README.zh-CN.md", "main.py", "run.yaml"} <= {
-            path.name for path in case.iterdir()
-        }
-        assert "## Verification level" in (case / "README.md").read_text(encoding="utf-8")
-        assert "## 验证等级" in (case / "README.zh-CN.md").read_text(encoding="utf-8")
+    sections = ((FUNDAMENTALS, 17), (COMPONENT_CASES, 12))
+    for section, minimum_count in sections:
+        cases = _case_directories(section)
+        assert len(cases) >= minimum_count
+        assert [int(path.name[:2]) for path in cases] == list(range(1, len(cases) + 1))
+        for case in cases:
+            assert {"README.md", "README.zh-CN.md", "main.py", "run.yaml"} <= {path.name for path in case.iterdir()}
+            english = (case / "README.md").read_text(encoding="utf-8")
+            chinese = (case / "README.zh-CN.md").read_text(encoding="utf-8")
+            assert "## Verification level" in english
+            assert "## 验证等级" in chinese
+            if section == COMPONENT_CASES:
+                assert "## Audience" in english
+                assert "## 面向读者" in chinese
 
 
 def test_demo_python_is_syntax_valid_and_uses_public_boundaries() -> None:
@@ -56,7 +66,7 @@ def test_demo_python_is_syntax_valid_and_uses_public_boundaries() -> None:
         "pybullet",
     )
     violations: dict[str, list[str]] = {}
-    for case in _case_directories():
+    for case in (*_case_directories(FUNDAMENTALS), *_case_directories(COMPONENT_CASES)):
         source_file = case / "main.py"
         source = source_file.read_text(encoding="utf-8")
         assert "/home/" not in source
@@ -75,7 +85,7 @@ def test_demo_python_is_syntax_valid_and_uses_public_boundaries() -> None:
 
 def test_every_demo_run_compiles_from_its_project_context() -> None:
     failures: dict[str, list[str]] = {}
-    for case in _case_directories():
+    for case in (*_case_directories(FUNDAMENTALS), *_case_directories(COMPONENT_CASES)):
         run = case / "run.yaml"
         try:
             load_project(run).compiler().compile_file(run)
@@ -84,16 +94,74 @@ def test_every_demo_run_compiles_from_its_project_context() -> None:
     assert failures == {}
 
 
-def test_demo_registry_manifest_hashes_are_current() -> None:
-    index = yaml.safe_load((COMPONENTS / "index.yaml").read_text(encoding="utf-8"))
+@pytest.mark.parametrize("catalog", [SHARED_COMPONENTS, COMPONENT_CATALOG])
+def test_demo_registry_manifest_hashes_are_current(catalog: Path) -> None:
+    index = yaml.safe_load((catalog / "index.yaml").read_text(encoding="utf-8"))
     failures: dict[str, tuple[str, str]] = {}
     for component in index["components"].values():
         for release in component["releases"].values():
-            manifest = COMPONENTS / release["manifest"]
+            manifest = catalog / release["manifest"]
             actual = hashlib.sha256(manifest.read_bytes()).hexdigest()
             expected = release["sha256"]
             if actual != expected:
                 failures[manifest.name] = (expected, actual)
+    assert failures == {}
+
+
+def test_component_catalog_covers_every_non_plugin_component_kind() -> None:
+    expected = {
+        "articulation",
+        "deformable",
+        "environment",
+        "fluid",
+        "light",
+        "object",
+        "robot",
+        "scenario",
+        "sensor",
+    }
+    actual = {
+        yaml.safe_load(path.read_text(encoding="utf-8"))["kind"]
+        for path in COMPONENT_CATALOG.glob("*.yaml")
+        if path.name != "index.yaml"
+    }
+    assert expected <= actual
+
+
+def test_component_catalog_declared_resource_hashes_are_current() -> None:
+    failures: dict[str, tuple[str, str]] = {}
+    for manifest_path in sorted(COMPONENT_CATALOG.glob("*.yaml")):
+        if manifest_path.name == "index.yaml":
+            continue
+        manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+        for variant in manifest.get("variants", {}).values():
+            for resource in variant.get("resources", {}).values():
+                expected = resource.get("sha256")
+                if expected is None:
+                    continue
+                asset = (manifest_path.parent / resource["uri"]).resolve()
+                actual = hashlib.sha256(asset.read_bytes()).hexdigest()
+                if actual != expected:
+                    failures[str(asset.relative_to(ROOT))] = (expected, actual)
+    assert failures == {}
+
+
+def test_component_demo_programs_execute_without_a_native_backend() -> None:
+    environment = os.environ.copy()
+    environment["PYTHONPATH"] = str(ROOT / "src")
+    failures: dict[str, str] = {}
+    for case in _case_directories(COMPONENT_CASES):
+        result = subprocess.run(
+            [sys.executable, "main.py"],
+            cwd=case,
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if result.returncode != 0:
+            failures[str(case.relative_to(ROOT))] = result.stdout + result.stderr
     assert failures == {}
 
 
@@ -137,6 +205,7 @@ def test_demo_is_retained_by_source_and_wheel_build_configuration() -> None:
     build = project["tool"]["hatch"]["build"]
     assert "/demo/fundamentals/*/output/" in build["exclude"]
     assert "/demo/fundamentals/06_camera_rgb_screenshot/overview-1280x720.png" in build["exclude"]
+    assert "/demo/components/*/output/" in build["exclude"]
     targets = build["targets"]
     assert "/demo" in targets["sdist"]["include"]
     assert targets["wheel"]["shared-data"]["demo"] == "share/fastsim/demo"

@@ -2,3 +2,5 @@ __pycache__/
 *.py[cod]
 fundamentals/*/output/
 fundamentals/06_camera_rgb_screenshot/overview-1280x720.png
+components/*/output/
+components/*/*.lock.yaml

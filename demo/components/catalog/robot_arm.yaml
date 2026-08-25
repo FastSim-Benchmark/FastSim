@@ -1,0 +1,32 @@
+schema: fastsim-component/1
+id: robot://fastsim/component-demo-arm
+version: 1.0.0
+kind: robot
+semantics:
+  joints: [joint_1, joint_2]
+  links: [base_link, link_1, link_2]
+  frames: [base_link, link_2]
+  joint_units:
+    joint_1: rad
+    joint_2: rad
+  groups:
+    arm: [joint_1, joint_2]
+variants:
+  pybullet:
+    resources:
+      model:
+        uri: ../../_shared/assets/two_joint_arm.urdf
+        format: model/vnd.urdf+xml
+        role: simulation
+  mujoco:
+    resources:
+      model:
+        uri: ../../_shared/assets/two_joint_arm.urdf
+        format: model/vnd.urdf+xml
+        role: simulation
+  isaaclab:
+    resources:
+      model:
+        uri: ../../_shared/assets/two_joint_arm.usda
+        format: model/vnd.usd
+        role: simulation

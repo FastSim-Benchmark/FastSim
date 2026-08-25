@@ -1,0 +1,30 @@
+schema: fastsim-component/1
+id: articulation://fastsim/component-demo-door
+version: 1.0.0
+kind: articulation
+semantics:
+  joints: [door_hinge]
+  links: [frame, door_panel]
+  joint_units:
+    door_hinge: rad
+  groups:
+    door: [door_hinge]
+variants:
+  pybullet:
+    resources:
+      model:
+        uri: ../../_shared/assets/door.urdf
+        format: model/vnd.urdf+xml
+        role: simulation
+  mujoco:
+    resources:
+      model:
+        uri: ../../_shared/assets/door.urdf
+        format: model/vnd.urdf+xml
+        role: simulation
+  isaaclab:
+    resources:
+      model:
+        uri: ../../_shared/assets/door.usda
+        format: model/vnd.usd
+        role: simulation

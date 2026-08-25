@@ -1,0 +1,17 @@
+schema: fastsim/2
+name: component-demo-defaults-and-parameters
+backend: pybullet
+
+runtime:
+  physics_hz: 60
+  control_hz: 30
+  seed: 109
+
+scenario:
+  scene:
+    objects:
+      box:
+        use: object://fastsim/component-demo-tunable-box
+        scale: [0.3, 0.2, 0.1]
+        params:
+          density_kg_m3: 900.0

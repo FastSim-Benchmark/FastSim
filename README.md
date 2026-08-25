@@ -183,6 +183,12 @@ planning queries, reproducibility, and advanced physical tracks. Start with
 [`01_config_validation_and_compilation`](demo/fundamentals/01_config_validation_and_compilation/README.md)
 if this is your first FastSim application.
 
+[`demo/components`](demo/components/README.md) is the component authoring course for
+simulation users. It follows the real Project and Registry resolution chain and gives
+copyable examples for environments, objects, articulations, robots, sensors, lights,
+deformables, fluids, Scenarios, version selection, backend variants, defaults, and
+resource integrity.
+
 [`demo/official_plugins`](demo/official_plugins/README.md) is reserved for
 configuration-first application pipelines built from released official plugins.
 Plugin demos are added only after their packages and native acceptance gates are
@@ -320,10 +326,10 @@ scenario:
 
 The authoring schema has groups for environments, rigid objects, general
 articulations, robots, deformables, fluids, sensors, and lights. The current
-UniRoboSim runtime lowering is narrower: it runs enabled environment, object,
-articulation, and robot entities. Enabled deformables, fluids, sensors, and lights
-fail closed at runtime composition until their lowering contracts are implemented;
-provider support alone is not sufficient yet.
+UniRoboSim runtime lowering runs enabled environment, object, articulation, robot,
+fluid, and supported sensor entities. Enabled deformables and lights fail closed at
+runtime composition until their lowering contracts are implemented; provider support
+alone is not sufficient.
 
 Scene placement is physical data. A semantic relation such as
 `inside: refrigerator` is not used as a substitute for a pose; the food and
@@ -762,9 +768,10 @@ Before publishing an alpha revision:
   vectorization is not a Core feature.
 - Backend selection is unified; asset support, physics fidelity, rendering, sensors,
   fluids, deformables, and performance remain provider capabilities.
-- Current runtime lowering accepts environment, rigid-object, articulation, and
-  robot entities at unit scale. Sensor/light/soft-matter lowering and named sensor
-  rates are not implemented in FastSim composition yet.
+- Current Runtime lowering accepts environment, rigid-object, articulation, robot,
+  particle-fluid, and supported camera-sensor entities. Deformable and light
+  lowering, plus named sensor rates, are not implemented in FastSim composition yet;
+  scale constraints depend on the entity kind, asset form, and provider capability.
 - `fastsim doctor` does not yet probe native backend health.
 - License metadata is currently `LicenseRef-Pending`; public source availability is
   not a declaration of an open-source license.

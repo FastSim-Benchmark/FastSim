@@ -3,14 +3,15 @@
 English | [简体中文](README.zh-CN.md)
 
 These demos teach FastSim from the smallest useful example upward. Start with the
-[Fundamentals learning path](fundamentals/README.md). Every numbered case is
-independent and contains its own Python program, Run configuration, English README,
-and Chinese README.
+[Fundamentals learning path](fundamentals/README.md), then use the
+[Components learning path](components/README.md) when adding reusable simulation
+assets and Scenarios. Every numbered case is independent and contains its own Python
+program, Run configuration, English README, and Chinese README.
 
 ## Before you start
 
-Cases 01, 11, and 16 do not start a native simulator. Native Isaac cases use this
-current stack:
+Fundamentals cases 01, 11, and 16 and every Components case do not start a native
+simulator. Native Isaac cases use this current stack:
 
 - FastSim `0.1.0a3`;
 - UniRoboSim Core `0.10.0`;
@@ -25,10 +26,11 @@ fastsim --version
 fastsim doctor --json
 ```
 
-The examples share only small assets and Registry manifests from `_shared/`. The
-project file at `fundamentals/.fastsim/project.yaml` makes those components available
-to every fundamentals example. Open an individual README before running its commands;
-it states the required verification level and expected result.
+Fundamentals share small assets and Registry manifests from `_shared/`; the project
+file at `fundamentals/.fastsim/project.yaml` makes them available. Components use the
+separate, explicit `components/catalog/` and `components/.fastsim/project.yaml` so a
+reader can inspect the complete authoring chain. Open an individual README before
+running its commands; it states the required verification level and expected result.
 
 `PASS` means the stated gate was executed. `Native validation pending` and
 `REQUIRED_NATIVE_VALIDATION` are explicit non-pass states; read the case README before
@@ -55,6 +57,14 @@ depending on those behaviors.
 | [15 · Multi-resource tracks](fundamentals/15_multi_resource_tracks/README.md) | Submit arm and door tracks in one operation | Visible Isaac | Real visible Isaac pass |
 | [16 · Backend selection](fundamentals/16_backend_selection/README.md) | Compile one Run for three backends | No simulator | Compile-only pass |
 | [17 · Particle-fluid state](fundamentals/17_particle_fluid_state/README.md) | Compare fluid snapshots across 60 steps | Visible Isaac | Real visible Isaac pass |
+
+## Components
+
+[`components/`](components/README.md) explains how a Run `use` URI is resolved through
+the Project, Registry index, component manifest, backend variant, trusted resources,
+instance overrides, and immutable ExecutionPlan. Its configuration-only cases cover
+environment, object, articulation, robot, sensor, light, deformable, fluid, and
+Scenario authoring without requiring simulator startup.
 
 ## Official plugin applications
 
