@@ -46,6 +46,11 @@ Run 中的 `use` URI
 FastSim 已实现投影不等于每个后端都具备相应能力。纯编译案例会明确标注，绝不会把
 未执行的原生仿真描述成已通过。
 
+组件 `capabilities` 和 `requires` 是 FastSim 已建立映射的契约，不是描述性标签，也
+不是直接照抄 Provider capability 名称。程序化流体尤其不应写
+`capabilities: [fluid]`：它由 `kind`、精确语义和参数驱动 Lowering，FastSim 会自动
+向 UniRoboSim World 要求中加入 `state.fluid.particles@1`。
+
 ## 学习路径
 
 | 案例 | 主要内容 | 验证等级 |
@@ -56,7 +61,7 @@ FastSim 已实现投影不等于每个后端都具备相应能力。纯编译案
 | [04 — 编写机器人组件](04_robot_component/README.zh-CN.md) | 声明机器人关节、控制组、Link 和 Frame | 纯配置 |
 | [05 — 编写环境组件](05_environment_component/README.zh-CN.md) | 将 `scene://` 映射到 `kind: environment` 和 USD 场景 | 纯配置 |
 | [06 — 编写传感器与灯光组件](06_sensor_and_light_components/README.zh-CN.md) | 描述相机通道和场景照明 | 纯配置 |
-| [07 — 编写柔性体与流体组件](07_deformable_and_fluid_components/README.zh-CN.md) | 描述程序化软物质，同时准确说明 Runtime 边界 | 纯配置 |
+| [07 — 编写柔性体与流体组件](07_deformable_and_fluid_components/README.zh-CN.md) | 关闭仅能编译的 Cloth，同时运行原生粒子流体 | 配置 + 可见 Isaac 流体 |
 | [08 — 编写 Scenario 组件](08_scenario_component/README.zh-CN.md) | 复用固定场景布局和可选不透明数据 | 纯配置 |
 | [09 — 默认值与类型化参数](09_defaults_and_parameters/README.zh-CN.md) | 合并实例覆盖并校验 `params` | 纯配置 |
 | [10 — 版本与 stable 发布](10_versions_and_stable/README.zh-CN.md) | 比较无版本选择和精确 `@` 版本 | 纯配置 |
@@ -94,7 +99,7 @@ Scenario、ExecutionPlan 和 Lock 中，但不会进入 Runtime 物理投影，�
 | `schema` | 非 Plugin 组件使用 `fastsim-component/1` |
 | `id` | 稳定且不带版本的 URI，scheme 必须与 `kind` 对应 |
 | `version` | Registry index 中记录的精确发布版本 |
-| `capabilities` / `requires` | 组件提供或依赖的可移植能力 |
+| `capabilities` / `requires` | 只填写 FastSim 已映射的提供/依赖能力，不能当作自由标签 |
 | `defaults` | pose、scale、初始状态或 `params` 等实例默认值 |
 | `semantics` | 关节、控制组、Frame、传感器通道等稳定名称和含义 |
 | `config_schema` | 对实例 `params` 做类型和取值范围校验的可选 Schema |
@@ -126,6 +131,9 @@ python main.py
 
 这些命令不支付仿真器启动成本，就能验证 Project 发现、Registry 解析、manifest
 完整性、后端 variant、可信资源、默认值、参数以及最终不可变 Plan。
+
+这是默认的纯配置路径。案例 07 另外说明如何执行
+`fastsim run run.yaml --duration 5`，运行真实可见 Isaac 粒子流体。
 
 ## 用一段话理解 Run Lock
 

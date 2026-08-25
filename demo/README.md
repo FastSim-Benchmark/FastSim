@@ -10,8 +10,9 @@ program, Run configuration, English README, and Chinese README.
 
 ## Before you start
 
-Fundamentals cases 01, 11, and 16 and every Components case do not start a native
-simulator. Native Isaac cases use this current stack:
+Fundamentals cases 01, 11, and 16 and the default `main.py` path in Components cases
+do not start a native simulator. Components case 07 additionally offers an explicit
+visible Isaac Particle Fluid run. Native Isaac cases use this current stack:
 
 - FastSim `0.1.0a3`;
 - UniRoboSim Core `0.10.0`;
@@ -62,9 +63,10 @@ depending on those behaviors.
 
 [`components/`](components/README.md) explains how a Run `use` URI is resolved through
 the Project, Registry index, component manifest, backend variant, trusted resources,
-instance overrides, and immutable ExecutionPlan. Its configuration-only cases cover
+instance overrides, and immutable ExecutionPlan. The configuration-first cases cover
 environment, object, articulation, robot, sensor, light, deformable, fluid, and
-Scenario authoring without requiring simulator startup.
+Scenario authoring. Case 07 also demonstrates a real visible Isaac Particle Fluid
+while keeping its compile-only Deformable declaration disabled.
 
 ## Official plugin applications
 

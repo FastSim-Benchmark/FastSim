@@ -49,6 +49,12 @@ meaning and backend variants; the Run describes this particular instance.
 Runtime projection does not guarantee that every backend implements the capability.
 Compilation-only examples say so explicitly and never claim a native pass.
 
+Component `capabilities` and `requires` are mapped FastSim contracts, not descriptive
+tags and not raw Provider capability names. In particular, a procedural Fluid should
+not declare `capabilities: [fluid]`: its `kind`, exact semantics, and parameters drive
+Lowering, and FastSim adds `state.fluid.particles@1` to the UniRoboSim World
+requirements automatically.
+
 ## Learning path
 
 | Case | Primary concept | Verification level |
@@ -59,7 +65,7 @@ Compilation-only examples say so explicitly and never claim a native pass.
 | [04 — Write a robot component](04_robot_component/README.md) | Declare robot joints, groups, links, and frames | Configuration only |
 | [05 — Write an environment component](05_environment_component/README.md) | Map `scene://` to `kind: environment` and a USD scene | Configuration only |
 | [06 — Write sensor and light components](06_sensor_and_light_components/README.md) | Describe camera channels and scene lighting | Configuration only |
-| [07 — Write deformable and fluid components](07_deformable_and_fluid_components/README.md) | Describe procedural soft matter without overstating runtime support | Configuration only |
+| [07 — Write deformable and fluid components](07_deformable_and_fluid_components/README.md) | Keep a compile-only cloth disabled while running native Particle Fluid | Configuration + visible Isaac Fluid |
 | [08 — Write a Scenario component](08_scenario_component/README.md) | Reuse concrete scene layout with optional opaque payloads | Configuration only |
 | [09 — Defaults and typed parameters](09_defaults_and_parameters/README.md) | Merge instance overrides and validate `params` | Configuration only |
 | [10 — Versions and stable releases](10_versions_and_stable/README.md) | Compare an unversioned selection with an exact `@` release | Configuration only |
@@ -101,7 +107,7 @@ if the component should not be resolved at all. See
 | `schema` | `fastsim-component/1` for non-Plugin components |
 | `id` | Stable, unversioned URI whose scheme agrees with `kind` |
 | `version` | Exact release version stored in the Registry index |
-| `capabilities` / `requires` | Portable features supplied or required |
+| `capabilities` / `requires` | Only mapped FastSim features supplied or required; never free-form labels |
 | `defaults` | Instance fields such as pose, scale, initial state, or `params` |
 | `semantics` | Stable names and meaning, such as joints, groups, frames, or sensor channels |
 | `config_schema` | Optional type and range validation for the instance's `params` mapping |
@@ -137,6 +143,9 @@ python main.py
 These commands verify project discovery, Registry resolution, manifest integrity,
 backend variant selection, trusted resource access, defaults, parameters, and the
 final immutable plan without paying simulator startup cost.
+
+They are the default configuration-only path. Case 07 separately documents
+`fastsim run run.yaml --duration 5` for a real visible Isaac Particle Fluid run.
 
 ## Run locks in one paragraph
 

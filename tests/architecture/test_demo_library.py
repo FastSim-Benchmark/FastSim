@@ -15,6 +15,7 @@ import yaml
 
 from fastsim.cli import _parser
 from fastsim.config import load_project
+from fastsim.integrations.unirobosim.projection import project_execution_plan
 
 ROOT = Path(__file__).resolve().parents[2]
 DEMO = ROOT / "demo"
@@ -163,6 +164,22 @@ def test_component_demo_programs_execute_without_a_native_backend() -> None:
         if result.returncode != 0:
             failures[str(case.relative_to(ROOT))] = result.stdout + result.stderr
     assert failures == {}
+
+
+def test_component_fluid_demo_lowers_the_real_catalog_before_native_startup() -> None:
+    run = COMPONENT_CASES / "07_deformable_and_fluid_components" / "run.yaml"
+    plan = load_project(run).compiler().compile_file(run).execution_plan
+
+    assert plan.entities["deformables.cloth"]["enabled"] is False
+    assert plan.entities["fluids.water"]["enabled"] is True
+    assert plan.entities["fluids.water"]["capabilities"] == ()
+
+    projection = project_execution_plan(plan)
+    assert tuple(item.entity_id for item in projection.entities) == ()
+    assert tuple(item.entity_id for item in projection.fluids) == ("fluids.water",)
+    assert tuple(item.path.value for item in projection.world_spec.entities) == ("/fluids/water",)
+    requirements = {item.capability.value for item in projection.world_spec.requirements}
+    assert "state.fluid.particles@1" in requirements
 
 
 def test_all_demo_readme_local_links_resolve() -> None:

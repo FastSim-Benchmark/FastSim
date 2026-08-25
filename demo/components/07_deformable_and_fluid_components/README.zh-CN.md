@@ -10,15 +10,21 @@
 
 ## 验证等级
 
-**仅配置编译通过。** `main.py` 会验证两个 Manifest、解析两个稳定版本，并检查不可变
-实体记录；它不会启动 Isaac Lab，也不宣称通过原生仿真。在当前 FastSim 版本中，柔性
-体已经有编译契约，但 Runtime Lowering 尚未完整实现；流体已有 Runtime 能力，不过本
-配置案例特意不进行原生流体行为验证。
+本案例明确分为两层：
+
+- **配置验证通过：** `main.py` 验证两个 Manifest，并检查关闭的 Cloth 和启用的 Water
+  记录，不启动仿真器。
+- **可见 Isaac 流体运行：** `fastsim run run.yaml --duration 5` 只启动已启用的粒子
+  流体；关闭的 Cloth 不会进入原生 World。
+
+FastSim 当前可以编译 Deformable 组件，但还不能把它 Lower 到 Runtime。UniRoboSim Core
+和 Isaac Adapter 具有 Deformable API，并不代表缺失的 FastSim 层已经实现；而且当前
+Isaac Adapter 也不允许在同一个原生 World 中混合 Particle Fluid 与 Deformable。
 
 ## 文件说明
 
-- `run.yaml` 创建一个布料实例和一个水实例。
-- `main.py` 仅使用公开配置 API 编译，并检查类型、能力和程序化源类型。
+- `run.yaml` 声明一个关闭的布料和一个启用的水实例，并显式要求显示窗口。
+- `main.py` 仅使用公开配置 API 编译，并检查类型、启用状态、能力和程序化源类型。
 - `../catalog/deformable_cloth.yaml` 定义可复用的柔性体组件。
 - `../catalog/fluid_water.yaml` 定义可复用的流体组件。
 - `../catalog/index.yaml` 把这两个版本发布为稳定版本。
@@ -30,8 +36,12 @@
 明确覆盖。
 
 水组件使用 `fluid://` 和 `kind: fluid`。它的盒状网格源固定粒子区域和间距，
-`material` 保存密度、黏度和表面张力。`capabilities` 声明组件向下游层提供的能力，
-本身不等于所选后端已经通过原生运行验证；`requires` 才用于声明依赖的能力。
+`material` 保存密度、黏度和表面张力。
+
+它有意不写 `capabilities: [fluid]`。组件 capability 是 FastSim 已建立映射的契约，
+不是随意填写的标签，也不是直接照抄 UniRoboSim Provider capability。对于这个程序化
+实体，`kind: fluid`、`semantics.model: particle_fluid` 和类型化参数会选择流体
+Lowering；FastSim 随后会自动给 World 添加版本化要求 `state.fluid.particles@1`。
 
 ## 理解 Run
 
@@ -41,6 +51,7 @@ scenario:
     deformables:
       cloth:
         use: deformable://fastsim/component-demo-cloth
+        enabled: false
         pose:
           xyz_m: [0.0, 0.0, 1.2]
           quat_xyzw: [0.0, 0.0, 0.0, 1.0]
@@ -53,7 +64,8 @@ scenario:
 ```
 
 `cloth` 和 `water` 是 Scenario 内部别名。`use` 让 Project Registry 选择稳定版本，
-`pose` 则仍是每个实例自己的物理布局。
+`pose` 则仍是每个实例自己的物理布局。Cloth 仍保留在 Scenario、ExecutionPlan 和 Lock
+中供编写阶段检查，但 `enabled: false` 会阻止它进入 Runtime 投影；Water 默认启用。
 
 ## 运行
 
@@ -63,18 +75,26 @@ scenario:
 fastsim config validate run.yaml --json
 fastsim config expand run.yaml
 python main.py
+fastsim run run.yaml --duration 5 --json
 ```
 
-预期输出包括 `isaaclab` 后端、`surface_grid` 与 `box_grid` 两种源，以及一个 64 位
-计划摘要。不会打开仿真窗口。
+前三条命令的预期输出包括 `isaaclab` 后端、`surface_grid` 与 `box_grid`、各自关闭/
+启用状态，以及一个 64 位 Plan 摘要。最后一条命令会打开可见 Isaac，让已启用的粒子
+流体运行五秒，然后正常关闭。只有确实希望一直运行到按 Ctrl+C 时才省略 `--duration`。
+
+这个 CLI 生命周期运行证明原生构建、推进和正常关闭。若要进一步读取 125 个粒子、
+精确推进 60 个物理 Tick 并验证质心发生移动，请继续运行
+[`fundamentals/17_particle_fluid_state`](../../fundamentals/17_particle_fluid_state/README.zh-CN.md)。
 
 ## 常见错误
 
-- 把 `capabilities: [soft_body]` 当成原生验收证明：还需要 FastSim Runtime Lowering
-  和兼容 Provider 都实现对应能力。
+- 把 `capabilities: [fluid]` 当作描述性标签会触发 `FastSim capabilities are not
+  mapped by the procedural projection`。应删除它；本流体由 `kind` 和 `semantics` 驱动
+  Runtime 投影。
+- 启用 Cloth 会触发 Deformable Lowering 错误。在 FastSim 实现该 Runtime 边界前应
+  保持关闭；只有配置编译支持还不够。
 - 把水写进 `objects`：Scenario 分组必须与 Manifest 类型一致。
 - 因为行为文本写了空间关系就省略物理位姿：语义不能替代场景布局。
-- 期待本案例验证动力学：它只验证配置编译。
 
 [上一节：06 — 传感器与灯光](../06_sensor_and_light_components/README.zh-CN.md) ·
 [下一节：08 — Scenario 组件](../08_scenario_component/README.zh-CN.md)

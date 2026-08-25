@@ -9,8 +9,8 @@ Python 程序、Run 配置、英文 README 和中文 README。
 
 ## 开始之前
 
-基础案例 01、11、16 以及全部组件案例都不启动原生仿真器。需要原生 Isaac 的案例使用
-以下当前技术栈：
+基础案例 01、11、16 以及组件案例默认的 `main.py` 路径都不启动原生仿真器；组件案例
+07 另外提供显式的可见 Isaac 粒子流体运行。需要原生 Isaac 的案例使用以下当前技术栈：
 
 - FastSim `0.1.0a3`；
 - UniRoboSim Core `0.10.0`；
@@ -59,8 +59,9 @@ fastsim doctor --json
 
 [`components/`](components/README.zh-CN.md) 从 Run 中的 `use` URI 开始，完整讲解
 Project、Registry index、组件 manifest、后端 variant、可信资源、实例覆盖和不可变
-ExecutionPlan 的解析链路。纯配置案例覆盖 environment、object、articulation、robot、
-sensor、light、deformable、fluid 和 Scenario，无需启动仿真器。
+ExecutionPlan 的解析链路。配置优先的案例覆盖 environment、object、articulation、
+robot、sensor、light、deformable、fluid 和 Scenario。案例 07 还会运行真实可见 Isaac
+粒子流体，同时保持只能编译的 Deformable 声明处于关闭状态。
 
 ## 官方插件应用
 

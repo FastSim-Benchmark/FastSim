@@ -2,7 +2,6 @@ schema: fastsim-component/1
 id: fluid://fastsim/component-demo-water
 version: 1.0.0
 kind: fluid
-capabilities: [fluid]
 defaults:
   params:
     source:

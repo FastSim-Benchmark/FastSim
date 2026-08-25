@@ -47,7 +47,7 @@ components:
     releases:
       1.0.0:
         manifest: fluid_water.yaml
-        sha256: 4eb3fd429809b6d2ea51d1ab049356d9dcacfba8a1d5d6362164122e51ff5360
+        sha256: 77b0444a64bf2f4993f1ae0f7b5065af9d6dcef6f129d0cb9feae41314fa8005
   scenario://fastsim/component-demo-tabletop:
     stable: 1.0.0
     releases:
