@@ -162,6 +162,19 @@ fastsim run examples/quickstart/run.yaml --duration 2 --json
 | `plugins` | 本次 Run 选择的已安装插件实例 |
 | `overrides` | 带来源记录的显式配置覆盖 |
 
+## Demo 教程库
+
+[`demo/fundamentals`](demo/fundamentals/README.zh-CN.md) 是循序渐进的 API
+课程。每个编号案例都可以独立运行，并包含 Python 程序、Run 配置、英文 README
+和中文 README。教程从不启动仿真器的配置检查开始，再逐步介绍生命周期、控制、
+传感器、场景与规划查询、可复现运行和高级物理 Track。首次开发 FastSim 应从
+[`01_config_validation_and_compilation`](demo/fundamentals/01_config_validation_and_compilation/README.zh-CN.md)
+开始。
+
+[`demo/official_plugins`](demo/official_plugins/README.zh-CN.md) 用于由正式发布的官方插件
+组成、以配置为主的应用管线。只有插件包和原生验收门禁均已公开后才会加入可运行
+案例，不会把占位内容描述成已经可用的产品。
+
 ## 直接开发仿真应用
 
 需要自行编写完整仿真应用的开发者，可以直接使用异步

@@ -1,0 +1,58 @@
+# FastSim 示例
+
+[English](README.md) | 简体中文
+
+这些示例从最小可用案例开始讲解 FastSim。建议从
+[基础学习路径](fundamentals/README.zh-CN.md) 开始：每个编号案例都彼此独立，并带有
+Python 程序、Run 配置、英文 README 和中文 README。
+
+## 开始之前
+
+案例 01、11、16 不启动原生仿真器。需要原生 Isaac 的案例使用以下当前技术栈：
+
+- FastSim `0.1.0a3`；
+- UniRoboSim Core `0.10.0`；
+- UniRoboSim Isaac Lab Adapter `0.10.1`；
+- Isaac Lab 3.0 / Isaac Sim 6.0 对应的 Python 3.12 环境；
+- NVIDIA GPU 和可用的显示环境。
+
+在仓库根目录确认当前安装：
+
+```bash
+fastsim --version
+fastsim doctor --json
+```
+
+案例只共享 `_shared/` 中的小型资产和 Registry manifest。
+`fundamentals/.fastsim/project.yaml` 会让所有基础案例都能解析这些组件。运行前请打开
+对应案例的 README；其中会明确验证等级和预期结果。
+
+`通过` 表示对应门禁已经实际执行；`等待真机验证` 和
+`REQUIRED_NATIVE_VALIDATION` 都是明确的未通过状态。依赖这些能力前请阅读案例 README。
+
+## 基础案例
+
+| 案例 | 学习内容 | 执行方式 | 验证状态 |
+| --- | --- | --- | --- |
+| [01 — 配置验证与编译](fundamentals/01_config_validation_and_compilation/README.zh-CN.md) | 编译人工编写的 Run | 不启动仿真器 | 纯配置通过 |
+| [02 — 启动应用并读取状态](fundamentals/02_start_and_read_state/README.zh-CN.md) | 读取可移植实时状态 | 可见 Isaac | 可见真机通过 |
+| [03 — 生命周期控制](fundamentals/03_lifecycle_controls/README.zh-CN.md) | 暂停、单步、恢复和重置 | 可见 Isaac | 可见真机通过 |
+| [04 — 阻塞式关节轨迹](fundamentals/04_blocking_joint_path/README.zh-CN.md) | 执行四个有序关节目标 | 可见 Isaac | 可见真机通过 |
+| [05 — 伺服抢占](fundamentals/05_servo_preemption/README.zh-CN.md) | 40 帧执行 20 帧后替换 chunk | 可见 Isaac | 可见真机通过 |
+| [06 — RGB 场景相机截图](fundamentals/06_camera_rgb_screenshot/README.zh-CN.md) | 保存 1280×720 场景相机 PNG | 可见 Isaac 相机 | 可见真机相机已通过 |
+| [07 — 查看场景实体与实时状态](fundamentals/07_scene_entities_and_state/README.zh-CN.md) | 查询刚体、铰接物体和机器人状态 | 可见 Isaac | 真实可见 Isaac 已通过 |
+| [08 — 控制通用铰接物体](fundamentals/08_control_generic_articulation/README.zh-CN.md) | 控制非机器人门 | 可见 Isaac | 真实可见 Isaac 已通过 |
+| [09 — 查询坐标系变换](fundamentals/09_frame_transforms/README.zh-CN.md) | 查询可移植 Frame 变换 | 可见 Isaac | 真实可见 Isaac 已通过 |
+| [10 — 读取规划几何](fundamentals/10_planning_geometry/README.zh-CN.md) | 读取 Catalog、Transform 和 Mesh 字节 | 可见 Isaac | 真实可见 Isaac 已通过 |
+| [11 · 锁定并复现一次 Run](fundamentals/11_lock_and_reproduce/README.zh-CN.md) | 创建并校验内容锁 | 不启动仿真器 | 自动化通过 |
+| [12 · 同步生命周期 API](fundamentals/12_synchronous_lifecycle/README.zh-CN.md) | 使用阻塞式 `FastSimRun` 门面 | 可见 Isaac | 可见真机通过 |
+| [13 · Scenario 与 Run 信息](fundamentals/13_scenario_and_run_info/README.zh-CN.md) | 读取 Scenario 投影和 Run 身份 | 可见 Isaac | 可见真机通过 |
+| [14 · 取消正在执行的控制操作](fundamentals/14_cancel_control_operation/README.zh-CN.md) | 取消未执行完的 chunk | 可见 Isaac | 真实可见 Isaac 通过 |
+| [15 · 多资源 ControlTrack](fundamentals/15_multi_resource_tracks/README.zh-CN.md) | 在同一 operation 提交机械臂和门的 Track | 可见 Isaac | 真实可见 Isaac 已通过 |
+| [16 · 选择后端](fundamentals/16_backend_selection/README.zh-CN.md) | 为三个后端编译同一 Run | 不启动仿真器 | 纯编译通过 |
+| [17 · 粒子流体状态](fundamentals/17_particle_fluid_state/README.zh-CN.md) | 比较推进 60 步前后的流体快照 | 可见 Isaac | 真实可见 Isaac 已通过 |
+
+## 官方插件应用
+
+在官方插件包发布前，`official_plugins/` 只保留占位。后续这里的完整数据生产和
+评测案例会尽量只使用配置，不要求用户编写 Python。

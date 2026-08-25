@@ -1,0 +1,22 @@
+schema: fastsim-component/1
+id: sensor://fastsim/demo-rgb-camera
+version: 1.0.0
+kind: sensor
+defaults:
+  params:
+    width_px: 1280
+    height_px: 720
+    modalities: [rgb]
+    horizontal_fov_degrees: 58.0
+    near_plane_m: 0.05
+    far_plane_m: 20.0
+semantics:
+  sensor_type: camera
+  channels:
+    rgb:
+      dtype: uint8
+      shape: [1, 720, 1280, 3]
+      unit: pixel
+      frame: sensor
+variants:
+  '*': {}

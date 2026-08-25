@@ -1,0 +1,19 @@
+schema: fastsim-component/1
+id: fluid://fastsim/demo-water
+version: 1.0.0
+kind: fluid
+defaults:
+  params:
+    source:
+      type: box_grid
+      min_xyz_m: [0.0, 0.0, 0.0]
+      max_xyz_m: [0.08, 0.08, 0.08]
+      spacing_m: 0.02
+    material:
+      density_kg_m3: 1000.0
+      dynamic_viscosity_pa_s: 0.001
+      surface_tension_n_m: 0.072
+semantics:
+  model: particle_fluid
+variants:
+  '*': {}

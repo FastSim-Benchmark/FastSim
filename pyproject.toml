@@ -38,8 +38,18 @@ dev = [
 [project.scripts]
 fastsim = "fastsim.cli:main"
 
+[tool.hatch.build]
+exclude = [
+  "/demo/fundamentals/*/output/",
+  "/demo/fundamentals/06_camera_rgb_screenshot/overview-1280x720.png",
+  "/demo/**/__pycache__/",
+  "/demo/**/*.pyc",
+  "/demo/**/*.pyo",
+]
+
 [tool.hatch.build.targets.sdist]
 include = [
+  "/demo",
   "/examples",
   "/README.md",
   "/README.zh-CN.md",
@@ -50,6 +60,9 @@ include = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/fastsim"]
+
+[tool.hatch.build.targets.wheel.shared-data]
+"demo" = "share/fastsim/demo"
 
 [tool.pytest.ini_options]
 addopts = "-ra --strict-config --strict-markers"

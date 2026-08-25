@@ -434,6 +434,24 @@ class FailingCommandWorld(WorldProxy):
         )
 
 
+class FailingSecondCommandWorld(WorldProxy):
+    def __init__(self, inner) -> None:
+        super().__init__(inner)
+        self.command_attempts = 0
+        self.commands: list[object] = []
+
+    def apply_articulation_command(self, command) -> None:
+        self.command_attempts += 1
+        if self.command_attempts == 2:
+            raise CommandError(
+                "injected second command rejection",
+                operation="world.apply_articulation_command",
+                backend_id="bulletphysics.pybullet",
+            )
+        self.inner.apply_articulation_command(command)
+        self.commands.append(command)
+
+
 class OverflowStateWorld(WorldProxy):
     def read_articulation(self, handle):
         state = self.inner.read_articulation(handle)
@@ -1679,7 +1697,59 @@ def test_hold_preserves_target_and_zero_emits_explicit_seven_axis_command(plan_f
         adapter.close()
 
 
-def test_multi_command_frame_is_atomically_rejected_before_any_native_application(plan_factory) -> None:
+def test_multi_command_frame_queues_non_overlapping_resources_before_one_step(plan_factory) -> None:
+    axes = tuple(f"panda_joint{index}" for index in range(1, 8))
+    groups = {"arm_a": list(axes[:3]), "arm_b": list(axes[3:])}
+    plan = plan_factory(groups=groups)
+    projection = project_execution_plan(plan)
+    provider = WrappedWorldProvider(RecordingCommandWorld)
+    adapter = _UniRoboSimAdapter(projection, entry_points=lambda: (EntryPoint(provider),))
+    adapter.prepare(plan, seed=projection.initial_generation_seed)
+    world = provider.sessions[0].returned_world
+    assert isinstance(world, RecordingCommandWorld)
+    first = AppliedTrackCommand(
+        track_id="arm-a",
+        resource=ActuatorResource(EntityId("robots.franka"), ResourceGroupId("arm_a")),
+        controller=ControllerId("joint.passthrough@1"),
+        command_space=CommandSpaceId("joint.position@1"),
+        axes=axes[:3],
+        values=(0.1,) * 3,
+        units=("rad",) * 3,
+        frame=None,
+    )
+    second = AppliedTrackCommand(
+        track_id="arm-b",
+        resource=ActuatorResource(EntityId("robots.franka"), ResourceGroupId("arm_b")),
+        controller=ControllerId("joint.passthrough@1"),
+        command_space=CommandSpaceId("joint.position@1"),
+        axes=axes[3:],
+        values=(0.2,) * 4,
+        units=("rad",) * 4,
+        frame=None,
+    )
+    try:
+        adapter.apply_control(_applied_frame((first, second)))
+        assert len(world.commands) == 2
+        assert world.tick.step_index == 0
+        assert adapter.diagnostics["native_commands"] == 2
+        assert adapter.diagnostics["persistent_target_count"] == 2
+        assert tuple(item["resource"] for item in adapter.diagnostics["applied_control_trace"]) == (
+            "robots.franka:arm_a",
+            "robots.franka:arm_b",
+        )
+
+        stepped = adapter.step()
+        assert stepped.step_index == world.tick.step_index == 1
+        state = adapter.read_world_state()
+        np.testing.assert_allclose(
+            state["robots.franka.joint_position"].value,
+            np.array((0.1,) * 3 + (0.2,) * 4),
+        )
+    finally:
+        adapter.close()
+
+
+def test_invalid_later_command_rejects_complete_frame_before_any_native_application(plan_factory) -> None:
     plan = plan_factory()
     projection = project_execution_plan(plan)
     provider = WrappedWorldProvider(RecordingCommandWorld)
@@ -1690,14 +1760,105 @@ def test_multi_command_frame_is_atomically_rejected_before_any_native_applicatio
     first = _applied_command(projection, track_id="arm")
     second = _applied_command(
         projection,
-        track_id="other",
-        resource=ActuatorResource(EntityId("robots.franka"), ResourceGroupId("other")),
+        track_id="missing-group",
+        resource=ActuatorResource(EntityId("robots.franka"), ResourceGroupId("missing")),
     )
     try:
-        with pytest.raises(ControlBackendError, match="exactly one command"):
+        with pytest.raises(ControlBackendError, match="resource group is unknown"):
             adapter.apply_control(_applied_frame((first, second)))
         assert world.commands == []
         assert adapter.diagnostics["native_commands"] == 0
+        assert adapter.diagnostics["persistent_target_count"] == 0
+        assert adapter.diagnostics["applied_control_trace"] == ()
+    finally:
+        adapter.close()
+
+
+def test_overlapping_physical_degrees_reject_complete_frame_before_native_application(plan_factory) -> None:
+    axes = tuple(f"panda_joint{index}" for index in range(1, 8))
+    groups = {"arm_a": list(axes[:4]), "arm_b": list(axes[3:])}
+    plan = plan_factory(groups=groups)
+    projection = project_execution_plan(plan)
+    provider = WrappedWorldProvider(RecordingCommandWorld)
+    adapter = _UniRoboSimAdapter(projection, entry_points=lambda: (EntryPoint(provider),))
+    adapter.prepare(plan, seed=projection.initial_generation_seed)
+    world = provider.sessions[0].returned_world
+    assert isinstance(world, RecordingCommandWorld)
+    first = AppliedTrackCommand(
+        track_id="arm-a",
+        resource=ActuatorResource(EntityId("robots.franka"), ResourceGroupId("arm_a")),
+        controller=ControllerId("joint.passthrough@1"),
+        command_space=CommandSpaceId("joint.position@1"),
+        axes=axes[:4],
+        values=(0.1,) * 4,
+        units=("rad",) * 4,
+        frame=None,
+    )
+    second = AppliedTrackCommand(
+        track_id="arm-b",
+        resource=ActuatorResource(EntityId("robots.franka"), ResourceGroupId("arm_b")),
+        controller=ControllerId("joint.passthrough@1"),
+        command_space=CommandSpaceId("joint.position@1"),
+        axes=axes[3:],
+        values=(0.2,) * 4,
+        units=("rad",) * 4,
+        frame=None,
+    )
+    try:
+        with pytest.raises(ControlBackendError, match="overlap physical articulation"):
+            adapter.apply_control(_applied_frame((first, second)))
+        assert world.commands == []
+        assert adapter.diagnostics["native_commands"] == 0
+    finally:
+        adapter.close()
+
+
+def test_second_native_queue_failure_fails_closed_without_claiming_atomic_rollback(plan_factory) -> None:
+    axes = tuple(f"panda_joint{index}" for index in range(1, 8))
+    groups = {"arm_a": list(axes[:3]), "arm_b": list(axes[3:])}
+    plan = plan_factory(groups=groups)
+    projection = project_execution_plan(plan)
+    provider = WrappedWorldProvider(FailingSecondCommandWorld)
+    adapter = _UniRoboSimAdapter(projection, entry_points=lambda: (EntryPoint(provider),))
+    adapter.prepare(plan, seed=projection.initial_generation_seed)
+    world = provider.sessions[0].returned_world
+    assert isinstance(world, FailingSecondCommandWorld)
+    first = AppliedTrackCommand(
+        track_id="arm-a",
+        resource=ActuatorResource(EntityId("robots.franka"), ResourceGroupId("arm_a")),
+        controller=ControllerId("joint.passthrough@1"),
+        command_space=CommandSpaceId("joint.position@1"),
+        axes=axes[:3],
+        values=(0.1,) * 3,
+        units=("rad",) * 3,
+        frame=None,
+    )
+    second = AppliedTrackCommand(
+        track_id="arm-b",
+        resource=ActuatorResource(EntityId("robots.franka"), ResourceGroupId("arm_b")),
+        controller=ControllerId("joint.passthrough@1"),
+        command_space=CommandSpaceId("joint.position@1"),
+        axes=axes[3:],
+        values=(0.2,) * 4,
+        units=("rad",) * 4,
+        frame=None,
+    )
+    try:
+        with pytest.raises(
+            ControlBackendError,
+            match="failed after 1 of 2 submissions; rollback is unavailable and adapter is failed",
+        ) as caught:
+            adapter.apply_control(_applied_frame((first, second)))
+        assert isinstance(caught.value.__cause__, CommandError)
+        assert world.command_attempts == 2
+        assert len(world.commands) == 1
+        assert adapter.diagnostics["state"] == "failed"
+        assert adapter.diagnostics["native_commands"] == 1
+        assert adapter.diagnostics["persistent_target_count"] == 0
+        assert adapter.diagnostics["applied_control_trace"] == ()
+        assert adapter.diagnostics["trace"][-1] == "control.partial_native_submission"
+        with pytest.raises(RuntimeInvariantError, match="adapter is not prepared"):
+            adapter.step()
     finally:
         adapter.close()
 

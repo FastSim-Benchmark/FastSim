@@ -1211,7 +1211,7 @@ def test_synchronous_public_lifecycle_failure_has_no_raw_exception_context_or_wo
         bundle.close(timeout=2)
 
 
-def test_two_due_resources_fail_atomically_without_native_attempt(plan_factory) -> None:
+def test_two_due_resources_apply_in_one_physics_tick(plan_factory) -> None:
     groups = {"arm_a": list(_AXES[:3]), "arm_b": list(_AXES[3:])}
     provider = _RecordingCommandProvider()
     bundle = _bundle(plan_factory(groups=groups), provider, run_id="multi-command-run")
@@ -1260,16 +1260,19 @@ def test_two_due_resources_fail_atomically_without_native_attempt(plan_factory) 
         submission.wait_admitted(timeout=2)
         bundle.runtime.start(timeout=2)
         result = submission.wait_result(timeout=2)
-        assert result.status.value == "failed"
-        assert result.reason_code == "control.backend_application_failed"
-        assert result.applied_frames == result.applied_batches == 0
-        bundle.runtime.pause(timeout=2)
+        assert result.status.value == "succeeded"
+        assert result.reason_code == "control.completed"
+        assert result.applied_frames == 2
+        assert result.applied_batches == 1
+        assert bundle.runtime.snapshot.state is RuntimeState.PAUSED
+        assert bundle.runtime.snapshot.tick == 1
         world = provider.sessions[0].returned_world
         assert isinstance(world, _RecordingCommandWorld)
-        assert world.commands == []
-        assert bundle.diagnostics["adapter"]["native_commands"] == 0
-        assert not any(
-            event["kind"] in {"frame_applied", "chunk_succeeded"}
+        assert len(world.commands) == 2
+        assert bundle.diagnostics["adapter"]["native_commands"] == 2
+        assert len(bundle.diagnostics["adapter"]["applied_control_trace"]) == 2
+        assert any(
+            event["kind"] == "frame_applied"
             for event in bundle.diagnostics["control_events"]
             if event["chunk_id"] == "two-due-resources"
         )

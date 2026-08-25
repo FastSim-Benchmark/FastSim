@@ -1,0 +1,33 @@
+schema: fastsim/2
+name: demo-scenario-and-run-info
+backend: isaaclab
+
+runtime:
+  launch_profile: visible
+  physics_hz: 60
+  control_hz: 60
+  seed: 37
+
+scenario:
+  scene:
+    robots:
+      arm:
+        use: robot://fastsim/demo-two-joint-arm
+        pose:
+          xyz_m: [0.0, 0.0, 0.0]
+          quat_xyzw: [0.0, 0.0, 0.0, 1.0]
+    objects:
+      target:
+        use: object://fastsim/demo-cube
+        pose:
+          xyz_m: [0.7, 0.0, 0.2]
+          quat_xyzw: [0.0, 0.0, 0.0, 1.0]
+
+  behavior:
+    contract: tutorial.joint-sequence/1
+    actor: arm
+    target_joint_rad: [0.4, -0.2]
+
+  evaluation:
+    contract: tutorial.final-joint-error/1
+    max_abs_error_rad: 0.05

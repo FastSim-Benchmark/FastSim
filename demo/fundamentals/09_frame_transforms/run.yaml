@@ -1,0 +1,22 @@
+schema: fastsim/2
+name: demo-frame-transforms
+backend: isaaclab
+
+runtime:
+  launch_profile: visible
+  physics_hz: 60
+  control_hz: 60
+  seed: 41
+
+scenario:
+  scene:
+    robots:
+      arm:
+        use: robot://fastsim/demo-two-joint-arm
+        pose:
+          xyz_m: [0.25, -0.20, 0.0]
+          quat_xyzw: [0.0, 0.0, 0.2588190451, 0.9659258263]
+        initial_state:
+          joints:
+            joint_1: 0.35
+            joint_2: -0.50

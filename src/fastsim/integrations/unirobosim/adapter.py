@@ -19,6 +19,7 @@ import numpy as np
 from fastsim.control import (
     ActuatorResource,
     AppliedControlFrame,
+    AppliedTrackCommand,
     AuthorityActuationPort,
     ControllerId,
     ResourceSet,
@@ -1277,46 +1278,87 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         expected_time = frame.apply_tick * self._projection.physics_dt_seconds
         if not math.isclose(frame.apply_sim_time_s, expected_time, rel_tol=1e-12, abs_tol=1e-12):
             raise _control_error(self._projection.backend.alias, "frame apply time differs from Plan clock")
-        if len(frame.commands) != 1:
-            raise _control_error(self._projection.backend.alias, "one atomic frame may contain exactly one command")
-        command = frame.commands[0]
-        live, joint_indices = self._validate_command(command)
         api = _api()
-        native = api.ArticulationCommand(
-            handle=live.handle,
-            mode=api.CommandMode.POSITION,
-            targets=api.ArrayValue(shape=(1, len(command.values)), values=command.values, dtype="float64"),
-            environment_indices=(0,),
-            degree_of_freedom_indices=joint_indices,
-            target_units=tuple(command.units),
-        )
-        try:
-            self._required_world().apply_articulation_command(native)
-        except api.CommandError as error:
-            raise _control_error(self._projection.backend.alias, "native articulation command failed") from error
-        self._remember_position_target(
-            command.resource,
-            group_axes=tuple(live.projected.group(command.resource.group.value)),
-            axes=tuple(command.axes),
-            values=tuple(command.values),
-            units=tuple(command.units),
-        )
-        self._native_commands += 1
-        self._append_applied_control_trace(
-            {
-                "generation": frame.generation,
-                "apply_tick": frame.apply_tick,
-                "apply_sim_time_s": frame.apply_sim_time_s,
-                "chunk_id": frame.chunk_id,
-                "session_id": frame.session_id,
-                "resource": str(command.resource),
-                "controller": command.controller.value,
-                "command_space": command.command_space.value,
-                "axes": tuple(command.axes),
-                "values": tuple(command.values),
-                "units": tuple(command.units),
-            }
-        )
+        prepared: list[tuple[AppliedTrackCommand, _LiveArticulation, object]] = []
+        claimed_degrees: set[tuple[str, int]] = set()
+        # Validate and materialize the complete frame before the first World
+        # call.  A later invalid command must never leave an earlier command
+        # queued in a provider.
+        for command in frame.commands:
+            live, joint_indices = self._validate_command(command)
+            command_degrees = {(command.resource.entity_id.value, index) for index in joint_indices}
+            if claimed_degrees.intersection(command_degrees):
+                raise _control_error(
+                    self._projection.backend.alias,
+                    "atomic frame commands overlap physical articulation degrees of freedom",
+                )
+            claimed_degrees.update(command_degrees)
+            prepared.append(
+                (
+                    command,
+                    live,
+                    api.ArticulationCommand(
+                        handle=live.handle,
+                        mode=api.CommandMode.POSITION,
+                        targets=api.ArrayValue(
+                            shape=(1, len(command.values)),
+                            values=command.values,
+                            dtype="float64",
+                        ),
+                        environment_indices=(0,),
+                        degree_of_freedom_indices=joint_indices,
+                        target_units=tuple(command.units),
+                    ),
+                )
+            )
+
+        submitted = 0
+        world = self._required_world()
+        for _, _, native in prepared:
+            try:
+                world.apply_articulation_command(native)
+            except api.CommandError as error:
+                self._native_commands += submitted
+                if submitted:
+                    # The World protocol has no rollback operation.  Some
+                    # providers queue commands until step while others update
+                    # controller buffers immediately, so continuing could
+                    # execute a partial frame.  Fail the adapter closed and do
+                    # not claim the frame in persistent state or traces.
+                    self._state = "failed"
+                    self._record("control.partial_native_submission")
+                    raise _control_error(
+                        self._projection.backend.alias,
+                        f"native articulation command failed after {submitted} of {len(prepared)} submissions; "
+                        "rollback is unavailable and adapter is failed",
+                    ) from error
+                raise _control_error(self._projection.backend.alias, "native articulation command failed") from error
+            submitted += 1
+
+        self._native_commands += submitted
+        for command, live, _ in prepared:
+            self._remember_position_target(
+                command.resource,
+                group_axes=tuple(live.projected.group(command.resource.group.value)),
+                axes=tuple(command.axes),
+                values=tuple(command.values),
+                units=tuple(command.units),
+            )
+            self._append_applied_control_trace(
+                {
+                    "generation": frame.generation,
+                    "apply_tick": frame.apply_tick,
+                    "apply_sim_time_s": frame.apply_sim_time_s,
+                    "chunk_id": frame.chunk_id,
+                    "session_id": frame.session_id,
+                    "resource": str(command.resource),
+                    "controller": command.controller.value,
+                    "command_space": command.command_space.value,
+                    "axes": tuple(command.axes),
+                    "values": tuple(command.values),
+                    "units": tuple(command.units),
+                }
+            )
         self._record("control.applied")
 
     def apply_terminal(self, resources: ResourceSet, policy: TerminalPolicy) -> None:

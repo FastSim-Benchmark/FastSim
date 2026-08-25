@@ -1,0 +1,37 @@
+schema: fastsim/2
+name: demo-scene-entities-and-state
+backend: isaaclab
+
+runtime:
+  launch_profile: visible
+  physics_hz: 60
+  control_hz: 60
+  seed: 31
+
+scenario:
+  scene:
+    objects:
+      red_cube:
+        use: object://fastsim/demo-cube
+        pose:
+          xyz_m: [0.0, -0.65, 0.5]
+          quat_xyzw: [0.0, 0.0, 0.0, 1.0]
+    articulations:
+      door:
+        use: articulation://fastsim/demo-door
+        pose:
+          xyz_m: [0.85, 0.0, 0.0]
+          quat_xyzw: [0.0, 0.0, 0.0, 1.0]
+        initial_state:
+          joints:
+            door_hinge: 0.0
+    robots:
+      arm:
+        use: robot://fastsim/demo-two-joint-arm
+        pose:
+          xyz_m: [-0.85, 0.0, 0.0]
+          quat_xyzw: [0.0, 0.0, 0.0, 1.0]
+        initial_state:
+          joints:
+            joint_1: 0.0
+            joint_2: 0.0

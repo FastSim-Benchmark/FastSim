@@ -1,0 +1,38 @@
+schema: fastsim-registry-index/1
+components:
+  object://fastsim/demo-cube:
+    stable: 1.0.0
+    releases:
+      1.0.0:
+        manifest: cube.yaml
+        sha256: f38a45d67231e3c950660ae3c24d2cc933cd7b1414c42d524b42b7b2f23c8dac
+  object://fastsim/demo-mesh-wedge:
+    stable: 1.0.0
+    releases:
+      1.0.0:
+        manifest: mesh_wedge.yaml
+        sha256: 402a212b73fc3ddfed670eef0a646ceef256a2f1f80c66d849381c4f0d6173e2
+  robot://fastsim/demo-two-joint-arm:
+    stable: 1.0.0
+    releases:
+      1.0.0:
+        manifest: two_joint_arm.yaml
+        sha256: 2f3dcde2e10427af63c5688aa54a7649922f4a4e3541d212eed444053b1c8314
+  articulation://fastsim/demo-door:
+    stable: 1.0.0
+    releases:
+      1.0.0:
+        manifest: door.yaml
+        sha256: d35726b6f602d5ccc54b5961063a416b00baf93bbe6d7e6c9d18c8a0c60674c4
+  sensor://fastsim/demo-rgb-camera:
+    stable: 1.0.0
+    releases:
+      1.0.0:
+        manifest: camera.yaml
+        sha256: da1013e58b8e05c6db20c1ca330db5159e5d1e0e65af04e97f3e759ad43dcf75
+  fluid://fastsim/demo-water:
+    stable: 1.0.0
+    releases:
+      1.0.0:
+        manifest: fluid.yaml
+        sha256: 3ed4d6ae68bbc0995f7f8b21ba124b6b08fa133f1561f07b152493ef0aa7cf12

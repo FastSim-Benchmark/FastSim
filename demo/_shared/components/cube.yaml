@@ -1,0 +1,23 @@
+schema: fastsim-component/1
+id: object://fastsim/demo-cube
+version: 1.0.0
+kind: object
+variants:
+  pybullet:
+    resources:
+      model:
+        uri: ../../../examples/quickstart/assets/cube.urdf
+        format: model/vnd.urdf+xml
+        role: simulation
+  mujoco:
+    resources:
+      model:
+        uri: ../../../examples/quickstart/assets/cube.urdf
+        format: model/vnd.urdf+xml
+        role: simulation
+  isaaclab:
+    resources:
+      model:
+        uri: ../assets/red_cube.usda
+        format: model/vnd.usd
+        role: simulation

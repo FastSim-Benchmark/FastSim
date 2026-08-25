@@ -1,0 +1,63 @@
+# FastSim demos
+
+English | [简体中文](README.zh-CN.md)
+
+These demos teach FastSim from the smallest useful example upward. Start with the
+[Fundamentals learning path](fundamentals/README.md). Every numbered case is
+independent and contains its own Python program, Run configuration, English README,
+and Chinese README.
+
+## Before you start
+
+Cases 01, 11, and 16 do not start a native simulator. Native Isaac cases use this
+current stack:
+
+- FastSim `0.1.0a3`;
+- UniRoboSim Core `0.10.0`;
+- UniRoboSim Isaac Lab Adapter `0.10.1`;
+- Isaac Lab 3.0 / Isaac Sim 6.0 in their compatible Python 3.12 environment;
+- an NVIDIA GPU and a working display.
+
+From the repository root, confirm the installation:
+
+```bash
+fastsim --version
+fastsim doctor --json
+```
+
+The examples share only small assets and Registry manifests from `_shared/`. The
+project file at `fundamentals/.fastsim/project.yaml` makes those components available
+to every fundamentals example. Open an individual README before running its commands;
+it states the required verification level and expected result.
+
+`PASS` means the stated gate was executed. `Native validation pending` and
+`REQUIRED_NATIVE_VALIDATION` are explicit non-pass states; read the case README before
+depending on those behaviors.
+
+## Fundamentals
+
+| Example | What it teaches | Execution | Verification |
+| --- | --- | --- | --- |
+| [01 — Configuration validation and compilation](fundamentals/01_config_validation_and_compilation/README.md) | Compile a human-authored Run | No simulator | Configuration-only pass |
+| [02 — Start an application and read state](fundamentals/02_start_and_read_state/README.md) | Read portable live state | Visible Isaac | Visible native pass |
+| [03 — Lifecycle controls](fundamentals/03_lifecycle_controls/README.md) | Pause, step, resume, and reset | Visible Isaac | Visible native pass |
+| [04 — Blocking joint path](fundamentals/04_blocking_joint_path/README.md) | Execute four ordered joint targets | Visible Isaac | Visible native pass |
+| [05 — Servo preemption](fundamentals/05_servo_preemption/README.md) | Replace a chunk after 20 of 40 frames | Visible Isaac | Visible native pass |
+| [06 — RGB scene-camera screenshot](fundamentals/06_camera_rgb_screenshot/README.md) | Save a 1280×720 scene-camera PNG | Visible Isaac camera | Visible native camera pass |
+| [07 — Inspect scene entities and live state](fundamentals/07_scene_entities_and_state/README.md) | Query rigid, articulation, and robot state | Visible Isaac | Real visible Isaac pass |
+| [08 — Control a generic articulation](fundamentals/08_control_generic_articulation/README.md) | Control a non-robot door | Visible Isaac | Real visible Isaac pass |
+| [09 — Query frame transforms](fundamentals/09_frame_transforms/README.md) | Resolve portable frame transforms | Visible Isaac | Real visible Isaac pass |
+| [10 — Read planning geometry](fundamentals/10_planning_geometry/README.md) | Read catalog, transforms, and mesh bytes | Visible Isaac | Real visible Isaac pass |
+| [11 · Lock and reproduce a Run](fundamentals/11_lock_and_reproduce/README.md) | Create and verify a content lock | No simulator | Automated pass |
+| [12 · Synchronous lifecycle API](fundamentals/12_synchronous_lifecycle/README.md) | Use the blocking `FastSimRun` facade | Visible Isaac | Visible native pass |
+| [13 · Scenario and Run information](fundamentals/13_scenario_and_run_info/README.md) | Read Scenario projection and Run identity | Visible Isaac | Visible native pass |
+| [14 · Cancel a control operation](fundamentals/14_cancel_control_operation/README.md) | Cancel a partly consumed chunk | Visible Isaac | Real visible Isaac pass |
+| [15 · Multi-resource tracks](fundamentals/15_multi_resource_tracks/README.md) | Submit arm and door tracks in one operation | Visible Isaac | Real visible Isaac pass |
+| [16 · Backend selection](fundamentals/16_backend_selection/README.md) | Compile one Run for three backends | No simulator | Compile-only pass |
+| [17 · Particle-fluid state](fundamentals/17_particle_fluid_state/README.md) | Compare fluid snapshots across 60 steps | Visible Isaac | Real visible Isaac pass |
+
+## Official plugin applications
+
+`official_plugins/` is intentionally a placeholder until official plugin packages
+are released. Future examples there will favor configuration over Python so complete
+data-production and evaluation applications stay easy to reproduce.

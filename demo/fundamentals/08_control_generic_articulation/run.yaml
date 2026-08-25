@@ -1,0 +1,21 @@
+schema: fastsim/2
+name: demo-control-generic-articulation
+backend: isaaclab
+
+runtime:
+  launch_profile: visible
+  physics_hz: 60
+  control_hz: 60
+  seed: 37
+
+scenario:
+  scene:
+    articulations:
+      door:
+        use: articulation://fastsim/demo-door
+        pose:
+          xyz_m: [0.0, 0.0, 0.0]
+          quat_xyzw: [0.0, 0.0, 0.0, 1.0]
+        initial_state:
+          joints:
+            door_hinge: 0.0

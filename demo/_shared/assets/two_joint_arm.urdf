@@ -1,0 +1,66 @@
+<?xml version="1.0"?>
+<robot name="fastsim_demo_two_joint_arm">
+  <link name="base_link">
+    <visual>
+      <origin xyz="0 0 0.05"/>
+      <geometry><box size="0.18 0.18 0.10"/></geometry>
+      <material name="dark"><color rgba="0.15 0.18 0.22 1"/></material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0.05"/>
+      <geometry><box size="0.18 0.18 0.10"/></geometry>
+    </collision>
+  </link>
+
+  <link name="link_1">
+    <inertial>
+      <origin xyz="0 0 0.20"/>
+      <mass value="0.40"/>
+      <inertia ixx="0.0054" ixy="0" ixz="0" iyy="0.0054" iyz="0" izz="0.0008"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0.20"/>
+      <geometry><box size="0.08 0.08 0.40"/></geometry>
+      <material name="blue"><color rgba="0.10 0.35 0.85 1"/></material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0.20"/>
+      <geometry><box size="0.08 0.08 0.40"/></geometry>
+    </collision>
+  </link>
+
+  <joint name="joint_1" type="revolute">
+    <parent link="base_link"/>
+    <child link="link_1"/>
+    <origin xyz="0 0 0.10" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-2.5" upper="2.5" effort="40" velocity="3.0"/>
+    <dynamics damping="0.25" friction="0.02"/>
+  </joint>
+
+  <link name="link_2">
+    <inertial>
+      <origin xyz="0.20 0 0"/>
+      <mass value="0.30"/>
+      <inertia ixx="0.0006" ixy="0" ixz="0" iyy="0.0042" iyz="0" izz="0.0042"/>
+    </inertial>
+    <visual>
+      <origin xyz="0.20 0 0"/>
+      <geometry><box size="0.40 0.07 0.07"/></geometry>
+      <material name="orange"><color rgba="0.95 0.45 0.08 1"/></material>
+    </visual>
+    <collision>
+      <origin xyz="0.20 0 0"/>
+      <geometry><box size="0.40 0.07 0.07"/></geometry>
+    </collision>
+  </link>
+
+  <joint name="joint_2" type="revolute">
+    <parent link="link_1"/>
+    <child link="link_2"/>
+    <origin xyz="0 0 0.40" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-2.0" upper="2.0" effort="30" velocity="3.0"/>
+    <dynamics damping="0.20" friction="0.02"/>
+  </joint>
+</robot>

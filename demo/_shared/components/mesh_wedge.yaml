@@ -1,0 +1,11 @@
+schema: fastsim-component/1
+id: object://fastsim/demo-mesh-wedge
+version: 1.0.0
+kind: object
+variants:
+  isaaclab:
+    resources:
+      model:
+        uri: ../assets/mesh_wedge.usda
+        format: model/vnd.usd
+        role: simulation

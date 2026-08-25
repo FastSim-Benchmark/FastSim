@@ -173,6 +173,21 @@ The top-level fields are intentionally small:
 | `plugins` | Installed plugin instances selected for this Run |
 | `overrides` | Explicit authoring-time overrides compiled with provenance |
 
+## Demo library
+
+[`demo/fundamentals`](demo/fundamentals/README.md) is the guided API course. Each
+numbered case is self-contained and includes a Python program, a Run
+configuration, an English README, and a Chinese README. The sequence begins with
+configuration-only checks, then introduces lifecycle, control, sensors, scene and
+planning queries, reproducibility, and advanced physical tracks. Start with
+[`01_config_validation_and_compilation`](demo/fundamentals/01_config_validation_and_compilation/README.md)
+if this is your first FastSim application.
+
+[`demo/official_plugins`](demo/official_plugins/README.md) is reserved for
+configuration-first application pipelines built from released official plugins.
+Plugin demos are added only after their packages and native acceptance gates are
+public; placeholders are not presented as working products.
+
 ## Direct application API
 
 Developers building a complete simulation application can use the asynchronous

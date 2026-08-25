@@ -1,0 +1,31 @@
+schema: fastsim/2
+name: demo-multi-resource-tracks
+backend: isaaclab
+
+runtime:
+  launch_profile: visible
+  physics_hz: 60
+  control_hz: 60
+  seed: 43
+
+scenario:
+  scene:
+    robots:
+      arm:
+        use: robot://fastsim/demo-two-joint-arm
+        pose:
+          xyz_m: [-0.7, 0.0, 0.0]
+          quat_xyzw: [0.0, 0.0, 0.0, 1.0]
+        initial_state:
+          joints:
+            joint_1: 0.0
+            joint_2: 0.0
+    articulations:
+      door:
+        use: articulation://fastsim/demo-door
+        pose:
+          xyz_m: [0.7, 0.0, 0.0]
+          quat_xyzw: [0.0, 0.0, 0.0, 1.0]
+        initial_state:
+          joints:
+            door_hinge: 0.0
