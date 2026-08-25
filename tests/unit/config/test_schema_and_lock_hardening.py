@@ -184,6 +184,92 @@ def test_exclusive_minimum_is_supported_and_enforced(component_world) -> None:
     assert "CONFIG_NOT_ABOVE_EXCLUSIVE_MINIMUM" in _codes(caught.value)
 
 
+def test_array_item_bounds_are_supported_at_both_inclusive_edges(component_world) -> None:
+    _register_schema_plugin(
+        component_world,
+        {
+            "type": "object",
+            "properties": {
+                "axes": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 2,
+                    "maxItems": 4,
+                }
+            },
+            "required": ["axes"],
+            "additionalProperties": False,
+        },
+    )
+
+    component_world.compiler().compile_mapping(_schema_run({"axes": [0.0, 1.0]}))
+    component_world.compiler().compile_mapping(_schema_run({"axes": [0.0, 1.0, 2.0, 3.0]}))
+
+
+@pytest.mark.parametrize(
+    ("value", "expected_code"),
+    [
+        ([0.0], "CONFIG_BELOW_MIN_ITEMS"),
+        ([0.0, 1.0, 2.0, 3.0, 4.0], "CONFIG_ABOVE_MAX_ITEMS"),
+    ],
+)
+def test_array_item_bounds_have_distinct_value_diagnostics(
+    component_world,
+    value: list[float],
+    expected_code: str,
+) -> None:
+    _register_schema_plugin(
+        component_world,
+        {
+            "type": "object",
+            "properties": {
+                "axes": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 2,
+                    "maxItems": 4,
+                }
+            },
+            "required": ["axes"],
+            "additionalProperties": False,
+        },
+    )
+
+    with pytest.raises(ConfigCompileError) as caught:
+        component_world.compiler().compile_mapping(_schema_run({"axes": value}))
+
+    diagnostic = next(item for item in caught.value.diagnostics if item.code == expected_code)
+    assert diagnostic.path == "plugins.probe.config.axes"
+    assert diagnostic.actual == len(value)
+
+
+@pytest.mark.parametrize(
+    ("schema", "expected_code", "expected_path_suffix"),
+    [
+        ({"type": "array", "minItems": True}, "INVALID_CONFIG_SCHEMA_BOUND", ".minItems"),
+        ({"type": "array", "minItems": 1.0}, "INVALID_CONFIG_SCHEMA_BOUND", ".minItems"),
+        ({"type": "array", "minItems": -1}, "INVALID_CONFIG_SCHEMA_BOUND", ".minItems"),
+        ({"type": "array", "maxItems": False}, "INVALID_CONFIG_SCHEMA_BOUND", ".maxItems"),
+        ({"type": "array", "maxItems": "2"}, "INVALID_CONFIG_SCHEMA_BOUND", ".maxItems"),
+        ({"type": "string", "minItems": 1}, "CONFIG_SCHEMA_KEYWORD_TYPE_MISMATCH", "$schema"),
+        ({"type": "array", "minItems": 3, "maxItems": 2}, "INVALID_CONFIG_SCHEMA_RANGE", "$schema"),
+    ],
+)
+def test_array_item_bound_schema_is_strict(
+    component_world,
+    schema: dict[str, Any],
+    expected_code: str,
+    expected_path_suffix: str,
+) -> None:
+    _register_schema_plugin(component_world, schema)
+
+    with pytest.raises(ConfigCompileError) as caught:
+        component_world.compiler().compile_mapping(_schema_run([]))
+
+    diagnostic = next(item for item in caught.value.diagnostics if item.code == expected_code)
+    assert diagnostic.path.endswith(expected_path_suffix)
+
+
 @pytest.mark.parametrize("bound", [math.nan, math.inf, -math.inf])
 def test_non_finite_manifest_schema_values_fail_as_typed_diagnostics(component_world, bound: float) -> None:
     with pytest.raises(ConfigCompileError) as caught:

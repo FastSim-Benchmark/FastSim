@@ -134,7 +134,9 @@ _CONFIG_SCHEMA_KEYWORDS = {
     "exclusiveMinimum",
     "items",
     "maximum",
+    "maxItems",
     "minimum",
+    "minItems",
     "properties",
     "required",
     "type",
@@ -3366,6 +3368,17 @@ def _validate_config_schema_node(
             component=component,
         )
 
+    minimum_items = _schema_item_count_bound(schema, "minItems", path, component, diagnostics)
+    maximum_items = _schema_item_count_bound(schema, "maxItems", path, component, diagnostics)
+    if minimum_items is not None and maximum_items is not None and minimum_items > maximum_items:
+        _config_schema_diagnostic(
+            diagnostics,
+            code="INVALID_CONFIG_SCHEMA_RANGE",
+            message="minItems must be less than or equal to maxItems",
+            path=path,
+            component=component,
+        )
+
     object_keywords = {"properties", "required", "additionalProperties"} & set(schema)
     if object_keywords and expected != "object":
         _config_schema_diagnostic(
@@ -3382,6 +3395,15 @@ def _validate_config_schema_node(
             code="CONFIG_SCHEMA_KEYWORD_TYPE_MISMATCH",
             message="items requires type: array",
             path=join_path(path, "items"),
+            component=component,
+            actual=expected,
+        )
+    if {"minItems", "maxItems"} & set(schema) and expected != "array":
+        _config_schema_diagnostic(
+            diagnostics,
+            code="CONFIG_SCHEMA_KEYWORD_TYPE_MISMATCH",
+            message="minItems and maxItems require type: array",
+            path=path,
             component=component,
             actual=expected,
         )
@@ -3417,6 +3439,29 @@ def _schema_numeric_bound(
             path=join_path(path, keyword),
             component=component,
             actual=_safe_type_name(type(value)),
+        )
+        return None
+    return value
+
+
+def _schema_item_count_bound(
+    schema: dict[str, Any],
+    keyword: str,
+    path: str,
+    component: str,
+    diagnostics: list[Diagnostic],
+) -> int | None:
+    if keyword not in schema:
+        return None
+    value = schema[keyword]
+    if type(value) is not int or value < 0:
+        _config_schema_diagnostic(
+            diagnostics,
+            code="INVALID_CONFIG_SCHEMA_BOUND",
+            message=f"{keyword} must be a nonnegative integer and cannot be boolean",
+            path=join_path(path, keyword),
+            component=component,
+            actual=value,
         )
         return None
     return value
@@ -3515,9 +3560,29 @@ def _validate_schema_value(value: Any, schema: dict[str, Any], path: str, diagno
                         suggestions=tuple(_close_matches(key, set(properties))),
                     )
                 )
-    elif expected == "array" and isinstance(value, list) and isinstance(schema.get("items"), dict):
-        for index, item in enumerate(value):
-            _validate_schema_value(item, schema["items"], join_path(path, index), diagnostics)
+    elif expected == "array" and isinstance(value, list):
+        if isinstance(schema.get("items"), dict):
+            for index, item in enumerate(value):
+                _validate_schema_value(item, schema["items"], join_path(path, index), diagnostics)
+        item_count = len(value)
+        if "minItems" in schema and item_count < schema["minItems"]:
+            diagnostics.append(
+                Diagnostic(
+                    code="CONFIG_BELOW_MIN_ITEMS",
+                    message="array contains fewer items than minItems",
+                    path=path,
+                    actual=item_count,
+                )
+            )
+        if "maxItems" in schema and item_count > schema["maxItems"]:
+            diagnostics.append(
+                Diagnostic(
+                    code="CONFIG_ABOVE_MAX_ITEMS",
+                    message="array contains more items than maxItems",
+                    path=path,
+                    actual=item_count,
+                )
+            )
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         if "minimum" in schema and value < schema["minimum"]:
             diagnostics.append(
