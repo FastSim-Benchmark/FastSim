@@ -1234,7 +1234,11 @@ class CompositionRoot:
                 record_sequence += 1
         lifecycle_sequence = runtime._last_event_sequence + 1
         committed = runtime.committed_tick
-        observation_sequence = 0 if committed is None else committed.observation_sequence
+        observation_sequence = (
+            committed.observation_sequence
+            if committed is not None and capture is not None and capture.is_selected(RecordingSource.OBSERVATION)
+            else 0
+        )
         control_audit_sequence = self._bundle.control.audit_sequence
         plugin_event_sequence = self._require_broker().event_sequence
         details = {

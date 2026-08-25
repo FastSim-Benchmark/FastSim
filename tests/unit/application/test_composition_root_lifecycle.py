@@ -1991,6 +1991,8 @@ def test_completion_request_runs_boundary_cut_finalizer_and_outcome_vertical(
         completion = coordinator.snapshot()
         assert completion.terminal_cut is not None
         assert completion.terminal_cut.record_sequence > 0
+        assert not capture_ref[0].is_selected(RecordingSource.OBSERVATION)
+        assert completion.terminal_cut.observation_sequence == 0
         assert completion.final_outcome is not None
         assert completion.final_outcome.outcome.value == ("failed" if fail_after_successful_finalizer else "succeeded")
         if fail_after_successful_finalizer:
@@ -2009,6 +2011,7 @@ def test_completion_request_runs_boundary_cut_finalizer_and_outcome_vertical(
             "last_plugin_event_sequence",
             "last_observation_sequence",
         }
+        assert cut_event.details["last_observation_sequence"] == 0
         if fail_after_successful_finalizer:
             with pytest.raises(ApplicationLifecycleError):
                 await root.close()
@@ -2557,7 +2560,8 @@ def test_real_control_completion_drains_priority_pause_barrier_at_one_committed_
             cut = completion_snapshot.terminal_cut
             assert cut is not None
             assert cut.run_id == run_id
-            assert cut.observation_sequence == committed.observation_sequence
+            assert not bundle.recording_capture.is_selected(RecordingSource.OBSERVATION)
+            assert cut.observation_sequence == 0
             assert cut.control_audit_sequence == receipt.last_audit_sequence
             application_record = broker._application_record
             assert application_record is not None
