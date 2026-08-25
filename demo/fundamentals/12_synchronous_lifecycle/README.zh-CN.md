@@ -8,7 +8,7 @@ FastSim 的大多数控制源适合异步运行，但小型脚本不一定需要
 ## 前置条件
 
 - Python 3.11
-- FastSim `0.1.0a4`
+- FastSim `0.1.0a5`
 - UniRoboSim Core `0.10.0`
 - UniRoboSim Isaac Lab adapter `0.10.1`
 - 可用的 Isaac Lab 3.0 / Isaac Sim 6.0

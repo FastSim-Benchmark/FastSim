@@ -40,7 +40,7 @@ the equivalent indexed install is:
 python -m pip install "fastsim-plugin-server==0.4.0"
 ```
 
-The native Isaac examples use FastSim `0.1.0a4`, UniRoboSim Core `0.10.0`, the
+The native Isaac examples use FastSim `0.1.0a5`, UniRoboSim Core `0.10.0`, the
 UniRoboSim Isaac Lab Adapter `0.10.1`, and Isaac Lab 3.0 / Isaac Sim 6.0 in their
 compatible Python 3.12 environment.
 

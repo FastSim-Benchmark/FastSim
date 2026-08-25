@@ -12,7 +12,7 @@ FastSim 数据。应用不会拿到仿真器原生 handle。
 
 ## 前置条件
 
-- 在同一环境安装 FastSim `0.1.0a4`、UniRoboSim Core `0.10.0` 和
+- 在同一环境安装 FastSim `0.1.0a5`、UniRoboSim Core `0.10.0` 和
   `unirobosim-isaaclab==0.10.1`。
 - Isaac Lab 3.0 / Isaac Sim 6.0 对应的 Python 3.12。
 - NVIDIA GPU 和可用的显示环境。

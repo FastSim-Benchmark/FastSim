@@ -10,7 +10,7 @@ simulator.
 ## Prerequisites
 
 - Python 3.11 or 3.12
-- FastSim `0.1.0a4`
+- FastSim `0.1.0a5`
 - UniRoboSim Core `0.10.0`
 - No native simulator is required for this compile-only example
 

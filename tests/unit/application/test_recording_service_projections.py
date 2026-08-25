@@ -2,25 +2,79 @@ from __future__ import annotations
 
 import asyncio
 import time
+from dataclasses import replace
 
+import numpy as np
 import pytest
-from test_service_broker import _Backend, _broker, _Executor, _plan, _plugin
+from test_service_broker import _Backend, _broker, _Executor, _plan, _plugin, _roots
 
 from fastsim.application.recording_services import (
     PluginEventEnvelope,
     RunLifecycleEnvelope,
     RunManifestSnapshot,
+    build_run_manifest,
 )
 from fastsim.application.services import ServiceBroker
 from fastsim.control import ControlService
+from fastsim.plan import ExecutionPlan, freeze
 from fastsim.plugins import PluginBinding, PluginServiceRevokedError
 from fastsim.runtime import (
+    EntityId,
+    ObservationDescriptor,
+    ObservationKey,
+    ProviderFailurePolicy,
     RecordingCaptureContext,
     RecordingSource,
     RuntimeEventKind,
     RuntimeKernel,
     RuntimeService,
 )
+
+
+class _ManifestObservationProvider:
+    def __init__(self, descriptor: ObservationDescriptor) -> None:
+        self._descriptor = descriptor
+
+    @property
+    def descriptor(self) -> ObservationDescriptor:
+        return self._descriptor
+
+    def sample(self, context: object) -> object:
+        del context
+        return np.zeros(self._descriptor.shape, dtype=self._descriptor.dtype)
+
+
+def _manifest_for(
+    descriptor: ObservationDescriptor | None = None,
+    *,
+    plan: ExecutionPlan | None = None,
+) -> RunManifestSnapshot:
+    selected_plan = plan or _plan({})
+    kernel, runtime, control, _ = _roots(selected_plan)
+    if descriptor is not None:
+        kernel.observations.register(_ManifestObservationProvider(descriptor))
+    try:
+        return build_run_manifest(selected_plan, runtime, control)
+    finally:
+        kernel.close()
+
+
+def _logical_joint_observation(**changes: object) -> ObservationDescriptor:
+    descriptor = ObservationDescriptor(
+        key=ObservationKey("robot.joint_position"),
+        entity_id=EntityId("robots.droid"),
+        schema="fastsim.robot.joint-position@1",
+        shape=(7,),
+        dtype="float64",
+        frame="base",
+        unit="rad",
+        provider="unirobosim.isaaclab.joints",
+        provider_version="0.10.1",
+        required=True,
+        failure_policy=ProviderFailurePolicy.FAIL_RUNTIME,
+        max_age_ticks=0,
+    )
+    return replace(descriptor, **changes)
 
 
 def test_lifecycle_projection_uses_the_runtime_committed_source_and_revokes_subscription() -> None:
@@ -202,6 +256,93 @@ def test_manifest_is_post_prepare_immutable_sanitized_and_revocable() -> None:
     with pytest.raises(PluginServiceRevokedError, match="manifest revoked"):
         manifest_service.get()
     kernel.close()
+
+
+def test_manifest_retains_observation_provider_provenance_without_digesting_it() -> None:
+    isaac = _manifest_for(
+        _logical_joint_observation(
+            provider="unirobosim.isaaclab.joints",
+            provider_version="0.10.1",
+        )
+    )
+    mujoco = _manifest_for(
+        _logical_joint_observation(
+            provider="unirobosim.mujoco.joints",
+            provider_version="0.9.1",
+        )
+    )
+
+    assert isaac.observations[0]["provider"] == "unirobosim.isaaclab.joints"
+    assert isaac.observations[0]["provider_version"] == "0.10.1"
+    assert mujoco.observations[0]["provider"] == "unirobosim.mujoco.joints"
+    assert mujoco.observations[0]["provider_version"] == "0.9.1"
+    assert isaac.simulation_contract_digest == mujoco.simulation_contract_digest
+
+
+@pytest.mark.parametrize(
+    "changes",
+    (
+        {"key": ObservationKey("robot.joint_velocity")},
+        {"entity_id": EntityId("robots.other")},
+        {"schema": "fastsim.robot.joint-position@2"},
+        {"shape": (8,)},
+        {"dtype": "float32"},
+        {"frame": "world"},
+        {"unit": "dimensionless"},
+        {"required": False},
+        {"failure_policy": ProviderFailurePolicy.ISOLATE},
+        {"max_age_ticks": 2},
+    ),
+    ids=(
+        "key",
+        "entity",
+        "schema",
+        "shape",
+        "dtype",
+        "frame",
+        "unit",
+        "required",
+        "failure-policy",
+        "max-age",
+    ),
+)
+def test_manifest_digest_changes_for_each_logical_observation_contract_field(changes: dict[str, object]) -> None:
+    baseline = _manifest_for(_logical_joint_observation())
+    changed = _manifest_for(_logical_joint_observation(**changes))
+
+    assert baseline.simulation_contract_digest != changed.simulation_contract_digest
+
+
+def test_manifest_digest_already_excludes_backend_alias_selected_variant_and_resource() -> None:
+    base_plan = _plan({})
+
+    def backend_plan(alias: str, variant: str, resource: str) -> ExecutionPlan:
+        entity = {
+            "component": {
+                "identity": "robot://fastsim/droid",
+                "manifest_sha256": "e" * 64,
+                "variant": variant,
+                "version": "1.0.0",
+            },
+            "enabled": True,
+            "id": "robots.droid",
+            "initial_state": {},
+            "kind": "robot",
+            "mount": None,
+            "params": {},
+            "pose": {"quat_xyzw": [0.0, 0.0, 0.0, 1.0], "xyz_m": [0.0, 0.0, 0.0]},
+            "resources": [{"name": "model", "resolved_uri": resource}],
+            "scale": [1.0, 1.0, 1.0],
+            "semantics": {"category": "robot"},
+        }
+        return replace(base_plan, backend=alias, entities=freeze({"robots.droid": entity}))
+
+    isaac = _manifest_for(plan=backend_plan("isaaclab", "isaaclab", "file:///assets/droid.usd"))
+    mujoco = _manifest_for(plan=backend_plan("mujoco", "mujoco", "file:///assets/droid.xml"))
+
+    assert isaac.backend["alias"] == "isaaclab"
+    assert mujoco.backend["alias"] == "mujoco"
+    assert isaac.simulation_contract_digest == mujoco.simulation_contract_digest
 
 
 def test_service_broker_rejects_event_subscribe_for_control_producers() -> None:

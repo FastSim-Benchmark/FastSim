@@ -9,7 +9,7 @@ descriptor 发现机器人手臂和普通铰接门，动态构造两个 `Control
 ## 环境要求
 
 - Python 3.12
-- FastSim `0.1.0a4`
+- FastSim `0.1.0a5`
 - UniRoboSim Core `0.10.0`
 - UniRoboSim Isaac Lab adapter `0.10.1`
 - Isaac Lab 3.0 / Isaac Sim 6.0，以及可用显示环境

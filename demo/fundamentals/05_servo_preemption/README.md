@@ -14,7 +14,7 @@ after the old chunk has applied 20 of its 40 frames.
 
 ## Prerequisites
 
-- FastSim `0.1.0a4`, UniRoboSim Core `0.10.0`, and
+- FastSim `0.1.0a5`, UniRoboSim Core `0.10.0`, and
   `unirobosim-isaaclab==0.10.1` in one Python 3.12 environment.
 - Isaac Lab 3.0 / Isaac Sim 6.0, an NVIDIA GPU, and a working display.
 

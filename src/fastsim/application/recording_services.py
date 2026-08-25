@@ -44,6 +44,18 @@ _MAX_SUBSCRIPTION_CAPACITY = 65_536
 _MAX_ITEM_BYTES = 1_048_576
 _OVERLOAD_POLICIES = frozenset({"fail_run", "degrade_recording", "drop_oldest", "drop_newest"})
 _SENSITIVE_KEYS = ("credential", "password", "secret", "token")
+_PORTABLE_OBSERVATION_FIELDS = (
+    "dtype",
+    "entity_id",
+    "failure_policy",
+    "frame",
+    "key",
+    "max_age_ticks",
+    "required",
+    "schema",
+    "shape",
+    "unit",
+)
 
 
 class _RevocationPort(Protocol):
@@ -712,7 +724,7 @@ def build_run_manifest(plan: ExecutionPlan, runtime: RuntimeService, control: Co
     simulation_contract = {
         "control_targets": [thaw(item) for item in control_targets],
         "entities": entity_contract,
-        "observations": [thaw(item) for item in observations],
+        "observations": [_portable_observation_contract(thaw(item)) for item in observations],
         "runtime": {"rates": rates, "seed": runtime_values.get("seed", 0)},
     }
     _reject_sensitive_or_host_specific(simulation_contract)
@@ -760,6 +772,19 @@ def _portable_control_target(capability: object) -> dict[str, object]:
         "max_command_rate_hz": capability.max_command_rate_hz,
         "resource_group": capability.resource.group.value,
     }
+
+
+def _portable_observation_contract(observation: object) -> dict[str, object]:
+    """Project a public observation record onto backend-neutral semantics.
+
+    Provider identity and version remain in ``RunManifestSnapshot.observations`` for
+    provenance, but do not determine whether the same logical recording can be
+    replayed by another backend.
+    """
+
+    if not isinstance(observation, Mapping):
+        raise TypeError("manifest observation records must be mappings")
+    return {field: observation[field] for field in _PORTABLE_OBSERVATION_FIELDS}
 
 
 def _portable_entity_contract(entities: Mapping[str, object]) -> dict[str, object]:

@@ -13,7 +13,7 @@
 基础案例 01、11、16 以及组件案例默认的 `main.py` 路径都不启动原生仿真器；组件案例
 07 另外提供显式的可见 Isaac 粒子流体运行。需要原生 Isaac 的案例使用以下当前技术栈：
 
-- FastSim `0.1.0a4`；
+- FastSim `0.1.0a5`；
 - UniRoboSim Core `0.10.0`；
 - UniRoboSim Isaac Lab Adapter `0.10.1`；
 - Isaac Lab 3.0 / Isaac Sim 6.0 对应的 Python 3.12 环境；

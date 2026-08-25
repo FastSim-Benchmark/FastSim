@@ -13,7 +13,7 @@ simulator or require a GPU.
 
 ## Prerequisites
 
-- FastSim `0.1.0a4` in Python 3.11 or 3.12.
+- FastSim `0.1.0a5` in Python 3.11 or 3.12.
 - A checkout containing this complete `demo/` tree, including `_shared/`.
 
 ## Files

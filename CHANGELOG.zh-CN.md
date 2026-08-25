@@ -1,0 +1,18 @@
+# FastSim 变更记录
+
+[English](CHANGELOG.md) | 简体中文
+
+## 0.1.0a5
+
+- 当观测 Provider 的实现名称或版本不同、逻辑观测契约相同时，
+  `simulation_contract_digest` 可在不同仿真后端之间保持一致。
+- 公开 Run Manifest 继续保留 `provider` 和 `provider_version`，确保录制数据能够追溯
+  到具体实现。
+- 观测标识、Schema、Shape、Dtype、单位、坐标系、必需性、失败策略和最大允许陈旧
+  Tick 等逻辑字段仍参与兼容性摘要。
+- 确认后端别名、组件选中的后端 Variant 与后端资源 URI 仍不进入可移植仿真契约。
+
+## 0.1.0a4
+
+- 配置锁能够保留插件 Preset 的来源信息。
+- 增加供独立 Record 与 Replay 插件使用的应用录制和生命周期服务契约。
