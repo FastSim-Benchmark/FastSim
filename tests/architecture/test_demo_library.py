@@ -5,9 +5,11 @@ import hashlib
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tomllib
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -219,7 +221,7 @@ def test_server_demo_index_registers_every_case_and_remote_safety_boundary() -> 
         assert f"{case.name}/README.md" in english
         assert f"{case.name}/README.zh-CN.md" in chinese
     for document in (english, chinese):
-        assert "fastsim-plugin-server==0.2.0" in document
+        assert "fastsim-plugin-server==0.3.0" in document
         assert "1280" in document and "720" in document
         assert "TLS" in document
         assert "token-file" in document
@@ -248,40 +250,39 @@ def test_server_frozen_contract_is_reflected_by_clients_and_docs() -> None:
         assert "x-fastsim-entity-id" in binary_case
 
 
-def test_optional_web_client_is_real_bounded_and_help_is_offline() -> None:
-    expected = {
-        "README.md",
-        "README.zh-CN.md",
-        "__init__.py",
-        "application.py",
-        "launcher.py",
-        "main.py",
-        "proxy.py",
-        "static",
-        "tests",
-    }
+def test_optional_web_client_is_independent_static_and_direct() -> None:
+    expected = {"README.md", "README.zh-CN.md", "static", "tests"}
     assert expected <= {path.name for path in WEB_CLIENT.iterdir()}
     assert {"index.html", "styles.css", "app.mjs"} <= {path.name for path in (WEB_CLIENT / "static").iterdir()}
 
-    launcher = (WEB_CLIENT / "launcher.py").read_text(encoding="utf-8")
     browser = (WEB_CLIENT / "static" / "app.mjs").read_text(encoding="utf-8")
-    for source in (launcher, browser):
-        assert "/home/" not in source
-    assert "shell=False" in launcher
+    html = (WEB_CLIENT / "static" / "index.html").read_text(encoding="utf-8")
+    english = (WEB_CLIENT / "README.md").read_text(encoding="utf-8")
+    chinese = (WEB_CLIENT / "README.zh-CN.md").read_text(encoding="utf-8")
+    runtime_sources = f"{browser}\n{html}\n{(WEB_CLIENT / 'static' / 'styles.css').read_text(encoding='utf-8')}"
+
+    assert not tuple(WEB_CLIENT.rglob("*.py"))
+    assert {"application.py", "launcher.py", "main.py", "proxy.py"}.isdisjoint(
+        path.name for path in WEB_CLIENT.rglob("*")
+    )
+    for forbidden in ("/local/", "/sim/", "subprocess", "spawn", "launcher", "proxy", "import fastsim"):
+        assert forbidden not in runtime_sources.lower()
+    assert "/home/" not in browser
+    assert "./styles.css" in html and "./app.mjs" in html
+    assert "serviceWorker" not in browser
+    assert "innerHTML" not in browser
+    assert "normalizeBackendBaseUrl" in browser
+    assert 'credentials: "omit"' in browser
+    assert 'redirect: "error"' in browser
+    assert 'referrerPolicy: "no-referrer"' in browser
     assert "/api/v1/control/targets" in browser
     assert "/api/v1/control/state" in browser
     assert "1280" in browser and "720" in browser
     assert "getDisplayMedia" not in browser
-
-    result = subprocess.run(
-        [sys.executable, "main.py", "--help"],
-        cwd=WEB_CLIENT,
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
+    for document in (english, chinese):
+        assert "--browser-origin http://127.0.0.1:8080" in document
+        assert "python -m http.server 8080" in document
+        assert "--token-file" in document
 
 
 def test_component_fluid_demo_lowers_the_real_catalog_before_native_startup() -> None:
@@ -366,11 +367,58 @@ def test_documented_component_explain_commands_execute() -> None:
 def test_demo_is_retained_by_source_and_wheel_build_configuration() -> None:
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     build = project["tool"]["hatch"]["build"]
-    assert "/demo/fundamentals/*/output/" in build["exclude"]
+    assert "/demo/**/output/**" in build["exclude"]
+    assert "/share/fastsim/demo/**/output/**" in build["exclude"]
     assert "/demo/fundamentals/06_camera_rgb_screenshot/overview-1280x720.png" in build["exclude"]
-    assert "/demo/components/*/output/" in build["exclude"]
-    assert "/demo/server/*/output/" in build["exclude"]
     assert "/demo/**/*.lock.yaml" in build["exclude"]
+    assert "/share/fastsim/demo/**/*.lock.yaml" in build["exclude"]
+    assert "/demo/**/__pycache__/**" in build["exclude"]
+    assert "/share/fastsim/demo/**/__pycache__/**" in build["exclude"]
     targets = build["targets"]
     assert "/demo" in targets["sdist"]["include"]
     assert targets["wheel"]["shared-data"]["demo"] == "share/fastsim/demo"
+
+
+def test_built_wheel_excludes_generated_demo_artifacts(tmp_path: Path) -> None:
+    project_root = tmp_path / "project"
+    project_root.mkdir()
+    for name in ("pyproject.toml", "README.md", "README.zh-CN.md"):
+        shutil.copy2(ROOT / name, project_root / name)
+    for name in ("src", "demo"):
+        shutil.copytree(ROOT / name, project_root / name)
+
+    sentinels = (
+        project_root / "demo/fundamentals/01_config_validation_and_compilation/output/wheel-gate.txt",
+        project_root / "demo/components/01_loading_pipeline/output/wheel-gate.txt",
+        project_root / "demo/server/web_client/output/wheel-gate.txt",
+        project_root / "demo/server/web_client/__pycache__/wheel_gate.pyc",
+        project_root / "demo/components/01_loading_pipeline/wheel-gate.lock.yaml",
+    )
+    for sentinel in sentinels:
+        sentinel.parent.mkdir(parents=True, exist_ok=True)
+        sentinel.write_text("must not be packaged\n", encoding="utf-8")
+
+    wheel_dir = tmp_path / "wheel"
+    result = subprocess.run(
+        [sys.executable, "-m", "build", "--wheel", "--no-isolation", "--outdir", str(wheel_dir)],
+        cwd=project_root,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    wheels = tuple(wheel_dir.glob("*.whl"))
+    assert len(wheels) == 1
+    with zipfile.ZipFile(wheels[0]) as archive:
+        members = archive.namelist()
+
+    assert any(name.endswith("/share/fastsim/demo/server/web_client/static/app.mjs") for name in members)
+    forbidden = [
+        name
+        for name in members
+        if "output" in name.split("/")
+        or "__pycache__" in name.split("/")
+        or name.endswith((".pyc", ".pyo", ".lock.yaml"))
+    ]
+    assert forbidden == []

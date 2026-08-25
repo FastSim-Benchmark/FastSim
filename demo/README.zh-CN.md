@@ -71,9 +71,10 @@ robot、sensor、light、deformable、fluid 和 Scenario。案例 07 还会运�
 多资源 Track、operation 取消、规划几何、1280×720 场景相机、粒子流体、最终清理和
 安全的非 loopback 部署。每个 server 进程只持有一个不可变 Run；示例只连接它，不会
 自行启动或杀死服务进程。另有一个不编号、按需启用的
-[浏览器控制面板](server/web_client/README.zh-CN.md)：它是仅限 loopback 的可信启动器
-和真实 Web 客户端，覆盖生命周期、状态、通用控制、operation、插件、场景查看和
-1280×720 场景相机图像。
+[浏览器控制面板](server/web_client/README.zh-CN.md)：它是独立部署的纯静态 Web
+Client，直接连接另行启动的 `fastsim-server`，覆盖生命周期、
+状态、通用控制、operation、插件、场景查看和 1280×720 场景相机图像；它不会启动或
+持有仿真器进程。
 
 ## 官方插件应用
 

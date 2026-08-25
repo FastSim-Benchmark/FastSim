@@ -94,6 +94,17 @@ h2 { font-size: 1rem; letter-spacing: -0.01em; }
 main { padding: 1.25rem clamp(1rem, 3vw, 3rem) 3rem; }
 .panel { border: 1px solid var(--border); border-radius: var(--radius); background: var(--panel); box-shadow: 0 20px 50px rgba(0, 0, 0, 0.16); }
 
+.connection-panel {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 1rem;
+  padding: 1rem;
+}
+.connection-fields { display: grid; grid-template-columns: minmax(260px, 1fr) minmax(220px, 0.6fr); gap: 0.75rem; }
+.connection-actions { display: grid; justify-items: end; gap: 0.5rem; min-width: 220px; }
+.health-row { display: flex; gap: 0.45rem; flex-wrap: wrap; justify-content: flex-end; }
+.optional { display: inline !important; color: var(--muted); font-size: 10px; font-weight: 500; }
 .toolbar { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: 0.8rem; }
 .button-row, .rates { display: flex; align-items: center; gap: 0.65rem; flex-wrap: wrap; }
 .rates label { display: flex; align-items: center; gap: 0.5rem; }
@@ -142,12 +153,16 @@ summary { cursor: pointer; color: var(--muted); }
 footer { padding: 1.2rem 3rem 2rem; color: #69778e; text-align: center; font-size: 11px; }
 
 @media (max-width: 1100px) {
+  .connection-panel { grid-template-columns: 1fr; }
+  .connection-actions { justify-items: start; }
+  .health-row { justify-content: flex-start; }
   .metrics-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .lifecycle-panel, .control-panel, .camera-panel, .entities-panel, .operations-panel, .diagnostics-panel { grid-column: span 12; }
 }
 
 @media (max-width: 680px) {
   .topbar, .toolbar { align-items: stretch; flex-direction: column; }
+  .connection-fields { grid-template-columns: 1fr; }
   .connection-block { align-items: flex-start; }
   .metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .two-column { grid-template-columns: 1fr; }

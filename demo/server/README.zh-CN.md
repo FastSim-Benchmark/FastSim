@@ -17,7 +17,7 @@
 
 ## 安装
 
-请使用已经装好 FastSim 和所选后端的同一个 Python 环境。`0.2.0` 的可靠安装来源
+请使用已经装好 FastSim 和所选后端的同一个 Python 环境。`0.3.0` 的可靠安装来源
 目前是配套 GitHub 仓库：
 
 ```bash
@@ -27,11 +27,11 @@ python -m pip install ./packages/fastsim-plugin-server
 fastsim-server --help
 ```
 
-已有 checkout 时，只需在仓库根目录执行其中的安装命令。版本号为 `0.2.0` 并不表示
+已有 checkout 时，只需在仓库根目录执行其中的安装命令。版本号为 `0.3.0` 并不表示
 它已经发布到 PyPI 或其他软件源。只有你的组织确实将它发布到软件源之后，才使用：
 
 ```bash
-python -m pip install "fastsim-plugin-server==0.2.0"
+python -m pip install "fastsim-plugin-server==0.3.0"
 ```
 
 原生 Isaac 案例使用 FastSim `0.1.0a3`、UniRoboSim Core `0.10.0`、UniRoboSim
@@ -100,15 +100,16 @@ python main.py
 ## 可选浏览器控制面板
 
 [`web_client/`](web_client/README.zh-CN.md) 是不编号、按需启用的工程示例，适合希望
-在同一个浏览器页面操作真实 FastSim Server 的用户。可信本地启动器只从命令行选择
-Run 配置，在启动前把所选文件名显示在页面上，并且只启动一个私有 loopback
-`fastsim-server` 子进程。浏览器不能上传配置，也不能选择本地文件路径。
+在同一个浏览器页面操作真实 FastSim Server 的用户。它是与仿真进程独立部署的纯静态
+应用，直接连接另行启动的 Server Origin。Run 由 Server 启动命令选择；浏览器不能上传
+配置，也不能选择本地文件路径。
 
 页面使用与编号客户端相同的公开 API，提供 Run 生命周期、operation 取消、插件和
 场景状态、实测 FPS/实时倍率、只根据 `/api/v1/control/targets` 发现结果生成的通用
 Track，以及真实的 1280×720 `sensors.overview` 场景相机 PNG。它不会录制桌面或
 仿真器窗口。轮询频率有上限，标签页隐藏时暂停，Run 进入终态后停止。Web UI 仅在
-主动启用时产生 HTTP、JSON 和图像开销，不进入 FastSim 默认的数据生产热路径。
+连接时产生 HTTP、JSON 和图像开销，不进入 FastSim 默认的数据生产热路径。浏览器的
+**Disconnect** 只断开客户端请求并清除内存 token，绝不会停止或关闭 Run。
 
 ## 请求是怎样执行的
 

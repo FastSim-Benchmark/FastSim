@@ -4,8 +4,10 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="dark">
+    <meta name="referrer" content="no-referrer">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' blob:; style-src 'self'; script-src 'self'; connect-src http: https:; object-src 'none'; base-uri 'none'; form-action 'none'">
     <title>FastSim Remote Control Plane</title>
-    <link rel="stylesheet" href="/assets/styles.css">
+    <link rel="stylesheet" href="./styles.css">
   </head>
   <body>
     <header class="topbar">
@@ -15,16 +17,42 @@
       </div>
       <div class="connection-block">
         <span id="connectionBadge" class="badge offline">Disconnected</span>
-        <span id="processSummary" class="muted">Server process stopped</span>
+        <span id="processSummary" class="muted">No FastSim Server selected</span>
       </div>
     </header>
 
     <main>
-      <section class="toolbar panel">
-        <div class="button-row">
-          <button id="launchButton" class="primary">Launch FastSim Server</button>
-          <button id="stopProcessButton" class="danger secondary">Stop process</button>
+      <section id="embeddingBlocked" class="panel" role="alert" hidden>
+        <div>
+          <p class="eyebrow">SECURITY BOUNDARY</p>
+          <h2>Embedded control plane blocked</h2>
+          <p class="hint">Open this page directly in a top-level browser tab. No FastSim Server request was sent.</p>
         </div>
+      </section>
+
+      <section class="connection-panel panel" aria-label="FastSim Server connection">
+        <div class="connection-fields">
+          <label>FastSim Server URL
+            <input id="backendUrl" type="url" inputmode="url" value="http://127.0.0.1:8000" placeholder="https://simulation.example.com" autocomplete="url" spellcheck="false">
+          </label>
+          <label>Bearer token <span class="optional">optional · memory only</span>
+            <input id="bearerToken" type="password" placeholder="Paste for this browser session" autocomplete="new-password" spellcheck="false">
+          </label>
+        </div>
+        <div class="connection-actions">
+          <div class="button-row">
+            <button id="connectButton" class="primary">Connect</button>
+            <button id="disconnectButton" class="secondary" disabled>Disconnect</button>
+          </div>
+          <div class="health-row">
+            <span id="liveState" class="badge neutral">Not connected</span>
+            <span id="readyState" class="badge neutral">Not connected</span>
+          </div>
+          <span id="tokenState" class="muted">No bearer token</span>
+        </div>
+      </section>
+
+      <section class="toolbar panel">
         <div class="rates">
           <label>State polling
             <span><input id="stateRate" type="number" min="0.2" max="10" step="0.2" value="2"> Hz</span>
@@ -60,7 +88,7 @@
             <button data-action="stop" class="danger secondary">Stop Run</button>
             <button data-action="close" class="danger">Terminal close</button>
           </div>
-          <p class="hint">Writes are asynchronous. The accepted operation is polled below; closing this page never cancels work.</p>
+          <p class="hint">Writes are asynchronous. Disconnecting this page never stops or closes the simulation.</p>
         </article>
 
         <article class="panel control-panel">
@@ -148,8 +176,8 @@
     </main>
 
     <footer>
-      Demo-only, loopback-only, and pay-for-play. Browser traffic is restricted to a fixed FastSim API allowlist.
+      Independent static client · direct FastSim Server API · no simulator process ownership
     </footer>
-    <script type="module" src="/assets/app.mjs"></script>
+    <script type="module" src="./app.mjs"></script>
   </body>
 </html>

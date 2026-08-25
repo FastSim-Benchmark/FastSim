@@ -1,167 +1,178 @@
-# 浏览器控制面板
+# FastSim Web Client
 
 [English](README.md) | 简体中文 | [Server 示例](../README.zh-CN.md)
 
-启动时，通过命令行指定一份已有 Run 配置和可选 lock。本地 launcher 随后启动唯一
-对应的 `fastsim-server`；浏览器通过公开 HTTP API 控制并监控这一不可变 Run。
+这个 Web Client 是一个独立的纯静态应用。它可以部署到任意静态文件服务器或 CDN，
+并通过公开 HTTP API 直接连接另行运行的 `fastsim-server`。前端不导入 FastSim、不启动
+仿真器、不持有 Server 进程、不读取 Run 配置，也不存在中间代理。
 
-## 验证等级
+## 本地运行
 
-**浏览器门禁和真实可见 Isaac 纵切均已通过。** 自动测试覆盖启动 argv、本地路径
-校验、单子进程回收、代理 allowlist、body 上限、同源写操作、静态资源、状态解析、
-来自 control state 的轴值、Track 构造、FPS/RTF 计算和 PNG 尺寸。原生纵切还验证了
-生命周期控制、4 个实时实体、1 个发现到的控制 target、暂停时 tick 稳定、通用
-Track 最终最大误差 `0.0142 rad`、终态资源清理，以及真实 1280×720
-`sensors.overview` PNG。其他后端仍以各自公开 capability 为准。
+需要两个彼此独立的终端。第一个终端持有仿真，第二个终端只托管 HTML、CSS 和
+JavaScript。
 
-## 安装 Server 包
+### 终端 1：启动 FastSim Server
 
-请使用 FastSim 与所选后端所在的同一环境。`fastsim-plugin-server` `0.2.0` 当前可靠
-来源是配套 GitHub 仓库：
+在 FastSim 仓库根目录执行：
 
 ```bash
-git clone https://github.com/FastSim-Benchmark/FastSim-Plugins.git
-cd FastSim-Plugins
-python -m pip install ./packages/fastsim-plugin-server
-fastsim-server --help
+fastsim-server demo/server/08_camera_rgb_and_png/run.yaml \
+  --host 127.0.0.1 \
+  --port 8000 \
+  --browser-origin http://127.0.0.1:8080
 ```
 
-仅有版本号不表示该包已经发布到 PyPI。只有软件源确实发布该包后，才使用软件源
-安装命令。
+`--browser-origin` 声明允许浏览器访问该 Server 的唯一前端 Origin。协议、主机和端口
+必须和实际打开的前端地址完全一致。控制 API 不应使用 `*`。
 
-## 选择配置并启动 Web launcher
+Run 配置由 Server 命令选择，并在本次 Server 生命周期内保持不变。浏览器不能发送
+配置路径、上传 Run，也不能改变该 Run 已选择的 backend。
 
-在 FastSim 仓库根目录选择相机示例 Run：
+### 终端 2：独立托管静态前端
+
+下面使用 Python 自带的静态服务器只是为了方便，不是前端运行依赖：
 
 ```bash
-python demo/server/web_client/main.py \
-  --config demo/server/08_camera_rgb_and_png/run.yaml
+python -m http.server 8080 --bind 127.0.0.1 --directory demo/server/web_client/static
 ```
 
-打开 <http://127.0.0.1:8080>。子进程尚未启动时，页面就会显示已选择的配置文件名。
-点击 **Launch FastSim Server** 后，才会执行这一份固定本地选择。浏览器不会发送
-配置路径，不能上传、替换或另选文件。
+换成 Nginx、对象存储或 CDN 也一样。打开 <http://127.0.0.1:8080>，保留默认 Server
+地址 `http://127.0.0.1:8000`，点击 **Connect**。
 
-使用 lock 或另一份本地 Run：
+两个命令互不依赖。关闭静态文件服务器不会终止 FastSim Server；停止 FastSim Server
+也不影响前端文件如何部署。
+
+## 连接 Server
+
+Connection 面板包含：
+
+- **FastSim Server URL**：完整的 `http://` 或 `https://` Origin。为了方便再次使用，
+  该地址可以保存在浏览器 local storage 中。
+- **Bearer token**：连接受保护 Server 时可填写。它只保存在当前模块内存中；连接后
+  输入框会清空，断开时内存值会清除，绝不会进入 URL、local storage、日志或部署
+  配置。
+- **Live** 与 **Ready**：分别显示 `GET /health/live` 和 `GET /health/ready` 的真实
+  结果。
+
+请求显式禁用浏览器凭据，不发送 referrer，也不跟随重定向。连接失败会直接显示，
+不会用模拟遥测数据掩盖问题。每个 HTTP 请求还有有限的传输期限：健康和相机请求为
+10 秒，普通读取为 40 秒，异步生命周期/控制接纳为 3605 秒，因此浏览器不会缩短
+Server 正常的 application-open 或控制预算。返回 `202 Accepted` 后，operation 属于
+Run；随后原始 HTTP 请求或浏览器连接结束，也不会取消该 operation。
+
+## Disconnect 不等于停止仿真
+
+点击 **Disconnect** 只会停止当前标签页的请求并清除内存 token。它不会调用 `stop`
+或 `close`，也不会取消已经接纳的 operation；远端仿真保持当前状态继续存在。
+Disconnect 还会中止浏览器中所有尚未完成的 HTTP 请求，因此即使 Server 或网络永久
+不响应，也不会阻止下次连接启动新的轮询代次。
+
+改变仿真生命周期必须明确点击对应按钮：
+
+- **Stop Run** 调用 `POST /api/v1/run/stop`，终止后续工作并排空活跃控制；
+- **Terminal close** 调用 `POST /api/v1/run/close`，完成插件后处理并释放应用资源；
+- 关闭页面或网络中断不会调用这两个接口中的任何一个。
+
+这个边界对于远程操作很重要：客户端网络断开绝不能悄悄销毁一次 Run。
+
+## 控制与观测能力
+
+连接后，页面直接使用 FastSim Server 路由：
+
+- prepare、start、pause、resume、step、reset、stop、close 生命周期控制；
+- Run 身份、一致状态、仿真 tick、实测 FPS 和实时倍率；
+- 场景实体位姿，以及机器人和普通铰接物体的关节状态；
+- Plugin Host 和每个插件实例的状态；
+- 异步 operation 历史与取消；
+- 可移植 control target 和通用 `ControlTrack` 提交；
+- 来自 `sensors.overview` 或其他传感器实体的场景相机 PNG。
+
+控制编辑器以 descriptor 为准。target、轴、单位、command space、controller 和当前轴值
+来自 `/api/v1/control/targets` 与 `/api/v1/control/state`；页面不会假设所有铰接物体
+都是机器人。相机帧显示前会验证它是 1280×720 PNG，并检查 FastSim 身份响应头。
+
+健康状态、轻量 Run 状态、operation 状态、仿真数据和相机分别使用独立的
+single-flight 轮询通道。连接到 `cold`、`open` 或其他尚未 prepare 的 Run 时，页面只
+轮询健康接口、低频 `/api/v1/run` 和 `/api/v1/operations`，不会请求插件状态、capabilities、
+control targets、仿真状态、control state、scene state、scene catalog 或相机画面。只有
+生命周期进入 `prepared`、`running` 或 `paused` 后，数据面读取才会启动。
+
+任意活跃的 `lifecycle.*` operation 都会关闭运行时读取门禁。页面会停止并取消尚未
+完成的 Run 状态、仿真、插件、控制、场景和相机轮询，只继续轮询健康和 operation
+状态。无论 lifecycle 命令来自当前页面，还是由其他客户端发起后被 operation 列表发现，
+规则都相同。operation 进入终态后，页面会单次读取 `/api/v1/run`，再重新开放数据面并
+恢复低频 Run 状态轮询。
+提交异常通过 `finally` 恢复门禁；断开和切换 backend 会让旧门禁代次失效，因此旧操作
+完成后无法重启新连接的轮询。标签页隐藏时也会暂停轮询，相机轮询可以单独关闭。
+
+## Bearer 认证
+
+创建私有 token 文件，并在启动 Server 时保留同一条 browser-origin 规则：
 
 ```bash
-python demo/server/web_client/main.py \
-  --config /absolute/path/to/run.yaml \
-  --lock /absolute/path/to/run.lock.yaml \
-  --server-port 8000 \
-  --port 8080
+fastsim-server demo/server/08_camera_rgb_and_png/run.yaml \
+  --host 127.0.0.1 \
+  --port 8000 \
+  --browser-origin http://127.0.0.1:8080 \
+  --token-file ./fastsim-server.token
 ```
 
-两个路径都必须已经存在，并且是非符号链接的普通 YAML、JSON 或 TOML 文件。
-launcher 会解析已安装的 `fastsim-server` 命令并构造固定 exec argv，不使用 shell，
-也不接受任意命令片段。
-launcher 默认会显式向 Server 传递 `--application-open-timeout 120`，因此后端如果始终
-无法产生首个 application frame，会以有上限的 Server operation 失败，而不是无限
-等待。可用 Web launcher 的同名选项设置其他正数，上限为 3600 秒。
+连接前把文件中的 token 粘贴到密码输入框。不要把 token 放进 query string，也不要把
+token 文件提交到仓库。Web Client 与 FastSim Server 使用完全相同的 RFC6750
+`b64token` 规则：总长度为 32～4096 个 ASCII 字符；主体只能包含 `A-Z`、`a-z`、
+`0-9`、`-`、`.`、`_`、`~`、`+`、`/`，可选的 `=` padding 只能连续出现在末尾。
+Unicode、NUL/控制字符、任意空白、内部 `=` 和其他标点都会被拒绝。输入框为空表示不
+启用认证。
 
-## 页面可以控制什么
+## 远程部署
 
-进程控制负责启动和回收本 Web 应用拥有的唯一子进程。Run 控制调用真实异步 API：
-
-- prepare、start、pause、resume、step、reset、stop 和 terminal close；
-- 轮询已接纳 operation，直到终态；
-- 查看保留的 operation，并请求取消；
-- 带幂等 key 提交通用 `ControlTrack`。
-
-控制编辑器不会虚构 actuator，也不声称支持任意刚体 pose 控制。所有可选机器人、
-铰接物体或普通物体都来自 `GET /api/v1/control/targets`；只有当前 Run 为物体公布了
-物理控制 target，它才会出现在列表中。轴、单位、controller、command space、
-frame、semantics 和插值方式都取自该 descriptor。
-
-起始轴值优先从 `GET /api/v1/control/state` 的 target 有序物理状态获得，绝不会静默
-改成零。如果无法匹配当前值，提交会保持禁用，直到操作员输入并确认已校验的数值。
-Scene 中的 `joint_ids` 会用于诊断展示，但不会拿它匹配编写配置时的 command axis
-名称，因为二者身份不同。
-
-## 页面可以观察什么
-
-Run 活跃且浏览器标签页可见时，数据面轮询以下真实接口：
-
-- Run、一致状态、控制状态、能力与控制 target；
-- 插件宿主，以及有上限实例集合中每个精确
-  `GET /api/v1/plugins/{instance}/status`；
-- operation 历史；
-- 分页场景 catalog 与实时场景状态；
-- 默认来自 `sensors.overview` 的场景相机 PNG。
-
-页面从公开场景快照自动显示物体根 pose，以及机器人/铰接物体关节状态。连续两份
-一致状态 envelope 会得到两个实测性能值：
-
-- tick FPS = 仿真 tick 增量 / 浏览器墙钟时间增量；
-- real-time factor = 仿真时间增量 / 浏览器墙钟时间增量。
-
-它们是当前轮询频率下的端到端观测值，不是后端原生 profiler 计数器。
-
-相机面板只接收 sensor 实体 ID。显示前会验证 PNG IHDR 严格为 1280×720，并检查
-Run/实体身份响应头。像素来自仿真场景内的 `sensors.overview` 相机，绝不是桌面、
-原生 UI、viewport 或窗口截图。
-
-不支持的 API、不可用帧、断线和类型化 HTTP 错误都会明确显示，不会被 mock 值替代。
-状态与相机频率有上下限；进程停止后不再轮询仿真；Run 进入终态后停止相机和活跃
-状态轮询；浏览器标签页隐藏时暂停所有周期轮询。process、simulation、camera 各自
-使用自调度的单飞轮询 lane：慢响应不会叠加出并发请求；轮询代次失效后才返回的旧
-响应，也不能覆盖较新的页面状态。
-
-代理等待预算只由可信 launcher 选择和固定路由类别推导。生命周期提交使用
-`max(application-open timeout, body-read timeout) + 5 秒`；控制提交使用
-`max(application-open timeout, control timeout, body-read timeout) + 5 秒`；普通读取和
-operation 取消使用 `max(query timeout, body-read timeout) + 5 秒`。因此合法的首次
-application open 可以完整使用配置的 120 秒，不会让浏览器提前报告 502。浏览器通过
-query 或 JSON body 都不能放大这些代理期限；端点自己的 `timeout_s` 仍由 Server 限制。
-
-## stop 与 close 不同
-
-`POST /api/v1/run/stop` 会取消并排空活跃控制，并终止后续 Run 工作；它不会让应用
-变得可复用。HTTP 进程和 operation 历史仍然保留，此后唯一接受的生命周期写操作
-是 terminal `POST /api/v1/run/close`。close 会完成插件后处理和应用清理并释放资源。
-
-需要后处理时，先点 **Terminal close** 并等待 operation 完成，再用 **Stop process**
-终止并回收本地子进程。关闭 Web launcher 也会终止和回收子进程，但结束进程不能
-替代应用层 close。发送 `SIGTERM` 后，launcher 会自动等待
-`max(application-open timeout, query timeout, body-read timeout) + 60 秒`。在默认请求
-超时下，最终预算是 180 秒：Uvicorn 可先等待最长的已接纳请求（包括首次 application
-open）结束，launcher 随后仍有 60 秒执行有界的 Core 取消、Server operation 排空、
-插件 stop 和应用 close，并额外保留 15 秒调度余量；`SIGKILL` 只作为最后兜底。显式传入的
-`--process-stop-timeout` 不得小于自动推导值，且不得超过 7200 秒，不应为了让慢插件
-更快消失而随意缩短。
-
-## 安全边界
-
-这是可信本地 demo，不是公网编排服务：
-
-- Web listener 只接受字面量 loopback IP；
-- 每个请求的 `Host` 必须与 launcher 启动时确定的字面量 loopback IP 和端口严格
-  一致；DNS rebinding 使用的主机名会在路由前被拒绝；
-- 子进程固定在 `127.0.0.1`，浏览器不会持有其 token；
-- 浏览器通过同源代理访问按 method 固定的 FastSim 路由，单请求上限 1 MiB、响应
-  上限 16 MiB；
-- 未知路径、几何资源字节、跨域写操作、任意命令、上传配置和后端原生句柄均被拒绝；
-- bearer token、TLS key、配置内容和完整本地路径均不会进入浏览器状态；
-- 子进程使用独立 process session，并在退出或 launcher 关闭时回收。
-
-需要非 loopback 部署时，请在专用鉴权编排服务后直接使用安全 FastSim Server，
-不要暴露此本地 launcher。
-
-## 性能边界
-
-Web 客户端是 pay-for-play。未运行本应用时，FastSim core 不承担 Web 轮询或序列化
-开销。页面打开时可降低状态或相机频率；关闭相机可完全避免 PNG 编码。本 launcher
-会启用 `--planning-reads`，因为页面需要显示场景实体。
-
-子进程日志写入 `demo/server/web_client/output/fastsim-server.log`，Git 和打包流程
-都会忽略它。
-
-## 运行无原生仿真器测试
+Server 监听非 loopback 地址时，必须同时启用 TLS 和 Bearer 认证：
 
 ```bash
-python -m pytest -q demo/server/web_client/tests/test_web_client.py
+fastsim-server /srv/fastsim/run.yaml \
+  --host simulation.example.com \
+  --port 8443 \
+  --browser-origin https://control.example.com \
+  --token-file /run/secrets/fastsim-server.token \
+  --tls-cert-file /run/secrets/server.crt \
+  --tls-key-file /run/secrets/server.key
+```
+
+把 `static/` 中的文件部署到 `https://control.example.com`，然后在页面里填写公开的
+Server Origin `https://simulation.example.com:8443`。传给 `--host` 的主机名必须解析到
+该机器实际持有的地址，浏览器访问的 Server authority 也必须使用相同主机名和
+`--port`，TLS 证书必须覆盖它。本版不承诺 NAT、反向代理或外部 TLS termination 可以
+透明工作。HTTPS 前端会拒绝 HTTP 后端，因为浏览器会拦截这种 mixed active content。
+
+正式部署时，应由静态站点响应头设置 Content Security Policy，并把 `connect-src`
+收窄到唯一预期的 Server Origin。为了允许运行时选择 Server，随示例提供的通用 HTML
+使用了范围较宽的 `http: https:`；生产部署必须收紧。静态主机还必须同时发送
+`Content-Security-Policy: frame-ancestors 'none'` 和 `X-Frame-Options: DENY`，防止
+clickjacking。HTML `<meta>` 形式的 CSP 无法实现 `frame-ancestors`。作为纵深防御，
+应用检测到 `window.top !== window.self` 时也会拒绝 bootstrap：嵌入页面不会向 Server
+发送任何请求，并明确显示已阻断状态。FastSim Server 需要返回精确的 CORS Origin，
+并暴露 FastSim 身份与 Range 响应头，绝不能配置带凭据的通配 Origin。
+
+## 打包与性能
+
+源码包和 FastSim Wheel 会把该静态应用放到
+`share/fastsim/demo/server/web_client/static`。这些仍然只是普通静态文件：前端服务器
+不需要导入 FastSim，也不需要安装任何仿真器。
+
+Web Client 是按需付出性能成本的。没有浏览器连接时，FastSim Core 不承担 Web 轮询
+开销；连接页面后，可以降低状态和相机频率，或者关闭相机，以减少 HTTP 序列化和
+PNG 渲染工作。
+
+## 测试前端
+
+测试只需要 Node.js，不需要 Python 包和仿真器：
+
+```bash
 node --test demo/server/web_client/tests/test_state_parsing.mjs
-python demo/server/web_client/main.py --help
 ```
+
+测试覆盖 URL 校验、直连端点构造、只驻留内存的 Bearer、强制 fetch 安全选项、HTTP
+错误传播、状态解析、通用 Track 构造、PNG 验证、轮询 single-flight/代次行为、cold
+Run 重型读取抑制，以及 lifecycle 数据面门禁和在途取消。
 
 返回 [Server 示例目录](../README.zh-CN.md)。

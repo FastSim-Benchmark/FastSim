@@ -1,190 +1,201 @@
-# Browser control plane
+# FastSim Web Client
 
 English | [简体中文](README.zh-CN.md) | [Server demos](../README.md)
 
-Pass an existing Run config and optional lock to the local launcher. It starts exactly
-one matching `fastsim-server`; the browser then controls and monitors that immutable
-Run through the public HTTP API.
+This Web Client is a standalone static application. It can be hosted by any static
+file server or CDN and talks directly to a separately running `fastsim-server` over
+its public HTTP API. The frontend does not import FastSim, start a simulator, own a
+server process, read a Run configuration, or proxy requests.
 
-## Verification level
+## Run it locally
 
-**The browser gates and a real visible Isaac vertical pass.** Automated tests cover
-launcher argv, local path validation, one-child reaping, proxy allowlists, body
-bounds, same-origin mutation, static assets, state parsing, control-state axis values,
-Track construction, FPS/RTF math, and PNG dimensions. The native run additionally
-proved lifecycle control, four live entities, one discovered target, a stable paused
-tick, a generic Track with `0.0142 rad` maximum final error, terminal cleanup, and a
-real 1280×720 `sensors.overview` PNG. Other backends remain capability-dependent.
+You need two independent terminals. The first terminal owns the simulation; the
+second only serves HTML, CSS, and JavaScript.
 
-## Install the server package
+### Terminal 1: start FastSim Server
 
-Use the same environment as FastSim and the selected backend. The reliable source
-for `fastsim-plugin-server` `0.2.0` is currently the companion GitHub repository:
+From the FastSim repository root:
 
 ```bash
-git clone https://github.com/FastSim-Benchmark/FastSim-Plugins.git
-cd FastSim-Plugins
-python -m pip install ./packages/fastsim-plugin-server
-fastsim-server --help
+fastsim-server demo/server/08_camera_rgb_and_png/run.yaml \
+  --host 127.0.0.1 \
+  --port 8000 \
+  --browser-origin http://127.0.0.1:8080
 ```
 
-The version number does not mean that this package is already on PyPI. Use a package
-index command only after the package has actually been published to that index.
+`--browser-origin` is the exact origin that may call this Server from a browser. The
+scheme, host, and port must match the frontend URL exactly. Do not use `*` for a
+control API.
 
-## Select a config and start the web launcher
+The Server command selects the immutable Run. The browser cannot send a config path,
+upload a Run, or change the backend selected by that Run.
 
-From the FastSim repository root, select the camera demo Run:
+### Terminal 2: serve the static frontend
+
+Python's static server is a convenient example, not a runtime dependency:
 
 ```bash
-python demo/server/web_client/main.py \
-  --config demo/server/08_camera_rgb_and_png/run.yaml
+python -m http.server 8080 --bind 127.0.0.1 --directory demo/server/web_client/static
 ```
 
-Open <http://127.0.0.1:8080>. Before any child process exists, the page displays the
-selected config name. Press **Launch FastSim Server** to execute that fixed local
-selection. The browser never sends a config path and cannot upload, replace, or
-choose a file.
+Any equivalent static host works. Open <http://127.0.0.1:8080>, keep the default
+Server URL `http://127.0.0.1:8000`, and press **Connect**.
 
-To use a lock or another local Run:
+These commands are intentionally independent. Stopping the static server does not
+stop FastSim Server, and stopping FastSim Server does not affect how the frontend is
+hosted.
+
+## Connect to a Server
+
+The Connection panel contains:
+
+- **FastSim Server URL** — an absolute `http://` or `https://` origin. This value may
+  be saved in browser local storage for convenience.
+- **Bearer token** — optional authentication for a secured Server. It is held only in
+  module memory, cleared from the input after connection, cleared on disconnect, and
+  never written to a URL, local storage, logs, or deployment config.
+- **Live** and **Ready** — separate results from `GET /health/live` and
+  `GET /health/ready`.
+
+The page sends requests with omitted browser credentials, no referrer, and no
+redirect following. A connection failure remains visible; the page does not replace
+missing data with simulated telemetry. Every HTTP request also has a finite transport
+deadline: health and camera requests use 10 seconds, ordinary reads use 40 seconds,
+and asynchronous lifecycle/control admission uses 3605 seconds so the browser does
+not shorten the Server's normal application-open or control budget. A `202 Accepted`
+operation belongs to the Run and is not cancelled when its originating HTTP request
+or browser connection later ends.
+
+## Disconnect is not simulation shutdown
+
+**Disconnect** only stops this tab's requests and clears its in-memory token. It does
+not call `stop`, `close`, or cancel accepted operations. The remote simulation keeps
+its current state. Disconnect also aborts every outstanding browser request, so a
+Server or network that never responds cannot prevent a later connection from
+starting a fresh polling generation.
+
+Simulation lifecycle buttons are explicit API commands:
+
+- **Stop Run** calls `POST /api/v1/run/stop` and drains active control;
+- **Terminal close** calls `POST /api/v1/run/close`, completes plugin
+  post-processing, and releases application resources;
+- closing the page or losing the network calls neither endpoint.
+
+This distinction matters for remote operators: a network disconnect must never
+silently destroy a Run.
+
+## Available control and observation
+
+After connection, the client uses FastSim Server routes directly:
+
+- lifecycle: prepare, start, pause, resume, step, reset, stop, and close;
+- Run identity, coherent state, simulation tick, observed FPS, and real-time factor;
+- scene entity poses plus robot and general-articulation joint state;
+- plugin host and per-instance status;
+- asynchronous operation history and cancellation;
+- portable control targets and generic `ControlTrack` submission;
+- scene-camera PNG from `sensors.overview` or another sensor entity.
+
+Control is descriptor-driven. Targets, axes, units, command spaces, controllers, and
+current axis values come from `/api/v1/control/targets` and
+`/api/v1/control/state`; the frontend does not assume that every articulation is a
+robot. Camera frames are validated as 1280×720 PNG images and checked against the
+FastSim identity headers before display.
+
+Health, lightweight Run status, operation status, simulation data, and camera frames
+use independent single-flight lanes. A connected `cold`, `open`, or otherwise
+unprepared Run polls only health, low-rate `/api/v1/run`, and `/api/v1/operations`; it does not
+request plugin status, capabilities, targets, state, control state, scene state,
+scene catalogs, or camera frames. Those data-plane reads start only in `prepared`,
+`running`, or `paused`.
+
+Every active `lifecycle.*` operation closes a runtime read gate. The client stops and
+aborts in-flight Run status, simulation, plugin, control, scene, and camera polls;
+only health and operation status remain active. This applies both to a
+lifecycle command submitted by this page and to one discovered from another client.
+After a terminal operation, the client reads `/api/v1/run` once before reopening the
+gate and restoring its low-rate Run-status lane. Submission errors restore the gate
+in `finally`, while disconnect and backend
+switches invalidate the old gate generation so a stale completion cannot restart
+polling on a new connection. Polling also pauses while the tab is hidden, and camera
+polling can be disabled independently.
+
+## Bearer authentication
+
+Create a private token file and start the Server with the same browser-origin rule:
 
 ```bash
-python demo/server/web_client/main.py \
-  --config /absolute/path/to/run.yaml \
-  --lock /absolute/path/to/run.lock.yaml \
-  --server-port 8000 \
-  --port 8080
+fastsim-server demo/server/08_camera_rgb_and_png/run.yaml \
+  --host 127.0.0.1 \
+  --port 8000 \
+  --browser-origin http://127.0.0.1:8080 \
+  --token-file ./fastsim-server.token
 ```
 
-Both paths must already exist, be regular non-symlink YAML, JSON, or TOML files. The
-launcher resolves the installed `fastsim-server` command and builds a fixed exec
-argument vector. It does not use a shell or accept arbitrary command fragments.
-The launcher explicitly forwards `--application-open-timeout 120` by default, so a
-backend that never produces its first application frame fails with a bounded Server
-operation instead of waiting forever. Set a different positive value, up to 3600
-seconds, with the Web launcher's option of the same name.
+Paste the file's token into the password field before connecting. Do not put the
+token in a query string or commit the token file. The Web Client enforces the same
+RFC6750 `b64token` grammar as FastSim Server: 32 to 4096 ASCII characters, a body of
+`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`, `+`, or `/`, followed by optional `=`
+padding only at the end. Unicode, NUL/control characters, whitespace, internal `=`,
+and other punctuation are rejected. An empty field means that authentication is not
+configured.
 
-## What the page controls
+## Remote deployment
 
-The process controls launch and reap the one child owned by this web application.
-The Run controls call the real asynchronous API:
-
-- prepare, start, pause, resume, step, reset, stop, and terminal close;
-- polling accepted operations to a terminal result;
-- listing retained operations and requesting cancellation;
-- submitting generic `ControlTrack` data with an idempotency key.
-
-The control editor never invents an actuator or claims free rigid-body pose control.
-Every selectable robot, articulation, or object comes from
-`GET /api/v1/control/targets`. An object appears only if the current Run advertises a
-physical target for it. Axes, units, controller, command space, frame, semantics, and
-interpolation all come from that descriptor.
-
-Start axis values come first from `GET /api/v1/control/state`, using the target's
-ordered physical state. They are never silently replaced with zero. If the current
-values cannot be matched, submission stays disabled until the operator enters and
-reviews verified values. Scene `joint_ids` are shown for diagnostics but are not
-matched to authored command-axis names because those identities are different.
-
-## What the page observes
-
-While the Run is active and the tab is visible, the data plane polls real endpoints:
-
-- Run, coherent state, control state, capabilities, and control targets;
-- plugin-host status plus exact `GET /api/v1/plugins/{instance}/status` for each
-  bounded instance set;
-- operation history;
-- paginated scene catalog and live scene state;
-- scene-camera PNG from `sensors.overview` by default.
-
-Object root poses and robot/articulation joint state are rendered automatically from
-the public scene snapshots. Successive coherent state envelopes provide two observed
-performance values:
-
-- tick FPS = change in simulation tick / change in browser wall time;
-- real-time factor = change in simulation time / change in browser wall time.
-
-These are end-to-end observations at the configured polling rate, not backend-native
-profiling counters.
-
-The camera panel accepts only a sensor entity ID. It verifies PNG IHDR is exactly
-1280×720 and checks Run/entity identity headers before displaying the frame. Pixels
-come from the simulated `sensors.overview` scene camera—never the desktop, native UI,
-viewport, or a window screenshot.
-
-Unsupported API features, unavailable frames, disconnection, and typed HTTP errors
-remain visible rather than being replaced with mock values. State and camera rates
-have bounded controls. Simulation polling stops when the process is stopped; camera
-and active-state polling stop after a terminal Run state; all periodic polling pauses
-while the browser tab is hidden. Process, simulation, and camera each use a
-self-scheduling single-flight lane: a slow response never creates overlapping
-requests, and a response from an invalidated polling generation cannot overwrite
-newer UI state.
-
-The proxy wait budget is derived only from the trusted launcher selection and fixed
-route class. Lifecycle submissions use
-`max(application-open timeout, body-read timeout) + 5 seconds`; control submissions
-use `max(application-open timeout, control timeout, body-read timeout) + 5 seconds`;
-ordinary reads and operation cancellation use
-`max(query timeout, body-read timeout) + 5 seconds`. This lets a legitimate first
-application open consume its configured 120 seconds without the browser reporting a
-premature 502. A browser query or JSON body cannot increase these proxy deadlines;
-endpoint-level `timeout_s` remains bounded by the Server.
-
-## Stop and close are different
-
-`POST /api/v1/run/stop` cancels and drains active control and is terminal for further
-Run work. It does not make the application reusable. The HTTP process and operation
-history remain, and terminal `POST /api/v1/run/close` is the only lifecycle mutation
-accepted afterward. Close completes plugin post-processing and application cleanup
-and releases resources.
-
-Use **Terminal close** when post-processing matters, wait for its operation, then use
-**Stop process** to terminate and reap the local child. Stopping the web launcher also
-terminates and reaps its child, but process termination is not a substitute for an
-application-level close. After `SIGTERM`, the launcher automatically waits
-`max(application-open timeout, query timeout, body-read timeout) + 60 seconds`. With
-the default request timeouts this is 180 seconds: Uvicorn can finish its longest
-admitted request, including first application open, then the launcher retains 60
-seconds for bounded Core cancellation, Server operation drain, plugin stop,
-application close, and 15 seconds of scheduling margin. `SIGKILL` is only a
-last-resort fallback. An explicit
-`--process-stop-timeout` must be at least the automatically derived minimum and at
-most 7200 seconds; do not reduce it merely to make a slow plugin disappear sooner.
-
-## Security boundary
-
-This is a trusted local demo, not a public orchestration service:
-
-- the web listener accepts literal loopback IPs only;
-- every request `Host` must exactly match the literal loopback IP and port selected
-  at launcher startup, so a DNS-rebound hostname is rejected before routing;
-- its child is fixed to `127.0.0.1` and never receives a browser token;
-- browser traffic uses a same-origin proxy with method-specific FastSim route
-  patterns, a 1 MiB request limit, and a 16 MiB response limit;
-- unknown paths, geometry-resource bytes, cross-origin mutations, arbitrary commands,
-  uploaded configs, and backend-native handles are rejected;
-- no bearer token, TLS key, config content, or full local path enters browser state;
-- the child uses a new process session and is reaped on exit or launcher shutdown.
-
-For a non-loopback deployment, use the secured FastSim Server directly behind a
-purpose-built authenticated orchestration service. Do not expose this local launcher.
-
-## Performance boundary
-
-The web client is pay-for-play. FastSim core has no web polling or serialization cost
-when this application is not running. With the page open, lower state or camera rates
-to reduce query and rendering load; disabling camera avoids PNG encoding entirely.
-The launcher enables `--planning-reads` because the page displays scene entities.
-
-The child log is written to `demo/server/web_client/output/fastsim-server.log` and is
-ignored by Git and package builds.
-
-## Run the no-native tests
+For a non-loopback Server, enable TLS and bearer authentication:
 
 ```bash
-python -m pytest -q demo/server/web_client/tests/test_web_client.py
+fastsim-server /srv/fastsim/run.yaml \
+  --host simulation.example.com \
+  --port 8443 \
+  --browser-origin https://control.example.com \
+  --token-file /run/secrets/fastsim-server.token \
+  --tls-cert-file /run/secrets/server.crt \
+  --tls-key-file /run/secrets/server.key
+```
+
+Deploy the contents of `static/` at `https://control.example.com` and enter the
+Server origin `https://simulation.example.com:8443`. The hostname passed to `--host`
+must resolve to an address owned by that machine, and the browser-visible Server
+authority must use that same hostname and `--port`; the TLS certificate must cover
+it. This version does not claim transparent support for NAT, a reverse proxy, or
+external TLS termination. An HTTPS frontend deliberately refuses an HTTP backend
+because browsers block mixed active content.
+
+Configure the static host with a production Content Security Policy whose
+`connect-src` names only the intended Server origin. The included portable HTML has
+a broader `http: https:` connection policy because the Server URL is selected at
+runtime; deployment headers should narrow it. The static host must also send both
+`Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY` to
+prevent clickjacking. A CSP delivered through an HTML `<meta>` element cannot enforce
+`frame-ancestors`. As defense in depth, the application also refuses to bootstrap
+when `window.top !== window.self`; an embedded page sends no Server request and shows
+an explicit blocked state. FastSim Server must return its exact CORS origin and the
+exposed FastSim identity/range headers. It must never allow a credentialed wildcard
+origin.
+
+## Packaging and performance
+
+The source distribution and FastSim wheel include this static application under
+`share/fastsim/demo/server/web_client/static`. Those files remain ordinary static
+assets: serving or modifying them does not require importing FastSim or installing a
+simulator in the frontend host.
+
+The Web Client is pay-for-play. When no browser is connected, FastSim Core has no Web
+polling cost. With a page connected, lower state and camera rates or disable the
+camera to reduce HTTP serialization and PNG rendering work.
+
+## Test the frontend
+
+The tests require Node.js but no Python package and no simulator:
+
+```bash
 node --test demo/server/web_client/tests/test_state_parsing.mjs
-python demo/server/web_client/main.py --help
 ```
+
+They cover URL validation, direct endpoint construction, memory-only bearer handling,
+forced fetch security options, HTTP error propagation, state parsing, generic Track
+construction, PNG validation, polling single-flight/generation behavior, cold-Run
+suppression, and lifecycle data-plane gating and cancellation.
 
 Return to the [Server demo index](../README.md).

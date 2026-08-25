@@ -31,6 +31,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
   "build>=1.2,<2",
+  "hatchling>=1.27,<2",
   "pytest>=8.3,<10",
   "ruff>=0.12,<1",
 ]
@@ -40,14 +41,18 @@ fastsim = "fastsim.cli:main"
 
 [tool.hatch.build]
 exclude = [
-  "/demo/fundamentals/*/output/",
+  "/demo/**/output/**",
+  "/share/fastsim/demo/**/output/**",
   "/demo/fundamentals/06_camera_rgb_screenshot/overview-1280x720.png",
-  "/demo/components/*/output/",
-  "/demo/server/*/output/",
+  "/share/fastsim/demo/fundamentals/06_camera_rgb_screenshot/overview-1280x720.png",
   "/demo/**/*.lock.yaml",
-  "/demo/**/__pycache__/",
+  "/share/fastsim/demo/**/*.lock.yaml",
+  "/demo/**/__pycache__/**",
+  "/share/fastsim/demo/**/__pycache__/**",
   "/demo/**/*.pyc",
+  "/share/fastsim/demo/**/*.pyc",
   "/demo/**/*.pyo",
+  "/share/fastsim/demo/**/*.pyo",
 ]
 
 [tool.hatch.build.targets.sdist]

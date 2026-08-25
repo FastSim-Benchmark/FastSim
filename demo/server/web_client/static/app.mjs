@@ -1,6 +1,165 @@
 const TERMINAL_OPERATION_STATES = new Set(["succeeded", "failed", "cancelled"]);
 const ACTIVE_OPERATION_STATES = new Set(["queued", "running", "cancellation_requested"]);
-const TERMINAL_RUN_STATES = new Set(["stopped", "closed", "failed"]);
+const DATA_READY_LIFECYCLE_STATES = new Set(["prepared", "running", "paused"]);
+const BACKEND_URL_STORAGE_KEY = "fastsim.web.backend_url.v1";
+const BEARER_TOKEN_PATTERN = /^[-A-Za-z0-9._~+\/]+={0,}$/;
+const HEALTH_REQUEST_DEADLINE_MS = 10_000;
+const CAMERA_REQUEST_DEADLINE_MS = 10_000;
+const QUERY_REQUEST_DEADLINE_MS = 40_000;
+const MUTATION_REQUEST_DEADLINE_MS = 3_605_000;
+const MAX_REQUEST_DEADLINE_MS = 86_405_000;
+
+export function isTopLevelBrowsingContext(browserWindow) {
+  try {
+    const topWindow = browserWindow?.top;
+    const selfWindow = browserWindow?.self;
+    return Boolean(topWindow) && topWindow === selfWindow;
+  } catch {
+    return false;
+  }
+}
+
+export function dataPlanePollingAllowed({
+  hidden = false,
+  connected = false,
+  serverLive = false,
+  applicationOpened = false,
+  lifecycle = "cold",
+  lifecycleBlocked = false,
+} = {}) {
+  return !hidden && connected && serverLive && applicationOpened && !lifecycleBlocked &&
+    DATA_READY_LIFECYCLE_STATES.has(lifecycle);
+}
+
+export function pollingLanePolicy(snapshot = {}) {
+  const controlPlane = !snapshot.hidden && Boolean(snapshot.connected) && Boolean(snapshot.serverLive);
+  const dataPlane = dataPlanePollingAllowed(snapshot);
+  return Object.freeze({
+    health: !snapshot.hidden && Boolean(snapshot.connected),
+    run: controlPlane && !snapshot.lifecycleBlocked,
+    operations: controlPlane,
+    simulation: dataPlane,
+    plugins: dataPlane,
+    control: dataPlane,
+    scene: dataPlane,
+    camera: dataPlane && snapshot.cameraEnabled !== false,
+  });
+}
+
+export function normalizeBackendBaseUrl(raw, pageProtocol = "") {
+  if (typeof raw !== "string" || raw.trim().length === 0 || raw.length > 2048) {
+    throw new Error("FastSim Server URL is required and must be shorter than 2048 characters");
+  }
+  let parsed;
+  try {
+    parsed = new URL(raw.trim());
+  } catch {
+    throw new Error("FastSim Server URL must be an absolute http:// or https:// URL");
+  }
+  if (!["http:", "https:"].includes(parsed.protocol)) {
+    throw new Error("FastSim Server URL must use http:// or https://");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("FastSim Server URL must not contain credentials");
+  }
+  if (parsed.search || parsed.hash || !["", "/"].includes(parsed.pathname)) {
+    throw new Error("FastSim Server URL must contain only scheme, host, and optional port");
+  }
+  if (pageProtocol === "https:" && parsed.protocol !== "https:") {
+    throw new Error("An HTTPS page must connect to an HTTPS FastSim Server");
+  }
+  return parsed.origin;
+}
+
+export function buildApiUrl(baseUrl, path) {
+  const pathname = typeof path === "string" ? path.split("?", 1)[0] : "";
+  if (
+    !pathname.startsWith("/") || pathname.includes("//") || path.includes("\\") || path.includes("#") ||
+    pathname.split("/").some((part) => part === "." || part === "..")
+  ) {
+    throw new Error("FastSim API path must be a canonical absolute path");
+  }
+  return new URL(path, `${normalizeBackendBaseUrl(baseUrl)}/`).href;
+}
+
+export function requestDeadlineMs(path, method = "GET") {
+  const pathname = path.split("?", 1)[0];
+  if (pathname.startsWith("/health/")) return HEALTH_REQUEST_DEADLINE_MS;
+  if (/^\/api\/v1\/cameras\/[^/]+\/(?:rgb|png)$/.test(pathname)) return CAMERA_REQUEST_DEADLINE_MS;
+  if (method.toUpperCase() === "POST") return MUTATION_REQUEST_DEADLINE_MS;
+  return QUERY_REQUEST_DEADLINE_MS;
+}
+
+export function persistBackendBaseUrl(storage, baseUrl) {
+  const normalized = normalizeBackendBaseUrl(baseUrl);
+  try {
+    storage.setItem(BACKEND_URL_STORAGE_KEY, normalized);
+  } catch {
+    // Persistence is optional. A privacy policy or quota must not block a connection.
+  }
+  return normalized;
+}
+
+export function loadPersistedBackendBaseUrl(storage, fallback = "http://127.0.0.1:8000") {
+  try {
+    const stored = storage.getItem(BACKEND_URL_STORAGE_KEY);
+    return normalizeBackendBaseUrl(stored || fallback);
+  } catch {
+    return normalizeBackendBaseUrl(fallback);
+  }
+}
+
+export class MemoryBearerToken {
+  #value = "";
+
+  set(raw) {
+    const value = typeof raw === "string" ? raw : "";
+    if (value && (value.length < 32 || value.length > 4096 || !BEARER_TOKEN_PATTERN.test(value))) {
+      throw new Error("Bearer token must be a 32 to 4096 character RFC6750 b64token");
+    }
+    this.#value = value;
+  }
+
+  clear() { this.#value = ""; }
+
+  get configured() { return this.#value.length > 0; }
+
+  authorizationHeaders() {
+    return this.#value ? { Authorization: `Bearer ${this.#value}` } : {};
+  }
+}
+
+export function captureBearerToken(input, tokenVault) {
+  const value = input.value;
+  input.value = "";
+  tokenVault.set(value);
+  return tokenVault.configured;
+}
+
+export function clearBearerToken(input, tokenVault) {
+  input.value = "";
+  tokenVault.clear();
+}
+
+export function disconnectDirectTransport(input, tokenVault, invalidate) {
+  invalidate();
+  clearBearerToken(input, tokenVault);
+}
+
+export function directRequestOptions(options = {}, tokenVault = new MemoryBearerToken()) {
+  const { headers: suppliedHeaders = {}, ...requestOptions } = options;
+  const headers = new Headers(suppliedHeaders);
+  for (const [name, value] of Object.entries(tokenVault.authorizationHeaders())) headers.set(name, value);
+  return {
+    ...requestOptions,
+    headers,
+    cache: "no-store",
+    credentials: "omit",
+    redirect: "error",
+    referrerPolicy: "no-referrer",
+    mode: "cors",
+  };
+}
 
 export function clampRate(value, minimum, maximum, fallback) {
   const numeric = Number(value);
@@ -141,14 +300,15 @@ export class SingleFlightPollLane {
   constructor(task, timerApi = {}) {
     if (typeof task !== "function") throw new TypeError("poll lane task must be a function");
     this.task = task;
-    this.setTimer = timerApi.setTimer ?? setTimeout;
-    this.clearTimer = timerApi.clearTimer ?? clearTimeout;
+    this.setTimer = timerApi.setTimer ?? globalThis.setTimeout.bind(globalThis);
+    this.clearTimer = timerApi.clearTimer ?? globalThis.clearTimeout.bind(globalThis);
     this.intervalMs = 1000;
     this.generation = 0;
     this.active = false;
     this.inFlight = false;
     this.timer = null;
     this.triggerPending = false;
+    this.controller = null;
   }
 
   start(intervalMs, { immediate = true } = {}) {
@@ -160,6 +320,7 @@ export class SingleFlightPollLane {
     this.intervalMs = intervalMs;
     this.triggerPending = immediate;
     this.#clearScheduled();
+    this.controller?.abort(new Error("poll lane generation replaced"));
     if (!this.inFlight) this.#schedule(immediate ? 0 : intervalMs);
   }
 
@@ -168,6 +329,7 @@ export class SingleFlightPollLane {
     this.active = false;
     this.triggerPending = false;
     this.#clearScheduled();
+    this.controller?.abort(new Error("poll lane stopped"));
   }
 
   trigger() {
@@ -198,20 +360,84 @@ export class SingleFlightPollLane {
     }
     this.inFlight = true;
     this.triggerPending = false;
+    const controller = new AbortController();
+    this.controller = controller;
     const ticket = Object.freeze({
       generation,
       isCurrent: () => this.active && generation === this.generation,
+      signal: controller.signal,
     });
     try {
       await this.task(ticket);
     } finally {
+      if (this.controller === controller) this.controller = null;
       this.inFlight = false;
       if (this.active) this.#schedule(this.triggerPending ? 0 : this.intervalMs);
     }
   }
 }
 
-class ApiProblem extends Error {
+export function hasActiveLifecycleOperation(operations) {
+  return Array.isArray(operations) && operations.some((operation) => (
+    typeof operation?.kind === "string" && operation.kind.startsWith("lifecycle.") &&
+    ACTIVE_OPERATION_STATES.has(operation.state)
+  ));
+}
+
+export class LifecycleDataGate {
+  constructor({ pauseData, resumeData }) {
+    if (typeof pauseData !== "function" || typeof resumeData !== "function") {
+      throw new TypeError("lifecycle data gate requires pauseData and resumeData callbacks");
+    }
+    this.pauseData = pauseData;
+    this.resumeData = resumeData;
+    this.generation = null;
+    this.localLeases = new Set();
+    this.remoteActive = false;
+    this.blocked = false;
+  }
+
+  reset(generation) {
+    this.generation = generation;
+    this.localLeases.clear();
+    this.remoteActive = false;
+    this.blocked = false;
+  }
+
+  begin(generation) {
+    if (generation !== this.generation) return null;
+    const lease = Object.freeze({ generation, token: Symbol("lifecycle-data-gate") });
+    this.localLeases.add(lease);
+    this.#reconcile();
+    return lease;
+  }
+
+  end(lease, generation) {
+    if (generation !== this.generation || lease?.generation !== generation) return false;
+    const removed = this.localLeases.delete(lease);
+    if (removed) this.#reconcile();
+    return removed;
+  }
+
+  syncOperations(operations, generation) {
+    if (generation !== this.generation) return false;
+    this.remoteActive = hasActiveLifecycleOperation(operations);
+    this.#reconcile();
+    return true;
+  }
+
+  get localActive() { return this.localLeases.size > 0; }
+
+  #reconcile() {
+    const shouldBlock = this.localLeases.size > 0 || this.remoteActive;
+    if (shouldBlock === this.blocked) return;
+    this.blocked = shouldBlock;
+    if (shouldBlock) this.pauseData();
+    else this.resumeData();
+  }
+}
+
+export class ApiProblem extends Error {
   constructor(status, code, message, retryable = false) {
     super(`${code}: ${message}`);
     this.status = status;
@@ -220,19 +446,110 @@ class ApiProblem extends Error {
   }
 }
 
-async function request(path, options = {}, accepted = [200]) {
-  const response = await fetch(path, { cache: "no-store", ...options });
-  const contentType = response.headers.get("content-type") ?? "";
-  const body = contentType.includes("json") ? await response.json() : await response.arrayBuffer();
-  if (!accepted.includes(response.status)) {
-    const error = body?.error ?? {};
-    throw new ApiProblem(response.status, error.code ?? "http_error", error.message ?? `HTTP ${response.status}`, error.retryable);
+export class DirectFastSimClient {
+  constructor(baseUrl, { tokenVault = new MemoryBearerToken(), fetchImpl } = {}) {
+    if (fetchImpl === undefined && typeof globalThis.fetch === "function") {
+      fetchImpl = globalThis.fetch.bind(globalThis);
+    }
+    if (typeof fetchImpl !== "function") throw new TypeError("a fetch implementation is required");
+    this.baseUrl = normalizeBackendBaseUrl(baseUrl);
+    this.tokenVault = tokenVault;
+    this.fetchImpl = fetchImpl;
+    this.controllers = new Set();
+    this.closed = false;
+    this.setTimer = globalThis.setTimeout.bind(globalThis);
+    this.clearTimer = globalThis.clearTimeout.bind(globalThis);
   }
-  return { response, body };
+
+  async request(path, options = {}, accepted = [200]) {
+    if (this.closed) throw new ApiProblem(0, "client_closed", "This FastSim Server connection is closed");
+    const {
+      deadlineMs = requestDeadlineMs(path, options.method ?? "GET"),
+      signal: externalSignal,
+      ...fetchOptions
+    } = options;
+    if (!Number.isFinite(deadlineMs) || deadlineMs <= 0 || deadlineMs > MAX_REQUEST_DEADLINE_MS) {
+      throw new RangeError(`request deadline must be between 1 and ${MAX_REQUEST_DEADLINE_MS} milliseconds`);
+    }
+
+    const controller = new AbortController();
+    this.controllers.add(controller);
+    let timedOut = false;
+    const forwardExternalAbort = () => {
+      controller.abort(externalSignal?.reason ?? new Error("request aborted by caller"));
+    };
+    if (externalSignal?.aborted) forwardExternalAbort();
+    else externalSignal?.addEventListener("abort", forwardExternalAbort, { once: true });
+    const timeout = this.setTimer(() => {
+      timedOut = true;
+      controller.abort(new Error("FastSim Server request deadline exceeded"));
+    }, deadlineMs);
+    let rejectOnAbort;
+    const abortPromise = new Promise((_, reject) => {
+      rejectOnAbort = () => reject(controller.signal.reason ?? new Error("FastSim Server request aborted"));
+      controller.signal.addEventListener("abort", rejectOnAbort, { once: true });
+    });
+
+    try {
+      if (controller.signal.aborted) throw controller.signal.reason;
+      const response = await Promise.race([Promise.resolve(this.fetchImpl(
+        buildApiUrl(this.baseUrl, path),
+        directRequestOptions({ ...fetchOptions, signal: controller.signal }, this.tokenVault),
+      )), abortPromise]);
+      const contentType = response.headers.get("content-type") ?? "";
+      const body = await Promise.race([
+        contentType.includes("json") ? response.json() : response.arrayBuffer(),
+        abortPromise,
+      ]);
+      if (!accepted.includes(response.status)) {
+        const error = body?.error ?? {};
+        throw new ApiProblem(
+          response.status,
+          error.code ?? "http_error",
+          error.message ?? `HTTP ${response.status}`,
+          error.retryable,
+        );
+      }
+      return { response, body };
+    } catch (error) {
+      if (error instanceof ApiProblem) throw error;
+      if (timedOut) {
+        throw new ApiProblem(0, "request_timeout", `FastSim Server request exceeded ${deadlineMs} ms`, true);
+      }
+      if (controller.signal.aborted) {
+        throw new ApiProblem(0, "request_aborted", "FastSim Server request was aborted", true);
+      }
+      throw new ApiProblem(
+        0,
+        "network_error",
+        `Cannot reach FastSim Server at ${this.baseUrl}: ${error?.message ?? "network request failed"}`,
+        true,
+      );
+    } finally {
+      this.clearTimer(timeout);
+      externalSignal?.removeEventListener("abort", forwardExternalAbort);
+      controller.signal.removeEventListener("abort", rejectOnAbort);
+      this.controllers.delete(controller);
+    }
+  }
+
+  abortAll(reason = new Error("FastSim Server connection invalidated")) {
+    for (const controller of this.controllers) controller.abort(reason);
+  }
+
+  close() {
+    this.closed = true;
+    this.abortAll(new Error("FastSim Server connection closed"));
+  }
 }
 
-async function jsonGet(path, accepted = [200]) {
-  return (await request(`/sim${path}`, {}, accepted)).body;
+async function request(path, options = {}, accepted = [200]) {
+  if (!runtime.client || !runtime.connected) throw new ApiProblem(0, "disconnected", "Connect to a FastSim Server first");
+  return runtime.client.request(path, options, accepted);
+}
+
+async function jsonGet(path, accepted = [200], options = {}) {
+  return (await request(path, options, accepted)).body;
 }
 
 async function jsonPost(path, body = null, idempotencyKey = null) {
@@ -243,13 +560,28 @@ async function jsonPost(path, body = null, idempotencyKey = null) {
     options.body = JSON.stringify(body);
   }
   if (idempotencyKey) headers["Idempotency-Key"] = idempotencyKey;
-  return (await request(`/sim${path}`, options, [202])).body;
+  return (await request(path, options, [202])).body;
 }
 
 function byId(id) { return document.getElementById(id); }
 
+function replaceWithEmptyRow(body, columnCount, message) {
+  const row = document.createElement("tr");
+  const cell = document.createElement("td");
+  cell.colSpan = columnCount;
+  cell.className = "empty";
+  cell.textContent = message;
+  row.append(cell);
+  body.replaceChildren(row);
+}
+
 const runtime = {
-  processRunning: false,
+  connected: false,
+  serverLive: false,
+  client: null,
+  backendBaseUrl: null,
+  tokenVault: new MemoryBearerToken(),
+  connectionGeneration: 0,
   applicationOpened: false,
   lifecycle: "cold",
   capabilities: null,
@@ -261,16 +593,52 @@ const runtime = {
   cameraUrl: null,
   pollCounter: 0,
   lastPluginInstances: [],
+  lastConnectionError: null,
+  lifecycleDataGate: null,
 };
 
 let pollingLanes = null;
 
+runtime.lifecycleDataGate = new LifecycleDataGate({
+  pauseData: () => {
+    stopLifecycleSensitivePolling();
+    updateControlAvailability();
+  },
+  resumeData: () => {
+    ensureRunPolling();
+    ensureDataPolling();
+    updateControlAvailability();
+  },
+});
+runtime.lifecycleDataGate.reset(runtime.connectionGeneration);
+
 function ticketCurrent(ticket) { return ticket === null || ticket === undefined || ticket.isCurrent(); }
+
+function connectionCurrent(generation) {
+  return runtime.connected && generation === runtime.connectionGeneration;
+}
+
+function ticketRequestOptions(ticket) {
+  return ticket?.signal ? { signal: ticket.signal } : {};
+}
+
+function dataPlaneRuntimeSnapshot() {
+  return {
+    hidden: document.hidden,
+    connected: runtime.connected,
+    serverLive: runtime.serverLive,
+    applicationOpened: runtime.applicationOpened,
+    lifecycle: runtime.lifecycle,
+    lifecycleBlocked: runtime.lifecycleDataGate.blocked,
+  };
+}
 
 function getPollingLanes() {
   if (pollingLanes === null) {
     pollingLanes = {
-      process: new SingleFlightPollLane(pollProcess),
+      connection: new SingleFlightPollLane(pollConnection),
+      run: new SingleFlightPollLane(pollRunStatus),
+      operations: new SingleFlightPollLane(pollOperations),
       simulation: new SingleFlightPollLane(pollSimulation),
       camera: new SingleFlightPollLane(pollCamera),
     };
@@ -294,20 +662,22 @@ function badge(element, text, kind) {
 
 function updateControlAvailability() {
   for (const button of document.querySelectorAll("[data-action]")) {
-    if (!runtime.processRunning) button.disabled = true;
+    if (!runtime.connected || !runtime.serverLive) button.disabled = true;
+    else if (runtime.lifecycleDataGate.blocked) button.disabled = true;
     else if (runtime.lifecycle === "closed") button.disabled = true;
     else if (runtime.lifecycle === "stopped" || runtime.lifecycle === "failed") {
       button.disabled = button.dataset.action !== "close";
     } else button.disabled = false;
   }
   byId("submitTrackButton").disabled = !(
-    runtime.processRunning && runtime.applicationOpened &&
-    !TERMINAL_RUN_STATES.has(runtime.lifecycle) && runtime.targets.length &&
+    runtime.connected && runtime.serverLive && runtime.applicationOpened &&
+    !runtime.lifecycleDataGate.blocked &&
+    DATA_READY_LIFECYCLE_STATES.has(runtime.lifecycle) && runtime.targets.length &&
     byId("startValues").value.trim()
   );
 }
 
-function clearSimulationView() {
+function clearSimulationView(message = "Connect to a FastSim Server to receive scene-camera frames.") {
   stopDataPolling();
   runtime.applicationOpened = false;
   runtime.lifecycle = "cold";
@@ -325,76 +695,82 @@ function clearSimulationView() {
   byId("simTime").textContent = "sim time —";
   byId("fps").textContent = "—";
   byId("rtf").textContent = "—";
-  byId("entityRows").innerHTML = '<tr><td colspan="3" class="empty">No live scene state.</td></tr>';
-  byId("operationRows").innerHTML = '<tr><td colspan="4" class="empty">No operations.</td></tr>';
+  byId("pluginHostState").textContent = "—";
+  byId("pluginCount").textContent = "0 instances";
+  badge(byId("sceneState"), "Waiting", "neutral");
+  badge(byId("controlSupport"), "Waiting", "neutral");
+  replaceWithEmptyRow(byId("entityRows"), 3, "No live scene state.");
+  replaceWithEmptyRow(byId("operationRows"), 4, "No operations.");
   updateControlAvailability();
-  resetCamera("Start the Run to receive real 1280×720 scene-camera PNG frames.");
+  resetCamera(message);
 }
 
-async function pollProcess(ticket = null) {
+async function pollConnection(ticket = null) {
+  if (!runtime.connected) return;
+  const connectionGeneration = runtime.connectionGeneration;
+  const requestOptions = ticketRequestOptions(ticket);
   try {
-    const { body } = await request("/local/process/status");
-    if (!ticketCurrent(ticket)) return;
-    const changed = runtime.processRunning !== body.running;
-    runtime.processRunning = body.running;
-    byId("processSummary").textContent = body.running
-      ? `${body.config_name} · PID ${body.pid} · private port ${body.server_port}`
-      : `${body.config_name} selected · server process stopped${body.last_returncode === null ? "" : ` · exit ${body.last_returncode}`}`;
-    byId("launchButton").disabled = body.running;
-    byId("stopProcessButton").disabled = !body.running;
-    if (!body.running) {
-      badge(byId("connectionBadge"), "Disconnected", "offline");
-      if (changed) clearSimulationView();
-      return;
-    }
+    const [live, ready] = await Promise.all([
+      request("/health/live", requestOptions),
+      request("/health/ready", requestOptions, [200, 503]),
+    ]);
+    if (!ticketCurrent(ticket) || !runtime.connected || connectionGeneration !== runtime.connectionGeneration) return;
+    runtime.serverLive = live.response.status === 200;
+    runtime.applicationOpened = ready.body?.application_opened === true;
+    runtime.lastConnectionError = null;
+    badge(byId("liveState"), "Live", "online");
+    badge(
+      byId("readyState"),
+      ready.response.status === 200 ? "Ready" : "Run not ready",
+      ready.response.status === 200 ? "online" : "warning",
+    );
+    badge(
+      byId("connectionBadge"),
+      ready.response.status === 200 ? "Connected · ready" : "Connected · cold",
+      ready.response.status === 200 ? "online" : "warning",
+    );
     updateControlAvailability();
-    await pollReadiness(ticket);
+    ensureControlPlanePolling();
+    if (dataPlanePollingAllowed(dataPlaneRuntimeSnapshot())) ensureDataPolling();
+    else stopDataPolling();
   } catch (error) {
-    if (!ticketCurrent(ticket)) return;
-    runtime.processRunning = false;
-    badge(byId("connectionBadge"), "Launcher error", "offline");
-    appendEvent(error.message, "error");
-  }
-}
-
-async function pollReadiness(ticket = null) {
-  try {
-    const { body, response } = await request("/sim/health/ready", {}, [200, 503]);
-    if (!ticketCurrent(ticket)) return;
-    runtime.applicationOpened = body.application_opened === true;
-    if (response.status === 200) {
-      badge(byId("connectionBadge"), runtime.applicationOpened ? "Connected" : "Server cold", runtime.applicationOpened ? "online" : "warning");
-    } else {
-      badge(byId("connectionBadge"), "Run not ready", "warning");
-    }
+    if (!ticketCurrent(ticket) || !runtime.connected || connectionGeneration !== runtime.connectionGeneration) return;
+    const wasLive = runtime.serverLive;
+    runtime.serverLive = false;
+    runtime.applicationOpened = false;
+    runtime.lifecycle = "cold";
+    byId("lifecycle").textContent = "cold";
+    const connectionLabel = error?.status === 401
+      ? "Authentication failed"
+      : error?.code === "browser_origin_forbidden"
+        ? "Origin rejected"
+        : error?.status === 426
+          ? "TLS required"
+          : "Server unreachable";
+    badge(byId("liveState"), connectionLabel, "offline");
+    badge(byId("readyState"), "Unknown", "offline");
+    badge(byId("connectionBadge"), connectionLabel, "offline");
+    stopDataPolling();
     updateControlAvailability();
-    ensureDataPolling();
-  } catch (error) {
-    if (!ticketCurrent(ticket)) return;
-    badge(byId("connectionBadge"), "Starting…", "warning");
-    if (!(error instanceof ApiProblem) || !error.retryable) appendEvent(error.message, "error");
+    if (wasLive || runtime.lastConnectionError !== error.message) {
+      appendEvent(`${wasLive ? "Connection lost" : "Connection failed"}: ${error.message}`, "error");
+    }
+    runtime.lastConnectionError = error.message;
   }
 }
 
 async function pollSimulation(ticket = null) {
-  if (!runtime.processRunning || !runtime.applicationOpened || document.hidden) return;
+  if (!dataPlanePollingAllowed(dataPlaneRuntimeSnapshot())) return;
   runtime.pollCounter += 1;
+  const requestOptions = ticketRequestOptions(ticket);
   try {
-    const run = await jsonGet("/api/v1/run");
-    if (!ticketCurrent(ticket)) return;
-    renderRun(run);
-    await pollOperations(ticket);
     await pollPlugins(ticket);
     if (!ticketCurrent(ticket)) return;
-    if (TERMINAL_RUN_STATES.has(runtime.lifecycle)) {
-      stopDataPolling();
-      return;
-    }
 
     const [stateResult, controlResult, sceneResult] = await Promise.allSettled([
-      jsonGet("/api/v1/state"),
-      jsonGet("/api/v1/control/state?timeout_s=2"),
-      jsonGet("/api/v1/scene/state"),
+      jsonGet("/api/v1/state", [200], requestOptions),
+      jsonGet("/api/v1/control/state?timeout_s=2", [200], requestOptions),
+      jsonGet("/api/v1/scene/state", [200], requestOptions),
     ]);
     if (!ticketCurrent(ticket)) return;
     if (stateResult.status === "fulfilled") renderState(stateResult.value);
@@ -417,6 +793,25 @@ async function pollSimulation(ticket = null) {
   } catch (error) {
     if (!ticketCurrent(ticket)) return;
     appendEvent(`Data polling: ${error.message}`, "error");
+  }
+}
+
+async function pollRunStatus(ticket = null, connectionGeneration = runtime.connectionGeneration) {
+  if (
+    !runtime.connected || !runtime.serverLive ||
+    (runtime.lifecycleDataGate.blocked && ticket !== null)
+  ) return null;
+  try {
+    const run = await jsonGet("/api/v1/run", [200], ticketRequestOptions(ticket));
+    if (!ticketCurrent(ticket) || !connectionCurrent(connectionGeneration)) return null;
+    renderRun(run);
+    if (dataPlanePollingAllowed(dataPlaneRuntimeSnapshot())) ensureDataPolling();
+    else stopDataPolling();
+    return run;
+  } catch (error) {
+    if (!ticketCurrent(ticket) || !connectionCurrent(connectionGeneration)) return null;
+    appendEvent(`Run status: ${error.message}`, "error");
+    return null;
   }
 }
 
@@ -454,13 +849,14 @@ function renderControlState() {
 function performanceNow() { return typeof performance === "undefined" ? Date.now() : performance.now(); }
 
 async function ensureCapabilitiesAndTargets(ticket = null) {
+  const requestOptions = ticketRequestOptions(ticket);
   if (runtime.capabilities === null) {
-    const capabilities = await jsonGet("/api/v1/capabilities");
+    const capabilities = await jsonGet("/api/v1/capabilities", [200], requestOptions);
     if (!ticketCurrent(ticket)) return;
     runtime.capabilities = capabilities;
   }
   if (runtime.targets.length === 0 && runtime.capabilities?.writes?.control !== false) {
-    const targetPayload = await jsonGet("/api/v1/control/targets");
+    const targetPayload = await jsonGet("/api/v1/control/targets", [200], requestOptions);
     if (!ticketCurrent(ticket)) return;
     runtime.targets = targetPayload.targets ?? [];
     renderTargets();
@@ -473,7 +869,11 @@ async function ensureCapabilitiesAndTargets(ticket = null) {
 async function ensureSceneCatalog(ticket = null) {
   const generation = runtime.sceneState?.state?.generation;
   if (runtime.sceneCatalog?.generation === generation) return;
-  const catalog = await jsonGet("/api/v1/scene/catalog?offset=0&limit=500");
+  const catalog = await jsonGet(
+    "/api/v1/scene/catalog?offset=0&limit=500",
+    [200],
+    ticketRequestOptions(ticket),
+  );
   if (!ticketCurrent(ticket)) return;
   runtime.sceneCatalog = catalog;
 }
@@ -482,7 +882,7 @@ function renderScene() {
   const rows = normalizeScene(runtime.sceneCatalog, runtime.sceneState);
   badge(byId("sceneState"), `${rows.length} entities`, rows.length ? "online" : "neutral");
   if (!rows.length) {
-    byId("entityRows").innerHTML = '<tr><td colspan="3" class="empty">No published entity state.</td></tr>';
+    replaceWithEmptyRow(byId("entityRows"), 3, "No published entity state.");
     return;
   }
   byId("entityRows").replaceChildren(...rows.map((row) => {
@@ -573,6 +973,7 @@ function refreshObservedStartValues() {
 }
 
 async function submitTrack() {
+  const connectionGeneration = runtime.connectionGeneration;
   try {
     const payload = buildTrackRequest(
       selectedTarget(),
@@ -583,44 +984,66 @@ async function submitTrack() {
       byId("preemptControl").checked,
     );
     const submitted = await jsonPost("/api/v1/control/tracks", payload, `web-track-${crypto.randomUUID()}`);
+    if (!connectionCurrent(connectionGeneration)) return;
     appendEvent(`Track accepted as ${submitted.operation_id}`, "success");
-    void watchOperation(submitted.operation_id);
+    void watchOperation(submitted.operation_id, connectionGeneration);
   } catch (error) {
+    if (!connectionCurrent(connectionGeneration)) return;
     appendEvent(`Track rejected: ${error.message}`, "error");
   }
 }
 
 async function lifecycleAction(action) {
   if (action === "close" && !window.confirm("Terminally close this immutable Run? It cannot be reopened.")) return;
+  const connectionGeneration = runtime.connectionGeneration;
+  const gateLease = runtime.lifecycleDataGate.begin(connectionGeneration);
+  if (gateLease === null) return;
+  let acceptedKind = null;
+  let reachedTerminal = false;
   try {
-    if (["reset", "stop", "close"].includes(action)) stopDataPolling();
     const body = action === "step" ? { count: 1 } : null;
     const key = action === "close" ? `web-close-${crypto.randomUUID()}` : null;
     const submitted = await jsonPost(`/api/v1/run/${action}`, body, key);
+    if (!connectionCurrent(connectionGeneration)) return;
     runtime.applicationOpened = true;
+    acceptedKind = `lifecycle.${action}`;
     appendEvent(`${action} accepted as ${submitted.operation_id}`, "success");
-    await watchOperation(submitted.operation_id);
-    restartPolling();
+    const operation = await watchOperation(submitted.operation_id, connectionGeneration);
+    if (operation !== null && connectionCurrent(connectionGeneration)) {
+      await pollRunStatus(null, connectionGeneration);
+      reachedTerminal = true;
+    }
   } catch (error) {
+    if (!connectionCurrent(connectionGeneration)) return;
     appendEvent(`${action} failed: ${error.message}`, "error");
-    restartPolling();
+  } finally {
+    if (acceptedKind !== null && !reachedTerminal && connectionCurrent(connectionGeneration)) {
+      runtime.lifecycleDataGate.syncOperations(
+        [{ kind: acceptedKind, state: "running" }],
+        connectionGeneration,
+      );
+    }
+    runtime.lifecycleDataGate.end(gateLease, connectionGeneration);
   }
 }
 
-async function watchOperation(operationId) {
-  while (runtime.processRunning) {
+async function watchOperation(operationId, connectionGeneration = runtime.connectionGeneration) {
+  while (connectionCurrent(connectionGeneration)) {
     if (document.hidden) {
       await delay(500);
       continue;
     }
     try {
       const operation = await jsonGet(`/api/v1/operations/${encodeURIComponent(operationId)}`);
-      await pollOperations();
+      if (!connectionCurrent(connectionGeneration)) return null;
+      await pollOperations(null, connectionGeneration);
+      if (!connectionCurrent(connectionGeneration)) return null;
       if (TERMINAL_OPERATION_STATES.has(operation.state)) {
         appendEvent(`${operation.kind} ${operation.state}`, operation.state === "succeeded" ? "success" : "error");
         return operation;
       }
     } catch (error) {
+      if (!connectionCurrent(connectionGeneration)) return null;
       appendEvent(`Operation polling failed: ${error.message}`, "error");
       return null;
     }
@@ -629,21 +1052,34 @@ async function watchOperation(operationId) {
   return null;
 }
 
-async function pollOperations(ticket = null) {
-  if (!runtime.applicationOpened) return;
+async function pollOperations(ticket = null, connectionGeneration = runtime.connectionGeneration) {
+  if (!runtime.connected || !runtime.serverLive) return;
   try {
-    const payload = await jsonGet("/api/v1/operations?offset=0&limit=50");
-    if (!ticketCurrent(ticket)) return;
-    renderOperations(payload.operations ?? []);
+    const payload = await jsonGet(
+      "/api/v1/operations?offset=0&limit=200",
+      [200],
+      ticketRequestOptions(ticket),
+    );
+    if (!ticketCurrent(ticket) || !connectionCurrent(connectionGeneration)) return;
+    const operations = payload.operations ?? [];
+    if (
+      runtime.lifecycleDataGate.remoteActive && !runtime.lifecycleDataGate.localActive &&
+      !hasActiveLifecycleOperation(operations)
+    ) {
+      await pollRunStatus(null, connectionGeneration);
+      if (!ticketCurrent(ticket) || !connectionCurrent(connectionGeneration)) return;
+    }
+    runtime.lifecycleDataGate.syncOperations(operations, connectionGeneration);
+    renderOperations(operations);
   } catch (error) {
-    if (!ticketCurrent(ticket)) return;
+    if (!ticketCurrent(ticket) || !connectionCurrent(connectionGeneration)) return;
     appendEvent(`Operations: ${error.message}`, "error");
   }
 }
 
 function renderOperations(operations) {
   if (!operations.length) {
-    byId("operationRows").innerHTML = '<tr><td colspan="4" class="empty">No operations.</td></tr>';
+    replaceWithEmptyRow(byId("operationRows"), 4, "No operations.");
     return;
   }
   byId("operationRows").replaceChildren(...operations.map((operation) => {
@@ -653,7 +1089,9 @@ function renderOperations(operations) {
     const state = document.createElement("td");
     state.textContent = operation.state;
     const identifier = document.createElement("td");
-    identifier.innerHTML = `<code>${operation.operation_id.slice(0, 12)}…</code>`;
+    const code = document.createElement("code");
+    code.textContent = `${operation.operation_id.slice(0, 12)}…`;
+    identifier.append(code);
     const action = document.createElement("td");
     if (ACTIVE_OPERATION_STATES.has(operation.state)) {
       const cancel = document.createElement("button");
@@ -668,24 +1106,28 @@ function renderOperations(operations) {
 }
 
 async function cancelOperation(operationId) {
+  const connectionGeneration = runtime.connectionGeneration;
   try {
-    const operation = (await request(`/sim/api/v1/operations/${encodeURIComponent(operationId)}`, { method: "DELETE" })).body;
+    const operation = (await request(`/api/v1/operations/${encodeURIComponent(operationId)}`, { method: "DELETE" })).body;
+    if (!connectionCurrent(connectionGeneration)) return;
     appendEvent(`Cancellation requested: ${operation.operation_id}`, "success");
-    void watchOperation(operation.operation_id);
+    void watchOperation(operation.operation_id, connectionGeneration);
   } catch (error) {
+    if (!connectionCurrent(connectionGeneration)) return;
     appendEvent(`Cancellation failed: ${error.message}`, "error");
   }
 }
 
 async function pollPlugins(ticket = null) {
   if (runtime.pollCounter % 4 !== 1) return;
+  const requestOptions = ticketRequestOptions(ticket);
   try {
-    const hostPayload = await jsonGet("/api/v1/plugins/status");
+    const hostPayload = await jsonGet("/api/v1/plugins/status", [200], requestOptions);
     const host = hostPayload.status;
     const instances = host?.instances ?? [];
     const exactStatuses = await Promise.all(instances.slice(0, 32).map(async (instance) => {
       const name = encodeURIComponent(instance.instance);
-      return jsonGet(`/api/v1/plugins/${name}/status`);
+      return jsonGet(`/api/v1/plugins/${name}/status`, [200], requestOptions);
     }));
     if (!ticketCurrent(ticket)) return;
     runtime.lastPluginInstances = exactStatuses;
@@ -699,10 +1141,7 @@ async function pollPlugins(ticket = null) {
 }
 
 async function pollCamera(ticket = null) {
-  if (
-    document.hidden || !runtime.processRunning || !runtime.applicationOpened ||
-    TERMINAL_RUN_STATES.has(runtime.lifecycle) || !byId("cameraEnabled").checked
-  ) return;
+  if (!dataPlanePollingAllowed(dataPlaneRuntimeSnapshot()) || !byId("cameraEnabled").checked) return;
   const entity = byId("cameraEntity").value.trim();
   if (!/^sensors\.[A-Za-z][A-Za-z0-9_-]{0,127}$/.test(entity)) {
     resetCamera("Sensor ID must look like sensors.overview.");
@@ -710,7 +1149,10 @@ async function pollCamera(ticket = null) {
     return;
   }
   try {
-    const { response, body } = await request(`/sim/api/v1/cameras/${entity}/png?timeout_s=3`);
+    const { response, body } = await request(
+      `/api/v1/cameras/${entity}/png?timeout_s=3`,
+      ticketRequestOptions(ticket),
+    );
     if (!ticketCurrent(ticket)) return;
     const size = pngDimensions(body);
     if (size.width !== 1280 || size.height !== 720) {
@@ -727,6 +1169,7 @@ async function pollCamera(ticket = null) {
     badge(byId("cameraState"), "Live 1280×720", "online");
     byId("cameraMeta").textContent = `${runId} · ${entity} · generation ${response.headers.get("x-fastsim-generation")} · tick ${response.headers.get("x-fastsim-tick")}`;
   } catch (error) {
+    if (!ticketCurrent(ticket)) return;
     resetCamera(error.status === 501 ? "Scene-camera PNG is unsupported by this Run." : error.message);
     badge(byId("cameraState"), error.status === 501 ? "Unsupported" : "Unavailable", "warning");
   }
@@ -763,17 +1206,37 @@ function stopDataPolling() {
   pollingLanes.camera.stop();
 }
 
-function stopAllPolling() {
-  if (pollingLanes === null) return;
-  pollingLanes.process.stop();
+function stopLifecycleSensitivePolling() {
+  if (pollingLanes !== null) pollingLanes.run.stop();
   stopDataPolling();
 }
 
-function ensureDataPolling() {
+function stopAllPolling() {
+  if (pollingLanes === null) return;
+  pollingLanes.connection.stop();
+  pollingLanes.run.stop();
+  pollingLanes.operations.stop();
+  stopDataPolling();
+}
+
+function ensureControlPlanePolling() {
+  if (document.hidden || !runtime.connected || !runtime.serverLive) return;
+  const lanes = getPollingLanes();
+  ensureRunPolling();
+  if (!lanes.operations.active) lanes.operations.start(250);
+}
+
+function ensureRunPolling() {
   if (
-    document.hidden || !runtime.processRunning || !runtime.applicationOpened ||
-    TERMINAL_RUN_STATES.has(runtime.lifecycle)
+    document.hidden || !runtime.connected || !runtime.serverLive ||
+    runtime.lifecycleDataGate.blocked
   ) return;
+  const lanes = getPollingLanes();
+  if (!lanes.run.active) lanes.run.start(1000);
+}
+
+function ensureDataPolling() {
+  if (!dataPlanePollingAllowed(dataPlaneRuntimeSnapshot())) return;
   const lanes = getPollingLanes();
   const intervals = pollingIntervals();
   if (!lanes.simulation.active) lanes.simulation.start(intervals.stateMs);
@@ -784,45 +1247,94 @@ function ensureDataPolling() {
 
 function restartPolling() {
   stopAllPolling();
-  if (document.hidden) return;
+  if (document.hidden || !runtime.connected) return;
   const lanes = getPollingLanes();
   const intervals = pollingIntervals();
-  lanes.process.start(1000);
-  if (!TERMINAL_RUN_STATES.has(runtime.lifecycle)) {
+  lanes.connection.start(1000);
+  if (runtime.serverLive) {
+    if (!runtime.lifecycleDataGate.blocked) lanes.run.start(1000);
+    lanes.operations.start(250);
+  }
+  if (dataPlanePollingAllowed(dataPlaneRuntimeSnapshot())) {
     lanes.simulation.start(intervals.stateMs);
     if (byId("cameraEnabled").checked) lanes.camera.start(intervals.cameraMs);
   }
 }
 
-async function launchProcess() {
+function renderConnectionControls() {
+  byId("connectButton").disabled = runtime.connected;
+  byId("disconnectButton").disabled = !runtime.connected;
+  byId("backendUrl").disabled = runtime.connected;
+  byId("bearerToken").disabled = runtime.connected;
+  byId("tokenState").textContent = runtime.tokenVault.configured
+    ? "Bearer token held in memory"
+    : "No bearer token";
+  byId("processSummary").textContent = runtime.connected && runtime.backendBaseUrl
+    ? runtime.backendBaseUrl
+    : "No FastSim Server selected";
+  updateControlAvailability();
+}
+
+async function connectBackend() {
   stopAllPolling();
+  runtime.client?.close();
   try {
-    const { body } = await request("/local/process/start", { method: "POST" }, [202]);
-    appendEvent(`Started FastSim Server process ${body.pid}`, "success");
-    restartPolling();
+    captureBearerToken(byId("bearerToken"), runtime.tokenVault);
+    const baseUrl = normalizeBackendBaseUrl(byId("backendUrl").value, window.location.protocol);
+    runtime.backendBaseUrl = persistBackendBaseUrl(window.localStorage, baseUrl);
+    runtime.client = new DirectFastSimClient(baseUrl, { tokenVault: runtime.tokenVault });
+    runtime.connected = true;
+    runtime.serverLive = false;
+    runtime.applicationOpened = false;
+    runtime.lifecycle = "cold";
+    runtime.connectionGeneration += 1;
+    runtime.lifecycleDataGate.reset(runtime.connectionGeneration);
+    badge(byId("connectionBadge"), "Connecting…", "warning");
+    badge(byId("liveState"), "Checking", "neutral");
+    badge(byId("readyState"), "Checking", "neutral");
+    renderConnectionControls();
+    appendEvent(`Connecting directly to ${baseUrl}.`);
+    await pollConnection();
+    if (runtime.connected) restartPolling();
   } catch (error) {
-    appendEvent(`Launch failed: ${error.message}`, "error");
-    restartPolling();
+    runtime.client?.close();
+    runtime.tokenVault.clear();
+    runtime.client = null;
+    runtime.connected = false;
+    runtime.serverLive = false;
+    badge(byId("connectionBadge"), "Disconnected", "offline");
+    appendEvent(`Connection rejected: ${error.message}`, "error");
+    renderConnectionControls();
   }
 }
 
-async function stopProcess() {
-  if (!window.confirm("Stop the local fastsim-server process? Use Terminal close first when post-processing matters.")) return;
-  stopAllPolling();
-  try {
-    await request("/local/process/stop", { method: "POST" });
-    appendEvent("FastSim Server process stopped and reaped.", "success");
-    restartPolling();
-  } catch (error) {
-    appendEvent(`Process stop failed: ${error.message}`, "error");
-    restartPolling();
-  }
+function disconnectBackend() {
+  const previous = runtime.backendBaseUrl;
+  disconnectDirectTransport(byId("bearerToken"), runtime.tokenVault, () => {
+    stopAllPolling();
+    runtime.connectionGeneration += 1;
+    runtime.lifecycleDataGate.reset(runtime.connectionGeneration);
+    runtime.connected = false;
+    runtime.client?.close();
+  });
+  runtime.serverLive = false;
+  runtime.lastConnectionError = null;
+  runtime.applicationOpened = false;
+  runtime.client = null;
+  badge(byId("connectionBadge"), "Disconnected", "offline");
+  badge(byId("liveState"), "Not connected", "neutral");
+  badge(byId("readyState"), "Not connected", "neutral");
+  clearSimulationView("Client disconnected. The FastSim Run was not stopped or closed.");
+  renderConnectionControls();
+  appendEvent(`Disconnected from ${previous ?? "FastSim Server"}. The simulation was left unchanged.`, "success");
 }
 
 function bootstrap() {
   clearSimulationView();
-  byId("launchButton").addEventListener("click", () => void launchProcess());
-  byId("stopProcessButton").addEventListener("click", () => void stopProcess());
+  byId("backendUrl").value = loadPersistedBackendBaseUrl(window.localStorage);
+  renderConnectionControls();
+  byId("connectButton").addEventListener("click", () => void connectBackend());
+  byId("disconnectButton").addEventListener("click", disconnectBackend);
   for (const button of document.querySelectorAll("[data-action]")) {
     button.addEventListener("click", () => void lifecycleAction(button.dataset.action));
   }
@@ -846,9 +1358,22 @@ function bootstrap() {
   document.addEventListener("visibilitychange", restartPolling);
   window.addEventListener("beforeunload", () => {
     stopAllPolling();
+    runtime.client?.close();
+    runtime.tokenVault.clear();
     if (runtime.cameraUrl) URL.revokeObjectURL(runtime.cameraUrl);
   });
-  restartPolling();
 }
 
-if (typeof document !== "undefined") bootstrap();
+function renderEmbeddingBlocked() {
+  const panel = byId("embeddingBlocked");
+  document.querySelector("main").replaceChildren(panel);
+  panel.classList.add("toolbar");
+  panel.hidden = false;
+  badge(byId("connectionBadge"), "Embedded page blocked", "offline");
+  byId("processSummary").textContent = "Open this control plane in a top-level tab";
+}
+
+if (typeof document !== "undefined") {
+  if (isTopLevelBrowsingContext(window)) bootstrap();
+  else renderEmbeddingBlocked();
+}

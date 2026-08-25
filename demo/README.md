@@ -79,8 +79,9 @@ cancellation, planning geometry, 1280×720 scene-camera images, particle fluid,
 terminal cleanup, and secured non-loopback deployment. Each server process owns one
 immutable Run; the numbered examples connect to it but never start or kill it. The
 optional, unnumbered [browser control plane](server/web_client/README.md) is a
-loopback-only trusted launcher and real web client for lifecycle, state, generic
-control, operations, plugins, scene inspection, and 1280×720 scene-camera images.
+standalone static Web Client. It connects directly to a separately started
+`fastsim-server` for lifecycle, state, generic control, operations, plugins, scene
+inspection, and 1280×720 scene-camera images; it never starts or owns the simulator.
 
 ## Official plugin applications
 

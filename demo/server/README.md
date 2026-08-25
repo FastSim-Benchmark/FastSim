@@ -20,7 +20,7 @@ a native camera, fluid, or control run passed on another machine.
 ## Install
 
 Use the Python environment that already contains FastSim and its selected backend.
-The reliable installation source for version `0.2.0` is currently the companion
+The reliable installation source for version `0.3.0` is currently the companion
 GitHub repository:
 
 ```bash
@@ -31,12 +31,12 @@ fastsim-server --help
 ```
 
 From an existing checkout, run only the install command from its repository root.
-Version `0.2.0` does not by itself mean that the package is available from PyPI or
+Version `0.3.0` does not by itself mean that the package is available from PyPI or
 another package index. If your organization has actually published it to an index,
 the equivalent indexed install is:
 
 ```bash
-python -m pip install "fastsim-plugin-server==0.2.0"
+python -m pip install "fastsim-plugin-server==0.3.0"
 ```
 
 The native Isaac examples use FastSim `0.1.0a3`, UniRoboSim Core `0.10.0`, the
@@ -105,10 +105,10 @@ Use `fastsim-server --help` as the executable source of truth. There are no publ
 ## Optional browser control plane
 
 [`web_client/`](web_client/README.md) is an unnumbered, opt-in engineering demo for
-operators who want one browser page for a real FastSim Server. Its trusted local
-launcher selects the Run configuration on the command line, shows that selection
-before launch, and starts exactly one private loopback `fastsim-server` child. The
-browser cannot upload a configuration or choose a filesystem path.
+operators who want one browser page for a real FastSim Server. It is a standalone
+static application hosted independently from the simulation process and connects
+directly to a separately started Server origin. The Server command selects the Run;
+the browser cannot upload a configuration or choose a filesystem path.
 
 The page uses the same public API covered by the numbered clients. It exposes Run
 lifecycle, operation cancellation, plugin and scene state, observed FPS/real-time
@@ -116,7 +116,9 @@ factor, generic Tracks discovered from `/api/v1/control/targets`, and a real
 1280×720 `sensors.overview` scene-camera PNG. It never captures the desktop or a
 simulator window. Polling is bounded, pauses while the tab is hidden, and stops for
 terminal Run states. This optional UI costs HTTP, JSON, and image work only while it
-is running; it is not on FastSim's default data-production path.
+is connected; it is not on FastSim's default data-production path. Browser
+**Disconnect** only ends client traffic and clears its in-memory token—it never
+stops or closes the Run.
 
 ## How requests work
 
