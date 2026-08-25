@@ -30,7 +30,7 @@ _SERVICE_NAME_LIMIT = 256
 _TYPE_MRO_LIMIT = 256
 _MAPPING_PROXY_TYPE = type(MappingProxyType({}))
 _CAPTURE_FAILED = object()
-_PLAN_PLUGIN_FIELDS = frozenset(
+_PLAN_PLUGIN_REQUIRED_FIELDS = frozenset(
     {
         "access",
         "bindings",
@@ -41,6 +41,7 @@ _PLAN_PLUGIN_FIELDS = frozenset(
         "session",
     }
 )
+_PLAN_PLUGIN_OPTIONAL_FIELDS = frozenset({"configuration"})
 _COMPONENT_FIELDS = frozenset({"identity", "manifest_sha256", "variant", "version"})
 _PRIVATE_ARTIFACT_FIELDS = frozenset({"cache_hit", "format", "local_path", "requested_uri", "resolved_uri", "sha256"})
 _PUBLIC_SERVICE_IDS = {
@@ -253,13 +254,27 @@ class PluginBinding:
             raise PluginContractError(f"plugin instance {instance!r} has an invalid compiled contract")
         raw_values = dict(raw_items)
         fields = frozenset(raw_values)
-        if fields != _PLAN_PLUGIN_FIELDS:
-            missing = ", ".join(sorted(_PLAN_PLUGIN_FIELDS - fields)) or "<none>"
-            unexpected = ", ".join(sorted(fields - _PLAN_PLUGIN_FIELDS)) or "<none>"
+        missing_fields = _PLAN_PLUGIN_REQUIRED_FIELDS - fields
+        unexpected_fields = fields - _PLAN_PLUGIN_REQUIRED_FIELDS - _PLAN_PLUGIN_OPTIONAL_FIELDS
+        if missing_fields or unexpected_fields:
+            missing = ", ".join(sorted(missing_fields)) or "<none>"
+            unexpected = ", ".join(sorted(unexpected_fields)) or "<none>"
             raise PluginContractError(
                 f"plugin instance {instance!r} must contain the fixed compiled contract; "
                 f"missing: {missing}; unexpected: {unexpected}"
             )
+        if "configuration" in raw_values:
+            # ``configuration`` is a compiler/lock-verifier join used to prove
+            # the exact preset and nested component selections that produced
+            # private ``config``.  Admit it through the same detached portable
+            # mapping boundary as runtime-visible blocks, then deliberately
+            # discard it: factories and PluginRuntimeContext receive only the
+            # expanded private ``config`` mapping.
+            configuration = _canonical_binding_mapping(raw_values["configuration"])
+            if configuration is None:
+                raise PluginContractError(
+                    f"plugin instance {instance!r} compiled configuration block must be deeply immutable"
+                )
         component = _canonical_binding_mapping(raw_values.get("component"))
         if component is None:
             raise PluginContractError(f"plugin instance {instance!r} has an invalid compiled component identity")

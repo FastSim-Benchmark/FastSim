@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import gc
 import weakref
 from abc import ABCMeta
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from pathlib import Path
 from types import MappingProxyType
 
 import pytest
@@ -14,6 +16,8 @@ import fastsim.plugins.spi as spi_module
 from fastsim.api.frames import FRAME_QUERY_SERVICE_ID, FRAME_QUERY_SERVICE_KEY
 from fastsim.api.geometry import SCENE_GEOMETRY_SERVICE_ID, SCENE_GEOMETRY_SERVICE_KEY
 from fastsim.api.scene import SCENE_QUERY_SERVICE_ID, SCENE_QUERY_SERVICE_KEY
+from fastsim.assets import ResourceResolver
+from fastsim.config import ComponentRegistry, ConfigCompiler
 from fastsim.plan import (
     ExecutionPlan,
     FrozenDict,
@@ -37,6 +41,7 @@ from fastsim.plugins import (
     PluginStopReason,
 )
 from fastsim.plugins.events import PluginFactoryProvenance
+from fastsim.plugins.host import PluginHost, PluginHostRegistration
 
 
 class ExamplePlugin:
@@ -303,6 +308,131 @@ def factory_provenance(
     )
 
 
+def configurable_compiled_plan(tmp_path: Path) -> ExecutionPlan:
+    registry = ComponentRegistry()
+
+    def register(manifest: dict[str, object]) -> None:
+        identity = manifest["id"]
+        assert isinstance(identity, str)
+        registry.register(
+            manifest,
+            stable=True,
+            source=str(tmp_path / f"{identity.replace('://', '-').replace('/', '-')}.yaml"),
+            provider="runtime-boundary-test",
+        )
+
+    register(
+        {
+            "schema": "fastsim-component/2",
+            "id": "plugin://example/rulebased",
+            "version": "1.0.0",
+            "kind": "plugin",
+            "capabilities": [],
+            "requires": [],
+            "defaults": {"scheduling": {"mode": "servo"}},
+            "semantics": {
+                "plugin": {
+                    "bindings": {
+                        "allowed_entity_kinds": ["articulation", "robot"],
+                        "implicit": "scenario_aliases",
+                        "mode": "dynamic",
+                    },
+                    "configuration": {
+                        "schema": "fastsim-plugin-configuration/1",
+                        "components": ["policy"],
+                    },
+                    "role": "extension",
+                    "runtime": {
+                        "api_version": PLUGIN_API_VERSION,
+                        "distribution": "fastsim-example-rulebased",
+                        "distribution_version": "1.0.0",
+                        "entry_point": "example.rulebased",
+                        "value": "fastsim_example_rulebased:create_factory",
+                    },
+                    "services": {"optional": [], "required": []},
+                }
+            },
+            "config_schema": {},
+            "variants": {"*": {}},
+        }
+    )
+    register(
+        {
+            "schema": "fastsim-component/1",
+            "id": "model-adapter://fastsim/reference-droid",
+            "version": "0.1.0",
+            "kind": "config_component",
+            "capabilities": [],
+            "requires": [],
+            "defaults": {"temperature": 0.0},
+            "semantics": {
+                "config_component": {
+                    "schema": "fastsim-config-component/1",
+                    "api_version": "fastsim-model-adapter/1",
+                    "capability_digest": f"sha256:{'1' * 64}",
+                    "runtime": {
+                        "distribution": "fastsim-model-reference-remote",
+                        "distribution_version": "0.1.0",
+                        "entry_point_group": "fastsim.config_components",
+                        "entry_point_name": "reference-droid",
+                        "entry_point_value": "fastsim_model_reference_remote:create_adapter",
+                    },
+                }
+            },
+            "config_schema": {
+                "type": "object",
+                "properties": {"temperature": {"minimum": 0.0, "type": "number"}},
+                "additionalProperties": False,
+            },
+            "variants": {"*": {}},
+        }
+    )
+    register(
+        {
+            "schema": "fastsim-component/1",
+            "id": "model-preset://fastsim/reference-droid",
+            "version": "0.1.0",
+            "kind": "config_preset",
+            "capabilities": [],
+            "requires": [],
+            "defaults": {
+                "policy": {
+                    "use": "model-adapter://fastsim/reference-droid",
+                    "config": {"temperature": 0.1},
+                },
+                "scheduling": {"mode": "chunk"},
+            },
+            "semantics": {
+                "config_preset": {
+                    "schema": "fastsim-config-preset/1",
+                    "host": {"identity": "plugin://example/rulebased", "version": "1.0.0"},
+                    "parameters": {},
+                }
+            },
+            "config_schema": {"type": "object", "additionalProperties": False},
+            "variants": {"*": {}},
+        }
+    )
+    compiler = ConfigCompiler(
+        registry,
+        ResourceResolver(trusted_roots=[tmp_path], cache_dir=tmp_path / "cache"),
+    )
+    return compiler.compile_mapping(
+        {
+            "schema": "fastsim/2",
+            "name": "plugin-configuration-runtime-boundary",
+            "backend": "isaaclab",
+            "scenario": {"scene": {}},
+            "plugins": {
+                "autonomy": {
+                    "use": "plugin://example/rulebased",
+                    "config": {"preset": "model-preset://fastsim/reference-droid"},
+                }
+            },
+        }
+    ).execution_plan
+
+
 @dataclass(frozen=True)
 class ExampleService:
     service_id: str
@@ -458,6 +588,116 @@ def test_binding_is_owned_immutable_projection_of_execution_plan() -> None:
         binding.bindings["robot"] = "robots.other"  # type: ignore[index]
     with pytest.raises(TypeError):
         binding.session["lease"]["timeout_s"] = 100.0  # type: ignore[index]
+
+
+def test_compile_time_configuration_join_is_not_exposed_across_the_plugin_host_boundary(tmp_path: Path) -> None:
+    configurable_plan = configurable_compiled_plan(tmp_path)
+    compiled_plugin = configurable_plan.plugins["autonomy"]
+    assert isinstance(compiled_plugin, FrozenDict)
+    assert "configuration" in compiled_plugin
+    expanded_config = thaw(compiled_plugin["config"])
+    binding = PluginBinding.from_plan(configurable_plan, "autonomy")
+
+    assert thaw(binding.config) == expanded_config
+    assert not hasattr(binding, "configuration")
+
+    class BoundaryPlugin:
+        def __init__(self) -> None:
+            self.context: PluginRuntimeContext | None = None
+
+        async def prepare(self, context: PluginRuntimeContext) -> None:
+            self.context = context
+
+        async def start(self) -> None:
+            return None
+
+        async def stop(self, reason: PluginStopReason) -> None:
+            assert reason is PluginStopReason.RUNTIME_STOPPED
+
+        async def close(self) -> None:
+            return None
+
+    class BoundaryFactory:
+        descriptor = PluginFactoryDescriptor("plugin://example/rulebased", "1.0.0")
+
+        def __init__(self) -> None:
+            self.received: PluginBinding | None = None
+            self.plugin = BoundaryPlugin()
+
+        def create(self, received: PluginBinding) -> BoundaryPlugin:
+            self.received = received
+            return self.plugin
+
+    async def run_host() -> None:
+        factory = BoundaryFactory()
+        registration = PluginHostRegistration(
+            binding=binding,
+            services=PluginServices(),
+            factory=factory,
+            provenance=factory_provenance(),
+        )
+        host = PluginHost(
+            (registration,),
+            run_id="configuration-boundary",
+            plan_digest="d" * 64,
+        )
+        await host.create()
+        await host.prepare()
+        await host.start()
+        assert factory.received is binding
+        assert factory.plugin.context is not None
+        assert factory.plugin.context.binding is binding
+        assert thaw(factory.plugin.context.binding.config) == expanded_config
+        assert not hasattr(factory.received, "configuration")
+        assert not hasattr(factory.plugin.context.binding, "configuration")
+        await host.stop()
+        await host.close()
+
+    asyncio.run(run_host())
+
+
+def test_legacy_plugin_plan_without_configuration_join_remains_accepted() -> None:
+    plan = compiled_plan()
+
+    assert "configuration" not in plan.plugins["autonomy"]
+    binding = PluginBinding.from_plan(plan, "autonomy")
+    assert thaw(binding.config) == {"program": "tasks/pick.yaml"}
+    assert not hasattr(binding, "configuration")
+
+
+@pytest.mark.parametrize(
+    "configuration",
+    (
+        ("not", "a", "mapping"),
+        FrozenDict({"nested": {"mutable": True}}),
+        _ExplodingMapping(),
+    ),
+    ids=("wrong-type", "mutable-nested-value", "hostile-mapping"),
+)
+def test_binding_rejects_invalid_compile_time_configuration_join(configuration: object) -> None:
+    plan = compiled_plan()
+    raw = dict(plan.plugins["autonomy"])
+    raw["configuration"] = configuration
+    plugins = FrozenDict({"autonomy": FrozenDict(raw)})
+
+    with pytest.raises(PluginContractError, match="configuration block must be deeply immutable") as caught:
+        PluginBinding.from_plan(replace(plan, plugins=plugins), "autonomy")
+
+    assert "private marker" not in str(caught.value)
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+
+
+def test_binding_rejects_split_compile_time_configuration_join() -> None:
+    plan = compiled_plan()
+    configuration = FrozenDict({"schema": "fastsim-plugin-configuration-lock/1"})
+    object.__setattr__(configuration, "_mapping", MappingProxyType({"schema": "forged"}))
+    raw = dict(plan.plugins["autonomy"])
+    raw["configuration"] = configuration
+    plugins = FrozenDict({"autonomy": FrozenDict(raw)})
+
+    with pytest.raises(PluginContractError, match="configuration block must be deeply immutable"):
+        PluginBinding.from_plan(replace(plan, plugins=plugins), "autonomy")
 
 
 def test_binding_projects_artifact_locations_behind_the_scoped_service() -> None:
