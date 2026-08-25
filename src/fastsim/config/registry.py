@@ -33,6 +33,11 @@ from .codecs import (
     load_config_file,
     normalize_config_mapping,
 )
+from .config_components import (
+    CONFIG_COMPONENT_KIND,
+    CONFIG_PRESET_KIND,
+    validate_config_component_manifest_semantics,
+)
 from .ingress import _detach_config_source, _resolve_config_path
 from .plugin_contract import validate_plugin_manifest_v2_semantics
 from .scenario import validate_resource_dependency_graph, validate_scenario_manifest_contract
@@ -194,7 +199,11 @@ class ComponentManifest:
             diagnostics.append(
                 Diagnostic(code="COMPONENT_KIND_REQUIRED", message="component kind must be a string", path="kind")
             )
-        elif reference is not None and kind not in _SCHEME_KINDS.get(reference.scheme, set()):
+        elif reference is not None and (
+            kind not in _SCHEME_KINDS.get(reference.scheme, set())
+            if reference.scheme in _SCHEME_KINDS
+            else kind not in {CONFIG_COMPONENT_KIND, CONFIG_PRESET_KIND}
+        ):
             diagnostics.append(
                 Diagnostic(
                     code="COMPONENT_KIND_MISMATCH",
@@ -224,7 +233,7 @@ class ComponentManifest:
                     actual=schema,
                 )
             )
-        if kind != "scenario":
+        if kind not in {"scenario", CONFIG_PRESET_KIND}:
             _reject_nested_use(data, diagnostics, path="manifest")
         else:
             for field in ("semantics", "config_schema", "variants"):
@@ -1572,6 +1581,9 @@ def _validate_component_semantics(kind: str, semantics: dict[str, Any], diagnost
             path="semantics.plugin",
             diagnostics=diagnostics,
         )
+        return
+    if kind in {CONFIG_COMPONENT_KIND, CONFIG_PRESET_KIND}:
+        validate_config_component_manifest_semantics(kind, semantics, diagnostics)
         return
     if kind not in {"articulation", "robot"}:
         return

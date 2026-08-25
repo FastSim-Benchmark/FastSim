@@ -29,6 +29,15 @@ from .codecs import (
     write_config_file,
 )
 from .compiler import AUTHORING_SCHEMA, EFFECTIVE_SCHEMA, LOCK_SCHEMA, ConfigCompiler
+from .config_components import (
+    CONFIG_COMPONENT_KIND,
+    CONFIG_COMPONENT_LOCK_SCHEMA,
+    CONFIG_COMPONENT_SEMANTICS_SCHEMA,
+    CONFIG_PRESET_KIND,
+    CONFIG_PRESET_SEMANTICS_SCHEMA,
+    PLUGIN_CONFIGURATION_LOCK_SCHEMA,
+    PLUGIN_CONFIGURATION_SCHEMA,
+)
 from .project import PROJECT_FILE, PROJECT_FILES, ProjectContext, discover_project, load_project
 from .registry import (
     COMPONENT_SCHEMA,
@@ -45,17 +54,24 @@ from .uri import ComponentReference, ComponentVersion
 __all__ = (
     "AUTHORING_SCHEMA",
     "COMPONENT_SCHEMA",
+    "CONFIG_COMPONENT_KIND",
+    "CONFIG_COMPONENT_LOCK_SCHEMA",
+    "CONFIG_COMPONENT_SEMANTICS_SCHEMA",
+    "CONFIG_PRESET_KIND",
+    "CONFIG_PRESET_SEMANTICS_SCHEMA",
     "EFFECTIVE_SCHEMA",
     "LOCK_SCHEMA",
     "MAX_RAW_DOCUMENT_BYTES",
     "PLUGIN_COMPONENT_SCHEMA",
+    "PLUGIN_CONFIGURATION_LOCK_SCHEMA",
+    "PLUGIN_CONFIGURATION_SCHEMA",
     "PROJECT_FILE",
     "PROJECT_FILES",
     "PROJECT_SCHEMA",
     "REGISTRY_INDEX_SCHEMA",
     "SCENARIO_PLAN_SCHEMA",
-    "CompiledRun",
     "CompiledObservationDemand",
+    "CompiledRun",
     "ComponentManifest",
     "ComponentReference",
     "ComponentRegistry",

@@ -20,6 +20,8 @@ from fastsim.diagnostics import Diagnostic
 from fastsim.plan import ResolvedComponent, thaw
 from fastsim.plan.immutable import _safe_type_name
 
+from .config_components import compile_plugin_configuration_declaration
+
 _PLUGIN_ROLES = {"control_producer", "data_consumer", "extension", "interface"}
 _PLUGIN_SEMANTIC_FIELDS = {
     "artifacts",
@@ -31,6 +33,7 @@ _PLUGIN_SEMANTIC_FIELDS = {
     "scenario_inputs",
     "services",
     "session",
+    "configuration",
 }
 _PLUGIN_RUNTIME_FIELDS = {
     "api_version",
@@ -2258,10 +2261,17 @@ def validate_plugin_manifest_v2_semantics(
         path=path,
         diagnostics=diagnostics,
     )
+    configuration = compile_plugin_configuration_declaration(
+        plugin.get("configuration"),
+        present="configuration" in plugin,
+        path=f"{path}.configuration",
+        diagnostics=diagnostics,
+    )
     return {
         "artifact_selectors": artifacts,
         "binding_policy": bindings,
         "control": control,
+        "configuration": configuration,
         "observation_demand": observation_demand,
         "role": role,
         "runtime": runtime,
@@ -2689,6 +2699,7 @@ def compile_plugin_semantics(
         "binding_policy": compiled["binding_policy"],
         "control_capable": has_control_capability,
         "control": compiled["control"],
+        "configuration": compiled["configuration"],
         "observation_demand": compiled["observation_demand"],
         "role": compiled["role"],
         "scenario_inputs": compiled["scenario_inputs"],

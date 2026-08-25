@@ -8,7 +8,7 @@ import re
 import urllib.parse
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -55,12 +55,21 @@ from .codecs import (
     load_config_file,
     normalize_config_mapping,
 )
+from .config_components import (
+    CONFIG_COMPONENT_KIND,
+    CONFIG_COMPONENT_LOCK_SCHEMA,
+    CONFIG_PRESET_KIND,
+    PLUGIN_CONFIGURATION_LOCK_SCHEMA,
+    compile_config_component_semantics,
+    compile_config_preset_semantics,
+)
 from .ingress import _detach_config_source, _resolve_config_path
 from .plugin_contract import (
     apply_plugin_access_limit,
     compile_plugin_access,
     compile_plugin_access_limits,
     compile_plugin_bindings,
+    compile_plugin_configuration_declaration,
     compile_plugin_runtime,
     compile_plugin_scenario_inputs,
     compile_plugin_semantics,
@@ -196,9 +205,33 @@ _LOCK_RESOURCE_LOCATION_FIELDS = {
     "variant",
     "version",
 }
-_PLUGIN_PLAN_FIELDS = {"access", "bindings", "component", "config", "requirements", "role", "session"}
+_PLUGIN_PLAN_REQUIRED_FIELDS = {"access", "bindings", "component", "config", "requirements", "role", "session"}
+_PLUGIN_PLAN_OPTIONAL_FIELDS = {"configuration"}
 _PLUGIN_COMPONENT_FIELDS = {"identity", "manifest_sha256", "variant", "version"}
+_CONFIG_COMPONENT_LOCK_FIELDS = {
+    "api_version",
+    "capability_digest",
+    "config",
+    "distribution",
+    "distribution_version",
+    "entry_point_group",
+    "entry_point_name",
+    "entry_point_value",
+    "identity",
+    "manifest_sha256",
+    "schema",
+    "variant",
+    "version",
+}
+_PLUGIN_CONFIGURATION_LOCK_FIELDS = {"components", "preset", "schema"}
 _PLUGIN_PLAN_ROLES = {"control_producer", "data_consumer", "extension", "interface"}
+
+
+@dataclass(frozen=True, slots=True)
+class _CompiledPluginConfiguration:
+    config: dict[str, Any]
+    lock: dict[str, Any] | None
+    origins: dict[str, dict[str, Any]] | None
 
 
 class ConfigCompiler:
@@ -1894,7 +1927,18 @@ class ConfigCompiler:
             else:
                 author_config = copy.deepcopy(author_config_value)
             defaults = thaw(component.defaults)
-            config = _deep_merge(defaults, author_config)
+            compiled_configuration = self._compile_plugin_configuration(
+                author_config,
+                defaults=defaults,
+                declaration=semantics["configuration"],
+                host_component=component,
+                backend=backend,
+                resolved_components=resolved_components,
+                path=path,
+                diagnostics=diagnostics,
+                source=source,
+            )
+            config = compiled_configuration.config
             for forbidden_field in sorted(set(config) & {"access", "session", "bindings"}):
                 diagnostics.append(
                     Diagnostic(
@@ -2075,7 +2119,7 @@ class ConfigCompiler:
                 path=path,
                 diagnostics=diagnostics,
             )
-            result[name] = {
+            compiled_plugin = {
                 "component": _component_identity(component),
                 "role": role,
                 "requirements": requirements,
@@ -2084,6 +2128,9 @@ class ConfigCompiler:
                 "session": session,
                 "config": config,
             }
+            if compiled_configuration.lock is not None:
+                compiled_plugin["configuration"] = compiled_configuration.lock
+            result[name] = compiled_plugin
             _record_plugin_provenance(
                 path,
                 component,
@@ -2101,8 +2148,338 @@ class ConfigCompiler:
                 session=session,
                 provenance=provenance,
                 source=source,
+                compiled_config=config if compiled_configuration.origins is not None else None,
+                compiled_config_origins=compiled_configuration.origins,
             )
+            if compiled_configuration.lock is not None:
+                _record_plugin_configuration_provenance(
+                    path,
+                    compiled_configuration.lock,
+                    provenance,
+                )
         return result
+
+    def _compile_plugin_configuration(
+        self,
+        author_config: dict[str, Any],
+        *,
+        defaults: dict[str, Any],
+        declaration: dict[str, Any] | None,
+        host_component: ResolvedComponent,
+        backend: str,
+        resolved_components: dict[tuple[str, str, str], ResolvedComponent],
+        path: str,
+        diagnostics: list[Diagnostic],
+        source: str,
+    ) -> _CompiledPluginConfiguration:
+        """Expand one optional preset and every declared nested config component."""
+
+        if declaration is None:
+            return _CompiledPluginConfiguration(_deep_merge(defaults, author_config), None, None)
+
+        declared_paths = declaration.get("components", [])
+        if not isinstance(declared_paths, list):  # pragma: no cover - manifest semantic invariant
+            declared_paths = []
+        for reserved in sorted(set(defaults) & {"params", "preset"}):
+            diagnostics.append(
+                Diagnostic(
+                    code="PLUGIN_CONFIGURATION_RESERVED_DEFAULT",
+                    message="configurable Plugin defaults cannot use preset authoring keys",
+                    path=f"{path}.use.defaults.{reserved}",
+                )
+            )
+        host_origin = {
+            "component": host_component.identity,
+            "kind": "component_default",
+            "manifest_sha256": host_component.manifest_sha256,
+            "version": host_component.version,
+        }
+        origins: dict[str, dict[str, Any]] = {}
+        _record_tree_origins(defaults, origins, origin=host_origin)
+        preset_metadata: dict[str, Any] | None = None
+
+        if "preset" in author_config:
+            for field in sorted(set(author_config) - {"params", "preset"}):
+                diagnostics.append(
+                    Diagnostic(
+                        code="PLUGIN_PRESET_ADVANCED_CONFIG_CONFLICT",
+                        message=(
+                            "preset mode accepts only preset and params; "
+                            "use explicit component composition instead"
+                        ),
+                        path=f"{path}.config.{field}",
+                    )
+                )
+            preset_selector = author_config.get("preset")
+            params_value = author_config.get("params", {})
+            if not isinstance(preset_selector, str):
+                diagnostics.append(
+                    Diagnostic(
+                        code="CONFIG_PRESET_USE_REQUIRED",
+                        message="config.preset must be a component reference string",
+                        path=f"{path}.config.preset",
+                        actual=preset_selector,
+                    )
+                )
+                config = _deep_merge(defaults, {})
+            elif not isinstance(params_value, dict):
+                diagnostics.append(
+                    Diagnostic(
+                        code="MAPPING_REQUIRED",
+                        message="config.params must be a mapping",
+                        path=f"{path}.config.params",
+                    )
+                )
+                config = _deep_merge(defaults, {})
+            else:
+                preset_component = self._resolve_plugin_config_selection(
+                    preset_selector,
+                    backend=backend,
+                    expected_kind=CONFIG_PRESET_KIND,
+                    resolved_components=resolved_components,
+                    path=f"{path}.config.preset",
+                    diagnostics=diagnostics,
+                )
+                if preset_component is None:
+                    config = _deep_merge(defaults, {})
+                else:
+                    preset_metadata = _component_identity(preset_component)
+                    preset_semantics = compile_config_preset_semantics(
+                        thaw(preset_component.semantics),
+                        path=f"{path}.config.preset.semantics",
+                        diagnostics=diagnostics,
+                    )
+                    expected_host = preset_semantics.get("host", {})
+                    actual_host = {"identity": host_component.identity, "version": host_component.version}
+                    if expected_host != actual_host:
+                        diagnostics.append(
+                            Diagnostic(
+                                code="CONFIG_PRESET_HOST_MISMATCH",
+                                message="preset is locked to a different Plugin Host release",
+                                path=f"{path}.config.preset",
+                                expected=expected_host,
+                                actual=actual_host,
+                            )
+                        )
+                    _validate_config_schema(
+                        params_value,
+                        thaw(preset_component.config_schema),
+                        f"{path}.config.params",
+                        diagnostics,
+                        component=preset_component.identity,
+                    )
+                    template = thaw(preset_component.defaults)
+                    if not isinstance(template, dict):  # pragma: no cover - ResolvedComponent invariant
+                        diagnostics.append(
+                            Diagnostic(
+                                code="INVALID_CONFIG_PRESET_TEMPLATE",
+                                message="preset defaults must contain a Host config mapping",
+                                path=f"{path}.config.preset",
+                            )
+                        )
+                        template = {}
+                    for reserved in sorted(set(template) & {"params", "preset"}):
+                        diagnostics.append(
+                            Diagnostic(
+                                code="CONFIG_PRESET_RESERVED_TEMPLATE_FIELD",
+                                message="preset templates cannot contain preset authoring keys",
+                                path=f"{path}.config.preset.defaults.{reserved}",
+                            )
+                        )
+                    allowed_uses = {f"{component_path}.use" for component_path in declared_paths}
+                    for use_path in sorted(set(_nested_key_paths(template, "use")) - allowed_uses):
+                        diagnostics.append(
+                            Diagnostic(
+                                code="CONFIG_PRESET_UNDECLARED_COMPONENT_USE",
+                                message="preset component use must occupy a Host-declared component path",
+                                path=f"{path}.config.preset.defaults.{use_path}",
+                            )
+                        )
+                    config = _deep_merge(defaults, template)
+                    preset_origin = {
+                        "component": preset_component.identity,
+                        "kind": "plugin_config_preset_default",
+                        "manifest_sha256": preset_component.manifest_sha256,
+                        "variant": preset_component.variant,
+                        "version": preset_component.version,
+                    }
+                    _overlay_tree_origins(template, origins, origin=preset_origin)
+                    bindings = preset_semantics.get("parameters", {})
+                    if not isinstance(bindings, dict):  # pragma: no cover - semantic compiler invariant
+                        bindings = {}
+                    for parameter, value in sorted(params_value.items()):
+                        target = bindings.get(parameter)
+                        if not isinstance(target, str):
+                            diagnostics.append(
+                                Diagnostic(
+                                    code="UNKNOWN_CONFIG_PRESET_PARAMETER",
+                                    message="parameter is not bound by the selected preset",
+                                    path=f"{path}.config.params.{parameter}",
+                                    actual=parameter,
+                                    suggestions=tuple(sorted(bindings)),
+                                )
+                            )
+                            continue
+                        if any(
+                            target == component_path
+                            or target == f"{component_path}.use"
+                            or target.startswith(f"{component_path}.use.")
+                            for component_path in declared_paths
+                        ):
+                            diagnostics.append(
+                                Diagnostic(
+                                    code="CONFIG_PRESET_PARAMETER_COMPONENT_SELECTION_FORBIDDEN",
+                                    message="preset parameters cannot replace a locked component selection",
+                                    path=f"{path}.config.params.{parameter}",
+                                    actual=target,
+                                )
+                            )
+                            continue
+                        if not _set_plugin_config_target(config, target, value):
+                            diagnostics.append(
+                                Diagnostic(
+                                    code="CONFIG_PRESET_PARAMETER_TARGET_NOT_FOUND",
+                                    message="parameter target parent does not exist in the preset template",
+                                    path=f"{path}.config.params.{parameter}",
+                                    actual=target,
+                                )
+                            )
+                            continue
+                        parameter_origin = {
+                            "authoring_path": f"{path}.config.params.{parameter}",
+                            "component": preset_component.identity,
+                            "kind": "plugin_config_preset_parameter",
+                            "manifest_sha256": preset_component.manifest_sha256,
+                            "parameter": parameter,
+                            "target": target,
+                            "variant": preset_component.variant,
+                            "version": preset_component.version,
+                        }
+                        _remove_tree_origins(origins, target)
+                        _record_tree_origins(value, origins, prefix=target, origin=parameter_origin)
+        else:
+            if "params" in author_config:
+                diagnostics.append(
+                    Diagnostic(
+                        code="CONFIG_PRESET_REQUIRED_FOR_PARAMS",
+                        message="config.params is valid only together with config.preset",
+                        path=f"{path}.config.params",
+                    )
+                )
+            config = _deep_merge(defaults, author_config)
+            authored_origin = {
+                "authoring_path": "",
+                "kind": "authoring",
+                "source": source,
+            }
+            _overlay_authored_origins(author_config, origins, path=path, origin=authored_origin)
+
+        components: dict[str, Any] = {}
+        for component_path in declared_paths:
+            if not isinstance(component_path, str):  # pragma: no cover - manifest semantic invariant
+                continue
+            present, selector_value = _plugin_config_path_value(
+                config,
+                component_path,
+                path=path,
+                selector_name="semantics.plugin.configuration.components",
+                diagnostics=diagnostics,
+            )
+            if not present:
+                diagnostics.append(
+                    Diagnostic(
+                        code="PLUGIN_CONFIG_COMPONENT_REQUIRED",
+                        message="declared Plugin config component is missing",
+                        path=f"{path}.config.{component_path}",
+                    )
+                )
+                continue
+            selector = _compile_authored_config_component_selector(
+                selector_value,
+                path=f"{path}.config.{component_path}",
+                diagnostics=diagnostics,
+            )
+            if selector is None:
+                continue
+            selected_component = self._resolve_plugin_config_selection(
+                selector["use"],
+                backend=backend,
+                expected_kind=CONFIG_COMPONENT_KIND,
+                resolved_components=resolved_components,
+                path=f"{path}.config.{component_path}.use",
+                diagnostics=diagnostics,
+            )
+            if selected_component is None:
+                continue
+            component_config = _deep_merge(thaw(selected_component.defaults), selector["config"])
+            _validate_config_schema(
+                component_config,
+                thaw(selected_component.config_schema),
+                f"{path}.config.{component_path}.config",
+                diagnostics,
+                component=selected_component.identity,
+            )
+            compiled_semantics = compile_config_component_semantics(
+                thaw(selected_component.semantics),
+                path=f"{path}.config.{component_path}.use.semantics",
+                diagnostics=diagnostics,
+            )
+            lock = _config_component_lock(selected_component, component_config, compiled_semantics)
+            _set_existing_plugin_config_path(config, component_path, lock)
+            components[component_path] = _component_identity(selected_component)
+            _replace_component_origins(
+                origins,
+                component_path=component_path,
+                component=selected_component,
+                selector_config=selector["config"],
+            )
+
+        configuration_lock = {
+            "schema": PLUGIN_CONFIGURATION_LOCK_SCHEMA,
+            "preset": preset_metadata,
+            "components": {key: components[key] for key in sorted(components)},
+        }
+        return _CompiledPluginConfiguration(config, configuration_lock, origins)
+
+    def _resolve_plugin_config_selection(
+        self,
+        requested: str,
+        *,
+        backend: str,
+        expected_kind: str,
+        resolved_components: dict[tuple[str, str, str], ResolvedComponent],
+        path: str,
+        diagnostics: list[Diagnostic],
+    ) -> ResolvedComponent | None:
+        try:
+            selection = self._registry.resolve(requested, backend)
+        except ConfigCompileError as exc:
+            diagnostics.extend(
+                Diagnostic(
+                    code=item.code,
+                    message=item.message,
+                    path=path,
+                    expected=item.expected,
+                    actual=item.actual,
+                    suggestions=item.suggestions,
+                )
+                for item in exc.diagnostics
+            )
+            return None
+        if selection.manifest.kind != expected_kind:
+            diagnostics.append(
+                Diagnostic(
+                    code="PLUGIN_CONFIG_COMPONENT_KIND_MISMATCH",
+                    message=f"selected config reference must resolve to kind {expected_kind!r}",
+                    path=path,
+                    actual=selection.manifest.kind,
+                )
+            )
+            return None
+        component = self._resolve_component(selection, diagnostics, path=path)
+        if component is not None:
+            _merge_resolved_component(resolved_components, component)
+        return component
 
     def _finalize_control(
         self,
@@ -3490,6 +3867,8 @@ def _record_plugin_provenance(
     session: dict[str, Any],
     provenance: dict[str, Any],
     source: str,
+    compiled_config: dict[str, Any] | None = None,
+    compiled_config_origins: dict[str, dict[str, Any]] | None = None,
 ) -> None:
     component_origin = _component_origin(component)
     if (selector := _validated_authored_component_selector(authored_use)) is not None:
@@ -3501,17 +3880,29 @@ def _record_plugin_provenance(
             }
         )
     provenance[join_path(path, "component")] = component_origin
-    effective_config = _deep_merge(defaults, author_config)
+    effective_config = (
+        copy.deepcopy(compiled_config) if compiled_config is not None else _deep_merge(defaults, author_config)
+    )
 
     def record_config(value: Any, relative: str = "") -> None:
         config_path = join_path(path, "config")
         effective_path = f"{config_path}.{relative}" if relative else config_path
         if isinstance(value, dict):
+            if not value:
+                record_config_leaf(effective_path, relative)
             for key, item in value.items():
                 record_config(item, join_path(relative, key))
         elif isinstance(value, list):
+            if not value:
+                record_config_leaf(effective_path, relative)
             for index, item in enumerate(value):
                 record_config(item, join_path(relative, index))
+        else:
+            record_config_leaf(effective_path, relative)
+
+    def record_config_leaf(effective_path: str, relative: str) -> None:
+        if compiled_config_origins is not None and relative in compiled_config_origins:
+            provenance[effective_path] = copy.deepcopy(compiled_config_origins[relative])
         elif _raw_contains(author_config, relative):
             provenance[effective_path] = {
                 "authoring_path": effective_path,
@@ -3743,6 +4134,273 @@ def _deep_merge(base: Any, override: Any) -> Any:
             result[key] = _deep_merge(result[key], value) if key in result else copy.deepcopy(value)
         return result
     return copy.deepcopy(override)
+
+
+def _nested_key_paths(value: Any, key_name: str, prefix: str = "") -> tuple[str, ...]:
+    paths: list[str] = []
+    if isinstance(value, dict):
+        for key, child in value.items():
+            child_path = _relative_path(prefix, key)
+            if key == key_name:
+                paths.append(child_path)
+            paths.extend(_nested_key_paths(child, key_name, child_path))
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            paths.extend(_nested_key_paths(child, key_name, _relative_path(prefix, index)))
+    return tuple(paths)
+
+
+def _compile_authored_config_component_selector(
+    value: Any,
+    *,
+    path: str,
+    diagnostics: list[Diagnostic],
+) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_CONFIG_COMPONENT_MAPPING_REQUIRED",
+                message="a config component must contain use and optional config",
+                path=path,
+                actual=_safe_type_name(type(value)),
+            )
+        )
+        return None
+    for field in sorted(set(value) - {"config", "use"}):
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_CONFIG_COMPONENT_LOCK_FIELD_FORBIDDEN",
+                message="users may specify only use and config; lock provenance is compiler-owned",
+                path=f"{path}.{field}",
+                actual=field,
+            )
+        )
+    requested = value.get("use")
+    config = value.get("config", {})
+    if not isinstance(requested, str):
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_CONFIG_COMPONENT_USE_REQUIRED",
+                message="a config component requires a use reference",
+                path=f"{path}.use",
+                actual=requested,
+            )
+        )
+    if not isinstance(config, dict):
+        diagnostics.append(
+            Diagnostic(
+                code="MAPPING_REQUIRED",
+                message="config component private config must be a mapping",
+                path=f"{path}.config",
+                actual=_safe_type_name(type(config)),
+            )
+        )
+    if not isinstance(requested, str) or not isinstance(config, dict) or set(value) - {"config", "use"}:
+        return None
+    return {"use": requested, "config": copy.deepcopy(config)}
+
+
+def _config_component_lock(
+    component: ResolvedComponent,
+    config: dict[str, Any],
+    semantics: dict[str, Any],
+) -> dict[str, Any]:
+    runtime = semantics.get("runtime", {})
+    if not isinstance(runtime, dict):  # pragma: no cover - semantic compiler invariant
+        runtime = {}
+    return {
+        "api_version": semantics.get("api_version", ""),
+        "capability_digest": semantics.get("capability_digest", ""),
+        "config": copy.deepcopy(config),
+        "distribution": runtime.get("distribution", ""),
+        "distribution_version": runtime.get("distribution_version", ""),
+        "entry_point_group": runtime.get("entry_point_group", ""),
+        "entry_point_name": runtime.get("entry_point_name", ""),
+        "entry_point_value": runtime.get("entry_point_value", ""),
+        "identity": component.identity,
+        "manifest_sha256": component.manifest_sha256,
+        "schema": CONFIG_COMPONENT_LOCK_SCHEMA,
+        "variant": component.variant,
+        "version": component.version,
+    }
+
+
+def _set_plugin_config_target(root: dict[str, Any], dotted_path: str, value: Any) -> bool:
+    parts = dotted_path.split(".")
+    current: dict[str, Any] = root
+    for segment in parts[:-1]:
+        child = current.get(segment)
+        if not isinstance(child, dict):
+            return False
+        current = child
+    current[parts[-1]] = copy.deepcopy(value)
+    return True
+
+
+def _set_existing_plugin_config_path(root: dict[str, Any], dotted_path: str, value: Any) -> None:
+    parts = dotted_path.split(".")
+    current: dict[str, Any] = root
+    for segment in parts[:-1]:
+        child = current.get(segment)
+        assert isinstance(child, dict)
+        current = child
+    assert parts[-1] in current
+    current[parts[-1]] = value
+
+
+def _relative_path(prefix: str, segment: str | int) -> str:
+    return join_path(prefix, segment) if prefix else join_path("", segment)
+
+
+def _record_tree_origins(
+    value: Any,
+    result: dict[str, dict[str, Any]],
+    *,
+    origin: dict[str, Any],
+    prefix: str = "",
+) -> None:
+    if isinstance(value, dict):
+        if not value:
+            result[prefix] = copy.deepcopy(origin)
+        for key, child in value.items():
+            _record_tree_origins(child, result, origin=origin, prefix=_relative_path(prefix, key))
+    elif isinstance(value, list):
+        if not value:
+            result[prefix] = copy.deepcopy(origin)
+        for index, child in enumerate(value):
+            _record_tree_origins(child, result, origin=origin, prefix=_relative_path(prefix, index))
+    else:
+        result[prefix] = copy.deepcopy(origin)
+
+
+def _remove_tree_origins(result: dict[str, dict[str, Any]], prefix: str) -> None:
+    for key in tuple(result):
+        if key == prefix or key.startswith(f"{prefix}."):
+            del result[key]
+
+
+def _overlay_tree_origins(
+    value: Any,
+    result: dict[str, dict[str, Any]],
+    *,
+    origin: dict[str, Any],
+    prefix: str = "",
+) -> None:
+    if isinstance(value, dict) and value:
+        for key, child in value.items():
+            _overlay_tree_origins(child, result, origin=origin, prefix=_relative_path(prefix, key))
+        return
+    _remove_tree_origins(result, prefix)
+    _record_tree_origins(value, result, origin=origin, prefix=prefix)
+
+
+def _overlay_authored_origins(
+    value: Any,
+    result: dict[str, dict[str, Any]],
+    *,
+    path: str,
+    origin: dict[str, Any],
+    prefix: str = "",
+) -> None:
+    if isinstance(value, dict) and value:
+        for key, child in value.items():
+            _overlay_authored_origins(
+                child,
+                result,
+                path=path,
+                origin=origin,
+                prefix=_relative_path(prefix, key),
+            )
+        return
+    authored = copy.deepcopy(origin)
+    authored["authoring_path"] = f"{path}.config.{prefix}" if prefix else f"{path}.config"
+    _remove_tree_origins(result, prefix)
+    _record_tree_origins(value, result, origin=authored, prefix=prefix)
+
+
+def _replace_component_origins(
+    origins: dict[str, dict[str, Any]],
+    *,
+    component_path: str,
+    component: ResolvedComponent,
+    selector_config: dict[str, Any],
+) -> None:
+    previous = {key: copy.deepcopy(value) for key, value in origins.items()}
+    _remove_tree_origins(origins, component_path)
+    manifest_origin = {
+        "component": component.identity,
+        "kind": "plugin_config_component_manifest",
+        "manifest_sha256": component.manifest_sha256,
+        "variant": component.variant,
+        "version": component.version,
+    }
+    lock_metadata = {
+        "api_version": None,
+        "capability_digest": None,
+        "distribution": None,
+        "distribution_version": None,
+        "entry_point_group": None,
+        "entry_point_name": None,
+        "entry_point_value": None,
+        "identity": None,
+        "manifest_sha256": None,
+        "schema": None,
+        "variant": None,
+        "version": None,
+    }
+    for field in lock_metadata:
+        origins[_relative_path(component_path, field)] = copy.deepcopy(manifest_origin)
+    default_origin = {
+        "component": component.identity,
+        "kind": "plugin_config_component_default",
+        "manifest_sha256": component.manifest_sha256,
+        "variant": component.variant,
+        "version": component.version,
+    }
+    config_prefix = _relative_path(component_path, "config")
+    _record_tree_origins(thaw(component.defaults), origins, origin=default_origin, prefix=config_prefix)
+
+    def restore_authored(value: Any, relative: str = "") -> None:
+        source_path = config_prefix if not relative else f"{config_prefix}.{relative}"
+        if isinstance(value, dict) and value:
+            for key, child in value.items():
+                restore_authored(child, _relative_path(relative, key))
+            return
+        source_origin = previous.get(source_path)
+        if source_origin is not None:
+            _remove_tree_origins(origins, source_path)
+            _record_tree_origins(value, origins, origin=source_origin, prefix=source_path)
+
+    restore_authored(selector_config)
+
+
+def _record_plugin_configuration_provenance(
+    path: str,
+    configuration: dict[str, Any],
+    provenance: dict[str, Any],
+) -> None:
+    preset = configuration.get("preset")
+    if isinstance(preset, dict):
+        provenance[f"{path}.configuration.preset"] = {
+            "component": preset.get("identity"),
+            "kind": "plugin_config_preset",
+            "manifest_sha256": preset.get("manifest_sha256"),
+            "variant": preset.get("variant"),
+            "version": preset.get("version"),
+        }
+    components = configuration.get("components")
+    if isinstance(components, dict):
+        for component_path, metadata in components.items():
+            if not isinstance(component_path, str) or not isinstance(metadata, dict):
+                continue
+            effective_path = join_path(f"{path}.configuration.components", component_path)
+            provenance[effective_path] = {
+                "component": metadata.get("identity"),
+                "kind": "plugin_config_component_manifest",
+                "manifest_sha256": metadata.get("manifest_sha256"),
+                "variant": metadata.get("variant"),
+                "version": metadata.get("version"),
+            }
 
 
 def _vector(value: Any, size: int, path: str, diagnostics: list[Diagnostic]) -> list[float]:
@@ -4272,6 +4930,42 @@ def _required_component_provenance_kinds(
                 ):
                     if path.startswith(f"{requirements_path}."):
                         required[path] = frozenset({"plugin_config_scope_selector"})
+            configuration = plugin.get("configuration")
+            if not isinstance(configuration, dict):
+                continue
+            preset = configuration.get("preset")
+            if isinstance(preset, dict):
+                required[join_path(join_path(plugin_path, "configuration"), "preset")] = frozenset(
+                    {"plugin_config_preset"}
+                )
+            components = configuration.get("components")
+            config = plugin.get("config")
+            if not isinstance(components, dict) or not isinstance(config, dict):
+                continue
+            for component_path in sorted(components):
+                if not isinstance(component_path, str):
+                    continue
+                configuration_path = join_path(
+                    join_path(join_path(plugin_path, "configuration"), "components"),
+                    component_path,
+                )
+                required[configuration_path] = frozenset({"plugin_config_component_manifest"})
+                present, locked_component = _locked_config_value(config, component_path)
+                if not present or not isinstance(locked_component, dict):
+                    continue
+                config_path = _append_config_path(join_path(plugin_path, "config"), component_path)
+                for field in _CONFIG_COMPONENT_LOCK_FIELDS - {"config"}:
+                    required[join_path(config_path, field)] = frozenset({"plugin_config_component_manifest"})
+                component_config = locked_component.get("config")
+                for leaf in _portable_leaf_paths(component_config, join_path(config_path, "config")):
+                    required[leaf] = frozenset(
+                        {
+                            "authoring",
+                            "plugin_config_component_default",
+                            "plugin_config_preset_default",
+                            "plugin_config_preset_parameter",
+                        }
+                    )
     return required
 
 
@@ -4326,6 +5020,11 @@ _KNOWN_PROVENANCE_KINDS = frozenset(
         "generated",
         "plugin_access_policy",
         "plugin_artifact_selector",
+        "plugin_config_component_default",
+        "plugin_config_component_manifest",
+        "plugin_config_preset",
+        "plugin_config_preset_default",
+        "plugin_config_preset_parameter",
         "plugin_config_scope_selector",
         "plugin_manifest_contract",
         "scenario_component_default",
@@ -4452,6 +5151,44 @@ def _validate_provenance_origin_shape(
     if kind == "component_default":
         expected_fields = {"component", "kind", "manifest_sha256", "version"}
         _validate_origin_fields(origin, expected_fields, expected_fields, origin_path, problems)
+        return
+    if kind in {
+        "plugin_config_component_default",
+        "plugin_config_component_manifest",
+        "plugin_config_preset",
+        "plugin_config_preset_default",
+    }:
+        expected_fields = {"component", "kind", "manifest_sha256", "variant", "version"}
+        _validate_origin_fields(origin, expected_fields, expected_fields, origin_path, problems)
+        return
+    if kind == "plugin_config_preset_parameter":
+        expected_fields = {
+            "authoring_path",
+            "component",
+            "kind",
+            "manifest_sha256",
+            "parameter",
+            "target",
+            "variant",
+            "version",
+        }
+        _validate_origin_fields(origin, expected_fields, expected_fields, origin_path, problems)
+        parameter = origin.get("parameter")
+        target = origin.get("target")
+        if not isinstance(parameter, str) or _IDENTIFIER_RE.fullmatch(parameter) is None:
+            problems.append(f"{origin_path}.parameter must be a valid identifier")
+        expected_authoring_path = (
+            join_path(join_path(join_path(join_path("plugins", path_parts[1]), "config"), "params"), parameter)
+            if len(path_parts) >= 3 and path_parts[:1] == ("plugins",) and isinstance(parameter, str)
+            else None
+        )
+        if origin.get("authoring_path") != expected_authoring_path:
+            problems.append(f"{origin_path}.authoring_path must identify the authored preset parameter")
+        target_parts = tuple(target.split(".")) if isinstance(target, str) and target else ()
+        if len(path_parts) < 4 or path_parts[0] != "plugins" or path_parts[2] != "config":
+            problems.append(f"{origin_path} must be attached below one Plugin config")
+        elif not target_parts or path_parts[3 : 3 + len(target_parts)] != target_parts:
+            problems.append(f"{origin_path}.target must be an ancestor of its effective config path")
         return
     if kind in {"scenario_component_default", "scenario_component_section_absent"}:
         expected_fields = {"component", "defaults_path", "kind", "manifest_sha256", "source", "version"}
@@ -5050,6 +5787,13 @@ def _locked_config_value(config: Any, path: str) -> tuple[bool, Any]:
     return True, current
 
 
+def _append_config_path(root: str, dotted_path: str) -> str:
+    result = root
+    for segment in dotted_path.split("."):
+        result = join_path(result, segment)
+    return result
+
+
 def _is_plugin_access_origin_path(path_parts: tuple[str, ...]) -> bool:
     return len(path_parts) == 3 and path_parts[0] == "plugins" and path_parts[2] == "access"
 
@@ -5068,6 +5812,11 @@ _COMPONENT_PROVENANCE_REQUIRED_FIELDS = {
     "component_manifest": frozenset({"component", "manifest_sha256", "variant", "version"}),
     "plugin_access_policy": frozenset({"component", "manifest_sha256"}),
     "plugin_artifact_selector": frozenset({"component", "manifest_sha256", "version"}),
+    "plugin_config_component_default": frozenset({"component", "manifest_sha256", "variant", "version"}),
+    "plugin_config_component_manifest": frozenset({"component", "manifest_sha256", "variant", "version"}),
+    "plugin_config_preset": frozenset({"component", "manifest_sha256", "variant", "version"}),
+    "plugin_config_preset_default": frozenset({"component", "manifest_sha256", "variant", "version"}),
+    "plugin_config_preset_parameter": frozenset({"component", "manifest_sha256", "variant", "version"}),
     "plugin_config_scope_selector": frozenset({"component", "manifest_sha256", "version"}),
     "plugin_manifest_contract": frozenset({"component", "manifest_sha256", "variant", "version"}),
     "scenario_component_default": frozenset({"component", "manifest_sha256", "version"}),
@@ -5082,6 +5831,12 @@ _PLUGIN_COMPONENT_PROVENANCE_KINDS = frozenset(
     }
 )
 _SCENARIO_COMPONENT_PROVENANCE_KINDS = frozenset({"scenario_component_default", "scenario_component_section_absent"})
+_PLUGIN_CONFIG_PRESET_PROVENANCE_KINDS = frozenset(
+    {"plugin_config_preset", "plugin_config_preset_default", "plugin_config_preset_parameter"}
+)
+_PLUGIN_CONFIG_COMPONENT_PROVENANCE_KINDS = frozenset(
+    {"plugin_config_component_default", "plugin_config_component_manifest"}
+)
 
 
 def _validate_component_provenance_origin(
@@ -5098,7 +5853,7 @@ def _validate_component_provenance_origin(
     kind_value = origin.get("kind")
     kind = kind_value if isinstance(kind_value, str) else None
     present_fields = _COMPONENT_PROVENANCE_FIELDS & set(origin)
-    required_fields = _COMPONENT_PROVENANCE_REQUIRED_FIELDS.get(kind, frozenset())
+    required_fields = _COMPONENT_PROVENANCE_REQUIRED_FIELDS.get(kind, frozenset()) if kind is not None else frozenset()
     if kind == "derived" and "component" in present_fields:
         required_fields = frozenset({"component"})
     if kind == "explicit_override" and _is_plugin_access_origin_path(path_parts):
@@ -5171,6 +5926,11 @@ def _expected_provenance_component_metadata(
             "version": source.get("version"),
         }
 
+    if kind in _PLUGIN_CONFIG_PRESET_PROVENANCE_KINDS:
+        return _plugin_configuration_preset_metadata(path_parts, plugins)
+    if kind in _PLUGIN_CONFIG_COMPONENT_PROVENANCE_KINDS:
+        return _plugin_configuration_component_metadata(path_parts, plugins)
+
     if kind in _PLUGIN_COMPONENT_PROVENANCE_KINDS or kind == "derived":
         return _plugin_provenance_component_metadata(path_parts, plugins)
     if kind == "explicit_override" and _is_plugin_access_origin_path(path_parts):
@@ -5193,6 +5953,45 @@ def _plugin_provenance_component_metadata(path_parts: tuple[str, ...], plugins: 
         return None
     plugin = plugins.get(path_parts[1])
     metadata = plugin.get("component") if isinstance(plugin, dict) else None
+    return _normalize_provenance_component_metadata(metadata)
+
+
+def _plugin_configuration_preset_metadata(
+    path_parts: tuple[str, ...],
+    plugins: Any,
+) -> dict[str, Any] | None:
+    if len(path_parts) < 2 or path_parts[0] != "plugins" or not isinstance(plugins, dict):
+        return None
+    plugin = plugins.get(path_parts[1])
+    configuration = plugin.get("configuration") if isinstance(plugin, dict) else None
+    metadata = configuration.get("preset") if isinstance(configuration, dict) else None
+    return _normalize_provenance_component_metadata(metadata)
+
+
+def _plugin_configuration_component_metadata(
+    path_parts: tuple[str, ...],
+    plugins: Any,
+) -> dict[str, Any] | None:
+    if len(path_parts) < 2 or path_parts[0] != "plugins" or not isinstance(plugins, dict):
+        return None
+    plugin = plugins.get(path_parts[1])
+    configuration = plugin.get("configuration") if isinstance(plugin, dict) else None
+    components = configuration.get("components") if isinstance(configuration, dict) else None
+    if not isinstance(components, dict):
+        return None
+    component_path: str | None = None
+    if len(path_parts) == 5 and path_parts[2:4] == ("configuration", "components"):
+        component_path = path_parts[4]
+    elif len(path_parts) >= 4 and path_parts[2] == "config":
+        relative_parts = path_parts[3:]
+        for candidate in components:
+            if not isinstance(candidate, str):
+                continue
+            candidate_parts = tuple(candidate.split("."))
+            if relative_parts[: len(candidate_parts)] == candidate_parts:
+                component_path = candidate
+                break
+    metadata = components.get(component_path) if component_path is not None else None
     return _normalize_provenance_component_metadata(metadata)
 
 
@@ -5573,8 +6372,25 @@ def _validate_plan_component_structure(component: dict[str, Any], path: str, pro
             problems.append(f"{path}.{field} must be a mapping")
     if component.get("kind") == "scenario" and component.get("variant") != "*":
         problems.append(f"{path}.variant must equal '*' for a backend-neutral Scenario")
-    if component.get("kind") == "plugin" and isinstance(component.get("semantics"), dict):
-        semantics = component["semantics"]
+    kind = component.get("kind")
+    semantics = component.get("semantics")
+    if kind == CONFIG_COMPONENT_KIND and isinstance(semantics, dict):
+        semantic_diagnostics: list[Diagnostic] = []
+        compile_config_component_semantics(
+            semantics,
+            path=f"{path}.semantics",
+            diagnostics=semantic_diagnostics,
+        )
+        problems.extend(f"{item.code}: {item.path}: {item.message}" for item in semantic_diagnostics)
+    elif kind == CONFIG_PRESET_KIND and isinstance(semantics, dict):
+        semantic_diagnostics = []
+        compile_config_preset_semantics(
+            semantics,
+            path=f"{path}.semantics",
+            diagnostics=semantic_diagnostics,
+        )
+        problems.extend(f"{item.code}: {item.path}: {item.message}" for item in semantic_diagnostics)
+    if kind == "plugin" and isinstance(semantics, dict):
         plugin_semantics = semantics.get("plugin")
         if not isinstance(plugin_semantics, dict):
             problems.append(f"{path}.semantics.plugin must be a mapping")
@@ -5585,6 +6401,12 @@ def _validate_plan_component_structure(component: dict[str, Any], path: str, pro
                 plugin_semantics.get("runtime"),
                 present="runtime" in plugin_semantics,
                 path=runtime_path,
+                diagnostics=runtime_diagnostics,
+            )
+            compile_plugin_configuration_declaration(
+                plugin_semantics.get("configuration"),
+                present="configuration" in plugin_semantics,
+                path=f"{path}.semantics.plugin.configuration",
                 diagnostics=runtime_diagnostics,
             )
             problems.extend(f"{item.code}: {item.path}: {item.message}" for item in runtime_diagnostics)
@@ -5744,8 +6566,12 @@ def _validate_plan_plugin_structure(
     scenario: Any,
     problems: list[str],
 ) -> None:
-    _validate_exact_lock_fields(plugin, _PLUGIN_PLAN_FIELDS, path, problems)
+    for field in sorted(_PLUGIN_PLAN_REQUIRED_FIELDS - set(plugin)):
+        problems.append(f"{path} is missing required field {field!r}")
+    for field in sorted(set(plugin) - _PLUGIN_PLAN_REQUIRED_FIELDS - _PLUGIN_PLAN_OPTIONAL_FIELDS):
+        problems.append(f"{path} contains unexpected field {field!r}")
     component = plugin.get("component")
+    host_component: dict[str, Any] | None = None
     if not isinstance(component, dict):
         problems.append(f"{path}.component must be a mapping")
     else:
@@ -5767,6 +6593,8 @@ def _validate_plan_plugin_structure(
                 "manifest_sha256"
             ):
                 problems.append(f"{path}.component identity metadata does not match the resolved Plugin component")
+            else:
+                host_component = resolved
 
     role = plugin.get("role")
     if not isinstance(role, str) or role not in _PLUGIN_PLAN_ROLES:
@@ -5774,6 +6602,13 @@ def _validate_plan_plugin_structure(
     for field in ("requirements", "bindings", "access", "session", "config"):
         if not isinstance(plugin.get(field), dict):
             problems.append(f"{path}.{field} must be a mapping")
+    _validate_plan_plugin_configuration(
+        plugin,
+        host_component=host_component,
+        component_index=component_index,
+        path=path,
+        problems=problems,
+    )
     if isinstance(plugin.get("bindings"), dict):
         for binding_role, entity in plugin["bindings"].items():
             if (
@@ -5799,6 +6634,205 @@ def _validate_plan_plugin_structure(
         elif locked_inputs is not None:
             problems.append(f"{path}.requirements.scenario_inputs must be absent when the Plugin Manifest omits it")
         _validate_locked_required_scenario_inputs(plugin, scenario, path, problems)
+
+
+def _validate_plan_plugin_configuration(
+    plugin: dict[str, Any],
+    *,
+    host_component: dict[str, Any] | None,
+    component_index: dict[tuple[str, str, str], dict[str, Any]],
+    path: str,
+    problems: list[str],
+) -> None:
+    declaration: dict[str, Any] | None = None
+    if host_component is not None:
+        semantics = host_component.get("semantics")
+        plugin_semantics = semantics.get("plugin") if isinstance(semantics, dict) else None
+        raw_declaration = plugin_semantics.get("configuration") if isinstance(plugin_semantics, dict) else None
+        semantic_diagnostics: list[Diagnostic] = []
+        declaration = compile_plugin_configuration_declaration(
+            raw_declaration,
+            present=raw_declaration is not None,
+            path=f"{path}.component.semantics.plugin.configuration",
+            diagnostics=semantic_diagnostics,
+        )
+        problems.extend(f"{item.code}: {item.path}: {item.message}" for item in semantic_diagnostics)
+
+    value = plugin.get("configuration")
+    if declaration is None:
+        if value is not None:
+            problems.append(f"{path}.configuration is forbidden when the Plugin Manifest does not declare it")
+        return
+    if not isinstance(value, dict):
+        problems.append(f"{path}.configuration must be a mapping for a configurable Plugin")
+        return
+    _validate_exact_lock_fields(value, _PLUGIN_CONFIGURATION_LOCK_FIELDS, f"{path}.configuration", problems)
+    if value.get("schema") != PLUGIN_CONFIGURATION_LOCK_SCHEMA:
+        problems.append(
+            f"{path}.configuration.schema must equal {PLUGIN_CONFIGURATION_LOCK_SCHEMA!r}"
+        )
+
+    preset = value.get("preset")
+    if preset is not None:
+        preset_component = _validate_plugin_configuration_component_metadata(
+            preset,
+            expected_kind=CONFIG_PRESET_KIND,
+            path=f"{path}.configuration.preset",
+            component_index=component_index,
+            problems=problems,
+        )
+        if preset_component is not None:
+            preset_semantics = preset_component.get("semantics")
+            compiled_diagnostics: list[Diagnostic] = []
+            compiled = compile_config_preset_semantics(
+                preset_semantics if isinstance(preset_semantics, dict) else {},
+                path=f"{path}.configuration.preset.semantics",
+                diagnostics=compiled_diagnostics,
+            )
+            problems.extend(f"{item.code}: {item.path}: {item.message}" for item in compiled_diagnostics)
+            host = plugin.get("component")
+            expected_host = {
+                "identity": host.get("identity"),
+                "version": host.get("version"),
+            } if isinstance(host, dict) else {}
+            if compiled.get("host") != expected_host:
+                problems.append(f"{path}.configuration.preset is locked to a different Plugin Host release")
+
+    components = value.get("components")
+    if not isinstance(components, dict):
+        problems.append(f"{path}.configuration.components must be a mapping")
+        return
+    expected_paths = declaration.get("components", [])
+    if not isinstance(expected_paths, list):
+        expected_paths = []
+    if set(components) != set(expected_paths):
+        problems.append(f"{path}.configuration.components must match the Plugin Manifest declaration")
+    config = plugin.get("config")
+    if isinstance(config, dict) and host_component is not None:
+        config_schema = host_component.get("config_schema")
+        schema_diagnostics: list[Diagnostic] = []
+        _validate_config_schema(
+            config,
+            config_schema if isinstance(config_schema, dict) else {},
+            f"{path}.config",
+            schema_diagnostics,
+            component=str(host_component.get("identity", "")),
+        )
+        problems.extend(f"{item.code}: {item.path}: {item.message}" for item in schema_diagnostics)
+    for component_path, metadata in sorted(components.items(), key=lambda item: str(item[0])):
+        metadata_path = join_path(f"{path}.configuration.components", component_path)
+        resolved = _validate_plugin_configuration_component_metadata(
+            metadata,
+            expected_kind=CONFIG_COMPONENT_KIND,
+            path=metadata_path,
+            component_index=component_index,
+            problems=problems,
+        )
+        locked = _locked_config_value(config, component_path)[1] if isinstance(component_path, str) else None
+        _validate_config_component_lock(
+            locked,
+            resolved=resolved,
+            metadata=metadata,
+            path=f"{path}.config.{component_path}",
+            problems=problems,
+        )
+    if isinstance(config, dict) and ("preset" in config or "params" in config):
+        problems.append(f"{path}.config must not retain compile-time preset or params authoring keys")
+
+
+def _validate_plugin_configuration_component_metadata(
+    value: Any,
+    *,
+    expected_kind: str,
+    path: str,
+    component_index: dict[tuple[str, str, str], dict[str, Any]],
+    problems: list[str],
+) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        problems.append(f"{path} must be exact component identity metadata")
+        return None
+    _validate_exact_lock_fields(value, _PLUGIN_COMPONENT_FIELDS, path, problems)
+    identity = value.get("identity")
+    version = value.get("version")
+    variant = value.get("variant")
+    for field in ("identity", "version", "variant"):
+        if not isinstance(value.get(field), str) or not value.get(field):
+            problems.append(f"{path}.{field} must be a non-empty string")
+    _validate_sha256(value.get("manifest_sha256"), f"{path}.manifest_sha256", problems)
+    if not all(isinstance(item, str) for item in (identity, version, variant)):
+        return None
+    resolved = component_index.get((str(identity), str(version), str(variant)))
+    if resolved is None:
+        problems.append(f"{path} does not reference a component in lock.plan.components")
+        return None
+    if resolved.get("kind") != expected_kind or resolved.get("manifest_sha256") != value.get("manifest_sha256"):
+        problems.append(f"{path} identity metadata does not match its resolved {expected_kind} component")
+        return None
+    return resolved
+
+
+def _validate_config_component_lock(
+    value: Any,
+    *,
+    resolved: dict[str, Any] | None,
+    metadata: Any,
+    path: str,
+    problems: list[str],
+) -> None:
+    if not isinstance(value, dict):
+        problems.append(f"{path} must contain one compiled config component lock")
+        return
+    _validate_exact_lock_fields(value, _CONFIG_COMPONENT_LOCK_FIELDS, path, problems)
+    if value.get("schema") != CONFIG_COMPONENT_LOCK_SCHEMA:
+        problems.append(f"{path}.schema must equal {CONFIG_COMPONENT_LOCK_SCHEMA!r}")
+    if not isinstance(value.get("config"), dict):
+        problems.append(f"{path}.config must be a mapping")
+    _validate_sha256(value.get("manifest_sha256"), f"{path}.manifest_sha256", problems)
+    if isinstance(metadata, dict):
+        comparisons = {
+            "identity": "identity",
+            "manifest_sha256": "manifest_sha256",
+            "variant": "variant",
+            "version": "version",
+        }
+        for lock_field, metadata_field in comparisons.items():
+            if value.get(lock_field) != metadata.get(metadata_field):
+                problems.append(f"{path}.{lock_field} differs from its Plugin configuration join")
+    if resolved is None:
+        return
+    semantics = resolved.get("semantics")
+    semantic_diagnostics: list[Diagnostic] = []
+    compiled = compile_config_component_semantics(
+        semantics if isinstance(semantics, dict) else {},
+        path=f"{path}.semantics",
+        diagnostics=semantic_diagnostics,
+    )
+    problems.extend(f"{item.code}: {item.path}: {item.message}" for item in semantic_diagnostics)
+    runtime = compiled.get("runtime", {})
+    expected = {
+        "api_version": compiled.get("api_version"),
+        "capability_digest": compiled.get("capability_digest"),
+        "distribution": runtime.get("distribution") if isinstance(runtime, dict) else None,
+        "distribution_version": runtime.get("distribution_version") if isinstance(runtime, dict) else None,
+        "entry_point_group": runtime.get("entry_point_group") if isinstance(runtime, dict) else None,
+        "entry_point_name": runtime.get("entry_point_name") if isinstance(runtime, dict) else None,
+        "entry_point_value": runtime.get("entry_point_value") if isinstance(runtime, dict) else None,
+    }
+    for field, expected_value in expected.items():
+        if value.get(field) != expected_value:
+            problems.append(f"{path}.{field} differs from the locked config component manifest")
+    component_config = value.get("config")
+    config_schema = resolved.get("config_schema")
+    if isinstance(component_config, dict):
+        schema_diagnostics: list[Diagnostic] = []
+        _validate_config_schema(
+            component_config,
+            config_schema if isinstance(config_schema, dict) else {},
+            f"{path}.config",
+            schema_diagnostics,
+            component=str(resolved.get("identity", "")),
+        )
+        problems.extend(f"{item.code}: {item.path}: {item.message}" for item in schema_diagnostics)
 
 
 def _validate_plan_plugin_requirements(value: Any, path: str, problems: list[str]) -> None:

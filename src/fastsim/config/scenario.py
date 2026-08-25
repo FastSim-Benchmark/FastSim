@@ -599,6 +599,7 @@ def materialize_run(compiled: CompiledRun) -> dict[str, Any]:
         component = plugin["component"]
         resolved_component = components[(component["identity"], component["version"], component["variant"])]
         config = copy.deepcopy(plugin["config"])
+        _materialize_plugin_configuration(config, plugin.get("configuration"), name=name)
         _materialize_plugin_artifacts(config, full_plugins[name], resolved_component)
         plugins[name] = {
             "use": _exact_use(component["identity"], component["version"]),
@@ -620,6 +621,76 @@ def materialize_run(compiled: CompiledRun) -> dict[str, Any]:
         "plugins": plugins,
         "overrides": [],
     }
+
+
+def _materialize_plugin_configuration(config: dict[str, Any], configuration: Any, *, name: str) -> None:
+    """Project compiled nested component locks back to exact advanced authoring."""
+
+    if configuration is None:
+        return
+    if not isinstance(configuration, dict) or not isinstance(configuration.get("components"), dict):
+        raise ConfigCompileError(
+            [
+                Diagnostic(
+                    code="INVALID_COMPILED_PLUGIN_CONFIGURATION",
+                    message="compiled Plugin configuration join must be a mapping",
+                    path=f"plugins.{name}.configuration",
+                )
+            ]
+        )
+    for component_path, metadata in sorted(configuration["components"].items(), key=lambda item: str(item[0])):
+        locked = _plugin_config_value(config, component_path)
+        if (
+            not isinstance(component_path, str)
+            or not isinstance(metadata, dict)
+            or not isinstance(locked, dict)
+            or not isinstance(locked.get("config"), dict)
+            or any(
+                not isinstance(metadata.get(field), str) or not metadata.get(field)
+                for field in ("identity", "version")
+            )
+            or locked.get("identity") != metadata.get("identity")
+            or locked.get("version") != metadata.get("version")
+        ):
+            raise ConfigCompileError(
+                [
+                    Diagnostic(
+                        code="INVALID_COMPILED_PLUGIN_CONFIGURATION",
+                        message="compiled config component does not match its exact configuration join",
+                        path=f"plugins.{name}.config.{component_path}",
+                    )
+                ]
+            )
+        _set_plugin_config_value(
+            config,
+            component_path,
+            {
+                "use": _exact_use(metadata["identity"], metadata["version"]),
+                "config": copy.deepcopy(locked["config"]),
+            },
+        )
+
+
+def _plugin_config_value(config: dict[str, Any], dotted_path: Any) -> Any:
+    if not isinstance(dotted_path, str) or not dotted_path:
+        return None
+    current: Any = config
+    for segment in dotted_path.split("."):
+        if not isinstance(current, dict) or segment not in current:
+            return None
+        current = current[segment]
+    return current
+
+
+def _set_plugin_config_value(config: dict[str, Any], dotted_path: str, value: Any) -> None:
+    parts = dotted_path.split(".")
+    current = config
+    for segment in parts[:-1]:
+        child = current.get(segment)
+        if not isinstance(child, dict):  # pragma: no cover - guarded by _plugin_config_value
+            raise AssertionError("compiled Plugin config path lost its mapping parent")
+        current = child
+    current[parts[-1]] = value
 
 
 def _validate_manifest_scene_uses(scene: dict[str, Any], *, path: str, diagnostics: list[Diagnostic]) -> None:
