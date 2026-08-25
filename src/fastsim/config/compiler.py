@@ -140,6 +140,7 @@ _CONFIG_SCHEMA_KEYWORDS = {
     "properties",
     "required",
     "type",
+    "uniqueItems",
 }
 _CONFIG_SCHEMA_TYPES = {"array", "boolean", "integer", "number", "object", "string"}
 _LOCK_FIELDS = {"compiler", "lock_digest", "plan", "resource_locations", "schema", "source"}
@@ -3298,6 +3299,16 @@ def _validate_config_schema_node(
     if "items" in schema:
         _validate_config_schema_node(schema["items"], join_path(path, "items"), component, diagnostics)
 
+    if "uniqueItems" in schema and type(schema["uniqueItems"]) is not bool:
+        _config_schema_diagnostic(
+            diagnostics,
+            code="INVALID_CONFIG_SCHEMA_KEYWORD",
+            message="uniqueItems must be exactly boolean",
+            path=join_path(path, "uniqueItems"),
+            component=component,
+            actual=_safe_type_name(type(schema["uniqueItems"])),
+        )
+
     enum = schema.get("enum")
     if enum is not None:
         if not isinstance(enum, list) or not enum:
@@ -3403,6 +3414,15 @@ def _validate_config_schema_node(
             diagnostics,
             code="CONFIG_SCHEMA_KEYWORD_TYPE_MISMATCH",
             message="minItems and maxItems require type: array",
+            path=path,
+            component=component,
+            actual=expected,
+        )
+    if "uniqueItems" in schema and expected != "array":
+        _config_schema_diagnostic(
+            diagnostics,
+            code="CONFIG_SCHEMA_KEYWORD_TYPE_MISMATCH",
+            message="uniqueItems requires type: array",
             path=path,
             component=component,
             actual=expected,
@@ -3583,6 +3603,22 @@ def _validate_schema_value(value: Any, schema: dict[str, Any], path: str, diagno
                     actual=item_count,
                 )
             )
+        if schema.get("uniqueItems") is True:
+            first_indices: dict[str, int] = {}
+            for index, item in enumerate(value):
+                identity = content_digest(item)
+                first_index = first_indices.get(identity)
+                if first_index is None:
+                    first_indices[identity] = index
+                    continue
+                diagnostics.append(
+                    Diagnostic(
+                        code="CONFIG_DUPLICATE_ARRAY_ITEM",
+                        message="array item duplicates an earlier item while uniqueItems is true",
+                        path=join_path(path, index),
+                        actual={"first_index": first_index},
+                    )
+                )
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         if "minimum" in schema and value < schema["minimum"]:
             diagnostics.append(
@@ -4378,6 +4414,17 @@ def _overlay_authored_origins(
                 prefix=_relative_path(prefix, key),
             )
         return
+    if isinstance(value, list) and value:
+        _remove_tree_origins(result, prefix)
+        for index, child in enumerate(value):
+            _overlay_authored_origins(
+                child,
+                result,
+                path=path,
+                origin=origin,
+                prefix=_relative_path(prefix, index),
+            )
+        return
     authored = copy.deepcopy(origin)
     authored["authoring_path"] = f"{path}.config.{prefix}" if prefix else f"{path}.config"
     _remove_tree_origins(result, prefix)
@@ -4426,18 +4473,36 @@ def _replace_component_origins(
     config_prefix = _relative_path(component_path, "config")
     _record_tree_origins(thaw(component.defaults), origins, origin=default_origin, prefix=config_prefix)
 
-    def restore_authored(value: Any, relative: str = "") -> None:
+    missing = object()
+
+    def restore_source_tree(value: Any, relative: str) -> None:
         source_path = config_prefix if not relative else f"{config_prefix}.{relative}"
         if isinstance(value, dict) and value:
             for key, child in value.items():
-                restore_authored(child, _relative_path(relative, key))
+                restore_source_tree(child, _relative_path(relative, key))
+            return
+        if isinstance(value, list) and value:
+            for index, child in enumerate(value):
+                restore_source_tree(child, _relative_path(relative, index))
             return
         source_origin = previous.get(source_path)
         if source_origin is not None:
-            _remove_tree_origins(origins, source_path)
-            _record_tree_origins(value, origins, origin=source_origin, prefix=source_path)
+            origins[source_path] = copy.deepcopy(source_origin)
 
-    restore_authored(selector_config)
+    def restore_override(value: Any, relative: str = "", base: Any = missing) -> None:
+        source_path = config_prefix if not relative else f"{config_prefix}.{relative}"
+        if isinstance(value, dict) and isinstance(base, dict):
+            for key, child in value.items():
+                restore_override(
+                    child,
+                    _relative_path(relative, key),
+                    base.get(key, missing),
+                )
+            return
+        _remove_tree_origins(origins, source_path)
+        restore_source_tree(value, relative)
+
+    restore_override(selector_config, base=thaw(component.defaults))
 
 
 def _record_plugin_configuration_provenance(

@@ -200,6 +200,155 @@ def test_preset_expands_to_exact_private_config_locks_and_explain(component_worl
     assert verification.valid, verification.problems
 
 
+def test_preset_list_override_preserves_leaf_component_provenance_in_lock_roundtrip(
+    component_world,
+    tmp_path: Path,
+) -> None:
+    host_id = "plugin://fastsim/list-provenance"
+    component_id = "teleop-driver://fastsim/list-provenance"
+    preset_id = "teleop-preset://fastsim/list-provenance"
+    component_world.register(
+        host_id,
+        "plugin",
+        version="0.1.0",
+        semantics={
+            "plugin": {
+                "configuration": {
+                    "schema": "fastsim-plugin-configuration/1",
+                    "components": ["defaults_only", "driver"],
+                }
+            }
+        },
+    )
+    component_world.register(
+        component_id,
+        "config_component",
+        defaults={
+            "frames": [
+                {"axes": {"joint.1": 0.0}, "sequence": 0},
+            ]
+        },
+        semantics={
+            "config_component": {
+                "schema": "fastsim-config-component/1",
+                "api_version": "fastsim-test-driver/1",
+                "capability_digest": f"sha256:{'3' * 64}",
+                "runtime": _runtime("list-provenance"),
+            }
+        },
+        config_schema={
+            "type": "object",
+            "properties": {
+                "frames": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "axes": {
+                                "type": "object",
+                                "additionalProperties": {"type": "number"},
+                            },
+                            "sequence": {"type": "integer"},
+                        },
+                        "required": ["axes", "sequence"],
+                        "additionalProperties": False,
+                    },
+                }
+            },
+            "required": ["frames"],
+            "additionalProperties": False,
+        },
+    )
+    frames = [
+        {"axes": {"joint.1": float(index)}, "sequence": index}
+        for index in range(3)
+    ]
+    component_world.register(
+        preset_id,
+        "config_preset",
+        defaults={
+            "defaults_only": {"use": component_id, "config": {}},
+            "driver": {"use": component_id, "config": {"frames": frames}},
+        },
+        semantics={
+            "config_preset": {
+                "schema": "fastsim-config-preset/1",
+                "host": {"identity": host_id, "version": "0.1.0"},
+                "parameters": {},
+            }
+        },
+    )
+    run = _run({"preset": preset_id})
+    run["plugins"]["autonomy"]["use"] = host_id
+    compiler = component_world.compiler()
+
+    compiled = compiler.compile_mapping(run)
+    provenance = thaw(compiled.execution_plan.provenance)
+    frame_prefix = "plugins.autonomy.config.driver.config.frames."
+    frame_origins = {
+        path: origin
+        for path, origin in provenance.items()
+        if path.startswith(frame_prefix)
+    }
+
+    assert frame_origins
+    assert {origin["kind"] for origin in frame_origins.values()} == {
+        "plugin_config_preset_default"
+    }
+    default_frame_prefix = "plugins.autonomy.config.defaults_only.config.frames."
+    default_frame_origins = {
+        path: origin
+        for path, origin in provenance.items()
+        if path.startswith(default_frame_prefix)
+    }
+    assert default_frame_origins
+    assert {origin["kind"] for origin in default_frame_origins.values()} == {
+        "plugin_config_component_default"
+    }
+    verification = compiler.verify_lock(compiled.write_lock(tmp_path / "list-provenance.lock.yaml"))
+    assert verification.valid, verification.problems
+
+    tampered = compiled.lock_dict()
+    tampered_leaf = next(iter(sorted(frame_origins)))
+    host = tampered["plan"]["plugins"]["autonomy"]["component"]
+    tampered["plan"]["provenance"][tampered_leaf] = {
+        "component": host["identity"],
+        "kind": "component_default",
+        "manifest_sha256": host["manifest_sha256"],
+        "version": host["version"],
+    }
+    _recompute_lock_digests(tampered)
+    tampered_path = write_config_file(tmp_path / "list-provenance-tampered.lock.yaml", tampered)
+    tampered_verification = compiler.verify_lock(tampered_path)
+    assert not tampered_verification.valid
+    assert any(
+        tampered_leaf in problem and "must preserve" in problem
+        for problem in tampered_verification.problems
+    )
+
+    explicit_run = _run(
+        {
+            "defaults_only": {"use": component_id},
+            "driver": {"use": component_id, "config": {"frames": frames}},
+        }
+    )
+    explicit_run["plugins"]["autonomy"]["use"] = host_id
+    explicit = compiler.compile_mapping(explicit_run)
+    explicit_provenance = thaw(explicit.execution_plan.provenance)
+    explicit_frame_origins = {
+        path: origin
+        for path, origin in explicit_provenance.items()
+        if path.startswith(frame_prefix)
+    }
+    assert explicit_frame_origins
+    assert {origin["kind"] for origin in explicit_frame_origins.values()} == {"authoring"}
+    assert all(origin["authoring_path"] == path for path, origin in explicit_frame_origins.items())
+    explicit_verification = compiler.verify_lock(
+        explicit.write_lock(tmp_path / "list-provenance-explicit.lock.yaml")
+    )
+    assert explicit_verification.valid, explicit_verification.problems
+
+
 def test_explicit_advanced_mode_materializes_as_exact_simple_authoring(component_world) -> None:
     _register_catalog(component_world)
     authored = _run(

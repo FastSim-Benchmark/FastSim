@@ -270,6 +270,92 @@ def test_array_item_bound_schema_is_strict(
     assert diagnostic.path.endswith(expected_path_suffix)
 
 
+def test_unique_items_uses_canonical_portable_identity(component_world) -> None:
+    _register_schema_plugin(
+        component_world,
+        {
+            "type": "object",
+            "properties": {
+                "samples": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "axes": {
+                                "type": "object",
+                                "additionalProperties": {"type": "number"},
+                            },
+                            "sequence": {"type": "integer"},
+                        },
+                        "required": ["axes", "sequence"],
+                        "additionalProperties": False,
+                    },
+                    "uniqueItems": True,
+                }
+            },
+            "required": ["samples"],
+            "additionalProperties": False,
+        },
+    )
+    duplicate = [
+        {"axes": {"joint_a": 0.1, "joint_b": 0.2}, "sequence": 4},
+        {"sequence": 4, "axes": {"joint_b": 0.2, "joint_a": 0.1}},
+    ]
+
+    with pytest.raises(ConfigCompileError) as caught:
+        component_world.compiler().compile_mapping(_schema_run({"samples": duplicate}))
+
+    diagnostic = next(
+        item for item in caught.value.diagnostics if item.code == "CONFIG_DUPLICATE_ARRAY_ITEM"
+    )
+    assert diagnostic.path == "plugins.probe.config.samples.1"
+    assert diagnostic.actual == {"first_index": 0}
+
+
+def test_unique_items_false_does_not_restrict_duplicates(component_world) -> None:
+    _register_schema_plugin(
+        component_world,
+        {
+            "type": "object",
+            "properties": {
+                "samples": {
+                    "type": "array",
+                    "items": {"type": "integer"},
+                    "uniqueItems": False,
+                }
+            },
+            "required": ["samples"],
+            "additionalProperties": False,
+        },
+    )
+
+    component_world.compiler().compile_mapping(_schema_run({"samples": [1, 1]}))
+
+
+@pytest.mark.parametrize(
+    ("schema", "expected_code", "expected_path_suffix"),
+    [
+        ({"type": "array", "uniqueItems": 1}, "INVALID_CONFIG_SCHEMA_KEYWORD", ".uniqueItems"),
+        ({"type": "array", "uniqueItems": "true"}, "INVALID_CONFIG_SCHEMA_KEYWORD", ".uniqueItems"),
+        ({"type": "array", "uniqueItems": None}, "INVALID_CONFIG_SCHEMA_KEYWORD", ".uniqueItems"),
+        ({"type": "string", "uniqueItems": True}, "CONFIG_SCHEMA_KEYWORD_TYPE_MISMATCH", "$schema"),
+    ],
+)
+def test_unique_items_schema_is_strict(
+    component_world,
+    schema: dict[str, Any],
+    expected_code: str,
+    expected_path_suffix: str,
+) -> None:
+    _register_schema_plugin(component_world, schema)
+
+    with pytest.raises(ConfigCompileError) as caught:
+        component_world.compiler().compile_mapping(_schema_run({}))
+
+    diagnostic = next(item for item in caught.value.diagnostics if item.code == expected_code)
+    assert diagnostic.path.endswith(expected_path_suffix)
+
+
 @pytest.mark.parametrize("bound", [math.nan, math.inf, -math.inf])
 def test_non_finite_manifest_schema_values_fail_as_typed_diagnostics(component_world, bound: float) -> None:
     with pytest.raises(ConfigCompileError) as caught:
