@@ -2,11 +2,9 @@
 
 English | [简体中文](README.zh-CN.md) | [Server demos](../README.md)
 
-This unnumbered application is a real, optional browser client for one FastSim
-Server. It does not contain a fake simulator or sample telemetry. A trusted local
-operator selects one existing Run config and optional lock on the command line; the
-page can then launch exactly that `fastsim-server`, control its immutable Run, and
-inspect live public HTTP data.
+Pass an existing Run config and optional lock to the local launcher. It starts exactly
+one matching `fastsim-server`; the browser then controls and monitors that immutable
+Run through the public HTTP API.
 
 ## Verification level
 

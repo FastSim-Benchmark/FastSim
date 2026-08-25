@@ -2,9 +2,8 @@
 
 [English](README.md) | 简体中文 | [Server 示例](../README.zh-CN.md)
 
-这是一个不编号、可选启用的真实 FastSim Server 浏览器客户端，不包含假仿真器或
-模拟遥测数据。可信本地操作员在命令行选择一份已有 Run 配置和可选 lock；页面随后
-可以启动唯一对应的 `fastsim-server`，控制该不可变 Run，并查看真实公开 HTTP 数据。
+启动时，通过命令行指定一份已有 Run 配置和可选 lock。本地 launcher 随后启动唯一
+对应的 `fastsim-server`；浏览器通过公开 HTTP API 控制并监控这一不可变 Run。
 
 ## 验证等级
 
