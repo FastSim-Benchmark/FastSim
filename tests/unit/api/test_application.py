@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -33,7 +34,7 @@ from fastsim.api.application import (
 )
 from fastsim.api.application import application as application_path
 from fastsim.api.snapshots import ApplicationSnapshot
-from fastsim.application.event_loop import ApplicationEventLoop
+from fastsim.application.event_loop import ApplicationEventLoop, ApplicationLoopTimeoutError
 from fastsim.application.services import ApplicationServiceGrant
 from fastsim.control import (
     ActuatorResource,
@@ -659,6 +660,249 @@ class _FakeRoot:
         self._runtime_state = RuntimeState.CLOSED
         self._state = ApplicationState.CLOSED
         return self.snapshot
+
+
+class _CancelledOpenRoot:
+    def __init__(self) -> None:
+        self.closed = threading.Event()
+        self.close_timeouts = []
+        self.snapshot = None
+
+    async def close(self, timeout=None):
+        self.close_timeouts.append(timeout)
+        self.closed.set()
+        return self.snapshot
+
+
+def test_application_open_cancellation_closes_a_root_published_during_bounded_cleanup(monkeypatch) -> None:
+    entered = threading.Event()
+    cancellation_seen = threading.Event()
+    root = _CancelledOpenRoot()
+    cleanup_budget = 0.2
+    monkeypatch.setattr("fastsim.api.application._CLEANUP_TIMEOUT_SECONDS", cleanup_budget)
+
+    async def fake_open(*_args, **_kwargs):
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancellation_seen.set()
+            await asyncio.sleep(0.01)
+            return root
+
+    monkeypatch.setattr("fastsim.api.application.CompositionRoot.open_plan", fake_open)
+
+    async def scenario() -> None:
+        app = application_plan(_plan({}))
+        opening = asyncio.create_task(app.open())
+        assert await asyncio.to_thread(entered.wait, 1.0)
+        started = asyncio.get_running_loop().time()
+        opening.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await opening
+        elapsed = asyncio.get_running_loop().time() - started
+        assert elapsed <= cleanup_budget + 0.15
+        assert cancellation_seen.is_set()
+        assert root.closed.is_set()
+        assert root.close_timeouts == [cleanup_budget]
+
+    asyncio.run(scenario())
+
+
+def test_application_open_cancellation_is_bounded_when_initialization_delays_cancellation(monkeypatch) -> None:
+    entered = threading.Event()
+    cancellation_seen = threading.Event()
+    cleanup_finished = threading.Event()
+    cleanup_budget = 0.05
+    monkeypatch.setattr("fastsim.api.application._CLEANUP_TIMEOUT_SECONDS", cleanup_budget)
+
+    async def fake_open(*_args, **_kwargs):
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancellation_seen.set()
+            try:
+                await asyncio.sleep(1.0)
+            finally:
+                cleanup_finished.set()
+        raise AssertionError("cancelled initialization cannot publish a root")
+
+    monkeypatch.setattr("fastsim.api.application.CompositionRoot.open_plan", fake_open)
+
+    async def scenario() -> None:
+        app = application_plan(_plan({}))
+        opening = asyncio.create_task(app.open())
+        assert await asyncio.to_thread(entered.wait, 1.0)
+        started = asyncio.get_running_loop().time()
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.01):
+                await opening
+        elapsed = asyncio.get_running_loop().time() - started
+        assert elapsed <= 0.01 + cleanup_budget + 0.15
+        assert cancellation_seen.is_set()
+        assert cleanup_finished.is_set()
+
+    asyncio.run(scenario())
+
+
+def test_application_open_internal_timeout_closes_residual_initialization_with_fixed_budget(monkeypatch) -> None:
+    entered = threading.Event()
+    cancelled = threading.Event()
+    cleanup_budget = 0.1
+    monkeypatch.setattr("fastsim.api.application._CLEANUP_TIMEOUT_SECONDS", cleanup_budget)
+
+    async def fake_open(*_args, **_kwargs):
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr("fastsim.api.application.CompositionRoot.open_plan", fake_open)
+
+    async def scenario() -> None:
+        app = application_plan(_plan({}), timeout=0.01)
+        started = asyncio.get_running_loop().time()
+        with pytest.raises(ApplicationLoopTimeoutError):
+            await app.open()
+        elapsed = asyncio.get_running_loop().time() - started
+        assert entered.is_set()
+        assert cancelled.is_set()
+        assert elapsed <= 0.01 + cleanup_budget + 0.15
+
+    asyncio.run(scenario())
+
+
+def test_application_open_failure_asynchronously_reaps_the_owner_loop(monkeypatch) -> None:
+    cleanup_budget = 0.1
+    monkeypatch.setattr("fastsim.api.application._CLEANUP_TIMEOUT_SECONDS", cleanup_budget)
+    baseline = {
+        thread.ident
+        for thread in threading.enumerate()
+        if thread.name.startswith("fastsim-application-") and thread.is_alive()
+    }
+
+    async def fake_open(*_args, **_kwargs):
+        raise ValueError("synthetic open failure")
+
+    monkeypatch.setattr("fastsim.api.application.CompositionRoot.open_plan", fake_open)
+
+    async def scenario() -> None:
+        app = application_plan(_plan({}))
+        started = asyncio.get_running_loop().time()
+        with pytest.raises(RuntimeError, match="synthetic open failure"):
+            await app.open()
+        elapsed = asyncio.get_running_loop().time() - started
+        assert elapsed <= cleanup_budget + 0.15
+
+    asyncio.run(scenario())
+    live = {
+        thread.ident
+        for thread in threading.enumerate()
+        if thread.name.startswith("fastsim-application-") and thread.is_alive()
+    }
+    assert live <= baseline
+
+
+def test_repeated_application_open_cancellation_reaps_threads_and_task_outcomes(monkeypatch) -> None:
+    entered: list[threading.Event] = []
+    cleanup_budget = 0.1
+    monkeypatch.setattr("fastsim.api.application._CLEANUP_TIMEOUT_SECONDS", cleanup_budget)
+
+    async def fake_open(*_args, **_kwargs):
+        signal = threading.Event()
+        entered.append(signal)
+        signal.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr("fastsim.api.application.CompositionRoot.open_plan", fake_open)
+    baseline = {
+        thread.ident
+        for thread in threading.enumerate()
+        if thread.name.startswith("fastsim-application-") and thread.is_alive()
+    }
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        unhandled = []
+        previous_handler = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, context: unhandled.append(context))
+        try:
+            for index in range(8):
+                app = application_plan(_plan({}))
+                opening = asyncio.create_task(app.open())
+                while len(entered) <= index:
+                    await asyncio.sleep(0)
+                assert await asyncio.to_thread(entered[index].wait, 1.0)
+                opening.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await opening
+            await asyncio.sleep(0.05)
+            assert unhandled == []
+        finally:
+            loop.set_exception_handler(previous_handler)
+
+    asyncio.run(scenario())
+    live = {
+        thread.ident
+        for thread in threading.enumerate()
+        if thread.name.startswith("fastsim-application-") and thread.is_alive()
+    }
+    assert live <= baseline
+
+
+def test_application_open_cancellation_does_not_depend_on_the_callers_default_executor(monkeypatch) -> None:
+    entered = threading.Event()
+    cleanup_budget = 0.1
+    monkeypatch.setattr("fastsim.api.application._CLEANUP_TIMEOUT_SECONDS", cleanup_budget)
+
+    async def fake_open(*_args, **_kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr("fastsim.api.application.CompositionRoot.open_plan", fake_open)
+    baseline_application_threads = {
+        thread.ident
+        for thread in threading.enumerate()
+        if thread.name.startswith("fastsim-application-") and thread.is_alive()
+    }
+    baseline_cleanup_threads = {
+        thread.ident
+        for thread in threading.enumerate()
+        if thread.name.startswith("fastsim-open-cleanup-") and thread.is_alive()
+    }
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1, thread_name_prefix="single-open-worker"))
+        app = application_plan(_plan({}))
+        opening = asyncio.create_task(app.open())
+        while not entered.is_set():
+            await asyncio.sleep(0)
+        started = loop.time()
+        opening.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await opening
+        elapsed = loop.time() - started
+        assert elapsed <= cleanup_budget + 0.15
+        assert await asyncio.wait_for(loop.run_in_executor(None, lambda: "worker-released"), timeout=0.5) == (
+            "worker-released"
+        )
+
+    asyncio.run(scenario())
+    live_application_threads = {
+        thread.ident
+        for thread in threading.enumerate()
+        if thread.name.startswith("fastsim-application-") and thread.is_alive()
+    }
+    live_cleanup_threads = {
+        thread.ident
+        for thread in threading.enumerate()
+        if thread.name.startswith("fastsim-open-cleanup-") and thread.is_alive()
+    }
+    assert live_application_threads <= baseline_application_threads
+    assert live_cleanup_threads <= baseline_cleanup_threads
 
 
 def test_application_factory_owner_loop_manager_singleton_timeout_and_run_info(monkeypatch) -> None:

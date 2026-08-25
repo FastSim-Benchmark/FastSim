@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import math
+import threading
 import time
 import uuid
 from collections.abc import Mapping, Sequence
@@ -63,6 +64,27 @@ _MAX_TOTAL_FRAMES = 16384
 _HEARTBEAT_PERIOD_SECONDS = 0.25
 _CLEANUP_TIMEOUT_SECONDS = 5.0
 _MAX_RETAINED_OPERATIONS = 1024
+
+
+class _OpenCancellationState:
+    """Coordinate caller cancellation with root publication on the owner loop."""
+
+    __slots__ = ("_cancel_requested", "_lock", "_root")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cancel_requested = False
+        self._root: CompositionRoot | None = None
+
+    def publish(self, root: CompositionRoot) -> bool:
+        with self._lock:
+            self._root = root
+            return self._cancel_requested
+
+    def request_cancel(self) -> CompositionRoot | None:
+        with self._lock:
+            self._cancel_requested = True
+            return self._root
 
 
 @dataclass(frozen=True, slots=True)
@@ -833,33 +855,40 @@ class FastSimApplication:
                 return self
             run_id = uuid.uuid4().hex
             loop = ApplicationEventLoop(run_id)
+            cancellation = _OpenCancellationState()
+
+            async def open_plan_owned() -> CompositionRoot:
+                root = await CompositionRoot.open_plan(
+                    self._plan,
+                    run_id=run_id,
+                    application_enabled=True,
+                    application_planning_reads=self._planning_reads,
+                    application_authority=self._authority,
+                    **self._factory_options,
+                )
+                if cancellation.publish(root):
+                    # Cancellation may race with the final successful open turn.
+                    # Close the newly published root while owner-loop affinity is
+                    # still available; ApplicationEventLoop.close remains the
+                    # bounded fallback if this cleanup itself is interrupted.
+                    with suppress(BaseException):
+                        await root.close(_CLEANUP_TIMEOUT_SECONDS)
+                return root
 
             def open_owned() -> CompositionRoot:
                 loop.start(effective_timeout)
-                return loop.run(
-                    CompositionRoot.open_plan(
-                        self._plan,
-                        run_id=run_id,
-                        application_enabled=True,
-                        application_planning_reads=self._planning_reads,
-                        application_authority=self._authority,
-                        **self._factory_options,
-                    ),
-                    effective_timeout,
-                )
+                return loop.run(open_plan_owned(), effective_timeout)
 
             task = asyncio.create_task(asyncio.to_thread(open_owned))
             try:
                 root = await asyncio.shield(task)
             except asyncio.CancelledError:
-                with suppress(Exception):
-                    root = await asyncio.shield(task)
-                    loop.run(root.close(effective_timeout), effective_timeout)
-                    loop.close(effective_timeout)
+                published_root = cancellation.request_cancel()
+                await _cleanup_open_attempt(task, loop, published_root)
                 raise
             except BaseException:
-                with suppress(Exception):
-                    loop.close(effective_timeout)
+                published_root = cancellation.request_cancel()
+                await _cleanup_open_attempt(task, loop, published_root)
                 raise
             self._loop = loop
             self._root = root
@@ -1254,6 +1283,67 @@ class FastSimApplication:
 
     def _effective_timeout(self, timeout: float | None) -> float | None:
         return self._default_timeout if timeout is None else _optional_timeout(timeout)
+
+
+async def _cleanup_open_attempt(
+    open_task: asyncio.Task[CompositionRoot],
+    loop: ApplicationEventLoop,
+    published_root: CompositionRoot | None,
+) -> None:
+    """Bound failed or cancelled open cleanup without blocking the caller loop.
+
+    ``asyncio.to_thread`` cannot forcibly terminate arbitrary native work.  The
+    application loop can, however, reject new work, cancel its residual bridge,
+    and force-stop within its own bounded close contract.  Detached task results
+    are always consumed so a late native return cannot emit an unobserved-task
+    warning.
+    """
+
+    budget = _CLEANUP_TIMEOUT_SECONDS
+    deadline = time.monotonic() + budget
+
+    def cleanup_owned() -> None:
+        if published_root is not None and not loop.closed:
+            remaining = max(0.0, deadline - time.monotonic())
+            close_reserve = min(0.05, budget * 0.25)
+            root_budget = max(0.0, remaining - close_reserve)
+            if root_budget > 0.0:
+                with suppress(BaseException):
+                    loop.run(published_root.close(root_budget), root_budget)
+        remaining = max(0.0, deadline - time.monotonic())
+        # Even if executor scheduling consumed the caller-side budget, still
+        # initiate ApplicationEventLoop's force-stop path in this detached
+        # cleanup worker instead of leaving an owner thread running forever.
+        loop.close(max(remaining, min(0.01, budget)))
+
+    cleanup_completion: concurrent.futures.Future[None] = concurrent.futures.Future()
+
+    def cleanup_thread_main() -> None:
+        with suppress(BaseException):
+            cleanup_owned()
+        with suppress(concurrent.futures.InvalidStateError):
+            cleanup_completion.set_result(None)
+
+    cleanup_thread = threading.Thread(
+        target=cleanup_thread_main,
+        name=f"fastsim-open-cleanup-{loop.run_id[:48]}",
+        daemon=True,
+    )
+    try:
+        cleanup_thread.start()
+    except BaseException:
+        with suppress(concurrent.futures.InvalidStateError):
+            cleanup_completion.set_result(None)
+    cleanup_future = asyncio.wrap_future(cleanup_completion)
+    open_task.add_done_callback(_consume_background_task)
+    remaining = max(0.0, deadline - time.monotonic())
+    if remaining > 0.0:
+        await asyncio.wait((open_task, cleanup_future), timeout=remaining)
+
+
+def _consume_background_task(task: asyncio.Task[Any]) -> None:
+    with suppress(BaseException):
+        task.result()
 
 
 def application_plan(
