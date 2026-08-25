@@ -70,6 +70,7 @@ from .participants import (
     AuthorityTickCommit,
     AuthorityTickStart,
 )
+from .recording import CommittedTickEnvelope, _CommittedTickSource
 from .tickets import RuntimeTicket
 from .world_state import WorldStateFieldSchema, WorldStateHub, WorldStateSnapshot, WorldStateValue
 
@@ -238,6 +239,7 @@ class RuntimeKernel:
         self._event_stream_closed = False
         self._callbacks: list[_RegisteredCallback] = []
         self._callback_sequence = 0
+        self._committed_ticks = _CommittedTickSource(self._run_id)
 
         self.observations = ObservationHub(
             self._options.observation_history_capacity,
@@ -356,6 +358,12 @@ class RuntimeKernel:
     def event_history(self) -> tuple[RuntimeEvent, ...]:
         with self._event_lock:
             return tuple(self._events)
+
+    @property
+    def committed_tick(self) -> CommittedTickEnvelope | None:
+        """Return the latest fully committed WorldState + Observation boundary."""
+
+        return self._committed_ticks.latest
 
     def subscribe_events(self, capacity: int = 64) -> RuntimeEventSubscription:
         subscription = RuntimeEventSubscription(capacity)
@@ -1427,6 +1435,16 @@ class RuntimeKernel:
         if required_failures:
             names = ", ".join(failure.key.value for failure in required_failures)
             raise RequiredObservationError(f"required observation provider failed: {names}")
+        self._committed_ticks.publish(
+            CommittedTickEnvelope(
+                run_id=self._run_id,
+                generation=self._generation,
+                sim_tick=self._tick,
+                sim_time_s=self._sim_time,
+                observation_sequence=collected.snapshot.sequence,
+                captured_monotonic_ns=captured_ns,
+            )
+        )
         self._record_event(
             RuntimeEventKind.OBSERVATION_COMMITTED,
             {"sequence": collected.snapshot.sequence, "field_count": len(collected.snapshot.values)},
@@ -1758,6 +1776,8 @@ class RuntimeKernel:
                 wall_time_seconds=snapshot.wall_time_seconds,
                 generation=snapshot.generation,
                 details=details,
+                committed=self._committed_ticks.latest,
+                published_monotonic_ns=time.monotonic_ns(),
             )
             self._events.append(event)
             live_subscriptions = {subscription for subscription in self._event_subscriptions if not subscription.closed}

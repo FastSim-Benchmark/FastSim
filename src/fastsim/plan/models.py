@@ -173,6 +173,84 @@ class ExecutionPlan:
 
 
 @dataclass(frozen=True, slots=True)
+class CompiledObservationDemand:
+    """Immutable union of explicitly compiled plugin observation demand."""
+
+    channels: tuple[str, ...]
+    source_instances: tuple[str, ...]
+    schema: str = "fastsim-compiled-observation-demand/1"
+
+    def __post_init__(self) -> None:
+        if self.schema != "fastsim-compiled-observation-demand/1":
+            raise ValueError("compiled observation demand schema is unsupported")
+        if (
+            type(self.channels) is not tuple
+            or any(
+                type(channel) is not str
+                or "." not in channel
+                or re.fullmatch(r"[A-Za-z][A-Za-z0-9]*(?:[._:/-][A-Za-z0-9]+)*", channel) is None
+                for channel in self.channels
+            )
+            or len(set(self.channels)) != len(self.channels)
+            or self.channels != tuple(sorted(self.channels))
+        ):
+            raise ValueError("compiled observation demand channels must be a sorted unique string tuple")
+        if (
+            type(self.source_instances) is not tuple
+            or any(
+                type(instance) is not str or _PLUGIN_INSTANCE_RE.fullmatch(instance) is None
+                for instance in self.source_instances
+            )
+            or len(set(self.source_instances)) != len(self.source_instances)
+            or self.source_instances != tuple(sorted(self.source_instances))
+        ):
+            raise ValueError("compiled observation demand sources must be sorted unique plugin instances")
+        if bool(self.channels) != bool(self.source_instances):
+            raise ValueError("compiled observation demand channels and sources must both be empty or non-empty")
+
+    @classmethod
+    def from_plan(cls, plan: ExecutionPlan) -> CompiledObservationDemand:
+        """Derive demand solely from locked requirements narrowed by locked access."""
+
+        if type(plan) is not ExecutionPlan:
+            raise TypeError("compiled observation demand requires an exact ExecutionPlan")
+        plugins = thaw(plan.plugins)
+        channels: set[str] = set()
+        sources: list[str] = []
+        for instance, plugin in sorted(plugins.items()):
+            if not isinstance(plugin, dict):
+                raise ValueError("compiled plugin record must be a mapping")
+            requirements = plugin.get("requirements")
+            access = plugin.get("access")
+            if not isinstance(requirements, dict) or not isinstance(access, dict):
+                raise ValueError("compiled plugin demand requires mapping requirements and access")
+            declared = requirements.get("observation_demand")
+            if declared is None:
+                continue
+            observe = access.get("observe")
+            if (
+                not isinstance(declared, list)
+                or any(type(channel) is not str or not channel for channel in declared)
+                or declared != sorted(set(declared))
+                or not isinstance(observe, list)
+                or any(type(channel) is not str or not channel for channel in observe)
+            ):
+                raise ValueError("compiled plugin observation demand is malformed")
+            effective = set(declared) & set(observe)
+            if effective:
+                sources.append(instance)
+                channels.update(effective)
+        return cls(tuple(sorted(channels)), tuple(sorted(sources)))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "channels": list(self.channels),
+            "schema": self.schema,
+            "source_instances": list(self.source_instances),
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class Explanation:
     """Provenance explanation for one effective path."""
 
@@ -608,6 +686,7 @@ def _flatten(root: FrozenDict[str, ImmutableValue]) -> dict[str, ImmutableValue]
 
 
 __all__ = (
+    "CompiledObservationDemand",
     "CompiledRun",
     "DiffEntry",
     "ExecutionPlan",

@@ -16,6 +16,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from ._validation import canonical_float, canonical_int, canonical_string
 from .errors import CancellationRequestedError, RuntimeInvariantError, ThreadAffinityError
+from .recording import CommittedTickEnvelope
 
 
 class RuntimeState(StrEnum):
@@ -149,6 +150,8 @@ class RuntimeEvent:
     wall_time_seconds: float
     generation: int
     details: Mapping[str, Any] = field(default_factory=dict)
+    committed: CommittedTickEnvelope | None = None
+    published_monotonic_ns: int = field(default_factory=time.monotonic_ns)
 
     def __post_init__(self) -> None:
         try:
@@ -158,6 +161,10 @@ class RuntimeEvent:
             sim_time_seconds = canonical_float(self.sim_time_seconds, "runtime event simulation time")
             wall_time_seconds = canonical_float(self.wall_time_seconds, "runtime event wall time")
             generation = canonical_int(self.generation, "runtime event generation")
+            published_monotonic_ns = canonical_int(
+                self.published_monotonic_ns,
+                "runtime event published_monotonic_ns",
+            )
         except (TypeError, ValueError) as error:
             raise RuntimeInvariantError("runtime event contains invalid portable values") from error
         if (
@@ -170,17 +177,21 @@ class RuntimeEvent:
             or sim_time_seconds < 0.0
             or not math.isfinite(wall_time_seconds)
             or wall_time_seconds < 0.0
+            or published_monotonic_ns <= 0
         ):
             raise RuntimeInvariantError("runtime event contains invalid portable values")
         details = dict(self.details)
         if any(type(key) is not str for key in details):
             raise RuntimeInvariantError("runtime event detail keys must be exact builtin strings")
+        if self.committed is not None and type(self.committed) is not CommittedTickEnvelope:
+            raise RuntimeInvariantError("runtime event committed stamp must be a CommittedTickEnvelope or None")
         object.__setattr__(self, "run_id", run_id)
         object.__setattr__(self, "sequence", sequence)
         object.__setattr__(self, "tick", tick)
         object.__setattr__(self, "sim_time_seconds", sim_time_seconds)
         object.__setattr__(self, "wall_time_seconds", wall_time_seconds)
         object.__setattr__(self, "generation", generation)
+        object.__setattr__(self, "published_monotonic_ns", published_monotonic_ns)
         object.__setattr__(self, "details", MappingProxyType(details))
 
 

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from fastsim.control.audit import ControlAdmissionFailure, ControlAuditEnvelope, ControlAuditHub, ControlAuditKind
 from fastsim.control.authority import ControlAuthorityDriver
 from fastsim.control.contracts import (
     ActuatorResource,
@@ -23,10 +24,10 @@ from fastsim.control.contracts import (
     WorldDependencyStamp,
 )
 from fastsim.control.controllers import default_passthrough_registry
-from fastsim.control.errors import ControlValidationError
+from fastsim.control.errors import ControlAuditOverflowError, ControlGenerationError, ControlValidationError
 from fastsim.control.executor import ControlChunkExecutor
 from fastsim.control.service import ControlService
-from fastsim.runtime import BackendTick, EntityId, RuntimeKernel, RuntimeOptions
+from fastsim.runtime import BackendTick, EntityId, RuntimeKernel, RuntimeOptions, RuntimeState
 
 
 class Backend:
@@ -97,6 +98,7 @@ def test_open_submit_single_tick_apply_and_post_commit_result() -> None:
         dependency_provider=dependency,
         authority_submitter=lambda command, **kwargs: runtime_holder["runtime"].submit_authority(command, **kwargs),
     )
+    audit = executor.audit_hub.subscribe(64, 16 * 1024 * 1024)
     driver = ControlAuthorityDriver(executor, actuation)
     runtime = RuntimeKernel(
         SimpleNamespace(runtime={"seed": 7, "physics_hz": 100.0}),
@@ -149,6 +151,154 @@ def test_open_submit_single_tick_apply_and_post_commit_result() -> None:
     assert result.final_observation.sim_tick == 1
     assert [(frame.apply_tick, frame.commands[0].values) for frame in actuation.frames] == [(1, (0.25,))]
     assert set(actuation.thread_ids) == {runtime.authority_thread_id}
+
+    audit_items: list[ControlAuditEnvelope] = []
+    while not any(item.kind is ControlAuditKind.CHUNK_RESULT for item in audit_items):
+        item = audit.get(1)
+        assert isinstance(item, ControlAuditEnvelope)
+        audit_items.append(item)
+    kinds = [item.kind for item in audit_items]
+    assert ControlAuditKind.SUBMITTED in kinds
+    assert ControlAuditKind.CHUNK_ACCEPTED in kinds
+    assert ControlAuditKind.APPLIED_FRAME in kinds
+    assert ControlAuditKind.CONTROL_EVENT in kinds
+    assert ControlAuditKind.CHUNK_RESULT in kinds
+    assert next(item.payload for item in audit_items if item.kind is ControlAuditKind.CHUNK_ACCEPTED) == chunk
+    assert (
+        next(item.payload for item in audit_items if item.kind is ControlAuditKind.APPLIED_FRAME) == actuation.frames[0]
+    )
+    assert next(item.payload for item in audit_items if item.kind is ControlAuditKind.CHUNK_RESULT) == result
+
+    runtime.close(timeout=1)
+    assert audit.closed
+    executor.request_close().result(1)
+
+
+def test_rejected_submission_emits_sanitized_failure_and_terminal_result() -> None:
+    backend = Backend()
+    runtime_holder: dict[str, RuntimeKernel] = {}
+    hub = ControlAuditHub()
+    executor = ControlChunkExecutor(
+        "run-audit-rejection",
+        controller_registry=default_passthrough_registry(),
+        dependency_provider=DependencyProvider(),
+        authority_submitter=lambda command, **kwargs: runtime_holder["runtime"].submit_authority(command, **kwargs),
+        audit_hub=hub,
+    )
+    audit = hub.subscribe(32, 16 * 1024 * 1024)
+    runtime = RuntimeKernel(
+        SimpleNamespace(runtime={"seed": 7, "physics_hz": 100.0}),
+        backend,
+        run_id="run-audit-rejection",
+        authority_participants=(ControlAuthorityDriver(executor, Actuation()).participant_spec(),),
+    )
+    runtime_holder["runtime"] = runtime
+    executor.request_start().result(1)
+    runtime.prepare(timeout=1)
+    arm = ActuatorResource(EntityId("robots.franka"), ResourceGroupId("arm"))
+    session = (
+        ControlService(executor)
+        .bind_session_factory(
+            SessionPolicy(
+                principal_id="plugin:test",
+                source_id="test-source",
+                allowed_resources=ResourceSet((arm,)),
+                observation_channels=(),
+                precedence_tier=0,
+            )
+        )
+        .open_session()
+    )
+    context = session.observe(timeout=1)
+    wrong_generation = context.generation + 1
+    rejected_chunk = ControlChunk(
+        run_id="run-audit-rejection",
+        chunk_id="rejected",
+        session_id=session.session_id,
+        generation=wrong_generation,
+        dependency=WorldDependencyStamp(wrong_generation, "scene-static", "collision-static"),
+        observation=type(context.observation_ref)(
+            context.observation_ref.run_id,
+            wrong_generation,
+            context.observation_ref.sim_tick,
+            context.observation_ref.sim_time_s,
+            context.observation_ref.sequence,
+            context.observation_ref.captured_monotonic_ns,
+            context.observation_ref.schema_version,
+        ),
+        tracks=(
+            ControlTrack(
+                track_id="arm",
+                resource=arm,
+                controller=ControllerId("joint.passthrough@1"),
+                command_space=CommandSpaceId("joint.position@1"),
+                frames=(ControlFrame(0.0, ("joint1",), (0.25,), ("rad",)),),
+            ),
+        ),
+    )
+    submission = session.submit(rejected_chunk)
+    with pytest.raises(ControlGenerationError, match="generation"):
+        submission.wait_admitted(timeout=1)
+    result = submission.wait_result(timeout=1)
+    assert result.status.value == "rejected"
+
+    items: list[ControlAuditEnvelope] = []
+    while not any(item.kind is ControlAuditKind.CHUNK_RESULT for item in items):
+        value = audit.get(1)
+        assert isinstance(value, ControlAuditEnvelope)
+        items.append(value)
+    rejection = next(item.payload for item in items if item.kind is ControlAuditKind.SUBMISSION_REJECTED)
+    assert isinstance(rejection, ControlAdmissionFailure)
+    assert rejection.attempt.chunk_id == "rejected"
+    assert "exception" not in rejection.__dataclass_fields__
+    assert next(item.payload for item in items if item.kind is ControlAuditKind.CHUNK_RESULT) == result
+
+    runtime.close(timeout=1)
+    executor.request_close().result(1)
+
+
+def test_fail_run_audit_overflow_is_latched_and_fails_runtime_at_authority_boundary() -> None:
+    backend = Backend()
+    runtime_holder: dict[str, RuntimeKernel] = {}
+    hub = ControlAuditHub()
+    executor = ControlChunkExecutor(
+        "run-audit-overflow",
+        controller_registry=default_passthrough_registry(),
+        dependency_provider=DependencyProvider(),
+        authority_submitter=lambda command, **kwargs: runtime_holder["runtime"].submit_authority(command, **kwargs),
+        audit_hub=hub,
+    )
+    hub.subscribe(1, 16 * 1024 * 1024)
+    runtime = RuntimeKernel(
+        SimpleNamespace(runtime={"seed": 7, "physics_hz": 100.0}),
+        backend,
+        run_id="run-audit-overflow",
+        authority_participants=(ControlAuthorityDriver(executor, Actuation()).participant_spec(),),
+    )
+    runtime_holder["runtime"] = runtime
+    executor.request_start().result(1)
+    runtime.prepare(timeout=1)
+    arm = ActuatorResource(EntityId("robots.franka"), ResourceGroupId("arm"))
+    session = (
+        ControlService(executor)
+        .bind_session_factory(
+            SessionPolicy(
+                principal_id="plugin:test",
+                source_id="test-source",
+                allowed_resources=ResourceSet((arm,)),
+                observation_channels=(),
+                precedence_tier=0,
+            )
+        )
+        .open_session()
+    )
+    session.heartbeat(timeout=1).result(1)
+    assert hub.fatal_error is not None
+
+    runtime.start(timeout=1)
+    failed = runtime.wait_until_terminated(timeout=1)
+    assert failed.state is RuntimeState.FAILED
+    assert isinstance(runtime.failure.__cause__, ControlAuditOverflowError)
 
     runtime.close(timeout=1)
     executor.request_close().result(1)

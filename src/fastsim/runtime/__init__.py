@@ -87,6 +87,7 @@ from .participants import (
     AuthorityTickParticipant,
     AuthorityTickStart,
 )
+from .recording import COMMITTED_TICK_SCHEMA, CommittedTickEnvelope
 from .service import (
     ObservationService,
     RuntimeFailureCause,
@@ -116,6 +117,7 @@ from .world_state import (
 )
 
 __all__ = [
+    "COMMITTED_TICK_SCHEMA",
     "SIMULATION_QUERY_PAYLOAD_LIMIT_BYTES",
     "SIMULATION_QUERY_SERVICE_ID",
     "SIMULATION_QUERY_SERVICE_KEY",
@@ -148,6 +150,7 @@ __all__ = [
     "CollectionResult",
     "CooperativeAuthorityCommand",
     "CooperativeExecutionContext",
+    "CommittedTickEnvelope",
     "EntityId",
     "Freshness",
     "InvalidRuntimeStateError",

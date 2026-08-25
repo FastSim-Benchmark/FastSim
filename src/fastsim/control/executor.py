@@ -41,6 +41,7 @@ from fastsim.runtime import (
     WorldStateSnapshot,
 )
 
+from .audit import ControlAuditHub
 from .codec import validate_chunk_limits
 from .contracts import (
     ActuatorResource,
@@ -79,6 +80,7 @@ from .controllers import (
 )
 from .errors import (
     ChunkExpiredError,
+    ControlAuditOverflowError,
     ControlBackendError,
     ControlGenerationError,
     ControlLeaseError,
@@ -304,6 +306,7 @@ class ControlChunkExecutor(ChunkCompletionSink):
         plan_digest: str | None = None,
         capability_provider: ControlCapabilityProvider | None = None,
         authority_submitter: AuthoritySubmitter | None = None,
+        audit_hub: ControlAuditHub | None = None,
         limits: ControlLimits | None = None,
         options: ControlChunkExecutorOptions | None = None,
         monotonic_ns: Callable[[], int] = time.monotonic_ns,
@@ -320,6 +323,8 @@ class ControlChunkExecutor(ChunkCompletionSink):
             raise ControlValidationError("ControlChunkExecutor plan_digest must be a lowercase SHA-256 string")
         if capability_provider is not None and not isinstance(capability_provider, ControlCapabilityProvider):
             raise TypeError("capability_provider does not implement ControlCapabilityProvider")
+        if audit_hub is not None and not isinstance(audit_hub, ControlAuditHub):
+            raise TypeError("audit_hub must be ControlAuditHub or None")
         if not callable(monotonic_ns):
             raise TypeError("monotonic_ns must be callable")
         self._run_id = run_id
@@ -331,6 +336,7 @@ class ControlChunkExecutor(ChunkCompletionSink):
         self._options = options or ControlChunkExecutorOptions()
         self._monotonic_ns = monotonic_ns
         self._submitter = authority_submitter
+        self._audit_hub = audit_hub
 
         self._ingress: queue.Queue[_CoordinationEnvelope] = queue.Queue(self._options.ingress_capacity)
         self._completions: queue.Queue[ChunkTicket] = queue.Queue(self._options.completion_capacity)
@@ -383,6 +389,17 @@ class ControlChunkExecutor(ChunkCompletionSink):
     @property
     def completion_sink(self) -> ChunkCompletionSink:
         return self
+
+    @property
+    def audit_hub(self) -> ControlAuditHub:
+        """Return the lazy history-free audit publisher used by scoped services."""
+
+        with self._lifecycle_lock:
+            if self._audit_hub is None:
+                self._audit_hub = ControlAuditHub(monotonic_ns=self._monotonic_ns)
+                if self._closed:
+                    self._audit_hub.close()
+            return self._audit_hub
 
     def describe_control_target(self, resource: ActuatorResource) -> ControlTargetCapability:
         """Describe one admission capability without exposing executor authority."""
@@ -549,6 +566,10 @@ class ControlChunkExecutor(ChunkCompletionSink):
         if not isinstance(chunk, ControlChunk) or not isinstance(ticket, ChunkTicket):
             return _failed_request(TypeError("submit requires ControlChunk and ChunkTicket"))
 
+        audit = self._audit_hub
+        if audit is not None and audit.has_subscribers:
+            audit.publish_submission(chunk)
+
         return self._enqueue_control_operation(
             "control.submit",
             lambda outcome: _SubmitChunkCommand(
@@ -612,6 +633,7 @@ class ControlChunkExecutor(ChunkCompletionSink):
                 return _completed_request(None)
             if not self._started:
                 self._closed = True
+                self._close_audit_hub()
                 return _completed_request(None)
         return self._enqueue("executor.close", self._coordinate_close)
 
@@ -771,6 +793,7 @@ class ControlChunkExecutor(ChunkCompletionSink):
                 self._closed = True
             with self._state_lock:
                 self._abandoned_session_reclaims.clear()
+            self._close_audit_hub()
 
     def _drain_completions(self) -> None:
         while True:
@@ -914,27 +937,31 @@ class ControlChunkExecutor(ChunkCompletionSink):
         *,
         status: ChunkStatus = ChunkStatus.REJECTED,
     ) -> None:
-        ticket._finish(
-            ChunkResult(
-                chunk_id=chunk.chunk_id,
-                session_id=chunk.session_id,
-                status=status,
-                accepted_sequence=None,
-                accepted_tick=None,
-                started_tick=None,
-                finished_tick=None,
-                planned_frames=chunk.planned_frame_count,
-                applied_batches=0,
-                applied_frames=0,
-                track_results=_empty_track_results(chunk),
-                final_observation=None,
-                reason_code=reason,
-                diagnostics={
-                    "error_type": _bounded_exception_type_name(error)[0],
-                    "message": _bounded_exception_text(error)[0],
-                },
-            )
+        result = ChunkResult(
+            chunk_id=chunk.chunk_id,
+            session_id=chunk.session_id,
+            status=status,
+            accepted_sequence=None,
+            accepted_tick=None,
+            started_tick=None,
+            finished_tick=None,
+            planned_frames=chunk.planned_frame_count,
+            applied_batches=0,
+            applied_frames=0,
+            track_results=_empty_track_results(chunk),
+            final_observation=None,
+            reason_code=reason,
+            diagnostics={
+                "error_type": _bounded_exception_type_name(error)[0],
+                "message": _bounded_exception_text(error)[0],
+            },
         )
+        if ticket._finish(result):
+            audit = self._audit_hub
+            if audit is not None and audit.has_subscribers:
+                if status is ChunkStatus.REJECTED:
+                    audit.publish_rejection(chunk, result)
+                audit.publish_result(result, chunk=chunk)
 
     def _finish_abandoned_chunk(
         self,
@@ -1109,11 +1136,13 @@ class ControlChunkExecutor(ChunkCompletionSink):
                         self._controllers_closed = True
                 self._event(ControlEventKind.EXECUTOR_CLOSED, context.runtime, details={"reason": context.reason.value})
         finally:
+            self._close_audit_hub()
             self._stop.set()
             self._wake.set()
 
     def _authority_before_physics(self, context: AuthorityTickStart) -> None:
         self._assert_authority()
+        self._raise_latched_audit_failure()
         with self._state_lock:
             self._runtime_snapshot = context.runtime
             self._pending_applications.clear()
@@ -1247,6 +1276,7 @@ class ControlChunkExecutor(ChunkCompletionSink):
         planning_submission: object | None = None,
     ) -> ChunkAdmission:
         self._assert_authority()
+        self._raise_latched_audit_failure()
         with self._state_lock:
             try:
                 validate_chunk_limits(chunk, self._limits)
@@ -1308,6 +1338,13 @@ class ControlChunkExecutor(ChunkCompletionSink):
             )
             self._retain_ticket_locked(session.handle.session_id, chunk.chunk_id, ticket)
             self._queued.append(state)
+            audit = self._audit_hub
+            if audit is not None and audit.has_subscribers:
+                audit.publish_accepted(
+                    chunk,
+                    sim_tick=runtime.tick,
+                    sim_time_s=runtime.sim_time_seconds,
+                )
             self._event(
                 ControlEventKind.CHUNK_ACCEPTED,
                 runtime,
@@ -1439,6 +1476,7 @@ class ControlChunkExecutor(ChunkCompletionSink):
                 self._complete_session_close_waiters_locked()
                 self._event(ControlEventKind.EXECUTOR_CLOSED, runtime)
         finally:
+            self._close_audit_hub()
             self._stop.set()
             self._wake.set()
 
@@ -1611,6 +1649,9 @@ class ControlChunkExecutor(ChunkCompletionSink):
         except ControlBackendError as error:
             self._fail_active_before_step_locked(state, context, "control.backend_application_failed", error)
             return
+        audit = self._audit_hub
+        if audit is not None and audit.has_subscribers:
+            audit.publish_applied_frame(frame)
         for resource in sorted({command.resource for command in authored_commands}, key=str):
             self._last_command_sim_time_s[resource] = apply_sim_time_s
         for command in commands:
@@ -2073,6 +2114,9 @@ class ControlChunkExecutor(ChunkCompletionSink):
         )
         if not state.ticket._finish(result):
             return
+        audit = self._audit_hub
+        if audit is not None and audit.has_subscribers:
+            audit.publish_result(result, chunk=state.chunk)
         event_kind = _terminal_event_kind(status)
         runtime = self._runtime_snapshot
         if emit_event and runtime is not None:
@@ -2113,7 +2157,11 @@ class ControlChunkExecutor(ChunkCompletionSink):
                 "message": _bounded_exception_text(error)[0],
             },
         )
-        ticket._finish(result)
+        if ticket._finish(result):
+            audit = self._audit_hub
+            if audit is not None and audit.has_subscribers:
+                audit.publish_rejection(chunk, result)
+                audit.publish_result(result, chunk=chunk)
         self._event(
             ControlEventKind.CHUNK_REJECTED,
             runtime,
@@ -2473,19 +2521,34 @@ class ControlChunkExecutor(ChunkCompletionSink):
         details: Mapping[str, object] | None = None,
     ) -> None:
         self._event_sequence += 1
-        self._event_history.append(
-            ControlEvent(
-                sequence=self._event_sequence,
-                kind=kind,
-                generation=runtime.generation,
-                sim_tick=runtime.tick,
-                sim_time_s=runtime.sim_time_seconds,
-                session_id=session_id,
-                chunk_id=chunk_id,
-                details={} if details is None else details,
-                received_monotonic_ns=self._monotonic_ns(),
-            )
+        event = ControlEvent(
+            sequence=self._event_sequence,
+            kind=kind,
+            generation=runtime.generation,
+            sim_tick=runtime.tick,
+            sim_time_s=runtime.sim_time_seconds,
+            session_id=session_id,
+            chunk_id=chunk_id,
+            details={} if details is None else details,
+            received_monotonic_ns=self._monotonic_ns(),
         )
+        self._event_history.append(event)
+        audit = self._audit_hub
+        if audit is not None and audit.has_subscribers:
+            audit.publish_event(event)
+
+    def _close_audit_hub(self) -> None:
+        audit = self._audit_hub
+        if audit is not None:
+            audit.close()
+
+    def _raise_latched_audit_failure(self) -> None:
+        audit = self._audit_hub
+        if audit is None:
+            return
+        failure = audit.fatal_error
+        if failure is not None:
+            raise ControlAuditOverflowError(str(failure))
 
 
 # Private Runtime commands.  They intentionally ignore the backend parameter;

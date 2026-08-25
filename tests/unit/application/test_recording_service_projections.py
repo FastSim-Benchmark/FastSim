@@ -1,0 +1,176 @@
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+from fastsim.application.recording_services import (
+    PluginEventEnvelope,
+    RunLifecycleEnvelope,
+    RunManifestSnapshot,
+)
+from fastsim.plugins import PluginBinding, PluginServiceRevokedError
+from fastsim.runtime import RuntimeEventKind
+
+from test_service_broker import _broker, _plan, _plugin
+
+
+def test_lifecycle_projection_uses_the_runtime_committed_source_and_revokes_subscription() -> None:
+    plan = _plan(
+        {
+            "observer": _plugin(
+                "plugin://example/observer",
+                role="interface",
+                services=["run.lifecycle"],
+            )
+        }
+    )
+    broker, kernel, _ = _broker(plan)
+    lifecycle = broker.grant(PluginBinding.from_plan(plan, "observer")).require("run.lifecycle")
+    subscription = lifecycle.subscribe(capacity=32, max_item_bytes=4096)
+    assert lifecycle.snapshot.committed is None
+    assert lifecycle.snapshot.application_state == "unavailable"
+
+    kernel.prepare()
+    assert lifecycle.snapshot.committed == kernel.committed_tick
+    projected = []
+    while True:
+        try:
+            projected.append(subscription.get(0.001))
+        except TimeoutError:
+            break
+    observation_commit = next(
+        item for item in projected if item.event_kind == RuntimeEventKind.OBSERVATION_COMMITTED.value
+    )
+    assert isinstance(observation_commit, RunLifecycleEnvelope)
+    assert observation_commit.committed == kernel.committed_tick
+    assert observation_commit.record_sequence is None
+    assert observation_commit.published_monotonic_ns > 0
+
+    asyncio.run(broker.revoke("observer", "projection revoked"))
+    assert subscription.closed
+    with pytest.raises(PluginServiceRevokedError, match="projection revoked"):
+        subscription.get(0.0)
+    kernel.close()
+
+
+def test_event_subscribe_filters_qualified_topics_and_stamps_the_latest_commit() -> None:
+    plan = _plan(
+        {
+            "publisher": _plugin("plugin://example/publisher", services=["event.publish"]),
+            "recorder": _plugin(
+                "plugin://example/recorder",
+                role="data_consumer",
+                services=["event.subscribe"],
+            ),
+        }
+    )
+    broker, kernel, _ = _broker(plan)
+    publisher = broker.grant(PluginBinding.from_plan(plan, "publisher")).require("event.publish")
+    event_service = broker.grant(PluginBinding.from_plan(plan, "recorder")).require("event.subscribe")
+    subscription = event_service.subscribe(
+        capacity=4,
+        max_item_bytes=4096,
+        overload="drop_oldest",
+        topics=("plugin/publisher/action.",),
+    )
+    kernel.prepare()
+
+    publisher.publish("diagnostic", {"ignored": True})
+    publisher.publish("action.finished", {"ok": True})
+    envelope = subscription.get(0.1)
+    assert isinstance(envelope, PluginEventEnvelope)
+    assert envelope.journal_sequence == 2
+    assert envelope.local_topic == "action.finished"
+    assert envelope.qualified_topic == "plugin/publisher/action.finished"
+    assert envelope.committed == kernel.committed_tick
+    assert envelope.record_sequence is None
+
+    asyncio.run(broker.revoke("recorder", "event stream revoked"))
+    assert subscription.closed
+    with pytest.raises(PluginServiceRevokedError, match="event stream revoked"):
+        subscription.get(0.0)
+    kernel.close()
+
+
+def test_manifest_is_post_prepare_immutable_sanitized_and_revocable() -> None:
+    plan = _plan(
+        {
+            "observer": _plugin(
+                "plugin://example/observer",
+                role="interface",
+                services=["run.manifest"],
+                config={"private_token": "must-not-leak"},
+            )
+        }
+    )
+    broker, kernel, _ = _broker(plan)
+    manifest_service = broker.grant(PluginBinding.from_plan(plan, "observer")).require("run.manifest")
+    with pytest.raises(RuntimeError, match="before Runtime prepare"):
+        manifest_service.get()
+
+    kernel.prepare()
+    manifest = manifest_service.get()
+    assert isinstance(manifest, RunManifestSnapshot)
+    assert manifest.schema == "fastsim-run-manifest/1"
+    assert manifest.plan_digest == plan.digest
+    assert manifest.simulation_contract_digest != plan.digest
+    assert manifest.backend["alias"] == "oracle"
+    assert manifest.plugins[0]["config_sha256"]
+    assert "must-not-leak" not in repr(manifest)
+    assert "manifest_source" not in repr(manifest)
+
+    asyncio.run(broker.revoke("observer", "manifest revoked"))
+    with pytest.raises(PluginServiceRevokedError, match="manifest revoked"):
+        manifest_service.get()
+    kernel.close()
+
+
+def test_service_broker_rejects_event_subscribe_for_control_producers() -> None:
+    plan = _plan(
+        {
+            "driver": _plugin(
+                "plugin://example/driver",
+                role="control_producer",
+                services=["event.subscribe"],
+            )
+        }
+    )
+    broker, _, _ = _broker(plan)
+    with pytest.raises(Exception, match="cannot receive"):
+        broker.grant(PluginBinding.from_plan(plan, "driver"))
+
+
+def test_control_producer_can_read_manifest_for_replay_compatibility() -> None:
+    plan = _plan(
+        {
+            "replay": _plugin(
+                "plugin://example/replay",
+                role="control_producer",
+                services=["run.manifest"],
+            )
+        }
+    )
+    broker, kernel, _ = _broker(plan)
+    manifest = broker.grant(PluginBinding.from_plan(plan, "replay")).require("run.manifest")
+    kernel.prepare()
+    assert manifest.get().plan_digest == plan.digest
+    kernel.close()
+
+
+def test_record_subscription_limits_match_the_frozen_contract() -> None:
+    plan = _plan(
+        {
+            "observer": _plugin(
+                "plugin://example/observer",
+                role="interface",
+                services=["run.lifecycle"],
+            )
+        }
+    )
+    broker, _, _ = _broker(plan)
+    lifecycle = broker.grant(PluginBinding.from_plan(plan, "observer")).require("run.lifecycle")
+    with pytest.raises(ValueError, match="65536"):
+        lifecycle.subscribe(capacity=65_537)
+    with pytest.raises(ValueError, match="1048576"):
+        lifecycle.subscribe(max_item_bytes=1_048_577)

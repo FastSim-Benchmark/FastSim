@@ -1,0 +1,688 @@
+"""Scoped read projections used by Record/Replay supporting plugins.
+
+The objects in this module deliberately retain no backend, authority-command or
+mutable ExecutionPlan reference.  They are application-owned capability handles;
+the immutable values they return are portable across process and storage boundaries.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import threading
+import urllib.parse
+from collections import deque
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from importlib import metadata
+from types import MappingProxyType
+from typing import Protocol
+
+from fastsim.api.recording import (
+    EVENT_SUBSCRIBE_SERVICE_ID,
+    RUN_LIFECYCLE_SERVICE_ID,
+    RUN_MANIFEST_SERVICE_ID,
+)
+from fastsim.control import ControlService
+from fastsim.plan import ExecutionPlan, FrozenDict, content_digest, freeze, thaw
+from fastsim.plugins.errors import PluginServiceRevokedError
+from fastsim.runtime import CommittedTickEnvelope, RuntimeEvent, RuntimeEventSubscription, RuntimeService
+
+_SHA256 = frozenset("0123456789abcdef")
+_MAX_SUBSCRIPTION_CAPACITY = 65_536
+_MAX_ITEM_BYTES = 1_048_576
+_OVERLOAD_POLICIES = frozenset({"fail_run", "degrade_recording", "drop_oldest", "drop_newest"})
+_SENSITIVE_KEYS = ("credential", "password", "secret", "token")
+
+
+class _RevocationPort(Protocol):
+    def require_active(self, service_id: str) -> None: ...
+
+    def revoked_error(self, service_id: str) -> PluginServiceRevokedError: ...
+
+
+@dataclass(frozen=True, slots=True)
+class RunLifecycleSnapshot:
+    run_id: str
+    plan_digest: str
+    runtime_state: str
+    application_state: str
+    committed: CommittedTickEnvelope | None
+    completion_state: str = "open"
+    winning_request: FrozenDict[str, object] | None = None
+    final_outcome: FrozenDict[str, object] | None = None
+    schema: str = field(default="fastsim-run-lifecycle-snapshot/1", init=False)
+
+    def __post_init__(self) -> None:
+        _validate_identity(self.run_id, "lifecycle run_id")
+        _validate_digest(self.plan_digest, "lifecycle plan_digest")
+        _validate_identity(self.runtime_state, "lifecycle runtime_state")
+        _validate_identity(self.application_state, "lifecycle application_state")
+        _validate_identity(self.completion_state, "lifecycle completion_state")
+        if self.committed is not None and type(self.committed) is not CommittedTickEnvelope:
+            raise TypeError("lifecycle committed stamp must be a CommittedTickEnvelope or None")
+        for label, value in (("winning_request", self.winning_request), ("final_outcome", self.final_outcome)):
+            if value is not None and not isinstance(value, FrozenDict):
+                raise TypeError(f"lifecycle {label} must be an immutable portable mapping or None")
+
+
+@dataclass(frozen=True, slots=True)
+class RunLifecycleEnvelope:
+    record_sequence: int | None
+    lifecycle_sequence: int
+    run_id: str
+    plan_digest: str
+    event_kind: str
+    runtime_state: str
+    published_monotonic_ns: int
+    committed: CommittedTickEnvelope | None
+    details: FrozenDict[str, object]
+    schema: str = field(default="fastsim-run-lifecycle-envelope/1", init=False)
+
+    def __post_init__(self) -> None:
+        _validate_optional_sequence(self.record_sequence, "lifecycle record_sequence")
+        _validate_positive_int(self.lifecycle_sequence, "lifecycle_sequence")
+        _validate_positive_int(self.published_monotonic_ns, "lifecycle published_monotonic_ns")
+        _validate_identity(self.run_id, "lifecycle run_id")
+        _validate_digest(self.plan_digest, "lifecycle plan_digest")
+        _validate_identity(self.event_kind, "lifecycle event_kind")
+        _validate_identity(self.runtime_state, "lifecycle runtime_state")
+        if self.committed is not None and type(self.committed) is not CommittedTickEnvelope:
+            raise TypeError("lifecycle committed stamp must be a CommittedTickEnvelope or None")
+        if not isinstance(self.details, FrozenDict):
+            raise TypeError("lifecycle details must be an immutable portable mapping")
+
+
+@dataclass(frozen=True, slots=True)
+class PluginEventEnvelope:
+    record_sequence: int | None
+    journal_sequence: int
+    run_id: str
+    plan_digest: str
+    publisher_instance: str
+    local_topic: str
+    qualified_topic: str
+    published_monotonic_ns: int
+    committed: CommittedTickEnvelope | None
+    payload: Mapping[str, object]
+    schema: str = field(default="fastsim-plugin-event-envelope/1", init=False)
+
+    def __post_init__(self) -> None:
+        _validate_optional_sequence(self.record_sequence, "plugin event record_sequence")
+        _validate_positive_int(self.journal_sequence, "plugin event journal_sequence")
+        _validate_positive_int(self.published_monotonic_ns, "plugin event published_monotonic_ns")
+        for label in ("run_id", "publisher_instance", "local_topic", "qualified_topic"):
+            _validate_identity(getattr(self, label), f"plugin event {label}")
+        _validate_digest(self.plan_digest, "plugin event plan_digest")
+        if self.committed is not None and type(self.committed) is not CommittedTickEnvelope:
+            raise TypeError("plugin event committed stamp must be a CommittedTickEnvelope or None")
+        if type(self.payload) is not type(MappingProxyType({})):
+            raise TypeError("plugin event payload must retain the immutable published payload")
+
+
+@dataclass(frozen=True, slots=True)
+class RunManifestSnapshot:
+    run_id: str
+    plan_digest: str
+    name: str
+    seed: int
+    rates: FrozenDict[str, object]
+    launch_profile: str
+    backend: FrozenDict[str, object]
+    components: tuple[FrozenDict[str, object], ...]
+    plugins: tuple[FrozenDict[str, object], ...]
+    observations: tuple[FrozenDict[str, object], ...]
+    control_targets: tuple[FrozenDict[str, object], ...]
+    package_versions: FrozenDict[str, object]
+    simulation_contract_digest: str
+    schema: str = field(default="fastsim-run-manifest/1", init=False)
+
+    def __post_init__(self) -> None:
+        _validate_identity(self.run_id, "manifest run_id")
+        _validate_digest(self.plan_digest, "manifest plan_digest")
+        _validate_digest(self.simulation_contract_digest, "manifest simulation_contract_digest")
+        _validate_identity(self.name, "manifest name")
+        _validate_identity(self.launch_profile, "manifest launch_profile")
+        if type(self.seed) is not int:
+            raise TypeError("manifest seed must be an exact integer")
+        for label, value in (
+            ("rates", self.rates),
+            ("backend", self.backend),
+            ("package_versions", self.package_versions),
+        ):
+            if not isinstance(value, FrozenDict):
+                raise TypeError(f"manifest {label} must be an immutable portable mapping")
+        for label, values in (
+            ("components", self.components),
+            ("plugins", self.plugins),
+            ("observations", self.observations),
+            ("control_targets", self.control_targets),
+        ):
+            if type(values) is not tuple or any(not isinstance(value, FrozenDict) for value in values):
+                raise TypeError(f"manifest {label} must be a tuple of immutable portable mappings")
+
+
+class ScopedRunLifecycleSubscription:
+    __slots__ = ("_instance", "_max_item_bytes", "_plan_digest", "_subscription", "_token")
+
+    def __init__(
+        self,
+        subscription: RuntimeEventSubscription,
+        token: _RevocationPort,
+        *,
+        instance: str,
+        plan_digest: str,
+        max_item_bytes: int,
+    ) -> None:
+        self._subscription = subscription
+        self._token = token
+        self._instance = instance
+        self._plan_digest = plan_digest
+        self._max_item_bytes = max_item_bytes
+
+    @property
+    def closed(self) -> bool:
+        return self._subscription.closed
+
+    @property
+    def dropped(self) -> int:
+        return self._subscription.dropped
+
+    def get(self, timeout: float | None = None) -> RunLifecycleEnvelope:
+        self._token.require_active(RUN_LIFECYCLE_SERVICE_ID)
+        event = self._subscription.get(timeout)
+        envelope = _lifecycle_envelope(event, self._plan_digest)
+        if _portable_size(envelope.details) > self._max_item_bytes:
+            self._subscription.close()
+            raise RuntimeError("lifecycle envelope exceeds max_item_bytes")
+        return envelope
+
+    async def get_async(self, timeout: float | None = None) -> RunLifecycleEnvelope:
+        return await asyncio.to_thread(self.get, timeout)
+
+    def close(self) -> None:
+        self._subscription.close()
+
+
+class ScopedRunLifecycleGrant:
+    __slots__ = ("_instance", "_plan_digest", "_runtime", "_subscriptions", "_token")
+
+    def __init__(self, runtime: RuntimeService, plan_digest: str, token: _RevocationPort, instance: str) -> None:
+        self._runtime: RuntimeService | None = runtime
+        self._plan_digest = plan_digest
+        self._token = token
+        self._instance = instance
+        self._subscriptions: set[ScopedRunLifecycleSubscription] = set()
+
+    @property
+    def service_id(self) -> str:
+        return RUN_LIFECYCLE_SERVICE_ID
+
+    @property
+    def snapshot(self) -> RunLifecycleSnapshot:
+        self._token.require_active(self.service_id)
+        runtime = self._runtime
+        if runtime is None:
+            raise self._token.revoked_error(self.service_id) from None
+        snapshot = runtime.snapshot
+        return RunLifecycleSnapshot(
+            run_id=snapshot.run_id,
+            plan_digest=self._plan_digest,
+            runtime_state=snapshot.state.value,
+            application_state="unavailable",
+            committed=runtime.committed_tick,
+        )
+
+    def subscribe(self, capacity: int = 64, max_item_bytes: int = 1_048_576) -> ScopedRunLifecycleSubscription:
+        self._token.require_active(self.service_id)
+        capacity, max_item_bytes = _validate_subscription_limits(capacity, max_item_bytes)
+        runtime = self._runtime
+        if runtime is None:
+            raise self._token.revoked_error(self.service_id) from None
+        scoped = ScopedRunLifecycleSubscription(
+            runtime.subscribe_events(capacity),
+            self._token,
+            instance=self._instance,
+            plan_digest=self._plan_digest,
+            max_item_bytes=max_item_bytes,
+        )
+        self._subscriptions.add(scoped)
+        return scoped
+
+    async def _revoke(self, deadline: float) -> None:
+        del deadline
+        for subscription in tuple(self._subscriptions):
+            subscription.close()
+        self._subscriptions.clear()
+        self._runtime = None
+
+
+class PluginEventSubscription:
+    __slots__ = (
+        "_capacity",
+        "_closed",
+        "_condition",
+        "_dropped",
+        "_failure",
+        "_items",
+        "_max_item_bytes",
+        "_overload",
+        "_topics",
+    )
+
+    def __init__(self, capacity: int, max_item_bytes: int, overload: str, topics: tuple[str, ...]) -> None:
+        self._capacity, self._max_item_bytes = _validate_subscription_limits(capacity, max_item_bytes)
+        if type(overload) is not str or overload not in _OVERLOAD_POLICIES:
+            raise ValueError("event overload must be fail_run, degrade_recording, drop_oldest or drop_newest")
+        if (
+            type(topics) is not tuple
+            or any(type(topic) is not str or not topic for topic in topics)
+            or len(set(topics)) != len(topics)
+        ):
+            raise TypeError("event topics must be a unique tuple of non-empty prefixes")
+        self._overload = overload
+        self._topics = tuple(sorted(topics))
+        self._items: deque[PluginEventEnvelope] = deque()
+        self._dropped = 0
+        self._closed = False
+        self._failure: RuntimeError | None = None
+        self._condition = threading.Condition()
+
+    @property
+    def closed(self) -> bool:
+        with self._condition:
+            return self._closed
+
+    @property
+    def dropped(self) -> int:
+        with self._condition:
+            return self._dropped
+
+    def _publish(self, envelope: PluginEventEnvelope) -> None:
+        if self._topics and not any(envelope.qualified_topic.startswith(prefix) for prefix in self._topics):
+            return
+        item_bytes = _portable_size(envelope.payload)
+        with self._condition:
+            if self._closed:
+                return
+            if item_bytes > self._max_item_bytes:
+                self._disconnect("plugin event exceeds max_item_bytes")
+                return
+            if len(self._items) >= self._capacity:
+                self._dropped += 1
+                if self._overload == "drop_newest":
+                    return
+                if self._overload == "drop_oldest":
+                    self._items.popleft()
+                else:
+                    self._disconnect(f"plugin event subscription overloaded ({self._overload})")
+                    return
+            self._items.append(envelope)
+            self._condition.notify()
+
+    def _disconnect(self, reason: str) -> None:
+        self._failure = RuntimeError(reason)
+        self._closed = True
+        self._condition.notify_all()
+
+    def get(self, timeout: float | None = None) -> PluginEventEnvelope:
+        if timeout is not None and (
+            not isinstance(timeout, (int, float))
+            or isinstance(timeout, bool)
+            or not math.isfinite(timeout)
+            or timeout < 0
+        ):
+            raise ValueError("event subscription timeout must be finite and non-negative")
+        with self._condition:
+            available = self._condition.wait_for(lambda: bool(self._items) or self._closed, timeout)
+            if not available:
+                raise TimeoutError("plugin event subscription timed out")
+            if self._items:
+                return self._items.popleft()
+            if self._failure is not None:
+                raise self._failure
+            raise RuntimeError("plugin event subscription is closed")
+
+    async def get_async(self, timeout: float | None = None) -> PluginEventEnvelope:
+        return await asyncio.to_thread(self.get, timeout)
+
+    def close(self) -> None:
+        with self._condition:
+            self._closed = True
+            self._condition.notify_all()
+
+
+class ScopedPluginEventSubscription:
+    __slots__ = ("_subscription", "_token")
+
+    def __init__(self, subscription: PluginEventSubscription, token: _RevocationPort) -> None:
+        self._subscription = subscription
+        self._token = token
+
+    @property
+    def closed(self) -> bool:
+        return self._subscription.closed
+
+    @property
+    def dropped(self) -> int:
+        return self._subscription.dropped
+
+    def get(self, timeout: float | None = None) -> PluginEventEnvelope:
+        self._token.require_active(EVENT_SUBSCRIBE_SERVICE_ID)
+        return self._subscription.get(timeout)
+
+    async def get_async(self, timeout: float | None = None) -> PluginEventEnvelope:
+        self._token.require_active(EVENT_SUBSCRIBE_SERVICE_ID)
+        return await self._subscription.get_async(timeout)
+
+    def close(self) -> None:
+        self._subscription.close()
+
+
+class ScopedEventSubscribeGrant:
+    __slots__ = ("_instance", "_subscribe", "_subscriptions", "_token")
+
+    def __init__(
+        self,
+        subscribe: Callable[[int, int, str, tuple[str, ...]], PluginEventSubscription],
+        token: _RevocationPort,
+        instance: str,
+    ) -> None:
+        self._subscribe = subscribe
+        self._token = token
+        self._instance = instance
+        self._subscriptions: set[ScopedPluginEventSubscription] = set()
+
+    @property
+    def service_id(self) -> str:
+        return EVENT_SUBSCRIBE_SERVICE_ID
+
+    def subscribe(
+        self,
+        capacity: int = 64,
+        max_item_bytes: int = 1_048_576,
+        overload: str = "drop_oldest",
+        topics: tuple[str, ...] = (),
+    ) -> ScopedPluginEventSubscription:
+        self._token.require_active(self.service_id)
+        scoped = ScopedPluginEventSubscription(
+            self._subscribe(capacity, max_item_bytes, overload, topics),
+            self._token,
+        )
+        self._subscriptions.add(scoped)
+        return scoped
+
+    async def _revoke(self, deadline: float) -> None:
+        del deadline
+        for subscription in tuple(self._subscriptions):
+            subscription.close()
+        self._subscriptions.clear()
+
+
+class ScopedRunManifestGrant:
+    __slots__ = ("_control", "_instance", "_plan", "_runtime", "_token")
+
+    def __init__(
+        self,
+        plan: ExecutionPlan,
+        runtime: RuntimeService,
+        control: ControlService,
+        token: _RevocationPort,
+        instance: str,
+    ) -> None:
+        self._plan: ExecutionPlan | None = plan
+        self._runtime: RuntimeService | None = runtime
+        self._control: ControlService | None = control
+        self._token = token
+        self._instance = instance
+
+    @property
+    def service_id(self) -> str:
+        return RUN_MANIFEST_SERVICE_ID
+
+    def get(self) -> RunManifestSnapshot:
+        self._token.require_active(self.service_id)
+        plan, runtime, control = self._plan, self._runtime, self._control
+        if plan is None or runtime is None or control is None:
+            raise self._token.revoked_error(self.service_id) from None
+        if runtime.committed_tick is None:
+            raise RuntimeError("run manifest is unavailable before Runtime prepare")
+        return build_run_manifest(plan, runtime, control)
+
+    async def _revoke(self, deadline: float) -> None:
+        del deadline
+        self._plan = None
+        self._runtime = None
+        self._control = None
+
+
+def build_run_manifest(plan: ExecutionPlan, runtime: RuntimeService, control: ControlService) -> RunManifestSnapshot:
+    runtime_values = thaw(plan.runtime)
+    rates = {
+        key: value
+        for key, value in sorted(runtime_values.items())
+        if key.endswith("_hz") or key in {"rate_policy"}
+    }
+    launch_profile = str(runtime_values.get("launch_profile", "default"))
+    components = tuple(
+        freeze(
+            {
+                "identity": component.identity,
+                "kind": component.kind,
+                "manifest_sha256": component.manifest_sha256,
+                "resources": [
+                    {
+                        "dependencies": list(resource.dependencies),
+                        "format": resource.format,
+                        "name": resource.name,
+                        "role": resource.role,
+                        "sha256": resource.sha256,
+                    }
+                    for resource in component.resources
+                ],
+                "variant": component.variant,
+                "version": component.version,
+            }
+        )
+        for component in plan.components
+    )
+    plugin_records = thaw(plan.plugins)
+    plugins = tuple(
+        freeze(
+            {
+                "config_sha256": content_digest(record.get("config", {})),
+                "identity": record["component"]["identity"],
+                "instance": instance,
+                "manifest_sha256": record["component"]["manifest_sha256"],
+                "role": record["role"],
+                "variant": record["component"]["variant"],
+                "version": record["component"]["version"],
+            }
+        )
+        for instance, record in sorted(plugin_records.items())
+    )
+    observations = tuple(
+        freeze(
+            {
+                "dtype": descriptor.dtype,
+                "entity_id": descriptor.entity_id.value,
+                "failure_policy": descriptor.failure_policy.value,
+                "frame": descriptor.frame,
+                "key": descriptor.key.value,
+                "max_age_ticks": descriptor.max_age_ticks,
+                "provider": descriptor.provider,
+                "provider_version": descriptor.provider_version,
+                "required": descriptor.required,
+                "schema": descriptor.schema,
+                "shape": list(descriptor.shape),
+                "unit": descriptor.unit,
+            }
+        )
+        for descriptor in runtime.observations.descriptors
+    )
+    control_targets = tuple(
+        freeze(_portable_control_target(control.describe_target(resource)))
+        for resource in control.target_resources()
+    )
+    entity_contract = _portable_entity_contract(thaw(plan.entities))
+    simulation_contract = {
+        "control_targets": [thaw(item) for item in control_targets],
+        "entities": entity_contract,
+        "observations": [thaw(item) for item in observations],
+        "runtime": {"rates": rates, "seed": runtime_values.get("seed", 0)},
+    }
+    _reject_sensitive_or_host_specific(simulation_contract)
+    try:
+        package_version = metadata.version("fastsim")
+    except metadata.PackageNotFoundError:
+        package_version = "0+local"
+    return RunManifestSnapshot(
+        run_id=runtime.snapshot.run_id,
+        plan_digest=plan.digest,
+        name=plan.name,
+        seed=int(runtime_values.get("seed", 0)),
+        rates=freeze(rates),
+        launch_profile=launch_profile,
+        backend=freeze({"alias": plan.backend, "contract_versions": ["fastsim-execution-plan/2"]}),
+        components=components,
+        plugins=plugins,
+        observations=observations,
+        control_targets=control_targets,
+        package_versions=freeze({"fastsim": package_version}),
+        simulation_contract_digest=content_digest(simulation_contract),
+    )
+
+
+def _portable_control_target(capability: object) -> dict[str, object]:
+    command_spaces = []
+    for item in capability.command_spaces:
+        command_spaces.append(
+            {
+                "allowed_frames": None if item.allowed_frames is None else list(item.allowed_frames),
+                "axes": [{"name": axis.name, "units": list(axis.units)} for axis in item.axes],
+                "command_space_id": item.command_space_id.value,
+                "controller_ids": [value.value for value in item.controller_ids],
+                "default_frame": item.default_frame,
+                "frame_requirement": item.frame_requirement.value,
+                "required_semantics": {key: list(value) for key, value in item.required_semantics.items()},
+                "supports_linear": item.supports_linear,
+                "unit_rule": item.unit_rule.value,
+            }
+        )
+    return {
+        "command_spaces": command_spaces,
+        "controllers": [item.value for item in capability.controller_ids],
+        "entity_id": capability.resource.entity_id.value,
+        "max_command_rate_hz": capability.max_command_rate_hz,
+        "resource_group": capability.resource.group.value,
+    }
+
+
+def _portable_entity_contract(entities: Mapping[str, object]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    fields = (
+        "component",
+        "enabled",
+        "id",
+        "initial_state",
+        "kind",
+        "mount",
+        "params",
+        "pose",
+        "scale",
+        "semantics",
+    )
+    for entity_id, value in sorted(entities.items()):
+        if not isinstance(value, Mapping):
+            raise TypeError("manifest entity records must be mappings")
+        entity = {key: value.get(key) for key in fields if key in value}
+        component = entity.get("component")
+        if isinstance(component, Mapping):
+            entity["component"] = {
+                key: component[key]
+                for key in ("identity", "manifest_sha256", "version")
+                if key in component
+            }
+        result[entity_id] = entity
+    return result
+
+
+def _reject_sensitive_or_host_specific(value: object, *, key: str = "") -> None:
+    if any(marker in key.casefold() for marker in _SENSITIVE_KEYS):
+        raise ValueError(f"manifest simulation contract contains forbidden sensitive field {key!r}")
+    if isinstance(value, Mapping):
+        for child_key, child in value.items():
+            if type(child_key) is not str:
+                raise TypeError("manifest mappings require exact string keys")
+            _reject_sensitive_or_host_specific(child, key=child_key)
+        return
+    if isinstance(value, (tuple, list)):
+        for child in value:
+            _reject_sensitive_or_host_specific(child, key=key)
+        return
+    if type(value) is str:
+        parsed = urllib.parse.urlsplit(value)
+        if value.startswith("/") or parsed.query or parsed.fragment:
+            raise ValueError("manifest simulation contract contains a host path or query-bearing URL")
+
+
+def _lifecycle_envelope(event: RuntimeEvent, plan_digest: str) -> RunLifecycleEnvelope:
+    return RunLifecycleEnvelope(
+        record_sequence=None,
+        lifecycle_sequence=event.sequence,
+        run_id=event.run_id,
+        plan_digest=plan_digest,
+        event_kind=event.kind.value,
+        runtime_state=event.state.value,
+        published_monotonic_ns=event.published_monotonic_ns,
+        committed=event.committed,
+        details=freeze(dict(event.details)),
+    )
+
+
+def _portable_size(value: object) -> int:
+    def portable(item: object) -> object:
+        if isinstance(item, Mapping):
+            return {key: portable(child) for key, child in item.items()}
+        if isinstance(item, tuple):
+            return [portable(child) for child in item]
+        return item
+
+    return len(json.dumps(portable(value), ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+
+
+def _validate_subscription_limits(capacity: int, max_item_bytes: int) -> tuple[int, int]:
+    if type(capacity) is not int or not 1 <= capacity <= _MAX_SUBSCRIPTION_CAPACITY:
+        raise ValueError("subscription capacity must be an exact integer between 1 and 65536")
+    if type(max_item_bytes) is not int or not 1 <= max_item_bytes <= _MAX_ITEM_BYTES:
+        raise ValueError("subscription max_item_bytes must be an exact integer between 1 and 1048576")
+    return capacity, max_item_bytes
+
+
+def _validate_identity(value: object, label: str) -> None:
+    if type(value) is not str or not value:
+        raise TypeError(f"{label} must be an exact non-empty string")
+
+
+def _validate_digest(value: object, label: str) -> None:
+    if type(value) is not str or len(value) != 64 or any(character not in _SHA256 for character in value):
+        raise TypeError(f"{label} must be a lowercase SHA-256 string")
+
+
+def _validate_positive_int(value: object, label: str) -> None:
+    if type(value) is not int or value <= 0:
+        raise TypeError(f"{label} must be a positive exact integer")
+
+
+def _validate_optional_sequence(value: object, label: str) -> None:
+    if value is not None:
+        _validate_positive_int(value, label)
+
+
+__all__ = (
+    "PluginEventEnvelope",
+    "RunLifecycleEnvelope",
+    "RunLifecycleSnapshot",
+    "RunManifestSnapshot",
+)

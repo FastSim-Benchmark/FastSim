@@ -1,0 +1,40 @@
+"""Stable public identifiers for Record/Replay supporting services."""
+
+from __future__ import annotations
+
+from types import MappingProxyType
+
+RUN_LIFECYCLE_SERVICE_KEY = "run.lifecycle"
+RUN_LIFECYCLE_SERVICE_ID = "fastsim.run.lifecycle@1"
+CONTROL_AUDIT_SERVICE_KEY = "control.audit"
+CONTROL_AUDIT_SERVICE_ID = "fastsim.control.audit@1"
+EVENT_SUBSCRIBE_SERVICE_KEY = "event.subscribe"
+EVENT_SUBSCRIBE_SERVICE_ID = "fastsim.event.subscribe@1"
+RUN_MANIFEST_SERVICE_KEY = "run.manifest"
+RUN_MANIFEST_SERVICE_ID = "fastsim.run.manifest@1"
+RUN_OUTPUT_SERVICE_KEY = "run.output"
+RUN_OUTPUT_SERVICE_ID = "fastsim.run.output@1"
+
+RECORD_SERVICE_IDS = MappingProxyType(
+    {
+        CONTROL_AUDIT_SERVICE_KEY: CONTROL_AUDIT_SERVICE_ID,
+        EVENT_SUBSCRIBE_SERVICE_KEY: EVENT_SUBSCRIBE_SERVICE_ID,
+        RUN_LIFECYCLE_SERVICE_KEY: RUN_LIFECYCLE_SERVICE_ID,
+        RUN_MANIFEST_SERVICE_KEY: RUN_MANIFEST_SERVICE_ID,
+        RUN_OUTPUT_SERVICE_KEY: RUN_OUTPUT_SERVICE_ID,
+    }
+)
+
+__all__ = (
+    "CONTROL_AUDIT_SERVICE_ID",
+    "CONTROL_AUDIT_SERVICE_KEY",
+    "EVENT_SUBSCRIBE_SERVICE_ID",
+    "EVENT_SUBSCRIBE_SERVICE_KEY",
+    "RECORD_SERVICE_IDS",
+    "RUN_LIFECYCLE_SERVICE_ID",
+    "RUN_LIFECYCLE_SERVICE_KEY",
+    "RUN_MANIFEST_SERVICE_ID",
+    "RUN_MANIFEST_SERVICE_KEY",
+    "RUN_OUTPUT_SERVICE_ID",
+    "RUN_OUTPUT_SERVICE_KEY",
+)

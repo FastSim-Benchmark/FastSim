@@ -27,6 +27,7 @@ _PLUGIN_SEMANTIC_FIELDS = {
     "control",
     "role",
     "runtime",
+    "observation_demand",
     "scenario_inputs",
     "services",
     "session",
@@ -41,6 +42,9 @@ _PLUGIN_RUNTIME_FIELDS = {
 _DYNAMIC_BINDING_FIELDS = {"allowed_entity_kinds", "implicit", "mode"}
 _SERVICE_DECLARATION_FIELDS = {"optional", "required"}
 _CONTROL_DECLARATION_FIELDS = {"target_discovery"}
+_OBSERVATION_DEMAND_FIELDS = {"expansion", "selectors"}
+_OBSERVATION_DEMAND_EXPANSION_FIELDS = {"selector", "values"}
+_OBSERVATION_DEMAND_EXPANSIONS = frozenset({"all_numeric_scene_channels", "none"})
 # Kept private so old helpers remain import-safe while the v1 contract is
 # rejected at the Registry boundary.
 _BINDING_SPEC_FIELDS = {"default", "kinds", "required"}
@@ -75,6 +79,7 @@ _ENTRY_POINT_VALUE_RE = re.compile(
 _DISTRIBUTION_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")
 _DISTRIBUTION_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.!+_-]*$")
 _ARTIFACT_FORMAT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9+._-]*$")
+_NUMERIC_OBSERVATION_DTYPE_RE = re.compile(r"^(?:bool|u?int(?:8|16|32|64)|float(?:16|32|64))$")
 _PLUGIN_RUNTIME_API_VERSION = "fastsim-plugin-runtime/1"
 _SCENARIO_INPUT_SECTIONS = ("scene", "behavior", "evaluation")
 _SCENARIO_INPUT_MODES = frozenset({"required", "optional", "none"})
@@ -93,6 +98,11 @@ PLUGIN_PUBLIC_SERVICE_KEYS = frozenset(
         "scenario.read",
         "scene.geometry",
         "scene.query",
+        "control.audit",
+        "event.subscribe",
+        "run.lifecycle",
+        "run.manifest",
+        "run.output",
     }
 )
 _PUBLIC_PLUGIN_SERVICES = PLUGIN_PUBLIC_SERVICE_KEYS
@@ -416,6 +426,10 @@ def apply_plugin_access_limit(
     effective_requirements["services"] = effective_allowed["services"]
     effective_requirements["control_groups"] = effective_allowed["control"]
     effective_requirements["observation_channels"] = effective_allowed["observe"]
+    if "observation_demand" in effective_requirements:
+        effective_requirements["observation_demand"] = sorted(
+            set(effective_requirements["observation_demand"]) & set(effective_allowed["observe"])
+        )
     return effective_requirements, effective_defaults, listed
 
 
@@ -2192,6 +2206,12 @@ def validate_plugin_manifest_v2_semantics(
         path=f"{path}.services",
         diagnostics=diagnostics,
     )
+    observation_demand = _compile_observation_demand_declaration(
+        plugin.get("observation_demand"),
+        present="observation_demand" in plugin,
+        path=f"{path}.observation_demand",
+        diagnostics=diagnostics,
+    )
     control = _compile_control_discovery(
         plugin.get("control"),
         present="control" in plugin,
@@ -2242,6 +2262,7 @@ def validate_plugin_manifest_v2_semantics(
         "artifact_selectors": artifacts,
         "binding_policy": bindings,
         "control": control,
+        "observation_demand": observation_demand,
         "role": role,
         "runtime": runtime,
         "scenario_inputs": scenario_inputs,
@@ -2430,6 +2451,165 @@ def _compile_service_dependencies(
     return result
 
 
+def _compile_observation_demand_declaration(
+    value: Any,
+    *,
+    present: bool,
+    path: str,
+    diagnostics: list[Diagnostic],
+) -> dict[str, Any] | None:
+    """Validate one generic, config-driven observation-demand declaration."""
+
+    if not present:
+        return None
+    if not isinstance(value, Mapping):
+        diagnostics.append(
+            Diagnostic(
+                code="MAPPING_REQUIRED",
+                message="observation_demand must be a mapping",
+                path=path,
+            )
+        )
+        return {"expansion": {"selector": "", "values": {}}, "selectors": []}
+    declaration = dict(value)
+    for field in sorted(set(declaration) - _OBSERVATION_DEMAND_FIELDS, key=str):
+        diagnostics.append(
+            Diagnostic(
+                code="UNKNOWN_PLUGIN_OBSERVATION_DEMAND_FIELD",
+                message="observation_demand accepts only selectors and expansion",
+                path=f"{path}.{field}",
+            )
+        )
+    for field in sorted(_OBSERVATION_DEMAND_FIELDS - set(declaration)):
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_OBSERVATION_DEMAND_FIELD_REQUIRED",
+                message="observation_demand declaration field is required",
+                path=f"{path}.{field}",
+            )
+        )
+
+    selectors_value = declaration.get("selectors", [])
+    selectors: list[str] = []
+    if not isinstance(selectors_value, list):
+        diagnostics.append(
+            Diagnostic(
+                code="INVALID_PLUGIN_OBSERVATION_DEMAND_SELECTOR",
+                message="observation demand selectors must be a list of bounded dotted config paths",
+                path=f"{path}.selectors",
+                actual=selectors_value,
+            )
+        )
+    else:
+        for index, selector in enumerate(selectors_value):
+            selector_path = f"{path}.selectors.{index}"
+            if not _valid_config_selector_path(selector):
+                diagnostics.append(
+                    Diagnostic(
+                        code="INVALID_PLUGIN_OBSERVATION_DEMAND_SELECTOR",
+                        message="selector paths accept identifiers and '*' mapping-key segments only",
+                        path=selector_path,
+                        actual=selector,
+                    )
+                )
+                continue
+            assert isinstance(selector, str)
+            if selector in selectors:
+                diagnostics.append(
+                    Diagnostic(
+                        code="DUPLICATE_PLUGIN_OBSERVATION_DEMAND_SELECTOR",
+                        message="observation demand selector paths must be unique",
+                        path=selector_path,
+                        actual=selector,
+                    )
+                )
+                continue
+            selectors.append(selector)
+
+    expansion_value = declaration.get("expansion", {})
+    expansion_selector = ""
+    expansion_values: dict[str, str] = {}
+    if not isinstance(expansion_value, Mapping):
+        diagnostics.append(
+            Diagnostic(
+                code="MAPPING_REQUIRED",
+                message="observation demand expansion must be a mapping",
+                path=f"{path}.expansion",
+            )
+        )
+    else:
+        expansion = dict(expansion_value)
+        for field in sorted(set(expansion) - _OBSERVATION_DEMAND_EXPANSION_FIELDS, key=str):
+            diagnostics.append(
+                Diagnostic(
+                    code="UNKNOWN_PLUGIN_OBSERVATION_DEMAND_EXPANSION_FIELD",
+                    message="observation demand expansion accepts only selector and values",
+                    path=f"{path}.expansion.{field}",
+                )
+            )
+        for field in sorted(_OBSERVATION_DEMAND_EXPANSION_FIELDS - set(expansion)):
+            diagnostics.append(
+                Diagnostic(
+                    code="PLUGIN_OBSERVATION_DEMAND_EXPANSION_FIELD_REQUIRED",
+                    message="observation demand expansion field is required",
+                    path=f"{path}.expansion.{field}",
+                )
+            )
+        selector = expansion.get("selector")
+        if not _valid_config_value_path(selector):
+            diagnostics.append(
+                Diagnostic(
+                    code="INVALID_PLUGIN_OBSERVATION_DEMAND_EXPANSION",
+                    message="expansion selector must be a bounded dotted config path without wildcards",
+                    path=f"{path}.expansion.selector",
+                    actual=selector,
+                )
+            )
+        else:
+            assert isinstance(selector, str)
+            expansion_selector = selector
+        values = expansion.get("values")
+        if not isinstance(values, Mapping) or not values:
+            diagnostics.append(
+                Diagnostic(
+                    code="INVALID_PLUGIN_OBSERVATION_DEMAND_EXPANSION",
+                    message="expansion values must map config literals to supported expansion names",
+                    path=f"{path}.expansion.values",
+                    actual=values,
+                )
+            )
+        else:
+            for literal, expansion_name in sorted(values.items(), key=lambda item: str(item[0])):
+                literal_path = f"{path}.expansion.values.{literal}"
+                if (
+                    not isinstance(literal, str)
+                    or _IDENTIFIER_RE.fullmatch(literal) is None
+                    or not isinstance(expansion_name, str)
+                    or expansion_name not in _OBSERVATION_DEMAND_EXPANSIONS
+                ):
+                    diagnostics.append(
+                        Diagnostic(
+                            code="INVALID_PLUGIN_OBSERVATION_DEMAND_EXPANSION",
+                            message=(
+                                "expansion values require stable string keys and either none or "
+                                "all_numeric_scene_channels"
+                            ),
+                            path=literal_path,
+                            actual=expansion_name,
+                            suggestions=tuple(sorted(_OBSERVATION_DEMAND_EXPANSIONS)),
+                        )
+                    )
+                    continue
+                expansion_values[literal] = expansion_name
+    return {
+        "expansion": {
+            "selector": expansion_selector,
+            "values": {key: expansion_values[key] for key in sorted(expansion_values)},
+        },
+        "selectors": sorted(selectors),
+    }
+
+
 def _compile_control_discovery(
     value: Any,
     *,
@@ -2509,6 +2689,7 @@ def compile_plugin_semantics(
         "binding_policy": compiled["binding_policy"],
         "control_capable": has_control_capability,
         "control": compiled["control"],
+        "observation_demand": compiled["observation_demand"],
         "role": compiled["role"],
         "scenario_inputs": compiled["scenario_inputs"],
         "service_dependencies": compiled["service_dependencies"],
@@ -2588,6 +2769,8 @@ def materialize_plugin_requirements(
     scene: dict[str, Any],
     scenario_sections: frozenset[str],
     artifacts: dict[str, dict[str, Any]],
+    observation_demand: dict[str, Any] | None,
+    config: dict[str, Any],
     path: str,
     diagnostics: list[Diagnostic],
 ) -> dict[str, Any]:
@@ -2608,10 +2791,26 @@ def materialize_plugin_requirements(
             if isinstance(groups, dict) and groups:
                 control_groups[role] = sorted(str(group) for group in groups)
 
-    observation_channels = _discover_plugin_observation_channels(scene)
+    compiled_observation_demand = _materialize_plugin_observation_demand(
+        config,
+        observation_demand,
+        scene=scene,
+        path=path,
+        diagnostics=diagnostics,
+    )
+    observation_channels = (
+        _discover_plugin_observation_channels(scene)
+        if compiled_observation_demand is None
+        else compiled_observation_demand
+    )
     available_services = {
+        "control.audit",
+        "event.subscribe",
         "event.publish",
         "frame.query",
+        "run.lifecycle",
+        "run.manifest",
+        "run.output",
         "run.info",
         "scene.geometry",
         "scene.query",
@@ -2649,7 +2848,137 @@ def materialize_plugin_requirements(
         requirements["scenario_inputs"] = copy.deepcopy(scenario_inputs)
     if artifacts:
         requirements["artifacts"] = copy.deepcopy(artifacts)
+    if compiled_observation_demand is not None:
+        requirements["observation_demand"] = list(compiled_observation_demand)
     return requirements
+
+
+def _materialize_plugin_observation_demand(
+    config: dict[str, Any],
+    declaration: dict[str, Any] | None,
+    *,
+    scene: dict[str, Any],
+    path: str,
+    diagnostics: list[Diagnostic],
+) -> list[str] | None:
+    if declaration is None:
+        return None
+    catalog = _scene_observation_channel_descriptors(scene)
+    selected: set[str] = set()
+    for index, selector in enumerate(declaration.get("selectors", ())):
+        if not isinstance(selector, str):
+            continue
+        values = _select_config_values(
+            config,
+            selector,
+            path=path,
+            selector_path=f"semantics.plugin.observation_demand.selectors.{index}",
+            diagnostics=diagnostics,
+        )
+        for value, concrete_path in values.values():
+            if not isinstance(value, str) or value not in catalog:
+                diagnostics.append(
+                    Diagnostic(
+                        code="PLUGIN_OBSERVATION_DEMAND_CHANNEL_NOT_FOUND",
+                        message="selected observation channel is absent from the exact enabled scene",
+                        path=f"{path}.config.{concrete_path}",
+                        actual=value,
+                        suggestions=tuple(sorted(catalog)[:64]),
+                    )
+                )
+                continue
+            selected.add(value)
+
+    expansion = declaration.get("expansion", {})
+    if isinstance(expansion, dict):
+        selector = expansion.get("selector")
+        values = expansion.get("values", {})
+        if isinstance(selector, str) and selector and isinstance(values, dict):
+            matches = _select_config_values(
+                config,
+                selector,
+                path=path,
+                selector_path="semantics.plugin.observation_demand.expansion.selector",
+                diagnostics=diagnostics,
+            )
+            if not matches:
+                diagnostics.append(
+                    Diagnostic(
+                        code="PLUGIN_OBSERVATION_DEMAND_EXPANSION_VALUE_MISSING",
+                        message="observation demand expansion selector is absent from merged plugin config",
+                        path=f"{path}.config.{selector}",
+                    )
+                )
+            else:
+                mode, concrete_path = next(iter(matches.values()))
+                expansion_name = values.get(mode) if isinstance(mode, str) else None
+                if expansion_name is None:
+                    diagnostics.append(
+                        Diagnostic(
+                            code="PLUGIN_OBSERVATION_DEMAND_EXPANSION_VALUE_UNSUPPORTED",
+                            message="merged plugin config value has no declared observation-demand expansion",
+                            path=f"{path}.config.{concrete_path}",
+                            actual=mode,
+                            suggestions=tuple(sorted(values)),
+                        )
+                    )
+                elif expansion_name == "all_numeric_scene_channels":
+                    selected.update(
+                        channel
+                        for channel, descriptor in catalog.items()
+                        if _is_finite_numeric_non_media_channel(channel, descriptor)
+                    )
+    return sorted(selected)
+
+
+def _scene_observation_channel_descriptors(scene: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    descriptors: dict[str, dict[str, Any]] = {}
+    for group in sorted(_ENTITY_GROUPS_BY_KIND.values()):
+        group_value = scene.get(group)
+        if group == "environment":
+            entities: tuple[tuple[str, Any], ...] = (("environment", group_value),)
+        elif isinstance(group_value, dict):
+            entities = tuple((f"{group}.{name}", entity) for name, entity in sorted(group_value.items()))
+        else:
+            entities = ()
+        for qualified, entity in entities:
+            if not isinstance(entity, dict) or not entity.get("enabled", True):
+                continue
+            semantics = entity.get("semantics")
+            declared = semantics.get("channels") if isinstance(semantics, dict) else None
+            if not isinstance(declared, dict):
+                continue
+            for channel, descriptor in sorted(declared.items(), key=lambda item: str(item[0])):
+                if (
+                    isinstance(channel, str)
+                    and _SCOPE_NAME_RE.fullmatch(channel) is not None
+                    and isinstance(descriptor, dict)
+                ):
+                    descriptors[f"{qualified}.{channel}"] = descriptor
+    return descriptors
+
+
+def _is_finite_numeric_non_media_channel(channel: str, descriptor: dict[str, Any]) -> bool:
+    shape = descriptor.get("shape")
+    dtype = descriptor.get("dtype")
+    if (
+        not isinstance(shape, list)
+        or not shape
+        or any(type(size) is not int or size <= 0 for size in shape)
+        or not isinstance(dtype, str)
+        or _NUMERIC_OBSERVATION_DTYPE_RE.fullmatch(dtype) is None
+    ):
+        return False
+    if descriptor.get("media") is True or isinstance(descriptor.get("media_type"), str):
+        return False
+    schema = descriptor.get("schema")
+    if isinstance(schema, str) and any(
+        marker in schema.casefold()
+        for marker in ("camera.rgb", "camera.depth", "camera.normals", "segmentation", "image")
+    ):
+        return False
+    leaf = channel.rsplit(".", 1)[-1].casefold()
+    return leaf not in {"rgb", "rgba", "depth", "normals", "segmentation"}
 
 
 def _discover_plugin_observation_channels(scene: dict[str, Any]) -> list[str]:

@@ -14,6 +14,7 @@ from typing import TypeVar, final
 from ._validation import bounded_exception_text, bounded_type_name, canonical_string, normalize_timeout
 from .contracts import ObservationKey, RuntimeEvent, RuntimeSnapshot, RuntimeState
 from .kernel import RuntimeEventSubscription, RuntimeKernel
+from .recording import CommittedTickEnvelope
 from .observations import (
     ObservationDescriptor,
     ObservationHub,
@@ -206,6 +207,10 @@ class RuntimeService:
     @property
     def event_history(self) -> tuple[RuntimeEvent, ...]:
         return self.__kernel.event_history
+
+    @property
+    def committed_tick(self) -> CommittedTickEnvelope | None:
+        return self.__kernel.committed_tick
 
     @property
     def authority_thread_id(self) -> int | None:

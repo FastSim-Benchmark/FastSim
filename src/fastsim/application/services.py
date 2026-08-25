@@ -8,7 +8,7 @@ import re
 import threading
 import time
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -18,6 +18,11 @@ from typing import Protocol, cast
 from fastsim.api.artifacts import ARTIFACT_READ_SERVICE_ID
 from fastsim.api.authority import ApplicationAuthority, normalize_application_authority
 from fastsim.api.planning import PLANNING_CAPTURE_SERVICE_ID, PLANNING_CAPTURE_SERVICE_KEY
+from fastsim.api.recording import (
+    EVENT_SUBSCRIBE_SERVICE_KEY,
+    RUN_LIFECYCLE_SERVICE_KEY,
+    RUN_MANIFEST_SERVICE_KEY,
+)
 from fastsim.api.scenario import (
     SCENARIO_READ_SERVICE_ID,
     SCENARIO_READ_SERVICE_KEY,
@@ -83,6 +88,13 @@ from ._planning_services import (
     validate_planning_read_provider,
 )
 from .artifacts import ScopedArtifactReadGrant, artifact_records
+from .recording_services import (
+    PluginEventEnvelope,
+    PluginEventSubscription,
+    ScopedEventSubscribeGrant,
+    ScopedRunLifecycleGrant,
+    ScopedRunManifestGrant,
+)
 
 _SUPPORTED_EXPLICIT_SERVICES = PLUGIN_PUBLIC_SERVICE_KEYS | {PLANNING_CAPTURE_SERVICE_KEY}
 _EVENT_TOPIC = re.compile(r"^[A-Za-z][A-Za-z0-9]*(?:[._:/-][A-Za-z0-9]+)*$")
@@ -648,14 +660,31 @@ class _RunInfoGrant:
 
 
 class _EventJournal:
-    __slots__ = ("_events", "_lock", "_plan_digest", "_run_id", "_sequence")
+    __slots__ = (
+        "_committed",
+        "_events",
+        "_lock",
+        "_plan_digest",
+        "_run_id",
+        "_sequence",
+        "_subscriptions",
+    )
 
-    def __init__(self, *, run_id: str, plan_digest: str, capacity: int) -> None:
+    def __init__(
+        self,
+        *,
+        run_id: str,
+        plan_digest: str,
+        capacity: int,
+        committed: Callable[[], object],
+    ) -> None:
         self._run_id = run_id
         self._plan_digest = plan_digest
+        self._committed = committed
         self._events: deque[PublishedPluginEvent] = deque(maxlen=capacity)
         self._sequence = 0
         self._lock = threading.Lock()
+        self._subscriptions: set[PluginEventSubscription] = set()
 
     @property
     def events(self) -> tuple[PublishedPluginEvent, ...]:
@@ -677,7 +706,42 @@ class _EventJournal:
                 payload=canonical_payload,
             )
             self._events.append(event)
+            subscriptions = tuple(item for item in self._subscriptions if not item.closed)
+            self._subscriptions = set(subscriptions)
+            envelope = (
+                PluginEventEnvelope(
+                    record_sequence=None,
+                    journal_sequence=event.sequence,
+                    run_id=event.run_id,
+                    plan_digest=event.plan_digest,
+                    publisher_instance=event.instance,
+                    local_topic=event.topic,
+                    qualified_topic=event.qualified_topic,
+                    published_monotonic_ns=event.published_monotonic_ns,
+                    committed=self._committed(),
+                    payload=event.payload,
+                )
+                if subscriptions
+                else None
+            )
+        if envelope is None:
             return event
+        for subscription in subscriptions:
+            subscription._publish(envelope)
+        return event
+
+    def subscribe(
+        self,
+        capacity: int,
+        max_item_bytes: int,
+        overload: str,
+        topics: tuple[str, ...],
+    ) -> PluginEventSubscription:
+        subscription = PluginEventSubscription(capacity, max_item_bytes, overload, topics)
+        with self._lock:
+            self._subscriptions = {item for item in self._subscriptions if not item.closed}
+            self._subscriptions.add(subscription)
+        return subscription
 
 
 class _EventPublishGrant:
@@ -892,7 +956,12 @@ class ServiceBroker:
             name=plan.name,
             backend=plan.backend,
         )
-        self._journal = _EventJournal(run_id=run_id, plan_digest=plan.digest, capacity=event_history_capacity)
+        self._journal = _EventJournal(
+            run_id=run_id,
+            plan_digest=plan.digest,
+            capacity=event_history_capacity,
+            committed=lambda: runtime.committed_tick,
+        )
         self._application_record: _GrantRecord | None = None
         self._records: dict[str, _GrantRecord] = {}
         self._lock = threading.RLock()
@@ -948,6 +1017,7 @@ class ServiceBroker:
             _validate_requested_services(
                 binding.instance,
                 requested,
+                role=binding.role,
                 has_control=has_control,
                 has_observations=has_observations,
                 has_artifacts=bool(compiled_artifacts),
@@ -1072,6 +1142,36 @@ class ServiceBroker:
                 event_grant = _EventPublishGrant(self._journal, token, binding.instance)
                 catalog["event.publish"] = event_grant
                 resources.append(event_grant)
+
+            if EVENT_SUBSCRIBE_SERVICE_KEY in requested:
+                event_subscribe_grant = ScopedEventSubscribeGrant(
+                    self._journal.subscribe,
+                    token,
+                    binding.instance,
+                )
+                catalog[EVENT_SUBSCRIBE_SERVICE_KEY] = event_subscribe_grant
+                resources.append(event_subscribe_grant)
+
+            if RUN_LIFECYCLE_SERVICE_KEY in requested:
+                lifecycle_grant = ScopedRunLifecycleGrant(
+                    self._runtime,
+                    self._plan.digest,
+                    token,
+                    binding.instance,
+                )
+                catalog[RUN_LIFECYCLE_SERVICE_KEY] = lifecycle_grant
+                resources.append(lifecycle_grant)
+
+            if RUN_MANIFEST_SERVICE_KEY in requested:
+                manifest_grant = ScopedRunManifestGrant(
+                    self._plan,
+                    self._runtime,
+                    self._control,
+                    token,
+                    binding.instance,
+                )
+                catalog[RUN_MANIFEST_SERVICE_KEY] = manifest_grant
+                resources.append(manifest_grant)
 
             services = PluginServices(catalog)
             self._records[binding.instance] = _GrantRecord(
@@ -1579,6 +1679,7 @@ def _validate_requested_services(
     instance: str,
     requested: tuple[str, ...],
     *,
+    role: str,
     has_control: bool,
     has_observations: bool,
     has_artifacts: bool,
@@ -1591,6 +1692,18 @@ def _validate_requested_services(
             service_id="fastsim.plugin-services@1",
             instance=instance,
             reason=f"unsupported explicit service: {', '.join(unknown)}",
+        ) from None
+    restricted_record_services = {EVENT_SUBSCRIBE_SERVICE_KEY}
+    disallowed = (
+        sorted(set(requested) & restricted_record_services)
+        if role not in {"data_consumer", "interface"}
+        else []
+    )
+    if disallowed:
+        raise PluginServiceAccessError(
+            service_id="fastsim.plugin-services@1",
+            instance=instance,
+            reason=f"plugin role {role!r} cannot receive: {', '.join(disallowed)}",
         ) from None
     if "control" in requested and not has_control:
         raise PluginServiceAccessError(

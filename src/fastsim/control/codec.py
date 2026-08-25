@@ -9,7 +9,11 @@ from typing import Any
 
 from .contracts import (
     ActuatorResource,
+    AppliedControlFrame,
+    AppliedTrackCommand,
     ChunkExecutionPolicy,
+    ChunkResult,
+    ChunkStatus,
     ChunkTiming,
     CommandSpaceId,
     ControlChunk,
@@ -21,9 +25,14 @@ from .contracts import (
     ControlTrack,
     IdlePolicy,
     ResourceGroupId,
+    TrackResult,
     WorldDependencyStamp,
 )
 from .errors import ControlValidationError
+
+APPLIED_CONTROL_FRAME_SCHEMA_VERSION = "fastsim-applied-control-frame/1"
+CHUNK_RESULT_SCHEMA_VERSION = "fastsim-control-result/1"
+CONTROL_AUDIT_CODEC_MAX_BYTES = 8 * 1024 * 1024
 
 
 def _plain(value: Any) -> Any:
@@ -178,6 +187,268 @@ def decode_chunk(payload: bytes | bytearray | memoryview | str, *, limits: Contr
 
 def chunk_digest(chunk: ControlChunk, *, limits: ControlLimits | None = None) -> str:
     return hashlib.sha256(encode_chunk(chunk, limits=limits)).hexdigest()
+
+
+def applied_frame_to_dict(frame: AppliedControlFrame) -> dict[str, Any]:
+    """Project one actual backend-bound frame into its canonical wire mapping."""
+
+    if not isinstance(frame, AppliedControlFrame):
+        raise TypeError("applied_frame_to_dict requires AppliedControlFrame")
+    return {
+        "apply_sim_time_s": frame.apply_sim_time_s,
+        "apply_tick": frame.apply_tick,
+        "chunk_id": frame.chunk_id,
+        "commands": [
+            {
+                "axes": list(command.axes),
+                "command_space": command.command_space.value,
+                "controller": command.controller.value,
+                "dtype": command.dtype,
+                "frame": command.frame,
+                "resource": {
+                    "entity_id": command.resource.entity_id.value,
+                    "group": command.resource.group.value,
+                },
+                "track_id": command.track_id,
+                "units": list(command.units),
+                "values": list(command.values),
+            }
+            for command in frame.commands
+        ],
+        "elapsed_s": frame.elapsed_s,
+        "generation": frame.generation,
+        "schema_version": APPLIED_CONTROL_FRAME_SCHEMA_VERSION,
+        "session_id": frame.session_id,
+    }
+
+
+def encode_applied_frame(
+    frame: AppliedControlFrame,
+    *,
+    max_serialized_bytes: int = CONTROL_AUDIT_CODEC_MAX_BYTES,
+) -> bytes:
+    """Encode ``fastsim-applied-control-frame/1`` as canonical UTF-8 JSON."""
+
+    return _encode_bounded_mapping(
+        applied_frame_to_dict(frame),
+        label="applied control frame",
+        max_serialized_bytes=max_serialized_bytes,
+    )
+
+
+def decode_applied_frame(
+    payload: bytes | bytearray | memoryview | str,
+    *,
+    max_serialized_bytes: int = CONTROL_AUDIT_CODEC_MAX_BYTES,
+) -> AppliedControlFrame:
+    """Decode and validate ``fastsim-applied-control-frame/1``."""
+
+    raw = _decode_bounded_mapping(
+        payload,
+        label="applied control frame",
+        max_serialized_bytes=max_serialized_bytes,
+    )
+    _exact_keys(
+        raw,
+        {
+            "apply_sim_time_s",
+            "apply_tick",
+            "chunk_id",
+            "commands",
+            "elapsed_s",
+            "generation",
+            "schema_version",
+            "session_id",
+        },
+        "applied control frame",
+    )
+    if raw["schema_version"] != APPLIED_CONTROL_FRAME_SCHEMA_VERSION:
+        raise ControlValidationError("unsupported applied control frame schema")
+    raw_commands = raw["commands"]
+    if not isinstance(raw_commands, list):
+        raise ControlValidationError("applied control frame commands must be an array")
+    commands: list[AppliedTrackCommand] = []
+    for index, raw_command in enumerate(raw_commands):
+        command = _mapping(raw_command, f"commands.{index}")
+        _exact_keys(
+            command,
+            {
+                "axes",
+                "command_space",
+                "controller",
+                "dtype",
+                "frame",
+                "resource",
+                "track_id",
+                "units",
+                "values",
+            },
+            f"commands.{index}",
+        )
+        resource = _mapping(command["resource"], f"commands.{index}.resource")
+        _exact_keys(resource, {"entity_id", "group"}, f"commands.{index}.resource")
+        commands.append(
+            AppliedTrackCommand(
+                track_id=command["track_id"],
+                resource=ActuatorResource(resource["entity_id"], ResourceGroupId(resource["group"])),
+                controller=ControllerId(command["controller"]),
+                command_space=CommandSpaceId(command["command_space"]),
+                axes=_string_tuple(command["axes"], "applied command axes"),
+                values=_number_tuple(command["values"], "applied command values"),
+                units=_string_tuple(command["units"], "applied command units"),
+                frame=command["frame"],
+                dtype=command["dtype"],
+            )
+        )
+    try:
+        return AppliedControlFrame(
+            chunk_id=raw["chunk_id"],
+            session_id=raw["session_id"],
+            generation=raw["generation"],
+            apply_tick=raw["apply_tick"],
+            apply_sim_time_s=raw["apply_sim_time_s"],
+            elapsed_s=raw["elapsed_s"],
+            commands=tuple(commands),
+        )
+    except ControlValidationError:
+        raise
+    except (KeyError, TypeError, ValueError) as error:
+        raise ControlValidationError(f"invalid applied control frame structure: {error}") from error
+
+
+def chunk_result_to_dict(result: ChunkResult) -> dict[str, Any]:
+    """Project one terminal ChunkResult into its canonical wire mapping."""
+
+    if not isinstance(result, ChunkResult):
+        raise TypeError("chunk_result_to_dict requires ChunkResult")
+    observation = None
+    if result.final_observation is not None:
+        observation = _observation_ref_to_dict(result.final_observation)
+    return {
+        "accepted_sequence": result.accepted_sequence,
+        "accepted_tick": result.accepted_tick,
+        "applied_batches": result.applied_batches,
+        "applied_frames": result.applied_frames,
+        "chunk_id": result.chunk_id,
+        "diagnostics": _plain(result.diagnostics),
+        "final_observation": observation,
+        "finished_tick": result.finished_tick,
+        "planned_frames": result.planned_frames,
+        "reason_code": result.reason_code,
+        "schema_version": CHUNK_RESULT_SCHEMA_VERSION,
+        "session_id": result.session_id,
+        "started_tick": result.started_tick,
+        "status": result.status.value,
+        "track_results": [
+            {
+                "applied_batches": track.applied_batches,
+                "applied_frames": track.applied_frames,
+                "final_frame_index": track.final_frame_index,
+                "planned_frames": track.planned_frames,
+                "track_id": track.track_id,
+            }
+            for track in result.track_results
+        ],
+    }
+
+
+def encode_chunk_result(
+    result: ChunkResult,
+    *,
+    max_serialized_bytes: int = CONTROL_AUDIT_CODEC_MAX_BYTES,
+) -> bytes:
+    """Encode ``fastsim-control-result/1`` as canonical UTF-8 JSON."""
+
+    return _encode_bounded_mapping(
+        chunk_result_to_dict(result),
+        label="control result",
+        max_serialized_bytes=max_serialized_bytes,
+    )
+
+
+def decode_chunk_result(
+    payload: bytes | bytearray | memoryview | str,
+    *,
+    max_serialized_bytes: int = CONTROL_AUDIT_CODEC_MAX_BYTES,
+) -> ChunkResult:
+    """Decode and validate ``fastsim-control-result/1``."""
+
+    raw = _decode_bounded_mapping(
+        payload,
+        label="control result",
+        max_serialized_bytes=max_serialized_bytes,
+    )
+    _exact_keys(
+        raw,
+        {
+            "accepted_sequence",
+            "accepted_tick",
+            "applied_batches",
+            "applied_frames",
+            "chunk_id",
+            "diagnostics",
+            "final_observation",
+            "finished_tick",
+            "planned_frames",
+            "reason_code",
+            "schema_version",
+            "session_id",
+            "started_tick",
+            "status",
+            "track_results",
+        },
+        "control result",
+    )
+    if raw["schema_version"] != CHUNK_RESULT_SCHEMA_VERSION:
+        raise ControlValidationError("unsupported control result schema")
+    raw_tracks = raw["track_results"]
+    if not isinstance(raw_tracks, list):
+        raise ControlValidationError("control result track_results must be an array")
+    track_results: list[TrackResult] = []
+    for index, raw_track in enumerate(raw_tracks):
+        track = _mapping(raw_track, f"track_results.{index}")
+        _exact_keys(
+            track,
+            {"applied_batches", "applied_frames", "final_frame_index", "planned_frames", "track_id"},
+            f"track_results.{index}",
+        )
+        track_results.append(
+            TrackResult(
+                track_id=track["track_id"],
+                planned_frames=track["planned_frames"],
+                applied_frames=track["applied_frames"],
+                applied_batches=track["applied_batches"],
+                final_frame_index=track["final_frame_index"],
+            )
+        )
+    final_observation_raw = raw["final_observation"]
+    final_observation = (
+        None
+        if final_observation_raw is None
+        else _observation_ref_from_mapping(_mapping(final_observation_raw, "final_observation"))
+    )
+    diagnostics = _mapping(raw["diagnostics"], "diagnostics")
+    try:
+        return ChunkResult(
+            chunk_id=raw["chunk_id"],
+            session_id=raw["session_id"],
+            status=ChunkStatus(raw["status"]),
+            accepted_sequence=raw["accepted_sequence"],
+            accepted_tick=raw["accepted_tick"],
+            started_tick=raw["started_tick"],
+            finished_tick=raw["finished_tick"],
+            planned_frames=raw["planned_frames"],
+            applied_batches=raw["applied_batches"],
+            applied_frames=raw["applied_frames"],
+            track_results=tuple(track_results),
+            final_observation=final_observation,
+            reason_code=raw["reason_code"],
+            diagnostics=diagnostics,
+        )
+    except ControlValidationError:
+        raise
+    except (KeyError, TypeError, ValueError) as error:
+        raise ControlValidationError(f"invalid control result structure: {error}") from error
 
 
 def control_signal_payload_to_dict(chunk: ControlChunk) -> dict[str, Any]:
@@ -504,6 +775,99 @@ def _validate_metadata_limits(roots: list[tuple[str, Any]], limits: ControlLimit
             raise ControlValidationError(f"{label} exceeds max_metadata_bytes")
 
 
+def _validated_codec_limit(value: int) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        raise ValueError("max_serialized_bytes must be a positive integer")
+    if value > CONTROL_AUDIT_CODEC_MAX_BYTES:
+        raise ValueError(f"max_serialized_bytes cannot exceed {CONTROL_AUDIT_CODEC_MAX_BYTES}")
+    return value
+
+
+def _encode_bounded_mapping(value: Mapping[str, Any], *, label: str, max_serialized_bytes: int) -> bytes:
+    limit = _validated_codec_limit(max_serialized_bytes)
+    payload = json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    if len(payload) > limit:
+        raise ControlValidationError(f"{label} canonical size {len(payload)} exceeds {limit} bytes")
+    return payload
+
+
+def _decode_bounded_mapping(
+    payload: bytes | bytearray | memoryview | str,
+    *,
+    label: str,
+    max_serialized_bytes: int,
+) -> Mapping[str, Any]:
+    limit = _validated_codec_limit(max_serialized_bytes)
+    if isinstance(payload, str):
+        if len(payload) > limit:
+            raise ControlValidationError(f"{label} text exceeds byte limit before UTF-8 encoding")
+        raw_bytes = payload.encode("utf-8")
+    elif isinstance(payload, bytes):
+        raw_bytes = payload
+    elif isinstance(payload, bytearray):
+        if len(payload) > limit:
+            raise ControlValidationError(f"{label} payload size {len(payload)} exceeds {limit} bytes")
+        raw_bytes = bytes(payload)
+    elif isinstance(payload, memoryview):
+        if payload.nbytes > limit:
+            raise ControlValidationError(f"{label} payload size {payload.nbytes} exceeds {limit} bytes")
+        raw_bytes = bytes(payload)
+    else:
+        raise TypeError(f"{label} payload must be UTF-8 bytes or str")
+    if len(raw_bytes) > limit:
+        raise ControlValidationError(f"{label} payload size {len(raw_bytes)} exceeds {limit} bytes")
+    try:
+        raw = json.loads(raw_bytes, parse_constant=lambda value: _raise_non_finite(value))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ControlValidationError(f"invalid {label} JSON: {error}") from error
+    if not isinstance(raw, dict):
+        raise ControlValidationError(f"{label} JSON root must be an object")
+    return raw
+
+
+def _observation_ref_to_dict(observation: ControlObservationRef) -> dict[str, Any]:
+    return {
+        "captured_monotonic_ns": observation.captured_monotonic_ns,
+        "generation": observation.generation,
+        "run_id": observation.run_id,
+        "schema_version": observation.schema_version,
+        "sequence": observation.sequence,
+        "sim_tick": observation.sim_tick,
+        "sim_time_s": observation.sim_time_s,
+    }
+
+
+def _observation_ref_from_mapping(raw: Mapping[str, Any]) -> ControlObservationRef:
+    _exact_keys(
+        raw,
+        {
+            "captured_monotonic_ns",
+            "generation",
+            "run_id",
+            "schema_version",
+            "sequence",
+            "sim_tick",
+            "sim_time_s",
+        },
+        "final_observation",
+    )
+    return ControlObservationRef(
+        run_id=raw["run_id"],
+        generation=raw["generation"],
+        sim_tick=raw["sim_tick"],
+        sim_time_s=raw["sim_time_s"],
+        sequence=raw["sequence"],
+        captured_monotonic_ns=raw["captured_monotonic_ns"],
+        schema_version=raw["schema_version"],
+    )
+
+
 def _mapping(value: Any, path: str) -> Mapping[str, Any]:
     if not isinstance(value, dict):
         raise ControlValidationError(f"{path} must be an object")
@@ -541,9 +905,18 @@ def _raise_non_finite(value: str):
 
 
 __all__ = (
+    "APPLIED_CONTROL_FRAME_SCHEMA_VERSION",
+    "CHUNK_RESULT_SCHEMA_VERSION",
+    "CONTROL_AUDIT_CODEC_MAX_BYTES",
+    "applied_frame_to_dict",
     "chunk_digest",
+    "chunk_result_to_dict",
     "chunk_to_dict",
+    "decode_applied_frame",
     "decode_chunk",
+    "decode_chunk_result",
+    "encode_applied_frame",
     "encode_chunk",
+    "encode_chunk_result",
     "validate_chunk_limits",
 )

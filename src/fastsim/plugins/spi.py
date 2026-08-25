@@ -16,6 +16,7 @@ from fastsim.api.planning import (
     PLANNING_CAPTURE_SERVICE_ID,
     PLANNING_CAPTURE_SERVICE_KEY,
 )
+from fastsim.api.recording import RECORD_SERVICE_IDS
 from fastsim.api.scene import SCENE_QUERY_SERVICE_ID, SCENE_QUERY_SERVICE_KEY
 from fastsim.plan import ExecutionPlan, FrozenDict, ImmutableValue, ResolvedComponent, ResourceRecord, freeze, thaw
 
@@ -54,6 +55,7 @@ _PUBLIC_SERVICE_IDS = {
     SCENE_GEOMETRY_SERVICE_KEY: SCENE_GEOMETRY_SERVICE_ID,
     SCENE_QUERY_SERVICE_KEY: SCENE_QUERY_SERVICE_ID,
     "scenario.read": "fastsim.scenario.read@1",
+    **RECORD_SERVICE_IDS,
 }
 PLUGIN_PUBLIC_SERVICE_KEYS = frozenset(_PUBLIC_SERVICE_IDS)
 

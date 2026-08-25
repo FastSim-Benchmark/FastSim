@@ -50,6 +50,14 @@ class ControlQueueFullError(ControlError):
     """The bounded chunk admission queue has no capacity."""
 
 
+class ControlAuditOverflowError(ControlError):
+    """A bounded control-audit subscription cannot preserve its required stream."""
+
+
+class ControlAuditSubscriptionClosedError(ControlError):
+    """A control-audit subscription is closed and has no retained item left."""
+
+
 class ControlSessionError(ControlError):
     """A control session is unknown, closed, stale, or outside its scope."""
 
@@ -118,6 +126,8 @@ _SIMPLE_PUBLIC_ERROR_TYPES = (
     ChunkExpiredError,
     ChunkPreemptedError,
     ControlBackendError,
+    ControlAuditOverflowError,
+    ControlAuditSubscriptionClosedError,
     ControlError,
     ControlGenerationError,
     ControlLeaseError,
@@ -217,6 +227,8 @@ __all__ = (
     "ChunkCancelledError",
     "ChunkExpiredError",
     "ChunkPreemptedError",
+    "ControlAuditOverflowError",
+    "ControlAuditSubscriptionClosedError",
     "ControlBackendError",
     "ControlError",
     "ControlFailureCause",

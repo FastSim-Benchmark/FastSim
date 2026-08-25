@@ -1941,6 +1941,8 @@ class ConfigCompiler:
                 scene=scene,
                 scenario_sections=scenario_sections,
                 artifacts=artifacts,
+                observation_demand=semantics["observation_demand"],
+                config=config,
                 path=path,
                 diagnostics=diagnostics,
             )
@@ -3345,6 +3347,11 @@ def _reject_forbidden_keys(
         for key, item in value.items():
             child = join_path(path, str(key))
             if child in {"scenario.behavior", "scenario.evaluation"}:
+                continue
+            child_parts = split_path(child)
+            if len(child_parts) == 3 and child_parts[0] == "plugins" and child_parts[2] == "config":
+                # Plugin-private schema fields are ordinary business data.
+                # Composition directives remain forbidden everywhere else.
                 continue
             if key in _FORBIDDEN_AUTHORING_KEYS:
                 diagnostics.append(
@@ -5798,7 +5805,7 @@ def _validate_plan_plugin_requirements(value: Any, path: str, problems: list[str
     if not isinstance(value, dict):
         return
     required_fields = {"bindings", "control_groups", "observation_channels", "services"}
-    allowed_fields = {*required_fields, "artifacts", "scenario_inputs"}
+    allowed_fields = {*required_fields, "artifacts", "observation_demand", "scenario_inputs"}
     for field in sorted(required_fields - set(value), key=str):
         problems.append(f"{path} is missing required field {field!r}")
     for field in sorted(set(value) - allowed_fields, key=str):
@@ -5806,7 +5813,9 @@ def _validate_plan_plugin_requirements(value: Any, path: str, problems: list[str
     for field in ("bindings", "control_groups"):
         if not isinstance(value.get(field), dict):
             problems.append(f"{path}.{field} must be a mapping")
-    for field in ("observation_channels", "services"):
+    for field in ("observation_channels", "observation_demand", "services"):
+        if field == "observation_demand" and field not in value:
+            continue
         _validate_lock_string_list(value.get(field), f"{path}.{field}", problems)
     control_groups = value.get("control_groups")
     if isinstance(control_groups, dict):

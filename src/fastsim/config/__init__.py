@@ -1,7 +1,14 @@
 """Human-first configuration compiler boundary."""
 
 from fastsim.diagnostics import ConfigCompileError, Diagnostic
-from fastsim.plan import CompiledRun, ExecutionPlan, FrozenDict, LockVerification, ScenarioPlan
+from fastsim.plan import (
+    CompiledObservationDemand,
+    CompiledRun,
+    ExecutionPlan,
+    FrozenDict,
+    LockVerification,
+    ScenarioPlan,
+)
 from fastsim.plan.documents import (
     MAX_RAW_DOCUMENT_BYTES,
     TextDocumentError,
@@ -48,6 +55,7 @@ __all__ = (
     "REGISTRY_INDEX_SCHEMA",
     "SCENARIO_PLAN_SCHEMA",
     "CompiledRun",
+    "CompiledObservationDemand",
     "ComponentManifest",
     "ComponentReference",
     "ComponentRegistry",
