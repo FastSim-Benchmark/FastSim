@@ -18,6 +18,7 @@ from typing import Protocol, cast
 from fastsim.api.artifacts import ARTIFACT_READ_SERVICE_ID
 from fastsim.api.authority import ApplicationAuthority, normalize_application_authority
 from fastsim.api.planning import PLANNING_CAPTURE_SERVICE_ID, PLANNING_CAPTURE_SERVICE_KEY
+from fastsim.api.output import RUN_OUTPUT_SERVICE_ID, RUN_OUTPUT_SERVICE_KEY
 from fastsim.api.recording import (
     EVENT_SUBSCRIBE_SERVICE_KEY,
     RUN_LIFECYCLE_SERVICE_KEY,
@@ -88,6 +89,7 @@ from ._planning_services import (
     validate_planning_read_provider,
 )
 from .artifacts import ScopedArtifactReadGrant, artifact_records
+from .output import RunOutputManager
 from .recording_services import (
     PluginEventEnvelope,
     PluginEventSubscription,
@@ -895,6 +897,7 @@ class ServiceBroker:
         "_journal",
         "_lock",
         "_observations",
+        "_output",
         "_plan",
         "_planning_reads",
         "_policy_factory",
@@ -913,6 +916,7 @@ class ServiceBroker:
         planning_reads: PlanningReadProvider | None = None,
         application_enabled: bool = False,
         application_planning_reads: bool = False,
+        output_manager: RunOutputManager | None = None,
         event_history_capacity: int = 1024,
         revoke_timeout_seconds: float = 5.0,
     ) -> None:
@@ -930,10 +934,14 @@ class ServiceBroker:
             raise TypeError("application_planning_reads must be boolean")
         if application_planning_reads and not application_enabled:
             raise ValueError("application_planning_reads requires application_enabled=True")
+        if output_manager is not None and type(output_manager) is not RunOutputManager:
+            raise TypeError("output_manager must be an exact RunOutputManager or None")
         revoke_timeout = _positive_seconds(revoke_timeout_seconds, "revoke_timeout_seconds")
         run_id = runtime.snapshot.run_id
         if control.run_id != run_id:
             raise ValueError("runtime and control roots must belong to the same run")
+        if output_manager is not None and output_manager.run_id != run_id:
+            raise ValueError("runtime and output manager roots must belong to the same run")
         planning_reads = validate_planning_read_provider(
             plan,
             planning_reads,
@@ -946,6 +954,7 @@ class ServiceBroker:
         self._runtime = runtime
         self._closed = False
         self._observations = runtime.observations
+        self._output = output_manager
         self._planning_reads = planning_reads
         self._control = control
         self._policy_factory = ControlPolicyFactory(plan)
@@ -1018,6 +1027,7 @@ class ServiceBroker:
                 binding.instance,
                 requested,
                 role=binding.role,
+                has_output=self._output is not None,
                 has_control=has_control,
                 has_observations=has_observations,
                 has_artifacts=bool(compiled_artifacts),
@@ -1172,6 +1182,18 @@ class ServiceBroker:
                 )
                 catalog[RUN_MANIFEST_SERVICE_KEY] = manifest_grant
                 resources.append(manifest_grant)
+
+            if RUN_OUTPUT_SERVICE_KEY in requested:
+                output = self._output
+                if output is None:  # guarded above; retain a fail-closed local invariant
+                    raise PluginServiceAccessError(
+                        service_id=RUN_OUTPUT_SERVICE_ID,
+                        instance=binding.instance,
+                        reason="run.output requires a trusted deployment output policy",
+                    ) from None
+                output_grant = output.scoped_grant(binding.instance, token)
+                catalog[RUN_OUTPUT_SERVICE_KEY] = output_grant
+                resources.append(output_grant)
 
             services = PluginServices(catalog)
             self._records[binding.instance] = _GrantRecord(
@@ -1680,6 +1702,7 @@ def _validate_requested_services(
     requested: tuple[str, ...],
     *,
     role: str,
+    has_output: bool,
     has_control: bool,
     has_observations: bool,
     has_artifacts: bool,
@@ -1704,6 +1727,18 @@ def _validate_requested_services(
             service_id="fastsim.plugin-services@1",
             instance=instance,
             reason=f"plugin role {role!r} cannot receive: {', '.join(disallowed)}",
+        ) from None
+    if RUN_OUTPUT_SERVICE_KEY in requested and role != "data_consumer":
+        raise PluginServiceAccessError(
+            service_id=RUN_OUTPUT_SERVICE_ID,
+            instance=instance,
+            reason="run.output is available only to data_consumer plugins",
+        ) from None
+    if RUN_OUTPUT_SERVICE_KEY in requested and not has_output:
+        raise PluginServiceAccessError(
+            service_id=RUN_OUTPUT_SERVICE_ID,
+            instance=instance,
+            reason="run.output requires a trusted deployment output policy",
         ) from None
     if "control" in requested and not has_control:
         raise PluginServiceAccessError(

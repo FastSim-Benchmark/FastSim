@@ -18,6 +18,7 @@ from typing import Any, cast
 from fastsim.api.authority import ApplicationAuthority, normalize_application_authority
 from fastsim.api.frames import FrameQuery, FrameQueryError
 from fastsim.api.geometry import GeometryQuery, GeometryRepresentation, SceneGeometryError
+from fastsim.api.output import RunOutputPolicy
 from fastsim.api.scene import SceneQuery, SceneQueryError
 from fastsim.api.services import (
     ControlCommandSpaceDescriptor,
@@ -784,16 +785,23 @@ class FastSimApplication:
         authority: ApplicationAuthority | str = ApplicationAuthority.EXCLUSIVE,
         timeout: float | None = None,
         planning_reads: bool = False,
+        output_policy: RunOutputPolicy | None = None,
         _factory_options: Mapping[str, object] | None = None,
     ) -> None:
         if type(plan) is not ExecutionPlan:
             raise TypeError("FastSimApplication requires an exact ExecutionPlan")
         if type(planning_reads) is not bool:
             raise TypeError("planning_reads must be boolean")
+        if output_policy is not None and type(output_policy) is not RunOutputPolicy:
+            raise TypeError("output_policy must be an exact RunOutputPolicy or None")
         self._plan = plan
         self._planning_reads = planning_reads
         self._authority = normalize_application_authority(authority)
         self._factory_options = dict(_factory_options or {})
+        if output_policy is not None:
+            if "output_policy" in self._factory_options:
+                raise ValueError("output_policy was supplied through two application factory seams")
+            self._factory_options["output_policy"] = output_policy
         self._default_timeout = _optional_timeout(timeout)
         self._loop: ApplicationEventLoop | None = None
         self._root: CompositionRoot | None = None

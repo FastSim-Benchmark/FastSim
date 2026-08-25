@@ -6,6 +6,7 @@ import threading
 import uuid
 from pathlib import Path
 
+from fastsim.api.output import RunOutputPolicy
 from fastsim.api.snapshots import ApplicationSnapshot
 from fastsim.application.composition import (
     CompositionRoot,
@@ -180,16 +181,20 @@ def open_plan(
     plan: ExecutionPlan,
     *,
     timeout: float | None = None,
+    output_policy: RunOutputPolicy | None = None,
 ) -> FastSimRun:
     """Open one already compiled plan on a dedicated application-loop thread."""
 
-    return _open_plan(plan, timeout=timeout)
+    if output_policy is None:
+        return _open_plan(plan, timeout=timeout)
+    return _open_plan(plan, timeout=timeout, output_policy=output_policy)
 
 
 def _open_plan(
     plan: ExecutionPlan,
     *,
     timeout: float | None = None,
+    output_policy: RunOutputPolicy | None = None,
     runtime_bundle_factory: RuntimeBundleFactory | None = None,
     registry_factory=None,
     broker_factory=None,
@@ -201,6 +206,10 @@ def _open_plan(
     run_id = uuid.uuid4().hex
     application_loop = ApplicationEventLoop(run_id)
     options: dict[str, object] = {"run_id": run_id}
+    if output_policy is not None:
+        if type(output_policy) is not RunOutputPolicy:
+            raise TypeError("output_policy must be an exact RunOutputPolicy or None")
+        options["output_policy"] = output_policy
     if runtime_bundle_factory is not None:
         options["runtime_bundle_factory"] = runtime_bundle_factory
     if registry_factory is not None:
@@ -231,6 +240,7 @@ def open(
     *,
     launch_profile: str | None = None,
     timeout: float | None = None,
+    output_policy: RunOutputPolicy | None = None,
 ) -> FastSimRun:
     """Compile a project Run, optionally override its launch profile, then open it.
 
@@ -246,7 +256,9 @@ def open(
         if lock is None
         else compiler.compile_locked(path, lock)
     )
-    return open_plan(compiled.execution_plan, timeout=timeout)
+    if output_policy is None:
+        return open_plan(compiled.execution_plan, timeout=timeout)
+    return open_plan(compiled.execution_plan, timeout=timeout, output_policy=output_policy)
 
 
 def _add_cleanup_note(primary: BaseException, cleanup: BaseException) -> None:

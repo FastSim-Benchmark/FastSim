@@ -7,11 +7,13 @@ from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
+from fastsim.api import RunOutputPolicy
 from fastsim.api.snapshots import ApplicationState
 from fastsim.application.composition import CompositionRoot, CompositionStateError
 from fastsim.application.ownership import ApplicationLifecycleError
+from fastsim.application.services import ServiceBroker
 from fastsim.control import ControlService
-from fastsim.plan import ExecutionPlan, FrozenDict, ScenarioPlan, content_digest, freeze
+from fastsim.plan import ExecutionPlan, FrozenDict, ResolvedComponent, ScenarioPlan, content_digest, freeze, thaw
 from fastsim.plugins import (
     PLUGIN_API_VERSION,
     PluginBinding,
@@ -1318,5 +1320,151 @@ def test_unexpected_runtime_terminal_event_is_fatal_and_fully_cleaned(
         terminal_trace = tuple(trace)
         assert (await root.close()).state is ApplicationState.CLOSED
         assert tuple(trace) == terminal_trace
+
+    asyncio.run(scenario())
+
+
+def _output_plan() -> ExecutionPlan:
+    provisional = _plan({"record": "data_consumer"})
+    plugins = thaw(provisional.plugins)
+    plugins["record"]["access"]["services"] = ["run.output"]
+    plugins["record"]["requirements"]["services"] = ["run.output"]
+    component = ResolvedComponent(
+        requested="plugin://test/record",
+        identity="plugin://test/record",
+        version="1.0.0",
+        kind="plugin",
+        manifest_sha256="a" * 64,
+        manifest_source="<run-output-wiring-test>",
+        variant="*",
+        capabilities=(),
+        requires=(),
+        semantics=freeze({"plugin": {}}),
+        defaults=FrozenDict(),
+        config_schema=FrozenDict(),
+        resources=(),
+    )
+    candidate = replace(provisional, plugins=freeze(plugins), components=(component,), digest="0" * 64)
+    return replace(candidate, digest=content_digest(candidate.to_dict(include_digest=False, portable=True)))
+
+
+def test_run_output_policy_is_preflighted_and_wired_to_a_real_broker(tmp_path) -> None:
+    async def scenario() -> None:
+        plan = _output_plan()
+        bundle_calls = 0
+
+        def forbidden_bundle_factory(compiled: ExecutionPlan, *, run_id: str):
+            nonlocal bundle_calls
+            del compiled, run_id
+            bundle_calls += 1
+            raise AssertionError("runtime composition must not start without output policy")
+
+        with pytest.raises(ValueError, match="trusted deployment RunOutputPolicy"):
+            await CompositionRoot.open_plan(
+                plan,
+                run_id="composition-test-run",
+                runtime_bundle_factory=forbidden_bundle_factory,
+            )
+        assert bundle_calls == 0
+
+        trace: list[str] = []
+        bundle = _TraceBundle("composition-test-run", trace)
+        bundle.runtime = RuntimeService(
+            RuntimeKernel(plan, _TickBackend(), run_id="composition-test-run")
+        )
+        registry = _TraceRegistry(trace, {"record": _TraceFactory("plugin://test/record", trace)})
+        captured: list[ServiceBroker] = []
+
+        def bundle_factory(compiled: ExecutionPlan, *, run_id: str):
+            assert compiled is plan
+            assert run_id == "composition-test-run"
+            return bundle
+
+        def broker_factory(compiled, runtime, control, *, planning_reads, output_manager):
+            broker = ServiceBroker(
+                compiled,
+                runtime,
+                control,
+                planning_reads=planning_reads,
+                output_manager=output_manager,
+            )
+            captured.append(broker)
+            return broker
+
+        policy = RunOutputPolicy(tmp_path)
+        root = await CompositionRoot.open_plan(
+            plan,
+            run_id="composition-test-run",
+            runtime_bundle_factory=bundle_factory,
+            broker_factory=broker_factory,
+            registry_factory=lambda: registry,
+            output_policy=policy,
+        )
+        try:
+            await root.prepare()
+            assert len(captured) == 1
+            plugin = registry.factories["record"].instances[0]
+            assert plugin.context is not None
+            output = plugin.context.services.require("run.output")
+            transaction = output.begin_primary(
+                "record.fsr",
+                "fastsim-recording/1",
+                "composition-attempt-1",
+            )
+            lease = transaction.open_stream()
+            worker_errors: list[BaseException] = []
+
+            def write_recording() -> None:
+                try:
+                    lease.handoff_to_worker(threading.get_ident())
+                    lease.write(memoryview(b"fastsim-recording"))
+                    lease.flush()
+                    lease.close()
+                except BaseException as error:
+                    worker_errors.append(error)
+
+            worker = threading.Thread(target=write_recording, name="record-writer")
+            worker.start()
+            worker.join(timeout=1.0)
+            assert not worker.is_alive()
+            assert worker_errors == []
+            transaction.seal(lease)
+            receipt = transaction.commit()
+            assert receipt.logical_name == "record.fsr"
+            assert receipt.bytes_written == len(b"fastsim-recording")
+            assert (tmp_path / "record.fsr").read_bytes() == b"fastsim-recording"
+        finally:
+            await root.close(timeout=1.0)
+            policy.close()
+
+    asyncio.run(scenario())
+
+
+def test_output_policy_without_service_demand_allocates_no_output_manager(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        plan = _plan({})
+        trace: list[str] = []
+        bundle = _TraceBundle("composition-test-run", trace)
+        policy = RunOutputPolicy(tmp_path)
+
+        def forbidden_manager(*args, **kwargs):
+            raise AssertionError((args, kwargs))
+
+        monkeypatch.setattr("fastsim.application.composition.RunOutputManager", forbidden_manager)
+        root = await CompositionRoot.open_plan(
+            plan,
+            run_id="composition-test-run",
+            runtime_bundle_factory=lambda compiled, *, run_id: bundle,
+            registry_factory=lambda: _TraceRegistry(trace, {}),
+            output_policy=policy,
+        )
+        try:
+            assert root.snapshot.state is ApplicationState.NEW
+        finally:
+            await root.close(timeout=1.0)
+            policy.close()
 
     asyncio.run(scenario())

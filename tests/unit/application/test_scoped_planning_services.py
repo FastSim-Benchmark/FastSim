@@ -1044,7 +1044,24 @@ def test_exact_v2_eleven_service_catalog_is_fully_consumable(tmp_path) -> None:
         payload = b"exact-eleven-service-catalog"
         artifact.write_bytes(payload)
         digest = hashlib.sha256(payload).hexdigest()
-        requested = sorted(PLUGIN_PUBLIC_SERVICE_KEYS)
+        # Keep this gate scoped to the original role-neutral v2 catalog.  New
+        # public services may be role-restricted (for example run.output is
+        # data_consumer-only), so PLUGIN_PUBLIC_SERVICE_KEYS is intentionally
+        # not equivalent to "grant every key to one interface plugin".
+        expected_ids = {
+            "artifact.read": "fastsim.artifact.read@1",
+            "control": "fastsim.control@1",
+            "control.targets": "fastsim.control.targets@1",
+            "event.publish": "fastsim.event.publish@1",
+            "frame.query": "fastsim.frame.query@3",
+            "observations": "fastsim.observations@1",
+            "planning.capture": "fastsim.planning.capture@1",
+            "run.info": "fastsim.run.info@1",
+            "scenario.read": "fastsim.scenario.read@1",
+            "scene.geometry": "fastsim.scene.geometry@2",
+            "scene.query": "fastsim.scene.query@3",
+        }
+        requested = sorted(expected_ids)
         plugin = _plugin(
             "plugin://example/all-services",
             role="interface",
@@ -1076,20 +1093,8 @@ def test_exact_v2_eleven_service_catalog_is_fully_consumable(tmp_path) -> None:
         )
         try:
             services = broker.grant(PluginBinding.from_plan(plan, "all_services"))
-            assert frozenset(services) == PLUGIN_PUBLIC_SERVICE_KEYS
-            expected_ids = {
-                "artifact.read": "fastsim.artifact.read@1",
-                "control": "fastsim.control@1",
-                "control.targets": "fastsim.control.targets@1",
-                "event.publish": "fastsim.event.publish@1",
-                "frame.query": "fastsim.frame.query@3",
-                "observations": "fastsim.observations@1",
-                "planning.capture": "fastsim.planning.capture@1",
-                "run.info": "fastsim.run.info@1",
-                "scenario.read": "fastsim.scenario.read@1",
-                "scene.geometry": "fastsim.scene.geometry@2",
-                "scene.query": "fastsim.scene.query@3",
-            }
+            assert frozenset(services) == frozenset(expected_ids)
+            assert frozenset(expected_ids) < PLUGIN_PUBLIC_SERVICE_KEYS
             assert {key: services.require(key).service_id for key in services} == expected_ids
 
             resolved = await services.require("artifact.read").resolve("policy")

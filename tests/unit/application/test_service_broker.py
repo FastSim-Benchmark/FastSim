@@ -19,6 +19,7 @@ from fastsim.api import (
     ControlControllerExecutionDescriptor,
     EventPublishService,
     PublishedPluginEvent,
+    RunOutputPolicy,
     RunInfoService,
     ScenarioReadError,
     ScenarioReadErrorCode,
@@ -31,6 +32,7 @@ from fastsim.api import (
     ScopedObservationSubscription,
 )
 from fastsim.api.services import ScopedControlTargetService
+from fastsim.application.output import RunOutputManager
 from fastsim.application.services import ServiceBroker
 from fastsim.control import (
     ActuatorResource,
@@ -1634,3 +1636,45 @@ def test_requesting_scenario_service_without_any_declared_input_fails_closed() -
 
     with pytest.raises(PluginServiceAccessError, match="cannot create an empty Scenario-section grant"):
         broker.grant(PluginBinding.from_plan(plan, "subject"))
+
+
+def test_run_output_is_data_consumer_only_and_requires_injected_policy(tmp_path) -> None:
+    record_plan = _plan(
+        {
+            "record": _plugin(
+                "plugin://example/record",
+                role="data_consumer",
+                services=["run.output"],
+            )
+        }
+    )
+    binding = PluginBinding.from_plan(record_plan, "record")
+    broker, _, _ = _broker(record_plan)
+    with pytest.raises(PluginServiceAccessError, match="trusted deployment output policy"):
+        broker.grant(binding)
+
+    policy = RunOutputPolicy(tmp_path)
+    manager = RunOutputManager(policy, run_id="run-1", run_name="broker-test")
+    broker, _, _ = _broker(record_plan, output_manager=manager)
+    assert broker.grant(binding).require("run.output").service_id == "fastsim.run.output@1"
+    asyncio.run(broker.close())
+    manager.close()
+    policy.close()
+
+    interface_plan = _plan(
+        {
+            "web": _plugin(
+                "plugin://example/web",
+                role="interface",
+                services=["run.output"],
+            )
+        }
+    )
+    policy = RunOutputPolicy(tmp_path)
+    manager = RunOutputManager(policy, run_id="run-1", run_name="broker-test")
+    broker, _, _ = _broker(interface_plan, output_manager=manager)
+    with pytest.raises(PluginServiceAccessError, match="only to data_consumer"):
+        broker.grant(PluginBinding.from_plan(interface_plan, "web"))
+    asyncio.run(broker.close())
+    manager.close()
+    policy.close()

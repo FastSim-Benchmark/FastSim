@@ -7,6 +7,7 @@ import contextvars
 import math
 import re
 import threading
+import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Mapping
@@ -16,6 +17,7 @@ from enum import StrEnum
 from typing import Protocol
 
 from fastsim.api.authority import ApplicationAuthority, normalize_application_authority
+from fastsim.api.output import RUN_OUTPUT_SERVICE_KEY, RunOutputPolicy
 from fastsim.api.services import PublishedPluginEvent
 from fastsim.api.snapshots import (
     ApplicationFailureRecord,
@@ -56,6 +58,7 @@ from .ownership import (
     CleanupOrder,
     OwnershipLedger,
 )
+from .output import RunOutputManager
 from .services import ApplicationServiceGrant, ServiceBroker
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -159,6 +162,7 @@ class _ServiceBrokerFactory(Protocol):
         planning_reads: PlanningReadProvider | None,
         application_enabled: bool = False,
         application_planning_reads: bool = False,
+        output_manager: RunOutputManager | None = None,
     ) -> _ServiceBroker: ...
 
 
@@ -194,6 +198,7 @@ class CompositionRoot:
         "_lifecycle_lock",
         "_loop",
         "_plan",
+        "_output_manager",
         "_public_state",
         "_run_id",
         "_runtime_event_subscription",
@@ -205,6 +210,7 @@ class CompositionRoot:
         "_supervisor_tasks",
         "_terminal_complete",
         "_terminal_failures",
+        "_terminal_deadline_ref",
         "_terminal_timeout",
         "_terminal_timeout_ref",
     )
@@ -220,14 +226,17 @@ class CompositionRoot:
         ledger: OwnershipLedger,
         host_factory: Callable[..., PluginHost],
         host_options: PluginHostOptions | None,
+        terminal_deadline_ref: list[float],
         terminal_timeout_ref: list[float | None],
         application_enabled: bool,
         application_planning_reads: bool,
         application_authority: ApplicationAuthority | None,
+        output_manager: RunOutputManager | None,
     ) -> None:
         self._loop = asyncio.get_running_loop()
         self._application_thread_id = threading.get_ident()
         self._plan = plan
+        self._output_manager = output_manager
         self._application_enabled = application_enabled
         self._application_planning_reads = application_planning_reads
         self._application_authority = application_authority
@@ -249,6 +258,7 @@ class CompositionRoot:
         self._failures: deque[ApplicationFailureRecord] = deque(maxlen=_FAILURE_LIMIT)
         self._stop_reason = PluginStopReason.RUNTIME_STOPPED
         self._terminal_timeout: float | None = None
+        self._terminal_deadline_ref = terminal_deadline_ref
         self._terminal_timeout_ref = terminal_timeout_ref
         self._terminal_failures: tuple[ApplicationFailureRecord, ...] = ()
         self._terminal_complete = False
@@ -270,6 +280,7 @@ class CompositionRoot:
         application_enabled: bool = False,
         application_planning_reads: bool = False,
         application_authority: ApplicationAuthority | str | None = None,
+        output_policy: RunOutputPolicy | None = None,
     ) -> CompositionRoot:
         """Preflight one immutable Plan without opening a native simulator."""
 
@@ -295,6 +306,11 @@ class CompositionRoot:
             if application_authority is not None:
                 raise ValueError("application_authority requires application_enabled=True")
             canonical_application_authority = None
+        if output_policy is not None and type(output_policy) is not RunOutputPolicy:
+            raise TypeError("output_policy must be an exact RunOutputPolicy or None")
+        output_demanded = _plan_requests_output(plan)
+        if output_demanded and output_policy is None:
+            raise ValueError("run.output requires a trusted deployment RunOutputPolicy")
 
         ledger = OwnershipLedger()
         bundle_error: BaseException | None = None
@@ -321,6 +337,7 @@ class CompositionRoot:
         assert bundle is not None
 
         terminal_timeout: list[float | None] = [None]
+        terminal_deadline: list[float] = [math.inf]
         try:
             bundle_close = bundle.close
         except BaseException:
@@ -330,6 +347,29 @@ class CompositionRoot:
                 "runtime_bundle.close",
                 CleanupOrder.RUNTIME_BUNDLE_CLOSE,
                 lambda: bundle_close(timeout=terminal_timeout[0]),
+            )
+
+        output_manager: RunOutputManager | None = None
+        if output_demanded:
+            assert output_policy is not None
+            try:
+                output_manager = RunOutputManager(
+                    output_policy,
+                    run_id=canonical_run_id,
+                    run_name=plan.name,
+                )
+            except BaseException as error:
+                primary = ApplicationFailureRecord.from_exception(
+                    error,
+                    operation="compose.run_output",
+                    fatal=True,
+                )
+                cleanup = await ledger.close_all()
+                raise ApplicationLifecycleError("open_plan", (primary, *cleanup)) from None
+            ledger.register(
+                "run_output.close",
+                CleanupOrder.BROKER_CLOSE,
+                lambda: output_manager.close(deadline=terminal_deadline[0]),
             )
 
         try:
@@ -349,10 +389,12 @@ class CompositionRoot:
                 ledger=ledger,
                 host_factory=host_factory,
                 host_options=host_options,
+                terminal_deadline_ref=terminal_deadline,
                 terminal_timeout_ref=terminal_timeout,
                 application_enabled=application_enabled,
                 application_planning_reads=application_planning_reads,
                 application_authority=canonical_application_authority,
+                output_manager=output_manager,
             )
             root._start_runtime_monitor()
             return root
@@ -597,20 +639,28 @@ class CompositionRoot:
                 demanded=demanded,
             )
             if self._application_enabled:
+                broker_options: dict[str, object] = {
+                    "planning_reads": planning_reads,
+                    "application_enabled": True,
+                    "application_planning_reads": self._application_planning_reads,
+                }
+                if self._output_manager is not None:
+                    broker_options["output_manager"] = self._output_manager
                 broker = self._broker_factory(
                     self._plan,
                     self._bundle.runtime,
                     self._bundle.control,
-                    planning_reads=planning_reads,
-                    application_enabled=True,
-                    application_planning_reads=self._application_planning_reads,
+                    **broker_options,
                 )
             else:
+                broker_options = {"planning_reads": planning_reads}
+                if self._output_manager is not None:
+                    broker_options["output_manager"] = self._output_manager
                 broker = self._broker_factory(
                     self._plan,
                     self._bundle.runtime,
                     self._bundle.control,
-                    planning_reads=planning_reads,
+                    **broker_options,
                 )
             _validate_broker(
                 broker,
@@ -766,6 +816,7 @@ class CompositionRoot:
             return self._terminal_failures
         self._terminal_timeout = timeout
         self._terminal_timeout_ref[0] = timeout
+        self._terminal_deadline_ref[0] = math.inf if timeout is None else time.monotonic() + timeout
         failures = await self._ledger.close_all()
         self._terminal_complete = True
         self._terminal_failures = failures
@@ -1098,6 +1149,21 @@ class CompositionRoot:
         return CompositionStateError(
             f"application {operation} is invalid while composition state is {self._internal_state.value}"
         )
+
+
+def _plan_requests_output(plan: ExecutionPlan) -> bool:
+    for instance, record in plan.plugins.items():
+        if not isinstance(record, Mapping):
+            raise ValueError(f"compiled plugin {instance!r} is not a mapping")
+        access = record.get("access")
+        if not isinstance(access, Mapping):
+            raise ValueError(f"compiled plugin {instance!r} has no immutable access mapping")
+        services = access.get("services")
+        if not isinstance(services, tuple) or any(type(item) is not str for item in services):
+            raise ValueError(f"compiled plugin {instance!r} has malformed service access")
+        if RUN_OUTPUT_SERVICE_KEY in services:
+            return True
+    return False
 
 
 def _validate_plan(plan: object) -> None:
