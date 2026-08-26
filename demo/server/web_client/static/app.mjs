@@ -1,3 +1,27 @@
+import {
+  MEDIA_SIGNAL_SCHEMA,
+  REALTIME_CHANNELS,
+  REALTIME_SCHEMA,
+  RUN_SCOPED_CHANNELS,
+  RealtimeMediaClient,
+  RealtimeSessionClient,
+  chooseTransportPlan,
+  normalizeTransportCapabilities,
+} from "./realtime.mjs";
+
+export {
+  RealtimeMediaClient,
+  RealtimeSessionClient,
+  RealtimeStreamStore,
+  applyJsonPatch,
+  buildRealtimeTicketRequest,
+  buildWebSocketUrl,
+  chooseTransportPlan,
+  normalizeRealtimeTicket,
+  normalizeTransportCapabilities,
+  reconnectDelayMs,
+} from "./realtime.mjs";
+
 const TERMINAL_OPERATION_STATES = new Set(["succeeded", "failed", "cancelled"]);
 const ACTIVE_OPERATION_STATES = new Set(["queued", "running", "cancellation_requested"]);
 const DATA_READY_LIFECYCLE_STATES = new Set(["prepared", "running", "paused"]);
@@ -1213,6 +1237,20 @@ const runtime = {
   lifecycle: "cold",
   allowedLifecycleActions: null,
   capabilities: null,
+  transportDiscovery: null,
+  transportPlan: null,
+  realtimeSession: null,
+  realtimeSubscriptions: new Map(),
+  realtimeRequestChannels: new Map(),
+  realtimeEnvelopeQueue: Promise.resolve(),
+  realtimeGeneration: 0,
+  realtimeOperations: new Map(),
+  realtimeOperationWaiters: new Map(),
+  mediaClient: null,
+  mediaState: "idle",
+  mediaMetadata: new Map(),
+  webRtcStreams: new Map(),
+  clientId: null,
   targets: [],
   sceneCatalog: null,
   sceneState: null,
@@ -1225,6 +1263,7 @@ const runtime = {
   cameraTiles: new Map(),
   cameraDiscoveryGeneration: 0,
   logCursor: 0,
+  realtimeLogSequences: new Set(),
   logDisplayGeneration: 0,
   logsSupported: null,
   pollCounter: 0,
@@ -1250,12 +1289,14 @@ let pollingLanes = null;
 runtime.lifecycleDataGate = new LifecycleDataGate({
   pauseData: () => {
     stopLifecycleSensitivePolling();
+    syncMediaSelection();
     updateControlAvailability();
     updateLaunchAvailability();
   },
   resumeData: () => {
     ensureRunPolling();
     ensureDataPolling();
+    syncMediaSelection();
     updateControlAvailability();
     updateLaunchAvailability();
   },
@@ -1282,6 +1323,554 @@ function dataPlaneRuntimeSnapshot() {
     lifecycle: runtime.lifecycle,
     lifecycleBlocked: runtime.lifecycleDataGate.blocked,
   };
+}
+
+function realtimeActive() {
+  return runtime.realtimeSession?.state === "active";
+}
+
+function realtimeStateChannelActive() {
+  return realtimeActive() && runtime.transportPlan?.realtime === true;
+}
+
+function snapshotCameraActive() {
+  return runtime.transportPlan?.media === "snapshot";
+}
+
+function newWebClientId() {
+  const suffix = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  return `web-client-${suffix}`;
+}
+
+function renderTransportState(label, kind, detail = "") {
+  const state = byId("transportState");
+  if (state) badge(state, label, kind);
+  const copy = byId("transportDetail");
+  if (copy) copy.textContent = detail;
+}
+
+function renderTransportWarning(warning = null, installHint = "") {
+  const panel = byId("transportWarning");
+  if (!panel) return;
+  panel.hidden = warning === null;
+  byId("transportWarningText").textContent = warning
+    ? `${warning.code}: ${warning.message}`
+    : "";
+  const hint = byId("transportInstallHint");
+  hint.hidden = !installHint;
+  hint.textContent = installHint;
+}
+
+function mediaCameraRequests({ includeHidden = false } = {}) {
+  if (!includeHidden && document.hidden) return [];
+  if (!byId("cameraEnabled").checked) return [];
+  if (runtime.lifecycleDataGate.blocked) return [];
+  const selected = new Set(selectedCameraRequestIds(runtime.cameras, runtime.selectedCameraIds));
+  return runtime.cameras
+    .filter((camera) => selected.has(camera.entityId))
+    .slice(0, runtime.transportDiscovery?.media.maxCameras ?? 8)
+    .map((camera) => ({
+      entityId: camera.entityId,
+      maxFps: clampRate(byId("cameraRate").value, 1, 60, 30),
+      maxWidth: camera.width ?? 1280,
+      maxHeight: camera.height ?? 720,
+      targetBitrateKbps: 4000,
+    }));
+}
+
+function syncMediaSelection() {
+  if (
+    !realtimeActive() || runtime.transportPlan?.media !== "webrtc" ||
+    !Number.isSafeInteger(runtime.realtimeGeneration) || runtime.realtimeGeneration <= 0
+  ) return;
+  const cameras = mediaCameraRequests();
+  if (!runtime.mediaClient.opened && cameras.length === 0) return;
+  if (runtime.mediaClient.generation !== runtime.realtimeGeneration) {
+    runtime.mediaClient.start(
+      runtime.realtimeGeneration,
+      cameras,
+      runtime.transportDiscovery.media.codecs,
+    );
+  } else runtime.mediaClient.updateCameras(runtime.realtimeGeneration, cameras);
+}
+
+function installMediaStream(entityId, track, stream, descriptor) {
+  if (
+    descriptor.generation !== runtime.realtimeGeneration ||
+    !runtime.selectedCameraIds.has(entityId)
+  ) {
+    track?.stop?.();
+    return;
+  }
+  runtime.webRtcStreams.set(entityId, { track, stream, descriptor });
+  revokeCameraFrame(entityId);
+  runtime.cameraFrames.set(entityId, {
+    transport: "webrtc",
+    status: "Live",
+    kind: "online",
+    meta: `${descriptor.width}×${descriptor.height} WebRTC · generation ${descriptor.generation}`,
+    error: "",
+  });
+  updateCameraTile(entityId);
+  updateCameraSummary();
+}
+
+function removeMediaStream(entityId) {
+  runtime.webRtcStreams.delete(entityId);
+  const frame = runtime.cameraFrames.get(entityId);
+  if (frame?.transport === "webrtc") runtime.cameraFrames.delete(entityId);
+  updateCameraTile(entityId);
+  updateCameraSummary();
+}
+
+function applyCameraMetadata(metadata) {
+  const entityId = metadata?.entity_id;
+  if (
+    typeof entityId !== "string" || metadata.generation !== runtime.realtimeGeneration ||
+    !runtime.selectedCameraIds.has(entityId)
+  ) return;
+  runtime.mediaMetadata.set(entityId, metadata);
+  const frame = runtime.cameraFrames.get(entityId);
+  if (frame?.transport === "webrtc") {
+    frame.meta = `${metadata.width}×${metadata.height} WebRTC · generation ${metadata.generation} · tick ${metadata.tick}`;
+    updateCameraTile(entityId);
+  }
+}
+
+function handleMediaState(update) {
+  runtime.mediaState = update.state;
+  if (["active", "connected", "completed"].includes(update.state)) {
+    renderTransportState("WSS + WebRTC", "online", `${update.cameras ?? 0} camera track${update.cameras === 1 ? "" : "s"}`);
+    return;
+  }
+  if (["negotiating", "connecting", "checking", "new"].includes(update.state)) {
+    renderTransportState("Media negotiating", "warning", `${update.cameras ?? 0} selected cameras`);
+    return;
+  }
+  if (!["failed", "disconnected"].includes(update.state)) return;
+  const reason = Object.freeze({ code: "media_negotiation_failed", message: `WebRTC ${update.state}.` });
+  runtime.mediaClient?.close();
+  runtime.webRtcStreams.clear();
+  runtime.mediaMetadata.clear();
+  if (runtime.transportDiscovery?.media.requestedMode === "webrtc") {
+    renderTransportState("WebRTC error", "offline", `${reason.message} Retry media; snapshots are disabled by explicit mode.`);
+    renderTransportWarning(reason, runtime.transportPlan?.installHint ?? "");
+    resetCamera("WebRTC media failed. Retry after checking the Server media provider and network path.");
+  } else {
+    runtime.transportPlan = Object.freeze({ ...runtime.transportPlan, media: "snapshot", warning: reason, reason });
+    renderTransportState("WSS + snapshots", "warning", "State is realtime; cameras use compatibility snapshots.");
+    renderTransportWarning(reason, runtime.transportPlan.installHint ?? "");
+    ensureDataPolling();
+  }
+}
+
+function realtimeRequestId(prefix) {
+  const suffix = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  return `${prefix}-${suffix}`;
+}
+
+function subscriptionOptions(channel) {
+  if (channel === "state") return { max_hz: clampRate(byId("stateRate").value, 0.2, 10, 2), delta: true };
+  if (channel === "control_state") return { max_hz: 20, delta: true };
+  if (channel === "scene") return { max_hz: Math.min(30, clampRate(byId("stateRate").value, 0.2, 10, 2)), delta: true };
+  if (channel === "plugin") return { delta: true };
+  return { delta: true };
+}
+
+function openRealtimeSubscription(channel, generation = runtime.realtimeGeneration) {
+  if (!realtimeActive() || !runtime.transportDiscovery.realtime.channels.includes(channel)) return;
+  if (runtime.realtimeSubscriptions.has(channel)) return;
+  if (RUN_SCOPED_CHANNELS.has(channel) && (!Number.isSafeInteger(generation) || generation <= 0)) return;
+  const requestId = realtimeRequestId(`subscribe-${channel.replaceAll("_", "-")}`);
+  runtime.realtimeRequestChannels.set(requestId, { channel, generation });
+  const envelope = {
+    schema: REALTIME_SCHEMA,
+    type: "subscription.open",
+    request_id: requestId,
+    channel,
+    options: subscriptionOptions(channel),
+  };
+  if (RUN_SCOPED_CHANNELS.has(channel)) envelope.expected_generation = generation;
+  runtime.realtimeSession.send(envelope);
+}
+
+function closeRealtimeSubscription(channel) {
+  const subscription = runtime.realtimeSubscriptions.get(channel);
+  runtime.realtimeSubscriptions.delete(channel);
+  if (subscription && realtimeActive()) {
+    runtime.realtimeSession.send({
+      schema: REALTIME_SCHEMA,
+      type: "subscription.close",
+      request_id: realtimeRequestId(`unsubscribe-${channel.replaceAll("_", "-")}`),
+      subscription_id: subscription.id,
+    });
+  }
+}
+
+function subscribeRealtimeChannels(generation) {
+  for (const channel of ["run", "operation", "log"]) openRealtimeSubscription(channel, generation);
+  if (Number.isSafeInteger(generation) && generation > 0) {
+    for (const channel of ["state", "scene", "control_state", "plugin"]) {
+      openRealtimeSubscription(channel, generation);
+    }
+  }
+}
+
+function replaceRunScopedSubscriptions(generation) {
+  for (const channel of RUN_SCOPED_CHANNELS) closeRealtimeSubscription(channel);
+  runtime.realtimeGeneration = Number.isSafeInteger(generation) && generation > 0 ? generation : 0;
+  runtime.mediaClient?.close();
+  runtime.webRtcStreams.clear();
+  runtime.mediaMetadata.clear();
+  if (runtime.realtimeGeneration > 0) {
+    for (const channel of RUN_SCOPED_CHANNELS) openRealtimeSubscription(channel, runtime.realtimeGeneration);
+  }
+}
+
+function streamChannel(stream) {
+  if (stream === "run" || stream === "state" || stream === "control_state" || stream === "operation" || stream === "log") return stream;
+  if (stream.startsWith("scene/")) return "scene";
+  if (stream.startsWith("plugin/")) return "plugin";
+  return null;
+}
+
+function expectedStreamGeneration(stream) {
+  const channel = streamChannel(stream);
+  return channel && RUN_SCOPED_CHANNELS.has(channel) ? runtime.realtimeGeneration : 0;
+}
+
+function applyRealtimeLaunchAndRun(value) {
+  if (!value?.launch) return;
+  const status = normalizeLaunchStatus(value.launch);
+  const previousStatus = runtime.launchStatus;
+  const generationChanged = previousStatus?.generation !== status.generation;
+  const preserved = {
+    capabilities: runtime.capabilities,
+    discovery: runtime.transportDiscovery,
+    plan: runtime.transportPlan,
+  };
+  if (launchTransitionRequiresRunReset(previousStatus, status)) {
+    clearSimulationView(status.slotState === "idle"
+      ? "The remote Run closed. Launch another configuration when ready."
+      : `The remote Run changed to generation ${status.generation}; stale data and media were cleared.`);
+    runtime.capabilities = preserved.capabilities;
+    runtime.transportDiscovery = preserved.discovery;
+    runtime.transportPlan = preserved.plan;
+  }
+  runtime.launchStatus = status;
+  runtime.launchSlotState = status.slotState;
+  runtime.launchDiscoveryError = "";
+  if (generationChanged) {
+    switchDisplayedLogGeneration(status.generation);
+    runtime.pluginEvents = [];
+    runtime.pluginGeneration = status.generation;
+    resetArtifactPreview();
+    replaceRunScopedSubscriptions(status.slotState === "active" ? status.generation : 0);
+  }
+  if (status.slotState === "active" && value.run) {
+    runtime.applicationOpened = value.run.application_opened === true || value.run.lifecycle_state !== "cold";
+    renderRun(value.run);
+  } else {
+    runtime.applicationOpened = false;
+    runtime.lifecycle = "cold";
+    byId("lifecycle").textContent = "cold";
+  }
+  renderLaunchSources();
+  renderLaunchPresentation();
+  updateLaunchAvailability();
+  updateControlAvailability();
+  updateArtifactAvailability();
+  if (dataPlanePollingAllowed(dataPlaneRuntimeSnapshot())) {
+    if (snapshotCameraActive()) ensureDataPolling();
+    else syncMediaSelection();
+  }
+}
+
+function refreshRealtimeCameraDiscovery() {
+  const previousCameraIds = runtime.cameras.map((camera) => camera.entityId);
+  runtime.cameras = discoverCameraEntities(runtime.sceneCatalog, runtime.scenarioScene);
+  runtime.selectedCameraIds = new Set(reconcileCameraSelection(
+    runtime.cameras,
+    runtime.selectedCameraIds,
+    previousCameraIds,
+  ));
+  runtime.cameraDiscoveryGeneration = runtime.realtimeGeneration;
+  renderCameraPicker();
+  renderCameraTiles();
+  if (snapshotCameraActive()) ensureDataPolling();
+  else syncMediaSelection();
+}
+
+function applyRealtimeOperation(value) {
+  const incoming = Array.isArray(value?.operations)
+    ? value.operations
+    : value?.operation
+      ? [value.operation]
+      : [];
+  for (const operation of incoming) {
+    if (typeof operation?.operation_id === "string") {
+      runtime.realtimeOperations.set(operation.operation_id, operation);
+      if (TERMINAL_OPERATION_STATES.has(operation.state)) {
+        const waiter = runtime.realtimeOperationWaiters.get(operation.operation_id);
+        if (waiter) {
+          runtime.realtimeOperationWaiters.delete(operation.operation_id);
+          waiter.resolve(operation);
+        }
+      }
+    }
+  }
+  const operations = [...runtime.realtimeOperations.values()].slice(-200).reverse();
+  runtime.lifecycleDataGate.syncOperations(operations, runtime.connectionGeneration);
+  renderOperations(operations);
+}
+
+function applyRealtimePlugin(stream, value) {
+  if (stream === "plugin/status") {
+    const host = value?.status ?? value;
+    const diagnostics = normalizePluginDiagnostics({ status: host }, (host?.instances ?? []).map((status) => ({ status })), {});
+    runtime.lastPluginHost = host;
+    runtime.lastPluginInstances = [...diagnostics.statuses];
+    byId("pluginHostState").textContent = host?.state ?? "unavailable";
+    byId("pluginCount").textContent = `${runtime.lastPluginInstances.length} instances`;
+    renderPluginDiagnostics(diagnostics.failures);
+  } else if (stream === "plugin/event") {
+    const incoming = Array.isArray(value?.events)
+      ? value.events
+      : value?.event
+        ? [value.event]
+        : Number.isSafeInteger(value?.sequence)
+          ? [value]
+          : [];
+    const bySequence = new Map(runtime.pluginEvents.map((event) => [event.sequence, event]));
+    for (const event of incoming) {
+      if (Number.isSafeInteger(event?.sequence) && event.sequence > 0) bySequence.set(event.sequence, event);
+    }
+    runtime.pluginEvents = [...bySequence.values()].sort((left, right) => left.sequence - right.sequence).slice(-200);
+    const diagnostics = normalizePluginDiagnostics({ status: runtime.lastPluginHost }, [], {});
+    renderPluginDiagnostics(diagnostics.failures);
+  }
+}
+
+function applyRealtimeLog(value) {
+  if (value?.schema === "fastsim-log-page/1") {
+    const page = normalizeServerLogPage(value, runtime.logCursor);
+    if (page.droppedBefore) appendLogDropNotice(page.oldestSequence);
+    for (const entry of page.entries) {
+      if (runtime.realtimeLogSequences.has(entry.sequence)) continue;
+      rememberRealtimeLogSequence(entry.sequence);
+      appendServerLogEntry(entry);
+    }
+    runtime.logCursor = page.nextAfterSequence;
+    return;
+  }
+  const entry = value?.entry ?? value;
+  if (entry && typeof entry === "object") {
+    if (Number.isSafeInteger(entry.sequence) && runtime.realtimeLogSequences.has(entry.sequence)) return;
+    if (Number.isSafeInteger(entry.sequence)) rememberRealtimeLogSequence(entry.sequence);
+    appendServerLogEntry({
+      sequence: entry.sequence ?? 0,
+      timestamp: entry.timestamp ?? Date.now() / 1000,
+      level: SERVER_LOG_LEVELS.has(entry.level) ? entry.level : "info",
+      source: String(entry.source ?? "server").slice(0, 128),
+      event: String(entry.event ?? "log").slice(0, 128),
+      message: String(entry.message ?? "").slice(0, 1024),
+      generation: entry.generation ?? null,
+    });
+  }
+}
+
+function rememberRealtimeLogSequence(sequence) {
+  runtime.realtimeLogSequences.add(sequence);
+  while (runtime.realtimeLogSequences.size > 4096) {
+    runtime.realtimeLogSequences.delete(runtime.realtimeLogSequences.values().next().value);
+  }
+}
+
+function renderRealtimeStream(stream, value) {
+  if (stream === "run") applyRealtimeLaunchAndRun(value);
+  else if (stream === "state") renderState(value);
+  else if (stream === "control_state") {
+    runtime.controlState = value;
+    renderControlState();
+  } else if (stream === "scene/scenario") {
+    runtime.scenarioScene = value;
+    refreshRealtimeCameraDiscovery();
+  } else if (stream === "scene/catalog") {
+    runtime.sceneCatalog = value;
+    refreshRealtimeCameraDiscovery();
+    if (runtime.sceneState) renderScene();
+  } else if (stream === "scene/state") {
+    runtime.sceneState = value;
+    renderScene();
+  } else if (stream.startsWith("plugin/")) applyRealtimePlugin(stream, value);
+  else if (stream === "operation") applyRealtimeOperation(value);
+  else if (stream === "log") applyRealtimeLog(value);
+}
+
+async function handleRealtimeEnvelope(envelope) {
+  if (envelope.schema === MEDIA_SIGNAL_SCHEMA) {
+    try { await runtime.mediaClient.handleSignal(envelope); } catch (error) {
+      handleMediaState({ state: "failed" });
+      appendEvent(`WebRTC signaling failed: ${error.message}`, "error");
+    }
+    return;
+  }
+  if (envelope.type === "subscription.accepted") {
+    const pending = runtime.realtimeRequestChannels.get(envelope.request_id);
+    if (!pending) return;
+    runtime.realtimeRequestChannels.delete(envelope.request_id);
+    runtime.realtimeSubscriptions.set(pending.channel, {
+      id: envelope.subscription_id,
+      generation: pending.generation,
+      streams: envelope.streams ?? [],
+    });
+    return;
+  }
+  if (envelope.type === "subscription.ended") {
+    for (const [channel, subscription] of runtime.realtimeSubscriptions) {
+      if (subscription.id === envelope.subscription_id) runtime.realtimeSubscriptions.delete(channel);
+    }
+    return;
+  }
+  if (envelope.type === "stream.reset") {
+    runtime.realtimeSession.store.reset(envelope.stream);
+    return;
+  }
+  if (["stream.snapshot", "stream.delta"].includes(envelope.type)) {
+    const result = runtime.realtimeSession.store.apply(envelope, expectedStreamGeneration(envelope.stream));
+    if (result.status === "resync") {
+      runtime.realtimeSession.send({
+        schema: REALTIME_SCHEMA,
+        type: "stream.resync",
+        request_id: realtimeRequestId("resync"),
+        stream: result.stream,
+        known_revision: result.knownRevision,
+      });
+    } else if (result.status === "applied") renderRealtimeStream(result.stream, result.value);
+    return;
+  }
+  if (envelope.type === "generation.changed") {
+    replaceRunScopedSubscriptions(envelope.generation);
+    return;
+  }
+  if (envelope.type === "error") {
+    const message = `${envelope.error?.code ?? "realtime_error"}: ${envelope.error?.message ?? "Realtime request failed"}`;
+    appendEvent(message, "error");
+    if (["media_provider_unavailable", "media_negotiation_failed", "webrtc_extra_missing"].includes(envelope.error?.code)) {
+      handleMediaState({ state: "failed" });
+    }
+  }
+}
+
+function handleRealtimeSessionState(update) {
+  if (update.state === "active") {
+    stopAllPolling();
+    runtime.realtimeSubscriptions.clear();
+    runtime.realtimeRequestChannels.clear();
+    runtime.realtimeGeneration = update.detail?.slotGeneration ?? 0;
+    renderTransportState(
+      runtime.transportPlan?.media === "webrtc" ? "WSS connected" : "WSS + snapshots",
+      "online",
+      `Session ${String(update.detail?.id ?? "").slice(0, 12) || "active"}`,
+    );
+    subscribeRealtimeChannels(runtime.realtimeGeneration);
+    if (
+      runtime.transportPlan?.media === "webrtc" &&
+      runtime.launchStatus?.generation === runtime.realtimeGeneration
+    ) syncMediaSelection();
+    else ensureDataPolling();
+  } else if (update.state === "reconnecting" || update.state === "reconnect-failed") {
+    runtime.mediaClient?.close({ signal: false });
+    renderTransportState("WSS reconnecting", "warning", update.detail?.message ?? `Retry in ${update.detail?.delayMs ?? 0} ms`);
+  } else if (["ticketing", "socket-opening", "authenticating"].includes(update.state)) {
+    renderTransportState("Opening WSS", "warning", update.state.replaceAll("-", " "));
+  }
+}
+
+function stopRealtimeTransport() {
+  runtime.mediaClient?.close();
+  runtime.realtimeSession?.stop();
+  runtime.mediaClient = null;
+  runtime.realtimeSession = null;
+  runtime.realtimeSubscriptions.clear();
+  runtime.realtimeRequestChannels.clear();
+  for (const waiter of runtime.realtimeOperationWaiters.values()) waiter.resolve(null);
+  runtime.realtimeOperationWaiters.clear();
+  runtime.realtimeGeneration = 0;
+  runtime.webRtcStreams.clear();
+  runtime.mediaMetadata.clear();
+}
+
+async function startRealtimeTransport() {
+  const discovery = runtime.transportDiscovery;
+  runtime.clientId ??= newWebClientId();
+  const session = new RealtimeSessionClient({
+    baseUrl: runtime.backendBaseUrl,
+    restClient: runtime.client,
+    clientId: runtime.clientId,
+    onState: handleRealtimeSessionState,
+    onEnvelope: (envelope) => {
+      runtime.realtimeEnvelopeQueue = runtime.realtimeEnvelopeQueue
+        .then(() => handleRealtimeEnvelope(envelope))
+        .catch((error) => appendEvent(`Realtime message rejected: ${error.message}`, "error"));
+    },
+  });
+  const media = new RealtimeMediaClient({
+    sendSignal: (envelope) => session.send(envelope),
+    onState: handleMediaState,
+    onTrack: installMediaStream,
+    onTrackEnded: removeMediaStream,
+    onMetadata: applyCameraMetadata,
+  });
+  runtime.realtimeSession = session;
+  runtime.mediaClient = media;
+  await session.start(discovery.realtime);
+}
+
+async function discoverTransport() {
+  const capabilities = await jsonGet("/api/v1/capabilities");
+  runtime.capabilities = capabilities;
+  runtime.transportDiscovery = normalizeTransportCapabilities(capabilities);
+  runtime.transportPlan = chooseTransportPlan(runtime.transportDiscovery);
+  renderTransportWarning(runtime.transportPlan.warning, runtime.transportPlan.installHint);
+  if (runtime.transportPlan.fatal) {
+    const reason = runtime.transportPlan.reason;
+    renderTransportState("Transport unavailable", "offline", `${reason.code}: ${reason.message}`);
+    renderTransportWarning(reason, runtime.transportPlan.installHint);
+    resetCamera(runtime.transportPlan.installHint
+      ? `${reason.message} Install with: ${runtime.transportPlan.installHint}`
+      : reason.message);
+    return false;
+  }
+  if (runtime.transportPlan.realtime) {
+    try {
+      await startRealtimeTransport();
+      return true;
+    } catch (error) {
+      stopRealtimeTransport();
+      const reason = Object.freeze({ code: "realtime_unavailable", message: error.message });
+      if (runtime.transportDiscovery.media.requestedMode === "webrtc") {
+        runtime.transportPlan = Object.freeze({ ...runtime.transportPlan, fatal: true, media: "unavailable", reason });
+        renderTransportState("WSS unavailable", "offline", error.message);
+        renderTransportWarning(reason, runtime.transportPlan.installHint);
+        resetCamera("Realtime session failed; explicit WebRTC mode forbids snapshot fallback.");
+        return false;
+      }
+      const snapshotReady = runtime.transportDiscovery.media.snapshot.jpeg;
+      runtime.transportPlan = Object.freeze({
+        ...runtime.transportPlan,
+        realtime: false,
+        media: snapshotReady ? "snapshot" : "unavailable",
+        fatal: !snapshotReady,
+        warning: reason,
+        reason,
+      });
+      renderTransportWarning(reason, runtime.transportPlan.installHint);
+      if (!snapshotReady) return false;
+    }
+  }
+  renderTransportState("REST compatibility", "warning", "Periodic state and snapshot transport are active.");
+  return false;
 }
 
 function getPollingLanes() {
@@ -1571,11 +2160,11 @@ function clearSimulationView(message = "Connect to a FastSim Server to receive s
   runtime.artifacts = [];
   runtime.artifactGeneration = 0;
   byId("runName").textContent = "—";
-  byId("backend").textContent = "backend —";
+  byId("backend").textContent = "—";
   byId("lifecycle").textContent = "cold";
   byId("runId").textContent = "Run ID —";
   byId("tick").textContent = "—";
-  byId("simTime").textContent = "sim time —";
+  byId("simTime").textContent = "—";
   byId("fps").textContent = "—";
   byId("rtf").textContent = "—";
   byId("rawState").textContent = "—";
@@ -1616,7 +2205,7 @@ async function pollConnection(ticket = null) {
     badge(byId("readyState"), healthPresentation.readyLabel, healthPresentation.readyKind);
     badge(byId("connectionBadge"), healthPresentation.connectionLabel, healthPresentation.connectionKind);
     updateControlAvailability();
-    if (pollingLanes?.connection.active) ensureControlPlanePolling();
+    if (!realtimeStateChannelActive() && pollingLanes?.connection.active) ensureControlPlanePolling();
     if (dataPlanePollingAllowed(dataPlaneRuntimeSnapshot())) ensureDataPolling();
     else stopDataPolling();
   } catch (error) {
@@ -1770,7 +2359,7 @@ function renderRun(run) {
     : null;
   byId("lifecycle").textContent = runtime.lifecycle;
   byId("runName").textContent = run.name ?? "Run";
-  byId("backend").textContent = `backend ${run.backend ?? "—"}`;
+  byId("backend").textContent = run.backend ?? "—";
   byId("runId").textContent = `Run ID ${run.run_id ?? "—"}`;
   updateControlAvailability();
 }
@@ -1785,9 +2374,12 @@ function renderState(payload) {
   const performance = computePerformance(runtime.previousClock, clock, performanceNow());
   runtime.previousClock = performance.sample;
   byId("tick").textContent = String(clock.tick);
-  byId("simTime").textContent = `sim time ${clock.simTime.toFixed(3)} s`;
+  byId("simTime").textContent = `${clock.simTime.toFixed(3)} s`;
   byId("fps").textContent = performance.tickFps === null ? "—" : performance.tickFps.toFixed(1);
   byId("rtf").textContent = performance.realTimeFactor === null ? "—" : `${performance.realTimeFactor.toFixed(2)}×`;
+  if (realtimeStateChannelActive() && runtime.targets.length === 0) {
+    void ensureCapabilitiesAndTargets().catch((error) => appendEvent(`Control discovery: ${error.message}`, "error"));
+  }
 }
 
 function renderControlState() {
@@ -2029,10 +2621,10 @@ async function launchRun() {
     const operation = await watchOperation(submitted.operation_id, connectionGeneration);
     if (operation !== null && connectionCurrent(connectionGeneration)) {
       reachedTerminal = true;
-      await pollLaunchStatus(null, connectionGeneration);
+      if (!realtimeStateChannelActive()) await pollLaunchStatus(null, connectionGeneration);
       if (!connectionCurrent(connectionGeneration)) return;
       if (operation.state === "succeeded") {
-        if (runtime.launchSlotState === "active") await pollRunStatus(null, connectionGeneration);
+        if (!realtimeStateChannelActive() && runtime.launchSlotState === "active") await pollRunStatus(null, connectionGeneration);
       } else {
         runtime.launchSubmitError = `Run launch failed: ${operationFailureDetail(operation)}`;
       }
@@ -2091,8 +2683,10 @@ async function lifecycleAction(action) {
     acceptedKind = `lifecycle.${action}`;
     const operation = await watchOperation(submitted.operation_id, connectionGeneration);
     if (operation !== null && connectionCurrent(connectionGeneration)) {
-      await pollLaunchStatus(null, connectionGeneration);
-      if (runtime.launchSlotState === "active") await pollRunStatus(null, connectionGeneration);
+      if (!realtimeStateChannelActive()) {
+        await pollLaunchStatus(null, connectionGeneration);
+        if (runtime.launchSlotState === "active") await pollRunStatus(null, connectionGeneration);
+      }
       reachedTerminal = true;
     }
   } catch (error) {
@@ -2110,6 +2704,13 @@ async function lifecycleAction(action) {
 }
 
 async function watchOperation(operationId, connectionGeneration = runtime.connectionGeneration) {
+  if (realtimeStateChannelActive()) {
+    const current = runtime.realtimeOperations.get(operationId);
+    if (current && TERMINAL_OPERATION_STATES.has(current.state)) return current;
+    return new Promise((resolve) => {
+      runtime.realtimeOperationWaiters.set(operationId, { resolve, connectionGeneration });
+    });
+  }
   while (connectionCurrent(connectionGeneration)) {
     if (document.hidden) {
       await delay(500);
@@ -2147,10 +2748,10 @@ async function pollOperations(ticket = null, connectionGeneration = runtime.conn
       runtime.lifecycleDataGate.remoteActive && !runtime.lifecycleDataGate.localActive &&
       !hasActiveLifecycleOperation(operations)
     ) {
-      await pollLaunchStatus(null, connectionGeneration);
+      if (!realtimeStateChannelActive()) await pollLaunchStatus(null, connectionGeneration);
       if (!ticketCurrent(ticket) || !connectionCurrent(connectionGeneration)) return;
       if (runtime.launchSlotState === "active") {
-        await pollRunStatus(null, connectionGeneration);
+        if (!realtimeStateChannelActive()) await pollRunStatus(null, connectionGeneration);
         if (!ticketCurrent(ticket) || !connectionCurrent(connectionGeneration)) return;
       }
     }
@@ -2571,7 +3172,8 @@ function renderCameraPicker() {
       else runtime.selectedCameraIds.delete(camera.entityId);
       renderCameraPicker();
       renderCameraTiles();
-      if (checkbox.checked && byId("cameraEnabled").checked) getPollingLanes().camera.trigger();
+      if (runtime.transportPlan?.media === "webrtc") syncMediaSelection();
+      else if (checkbox.checked && byId("cameraEnabled").checked) getPollingLanes().camera.trigger();
     });
     const copy = document.createElement("span");
     copy.textContent = camera.entityId;
@@ -2610,16 +3212,21 @@ function renderCameraTiles(message = null) {
     frameBox.className = "camera-tile-frame";
     const image = document.createElement("img");
     image.alt = `Real FastSim scene-camera frame from ${entityId}`;
+    const video = document.createElement("video");
+    video.autoplay = true;
+    video.muted = true;
+    video.playsInline = true;
+    video.setAttribute("aria-label", `Realtime FastSim scene-camera video from ${entityId}`);
     const tileMessage = document.createElement("span");
     tileMessage.className = "camera-tile-message";
-    tileMessage.textContent = message ?? (byId("cameraEnabled").checked ? "Waiting for frame…" : "Camera polling is disabled.");
-    frameBox.append(image, tileMessage);
+    tileMessage.textContent = message ?? (byId("cameraEnabled").checked ? "Waiting for frame…" : "Camera media is disabled.");
+    frameBox.append(image, video, tileMessage);
     const meta = document.createElement("div");
     meta.className = "camera-tile-meta";
     meta.textContent = camera?.width && camera?.height ? `${camera.width}×${camera.height} · no frame` : "No frame received";
     tile.append(header, frameBox, meta);
     grid.append(tile);
-    runtime.cameraTiles.set(entityId, { image, message: tileMessage, meta, status });
+    runtime.cameraTiles.set(entityId, { image, video, message: tileMessage, meta, status });
     updateCameraTile(entityId);
   }
   const placeholder = byId("cameraPlaceholder");
@@ -2634,28 +3241,68 @@ function updateCameraTile(entityId) {
   const tile = runtime.cameraTiles.get(entityId);
   if (!tile) return;
   const frame = runtime.cameraFrames.get(entityId);
+  const realtimeStream = runtime.webRtcStreams.get(entityId);
   tile.status.className = `camera-tile-status ${frame?.kind ?? ""}`.trim();
   tile.status.textContent = frame?.status ?? "Waiting";
-  if (frame?.url) {
+  if (frame?.transport === "webrtc" && realtimeStream) {
+    tile.image.removeAttribute("src");
+    tile.image.classList.remove("visible");
+    if (tile.video.srcObject !== realtimeStream.stream) tile.video.srcObject = realtimeStream.stream;
+    tile.video.classList.add("visible");
+    tile.message.hidden = true;
+    installVideoFrameMetrics(entityId, tile.video);
+  } else if (frame?.url) {
+    tile.video.srcObject = null;
+    tile.video.classList.remove("visible");
     tile.image.src = frame.url;
     tile.image.classList.add("visible");
     tile.message.hidden = true;
   } else {
+    tile.video.srcObject = null;
+    tile.video.classList.remove("visible");
     tile.image.removeAttribute("src");
     tile.image.classList.remove("visible");
     tile.message.hidden = false;
-    tile.message.textContent = frame?.error ?? (byId("cameraEnabled").checked ? "Waiting for frame…" : "Camera polling is disabled.");
+    tile.message.textContent = frame?.error ?? (byId("cameraEnabled").checked ? "Waiting for frame…" : "Camera media is disabled.");
   }
   tile.meta.textContent = frame?.error ?? frame?.meta ?? "No frame received";
 }
 
+function installVideoFrameMetrics(entityId, video) {
+  if (video.dataset.frameMetrics === "true") return;
+  video.dataset.frameMetrics = "true";
+  let count = 0;
+  let startedAt = performanceNow();
+  const presented = (now, metadata) => {
+    if (video.srcObject === null || !runtime.cameraTiles.has(entityId)) return;
+    count += 1;
+    if (now - startedAt >= 1000) {
+      const fps = count * 1000 / (now - startedAt);
+      const frame = runtime.cameraFrames.get(entityId);
+      const cameraMeta = runtime.mediaMetadata.get(entityId);
+      if (frame?.transport === "webrtc") {
+        frame.meta = `${video.videoWidth || cameraMeta?.width || 1280}×${video.videoHeight || cameraMeta?.height || 720} WebRTC · ${fps.toFixed(1)} FPS${Number.isSafeInteger(cameraMeta?.tick) ? ` · tick ${cameraMeta.tick}` : ""}`;
+        const tile = runtime.cameraTiles.get(entityId);
+        if (tile) tile.meta.textContent = frame.meta;
+      }
+      count = 0;
+      startedAt = now;
+    }
+    if (typeof video.requestVideoFrameCallback === "function") video.requestVideoFrameCallback(presented);
+  };
+  if (typeof video.requestVideoFrameCallback === "function") video.requestVideoFrameCallback(presented);
+}
+
 function updateCameraSummary() {
   const selected = selectedCameraRequestIds(runtime.cameras, runtime.selectedCameraIds);
-  const live = selected.filter((entityId) => runtime.cameraFrames.get(entityId)?.url).length;
+  const live = selected.filter((entityId) => {
+    const frame = runtime.cameraFrames.get(entityId);
+    return Boolean(frame?.url || (frame?.transport === "webrtc" && runtime.webRtcStreams.has(entityId)));
+  }).length;
   const failed = selected.filter((entityId) => runtime.cameraFrames.get(entityId)?.error).length;
   if (!runtime.cameras.length) badge(byId("cameraState"), "No cameras", "warning");
   else if (!selected.length) badge(byId("cameraState"), "0 selected", "neutral");
-  else if (!byId("cameraEnabled").checked) badge(byId("cameraState"), "Polling off", "neutral");
+  else if (!byId("cameraEnabled").checked) badge(byId("cameraState"), "Media off", "neutral");
   else if (failed) badge(byId("cameraState"), `${live}/${selected.length} live`, "warning");
   else badge(byId("cameraState"), live ? `${live}/${selected.length} live` : `${selected.length} waiting`, live ? "online" : "neutral");
   byId("cameraMeta").textContent = runtime.cameras.length
@@ -2664,7 +3311,10 @@ function updateCameraSummary() {
 }
 
 async function pollCamera(ticket = null) {
-  if (!dataPlanePollingAllowed(dataPlaneRuntimeSnapshot()) || !byId("cameraEnabled").checked) return;
+  if (
+    !snapshotCameraActive() || !dataPlanePollingAllowed(dataPlaneRuntimeSnapshot()) ||
+    !byId("cameraEnabled").checked
+  ) return;
   const slotGeneration = runtime.launchStatus?.generation ?? 0;
   const connectionGeneration = runtime.connectionGeneration;
   const entities = selectedCameraRequestIds(runtime.cameras, runtime.selectedCameraIds);
@@ -2707,6 +3357,7 @@ async function pollCamera(ticket = null) {
       }
       revokeCameraFrame(entityId);
       runtime.cameraFrames.set(entityId, {
+        transport: "snapshot",
         url,
         status: "Live",
         kind: "online",
@@ -2746,10 +3397,23 @@ function delay(milliseconds) { return new Promise((resolve) => setTimeout(resolv
 
 function pollingIntervals() {
   const stateHz = clampRate(byId("stateRate").value, 0.2, 10, 2);
-  const cameraHz = clampRate(byId("cameraRate").value, 0.1, 15, 15);
+  const cameraFps = clampRate(byId("cameraRate").value, 1, 60, 30);
   byId("stateRate").value = String(stateHz);
-  byId("cameraRate").value = String(cameraHz);
-  return { stateMs: 1000 / stateHz, cameraMs: 1000 / cameraHz };
+  byId("cameraRate").value = String(cameraFps);
+  // Compatibility snapshots are deliberately bounded even when the WebRTC target is higher.
+  return { stateMs: 1000 / stateHz, cameraMs: 1000 / Math.min(cameraFps, 15) };
+}
+
+function refreshRealtimeRates() {
+  if (!realtimeStateChannelActive()) {
+    restartPolling();
+    return;
+  }
+  for (const channel of ["state", "scene", "control_state"]) closeRealtimeSubscription(channel);
+  for (const channel of ["state", "scene", "control_state"]) {
+    openRealtimeSubscription(channel, runtime.realtimeGeneration);
+  }
+  syncMediaSelection();
 }
 
 function stopDataPolling() {
@@ -2774,6 +3438,7 @@ function stopAllPolling() {
 }
 
 function ensureControlPlanePolling() {
+  if (realtimeStateChannelActive()) return;
   if (document.hidden || !runtime.connected || !runtime.serverLive) return;
   const lanes = getPollingLanes();
   if (!lanes.launch.active) lanes.launch.start(1000);
@@ -2783,6 +3448,7 @@ function ensureControlPlanePolling() {
 }
 
 function ensureRunPolling() {
+  if (realtimeStateChannelActive()) return;
   if (
     document.hidden || !runtime.connected || !runtime.serverLive ||
     runtime.launchSlotState !== "active" || runtime.lifecycleDataGate.blocked
@@ -2795,8 +3461,8 @@ function ensureDataPolling() {
   if (!dataPlanePollingAllowed(dataPlaneRuntimeSnapshot())) return;
   const lanes = getPollingLanes();
   const intervals = pollingIntervals();
-  if (!lanes.simulation.active) lanes.simulation.start(intervals.stateMs);
-  if (byId("cameraEnabled").checked && !lanes.camera.active) {
+  if (!realtimeStateChannelActive() && !lanes.simulation.active) lanes.simulation.start(intervals.stateMs);
+  if (snapshotCameraActive() && byId("cameraEnabled").checked && !lanes.camera.active) {
     lanes.camera.start(intervals.cameraMs);
   }
 }
@@ -2804,6 +3470,11 @@ function ensureDataPolling() {
 function restartPolling() {
   stopAllPolling();
   if (document.hidden || !runtime.connected) return;
+  if (realtimeStateChannelActive()) {
+    if (snapshotCameraActive()) ensureDataPolling();
+    syncMediaSelection();
+    return;
+  }
   const lanes = getPollingLanes();
   const intervals = pollingIntervals();
   lanes.connection.start(1000);
@@ -2815,7 +3486,7 @@ function restartPolling() {
   }
   if (dataPlanePollingAllowed(dataPlaneRuntimeSnapshot())) {
     lanes.simulation.start(intervals.stateMs);
-    if (byId("cameraEnabled").checked) lanes.camera.start(intervals.cameraMs);
+    if (snapshotCameraActive() && byId("cameraEnabled").checked) lanes.camera.start(intervals.cameraMs);
   }
 }
 
@@ -2837,6 +3508,7 @@ function renderConnectionControls() {
 
 async function connectBackend() {
   stopAllPolling();
+  stopRealtimeTransport();
   runtime.client?.close();
   try {
     const baseUrl = normalizeBackendBaseUrl(byId("backendUrl").value, window.location.protocol);
@@ -2848,8 +3520,11 @@ async function connectBackend() {
     runtime.applicationOpened = false;
     runtime.lifecycle = "cold";
     runtime.logCursor = 0;
+    runtime.realtimeLogSequences.clear();
     runtime.logDisplayGeneration = 0;
     runtime.logsSupported = null;
+    runtime.transportDiscovery = null;
+    runtime.transportPlan = null;
     for (const item of byId("eventLog").querySelectorAll(".server-log")) item.remove();
     runtime.connectionGeneration += 1;
     const connectionGeneration = runtime.connectionGeneration;
@@ -2862,9 +3537,14 @@ async function connectBackend() {
     appendEvent(`Connecting directly to ${baseUrl}.`);
     await pollConnection();
     if (!connectionCurrent(connectionGeneration)) return;
-    if (runtime.serverLive) await pollLaunchStatus(null, connectionGeneration);
-    if (connectionCurrent(connectionGeneration)) restartPolling();
+    if (runtime.serverLive) {
+      const realtimeStarted = await discoverTransport();
+      if (!connectionCurrent(connectionGeneration)) return;
+      if (!realtimeStarted) await pollLaunchStatus(null, connectionGeneration);
+    }
+    if (connectionCurrent(connectionGeneration) && !runtime.transportPlan?.fatal) restartPolling();
   } catch (error) {
+    stopRealtimeTransport();
     runtime.client?.close();
     runtime.tokenVault.clear();
     runtime.client = null;
@@ -2881,6 +3561,7 @@ function disconnectBackend() {
   const previous = runtime.backendBaseUrl;
   disconnectDirectTransport(byId("bearerToken"), runtime.tokenVault, () => {
     stopAllPolling();
+    stopRealtimeTransport();
     runtime.connectionGeneration += 1;
     runtime.lifecycleDataGate.reset(runtime.connectionGeneration);
     runtime.connected = false;
@@ -2890,10 +3571,14 @@ function disconnectBackend() {
   runtime.lastConnectionError = null;
   runtime.applicationOpened = false;
   runtime.client = null;
+  runtime.transportDiscovery = null;
+  runtime.transportPlan = null;
   resetLaunchView();
   badge(byId("connectionBadge"), "Disconnected", "offline");
   badge(byId("liveState"), "Not connected", "neutral");
   badge(byId("readyState"), "Not connected", "neutral");
+  renderTransportState("Offline", "neutral", "Connect to discover realtime and media capabilities.");
+  renderTransportWarning();
   clearSimulationView("Client disconnected. The FastSim Run was not stopped or closed.");
   renderConnectionControls();
   appendEvent(`Disconnected from ${previous ?? "FastSim Server"}. The simulation was left unchanged.`, "success");
@@ -2988,26 +3673,26 @@ function installWorkbenchLayout() {
     id: "controlRailSplitter",
     cssVariable: "--left-width",
     axis: "x",
-    min: 220,
-    max: 420,
-    initial: 282,
+    min: 260,
+    max: 460,
+    initial: Math.max(260, Math.min(316, Math.round(window.innerWidth * .23))),
   });
   installWorkbenchSplitter({
     id: "monitorRailSplitter",
     cssVariable: "--right-width",
     axis: "x",
-    min: 280,
-    max: 520,
-    initial: 360,
+    min: 320,
+    max: 560,
+    initial: Math.max(320, Math.min(398, Math.round(window.innerWidth * .28))),
     reverse: true,
   });
   installWorkbenchSplitter({
     id: "consoleSplitter",
     cssVariable: "--console-height",
     axis: "y",
-    min: 120,
-    max: 480,
-    initial: 230,
+    min: 140,
+    max: 520,
+    initial: Math.max(180, Math.min(250, Math.round(window.innerHeight * .27))),
   });
   byId("consoleCollapse").addEventListener("click", () => {
     const collapsed = document.body.classList.toggle("console-collapsed");
@@ -3087,28 +3772,46 @@ function bootstrap() {
   byId("refreshArtifactsButton").addEventListener("click", () => void refreshArtifacts());
   byId("closeArtifactPreviewButton").addEventListener("click", resetArtifactPreview);
   byId("clearEventsButton").addEventListener("click", () => { byId("eventLog").replaceChildren(); });
-  byId("stateRate").addEventListener("change", restartPolling);
-  byId("cameraRate").addEventListener("change", restartPolling);
+  byId("stateRate").addEventListener("change", refreshRealtimeRates);
+  byId("cameraRate").addEventListener("change", () => {
+    if (runtime.transportPlan?.media === "webrtc") syncMediaSelection();
+    else restartPolling();
+  });
   byId("cameraSelectAll").addEventListener("change", () => {
     runtime.selectedCameraIds = byId("cameraSelectAll").checked
       ? new Set(runtime.cameras.map((camera) => camera.entityId))
       : new Set();
     renderCameraPicker();
     renderCameraTiles();
-    if (runtime.selectedCameraIds.size && byId("cameraEnabled").checked) getPollingLanes().camera.trigger();
+    if (runtime.transportPlan?.media === "webrtc") syncMediaSelection();
+    else if (runtime.selectedCameraIds.size && byId("cameraEnabled").checked) getPollingLanes().camera.trigger();
   });
   byId("cameraEnabled").addEventListener("change", () => {
     if (!byId("cameraEnabled").checked) {
       getPollingLanes().camera.stop();
-      resetCamera("Camera polling is disabled.");
+      if (runtime.transportPlan?.media === "webrtc") syncMediaSelection();
+      else resetCamera("Camera snapshots are disabled.");
     } else {
       ensureDataPolling();
-      getPollingLanes().camera.trigger();
+      if (runtime.transportPlan?.media === "webrtc") syncMediaSelection();
+      else getPollingLanes().camera.trigger();
     }
   });
-  document.addEventListener("visibilitychange", restartPolling);
+  byId("retryMediaButton").addEventListener("click", () => {
+    if (runtime.transportPlan?.media === "webrtc" && realtimeActive()) {
+      runtime.mediaClient.close();
+      syncMediaSelection();
+    } else if (snapshotCameraActive()) getPollingLanes().camera.trigger();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (realtimeStateChannelActive()) {
+      if (runtime.transportPlan?.media === "webrtc") syncMediaSelection();
+      else restartPolling();
+    } else restartPolling();
+  });
   window.addEventListener("beforeunload", () => {
     stopAllPolling();
+    stopRealtimeTransport();
     runtime.client?.close();
     runtime.tokenVault.clear();
     clearLaunchInputs();

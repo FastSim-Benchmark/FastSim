@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="dark">
     <meta name="referrer" content="no-referrer">
-    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' blob:; media-src 'self' blob:; style-src 'self'; script-src 'self'; connect-src http: https:; object-src 'none'; base-uri 'none'; form-action 'none'">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' blob:; media-src 'self' blob:; style-src 'self'; script-src 'self'; connect-src http: https: ws: wss:; object-src 'none'; base-uri 'none'; form-action 'none'">
     <title>FastSim Server Workbench</title>
     <link rel="stylesheet" href="./styles.css">
   </head>
@@ -16,6 +16,7 @@
         <span id="processSummary">No server selected</span>
       </div>
       <div class="session-status">
+        <span id="transportState" class="badge neutral">Transport offline</span>
         <span id="liveState" class="badge neutral">Not connected</span>
         <span id="readyState" class="badge neutral">Not connected</span>
         <span id="connectionBadge" class="badge offline">Disconnected</span>
@@ -31,7 +32,7 @@
       <aside id="controlRail" class="rail control-rail" aria-label="Connection and control">
         <div class="tabs" role="tablist" aria-label="Control tools">
           <button id="leftTabSession" data-tooltip="Show Server connection and Run launch controls; does not change Server or Run state" data-workbench-tab="left" data-tab-target="leftPaneSession" role="tab" aria-controls="leftPaneSession" aria-selected="true" type="button">Session</button>
-          <button id="leftTabRun" data-tooltip="Show lifecycle and polling controls for the active Run; does not submit an action" data-workbench-tab="left" data-tab-target="leftPaneRun" role="tab" aria-controls="leftPaneRun" aria-selected="false" tabindex="-1" type="button">Run</button>
+          <button id="leftTabRun" data-tooltip="Show lifecycle and update-rate controls for the active Run; does not submit an action" data-workbench-tab="left" data-tab-target="leftPaneRun" role="tab" aria-controls="leftPaneRun" aria-selected="false" tabindex="-1" type="button">Run</button>
           <button id="leftTabControl" data-tooltip="Show descriptor-driven target controls; requires a prepared, running, or paused Run" data-workbench-tab="left" data-tab-target="leftPaneControl" role="tab" aria-controls="leftPaneControl" aria-selected="false" tabindex="-1" type="button">Control</button>
         </div>
 
@@ -108,12 +109,12 @@
             </div>
           </div>
           <div class="section-block">
-            <h2>Polling</h2>
+            <h2>Update rates</h2>
             <div class="field-grid">
-              <label>State <span><input id="stateRate" type="number" min="0.2" max="10" step="0.2" value="2"> Hz</span></label>
-              <label>Camera <span><input id="cameraRate" type="number" min="0.1" max="15" step="0.1" value="15"> Hz</span></label>
+              <label>State updates <span><input id="stateRate" type="number" min="0.2" max="10" step="0.2" value="2"> Hz</span></label>
+              <label>Camera target <span><input id="cameraRate" type="number" min="1" max="60" step="1" value="30"> FPS</span></label>
             </div>
-            <label class="check-row"><input id="cameraEnabled" type="checkbox" checked> Poll scene camera</label>
+            <label class="check-row"><input id="cameraEnabled" type="checkbox" checked> Camera media enabled</label>
           </div>
         </section>
 
@@ -142,7 +143,7 @@
         </section>
       </aside>
 
-      <button id="controlRailSplitter" data-tooltip="Resize the left control rail; drag, use arrow keys, or double-click to restore its default width" class="splitter splitter-vertical" type="button" role="separator" aria-label="Resize control rail" aria-orientation="vertical" aria-controls="controlRail cameraWorkspace" aria-valuemin="220" aria-valuemax="420" aria-valuenow="282"></button>
+      <button id="controlRailSplitter" data-tooltip="Resize the left control rail; drag, use arrow keys, or double-click to restore its default width" class="splitter splitter-vertical" type="button" role="separator" aria-label="Resize control rail" aria-orientation="vertical" aria-controls="controlRail cameraWorkspace" aria-valuemin="260" aria-valuemax="460" aria-valuenow="316"></button>
 
       <section id="cameraWorkspace" class="camera-workspace" aria-label="Live simulation viewport">
         <div class="status-strip">
@@ -154,7 +155,7 @@
           <span><small>RTF</small><strong id="rtf">—</strong></span>
         </div>
         <div class="viewport-toolbar">
-          <div class="viewport-title"><strong>Scene Cameras</strong><span id="cameraMeta">Discovering cameras…</span></div>
+          <div class="viewport-title"><strong>Scene Cameras</strong><span id="cameraMeta">Discovering cameras…</span><span id="transportDetail">Connect to discover transport capabilities.</span></div>
           <details id="cameraEntity" class="camera-picker">
             <summary id="cameraPickerLabel">Cameras · discovering</summary>
             <div class="camera-picker-menu">
@@ -165,12 +166,16 @@
           <span id="cameraState" class="badge neutral">Idle</span>
         </div>
         <div class="camera-frame">
+          <div id="transportWarning" class="transport-warning" role="status" aria-live="polite" hidden>
+            <div><strong>Compatibility transport</strong><span id="transportWarningText"></span><code id="transportInstallHint" hidden></code></div>
+            <button id="retryMediaButton" data-tooltip="Retry the negotiated camera transport without changing Run lifecycle or control state" class="tiny" type="button">Retry media</button>
+          </div>
           <div id="cameraImage" class="camera-grid" aria-label="Selected FastSim scene-camera frames"></div>
           <div id="cameraPlaceholder">Start a camera-enabled Run to receive scene frames.</div>
         </div>
       </section>
 
-      <button id="monitorRailSplitter" data-tooltip="Resize the right monitor rail; drag, use arrow keys, or double-click to restore its default width" class="splitter splitter-vertical" type="button" role="separator" aria-label="Resize monitor rail" aria-orientation="vertical" aria-controls="cameraWorkspace monitorRail" aria-valuemin="280" aria-valuemax="520" aria-valuenow="360"></button>
+      <button id="monitorRailSplitter" data-tooltip="Resize the right monitor rail; drag, use arrow keys, or double-click to restore its default width" class="splitter splitter-vertical" type="button" role="separator" aria-label="Resize monitor rail" aria-orientation="vertical" aria-controls="cameraWorkspace monitorRail" aria-valuemin="320" aria-valuemax="560" aria-valuenow="398"></button>
 
       <aside id="monitorRail" class="rail monitor-rail" aria-label="Simulation monitors">
         <div class="tabs monitor-tabs" role="tablist" aria-label="Monitor panels">
@@ -233,7 +238,7 @@
       </aside>
     </main>
 
-    <button id="consoleSplitter" data-tooltip="Resize the bottom console; drag, use arrow keys, or double-click to restore its default height" class="splitter splitter-horizontal" type="button" role="separator" aria-label="Resize console" aria-orientation="horizontal" aria-controls="controlWorkbench consoleDock" aria-valuemin="120" aria-valuemax="480" aria-valuenow="230"></button>
+    <button id="consoleSplitter" data-tooltip="Resize the bottom console; drag, use arrow keys, or double-click to restore its default height" class="splitter splitter-horizontal" type="button" role="separator" aria-label="Resize console" aria-orientation="horizontal" aria-controls="controlWorkbench consoleDock" aria-valuemin="140" aria-valuemax="520" aria-valuenow="250"></button>
 
     <section id="consoleDock" class="console-dock" aria-label="Control plane console">
       <div class="console-header">

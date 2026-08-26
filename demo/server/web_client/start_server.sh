@@ -30,6 +30,7 @@ exec "${SERVER_COMMAND[@]}" \
   --launch-root "demos=${FASTSIM_ROOT}/demo" \
   --output-root "${OUTPUT_ROOT}" \
   --planning-reads \
+  --media-mode webrtc \
   --host "${SERVER_HOST}" \
   --port "${SERVER_PORT}" \
   --browser-origin "http://${WEB_HOST}:${WEB_PORT}"

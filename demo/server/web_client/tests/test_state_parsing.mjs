@@ -66,6 +66,12 @@ test("standalone HTML preserves the complete control-plane DOM contract without 
   const html = readFileSync(new URL("../static/index.html", import.meta.url), "utf8");
   for (const identifier of [
     "connectionBadge",
+    "transportState",
+    "transportDetail",
+    "transportWarning",
+    "transportWarningText",
+    "transportInstallHint",
+    "retryMediaButton",
     "processSummary",
     "embeddingBlocked",
     "backendUrl",
@@ -164,9 +170,9 @@ test("workbench keeps the live camera central with monitor rails and a bottom co
   assert.match(html, /id=["']consoleDock["'][^>]*class=["'][^"']*console-dock/);
   assert.equal((html.match(/role=["']separator["']/g) ?? []).length, 3);
   assert.equal((html.match(/data-workbench-tab=/g) ?? []).length, 9);
-  assert.match(css, /\.camera-tile-frame img\s*\{[^}]*object-fit:\s*contain/s);
-  assert.match(css, /grid-template-columns:\s*var\(--left-width\) 6px minmax\(420px, 1fr\) 6px var\(--right-width\)/);
-  assert.match(css, /grid-template-rows:\s*44px minmax\(320px, 1fr\) 6px var\(--console-height\)/);
+  assert.match(css, /\.camera-tile-frame img,\s*\.camera-tile-frame video\s*\{[^}]*object-fit:\s*contain/s);
+  assert.match(css, /grid-template-columns:\s*var\(--left-width\) 6px minmax\(480px, 1fr\) 6px var\(--right-width\)/);
+  assert.match(css, /grid-template-rows:\s*52px minmax\(340px, 1fr\) 6px var\(--console-height\)/);
   assert.doesNotMatch(css, /radial-gradient/);
 });
 
