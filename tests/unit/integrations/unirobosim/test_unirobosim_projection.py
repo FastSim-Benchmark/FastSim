@@ -474,6 +474,180 @@ def test_projection_is_provider_free_and_exact(plan_factory) -> None:
     assert "requested_uri" not in scenario_resource
 
 
+@pytest.mark.parametrize(
+    ("backend", "settings"),
+    [
+        (
+            "mujoco",
+            {"position_damping": 24.0, "position_stiffness": 800.0},
+        ),
+        (
+            "pybullet",
+            {"position_gain": 0.45, "velocity_gain": 0.9},
+        ),
+    ],
+)
+def test_articulation_drive_profile_projects_only_the_exact_portable_metadata(
+    plan_factory,
+    backend: str,
+    settings: dict[str, float],
+) -> None:
+    plan = _with_entity_field(
+        plan_factory(backend=backend),
+        "params",
+        {
+            "articulation_drive": {
+                "schema": "fastsim-articulation-drive-profile/1",
+                "backend": backend,
+                "joints": {"panda_joint1": settings},
+            }
+        },
+    )
+
+    projection = project_execution_plan(plan)
+    entity = projection.world_spec.entities[0]
+    projected = entity.metadata["unirobosim_articulation_drive_profile"]
+
+    assert projected.to_dict() == {
+        "schema": "unirobosim-articulation-drive-profile/1",
+        "backend": backend,
+        "joints": {"panda_joint1": settings},
+    }
+    assert "articulation_drive" not in entity.metadata
+    assert "params" not in entity.metadata
+
+
+def test_omitted_articulation_drive_profile_preserves_the_existing_entity_metadata(plan_factory) -> None:
+    entity = project_execution_plan(plan_factory()).world_spec.entities[0]
+
+    assert "unirobosim_articulation_drive_profile" not in entity.metadata
+    assert set(entity.metadata) == {
+        "fastsim_component_identity",
+        "fastsim_component_manifest_sha256",
+        "fastsim_component_variant",
+        "fastsim_component_version",
+        "fastsim_entity_id",
+        "fastsim_entity_kind",
+        "fastsim_resources",
+        "fastsim_scale_xyz",
+        "fastsim_simulation_resource",
+    }
+
+
+def test_articulation_drive_profiles_remain_scoped_per_entity_with_shared_joint_names(plan_factory) -> None:
+    plan = _multi_entity_plan(plan_factory())
+    entities = thaw(plan.entities)
+    for entity_id, gain in (("robots.alpha", 0.25), ("robots.beta", 0.75)):
+        entities[entity_id]["params"] = {
+            "articulation_drive": {
+                "schema": "fastsim-articulation-drive-profile/1",
+                "backend": "pybullet",
+                "joints": {"panda_joint1": {"position_gain": gain}},
+            }
+        }
+    projection = project_execution_plan(_seal_plan(_replace_entities(plan, entities)))
+    metadata_by_id = {
+        entity.metadata["fastsim_entity_id"]: entity.metadata["unirobosim_articulation_drive_profile"]
+        for entity in projection.world_spec.entities
+        if entity.metadata["fastsim_entity_id"] in {"robots.alpha", "robots.beta"}
+    }
+
+    assert metadata_by_id["robots.alpha"]["joints"]["panda_joint1"]["position_gain"] == 0.25
+    assert metadata_by_id["robots.beta"]["joints"]["panda_joint1"]["position_gain"] == 0.75
+
+
+@pytest.mark.parametrize(
+    ("params", "message"),
+    [
+        ({"custom_backend_option": 1.0}, "params contain unsupported physical fields"),
+        (
+            {
+                "articulation_drive": {
+                    "schema": "fastsim-articulation-drive-profile/2",
+                    "backend": "pybullet",
+                    "joints": {"panda_joint1": {"position_gain": 0.4}},
+                }
+            },
+            "articulation_drive schema is unsupported",
+        ),
+        (
+            {
+                "articulation_drive": {
+                    "schema": "fastsim-articulation-drive-profile/1",
+                    "backend": "mujoco",
+                    "joints": {"panda_joint1": {"position_stiffness": 800.0, "position_damping": 24.0}},
+                }
+            },
+            "backend differs from the Run backend",
+        ),
+        (
+            {
+                "articulation_drive": {
+                    "schema": "fastsim-articulation-drive-profile/1",
+                    "backend": "pybullet",
+                    "joints": {"unknown_joint": {"position_gain": 0.4}},
+                }
+            },
+            "joint 'unknown_joint' is not declared by the component",
+        ),
+        (
+            {
+                "articulation_drive": {
+                    "schema": "fastsim-articulation-drive-profile/1",
+                    "backend": "pybullet",
+                    "joints": {"panda_joint1": {"position_gain": True}},
+                }
+            },
+            "values must be canonical finite floats",
+        ),
+    ],
+    ids=["arbitrary-param", "schema", "backend", "joint", "boolean"],
+)
+def test_articulation_drive_projection_rejects_unvalidated_locked_params(
+    plan_factory,
+    params: dict[str, object],
+    message: str,
+) -> None:
+    candidate = _with_entity_field(plan_factory(), "params", params)
+
+    with pytest.raises(RuntimeInvariantError, match=message):
+        project_execution_plan(candidate)
+
+
+def test_articulation_drive_profile_is_rejected_on_a_rigid_body(plan_factory) -> None:
+    plan = _with_selected_entities(_multi_entity_plan(plan_factory()), ("objects.cube",), default_robot=None)
+    entities = thaw(plan.entities)
+    entities["objects.cube"]["params"] = {
+        "articulation_drive": {
+            "schema": "fastsim-articulation-drive-profile/1",
+            "backend": "pybullet",
+            "joints": {"panda_joint1": {"position_gain": 0.4}},
+        }
+    }
+    candidate = _seal_plan(_replace_entities(plan, entities))
+
+    with pytest.raises(RuntimeInvariantError, match="articulation_drive requires an articulation kind"):
+        project_execution_plan(candidate)
+
+
+def test_articulation_drive_profile_must_match_the_selected_component_variant(plan_factory) -> None:
+    plan = plan_factory()
+    component = replace(plan.components[0], variant="mujoco")
+    entities = thaw(plan.entities)
+    entities["robots.franka"]["component"]["variant"] = "mujoco"
+    entities["robots.franka"]["params"] = {
+        "articulation_drive": {
+            "schema": "fastsim-articulation-drive-profile/1",
+            "backend": "pybullet",
+            "joints": {"panda_joint1": {"position_gain": 0.4}},
+        }
+    }
+    candidate = _seal_plan(replace(_replace_entities(plan, entities), components=(component,)))
+
+    with pytest.raises(RuntimeInvariantError, match="backend differs from its component variant"):
+        project_execution_plan(candidate)
+
+
 def test_projection_lowers_two_robots_rigid_object_and_ordinary_articulation(plan_factory) -> None:
     projection = project_execution_plan(_multi_entity_plan(plan_factory()))
 
@@ -1522,7 +1696,7 @@ def test_observation_descriptors_use_only_pinned_alias_metadata(plan_factory) ->
     assert [item.key.value for item in descriptors] == ["robot.joint_position", "robot.joint_velocity"]
     assert {item.entity_id.value for item in descriptors} == {"robots.franka"}
     assert {item.provider for item in descriptors} == {"bulletphysics.pybullet"}
-    assert {item.provider_version for item in descriptors} == {"0.9.2"}
+    assert {item.provider_version for item in descriptors} == {"0.9.3"}
     assert {item.shape for item in descriptors} == {(7,)}
     assert all(item.required and item.max_age_ticks == 0 for item in descriptors)
 
@@ -1674,7 +1848,7 @@ def test_unknown_backend_fails_without_importing_an_adapter(plan_factory) -> Non
 
 def test_alias_separates_provider_asset_formats_from_fastsim_execution_profile() -> None:
     pybullet = backend_alias("pybullet")
-    assert pybullet.provider_version == "0.9.2"
+    assert pybullet.provider_version == "0.9.3"
     assert pybullet.contract_version == "v0alpha5"
     assert pybullet.required_capabilities == ("runtime.diagnostics@1",)
     assert pybullet.provider_articulation_asset_formats == ("model/vnd.urdf+xml",)
@@ -1698,7 +1872,7 @@ def test_alias_separates_provider_asset_formats_from_fastsim_execution_profile()
         ("model/vnd.usd", (".usd", ".usda", ".usdc")),
     )
 
-    for name, provider_version in (("mujoco", "0.9.2"), ("isaaclab", "0.10.1")):
+    for name, provider_version in (("mujoco", "0.9.3"), ("isaaclab", "0.10.1")):
         alias = backend_alias(name)
         assert alias.provider_version == provider_version
         assert alias.contract_version == ("v0alpha6" if name == "isaaclab" else "v0alpha5")
@@ -1722,14 +1896,14 @@ def test_builtin_backend_alias_provenance_is_frozen_to_the_release_matrix() -> N
             "unirobosim-pybullet",
             "unirobosim_pybullet:create_provider",
             "bulletphysics.pybullet",
-            "0.9.2",
+            "0.9.3",
             "v0alpha5",
         ),
         "mujoco": (
             "unirobosim-mujoco",
             "unirobosim_mujoco:create_provider",
             "google-deepmind.mujoco",
-            "0.9.2",
+            "0.9.3",
             "v0alpha5",
         ),
         "isaaclab": (

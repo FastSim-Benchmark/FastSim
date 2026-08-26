@@ -6,7 +6,7 @@ FastSim 是面向可复现机器人仿真的配置驱动应用运行时。它把
 配置编译成不可变执行计划，通过 UniRoboSim 启动一个仿真器，并向独立安装的
 插件授予范围明确的观测、场景查询、规划几何与异步控制接口。
 
-FastSim `0.1.0a7` 目前是 Alpha 版本。本仓库是全新的 vNext 实现：不读取旧版
+FastSim `0.1.0a8` 目前是 Alpha 版本。本仓库是全新的 vNext 实现：不读取旧版
 FastSim 配置，也不提供旧运行时的兼容导入。
 
 ## 为什么需要 FastSim？
@@ -63,11 +63,11 @@ Python 版本。
 
 | 包 | 当前兼容版本 | Python | 说明 |
 | --- | ---: | ---: | --- |
-| `fastsim` | `0.1.0a7` | 3.11、3.12 | 固定依赖 `unirobosim==0.10.0` |
+| `fastsim` | `0.1.0a8` | 3.11、3.12 | 固定依赖 `unirobosim==0.10.0` |
 | `unirobosim` | `0.10.0` | 3.11、3.12 | 可移植核心，不内置任何仿真器 |
 | `unirobosim-isaaclab` | `0.10.1` | 3.12 | 需要兼容的 Isaac Lab 3.0 / Isaac Sim 6.0 环境 |
-| `unirobosim-mujoco` | `0.9.2` | 3.12 | Provider 当前固定 MuJoCo 3.11.0 |
-| `unirobosim-pybullet` | `0.9.2` | 3.11 | Provider 当前固定 PyBullet 3.2.7 |
+| `unirobosim-mujoco` | `0.9.3` | 3.12 | Provider 当前固定 MuJoCo 3.11.0 |
+| `unirobosim-pybullet` | `0.9.3` | 3.11 | Provider 当前固定 PyBullet 3.2.7 |
 
 当前从源码仓库安装，不假定这些包已经发布到 PyPI。以下是 PyBullet 开发环境的
 安装方式：
@@ -380,6 +380,13 @@ Provider 声明所需能力时，同一份 Run 才能移植。不同引擎的原
 `model/vnd.usd` 类型的 `simulation` 资源。MuJoCo 原生 Provider 可以暴露更多格式，
 但 FastSim 当前锁定的 Profile 仍只接收 URDF。资产转换是显式预处理步骤，不是修改
 `backend` 后自动发生的副作用。
+
+铰接组件可以在对应后端 Variant 的 Defaults 中声明 `articulation_drive`。这是由组件
+维护的物理标定，而不是让每个 Run 重复填写的调参项：MuJoCo 使用逐关节位置刚度与
+阻尼，PyBullet 使用位置增益和可选速度增益。FastSim 会核对实际 Backend、组件声明
+的稳定关节名及参数类型，将配置完整保留在 Lock 中，并且只把这个有类型的字段投影给
+Adapter；省略时保持 Adapter 之前的行为。只有通过上述精确校验后，后端原生驱动标定
+才会从可移植 Replay 兼容性摘要中排除。
 
 ### 插件：默认简单，需要时再精细配置
 

@@ -228,6 +228,17 @@ _CONFIG_COMPONENT_LOCK_FIELDS = {
 }
 _PLUGIN_CONFIGURATION_LOCK_FIELDS = {"components", "preset", "schema"}
 _PLUGIN_PLAN_ROLES = {"control_producer", "data_consumer", "extension", "interface"}
+_ARTICULATION_DRIVE_PARAM = "articulation_drive"
+_ARTICULATION_DRIVE_SCHEMA = "fastsim-articulation-drive-profile/1"
+_ARTICULATION_DRIVE_FIELDS = frozenset({"backend", "joints", "schema"})
+_ARTICULATION_DRIVE_SETTINGS = {
+    "mujoco": frozenset({"position_damping", "position_stiffness"}),
+    "pybullet": frozenset({"position_gain", "velocity_gain"}),
+}
+_ARTICULATION_DRIVE_REQUIRED_SETTINGS = {
+    "mujoco": frozenset({"position_damping", "position_stiffness"}),
+    "pybullet": frozenset({"position_gain"}),
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -1604,6 +1615,18 @@ class ConfigCompiler:
             diagnostics,
             component=component.identity,
         )
+        compiled_drive = _compile_articulation_drive_profile(
+            params,
+            entity_kind=expected_kind,
+            run_backend=backend,
+            component_variant=component.variant,
+            component_semantics=thaw(component.semantics),
+            component_config_schema=thaw(component.config_schema),
+            path=f"{path}.params",
+            diagnostics=diagnostics,
+        )
+        if compiled_drive is not None:
+            params[_ARTICULATION_DRIVE_PARAM] = compiled_drive
         if mount is not None and not isinstance(mount, str):
             diagnostics.append(
                 Diagnostic(code="INVALID_MOUNT", message="mount must be a semantic path string", path=f"{path}.mount")
@@ -4588,6 +4611,275 @@ def _validate_finite_tree(value: Any, path: str, diagnostics: list[Diagnostic]) 
         diagnostics.append(Diagnostic(code="FINITE_NUMBER_REQUIRED", message="numeric state must be finite", path=path))
 
 
+def _compile_articulation_drive_profile(
+    params: dict[str, Any],
+    *,
+    entity_kind: str,
+    run_backend: str,
+    component_variant: str,
+    component_semantics: dict[str, Any],
+    component_config_schema: dict[str, Any],
+    path: str,
+    diagnostics: list[Diagnostic],
+) -> dict[str, Any] | None:
+    """Validate and canonicalize an optional component-owned drive profile."""
+
+    if _ARTICULATION_DRIVE_PARAM not in params:
+        return None
+    profile_path = join_path(path, _ARTICULATION_DRIVE_PARAM)
+    profile = params[_ARTICULATION_DRIVE_PARAM]
+    diagnostic_start = len(diagnostics)
+
+    properties = component_config_schema.get("properties")
+    if not (
+        component_config_schema.get("type") == "object"
+        and type(properties) is dict
+        and _ARTICULATION_DRIVE_PARAM in properties
+    ):
+        diagnostics.append(
+            Diagnostic(
+                code="ARTICULATION_DRIVE_SCHEMA_DECLARATION_REQUIRED",
+                message=(
+                    "component config_schema must explicitly declare properties.articulation_drive; "
+                    "additionalProperties does not grant this physical calibration field"
+                ),
+                path=profile_path,
+            )
+        )
+
+    if entity_kind not in {"articulation", "robot"}:
+        diagnostics.append(
+            Diagnostic(
+                code="ARTICULATION_DRIVE_ENTITY_KIND_REQUIRED",
+                message="articulation_drive is valid only for robot and articulation entities",
+                path=profile_path,
+                actual=entity_kind,
+                expected=("articulation", "robot"),
+            )
+        )
+        return None
+    if type(profile) is not dict:
+        diagnostics.append(
+            Diagnostic(
+                code="ARTICULATION_DRIVE_MAPPING_REQUIRED",
+                message="articulation_drive must be an exact mapping",
+                path=profile_path,
+                actual=_safe_type_name(type(profile)),
+            )
+        )
+        return None
+
+    for field in sorted(set(profile) - _ARTICULATION_DRIVE_FIELDS):
+        diagnostics.append(
+            Diagnostic(
+                code="UNKNOWN_ARTICULATION_DRIVE_FIELD",
+                message="field is outside fastsim-articulation-drive-profile/1",
+                path=join_path(profile_path, field),
+                actual=field,
+                suggestions=tuple(sorted(_ARTICULATION_DRIVE_FIELDS)),
+            )
+        )
+    for field in sorted(_ARTICULATION_DRIVE_FIELDS - set(profile)):
+        diagnostics.append(
+            Diagnostic(
+                code="ARTICULATION_DRIVE_FIELD_REQUIRED",
+                message="required articulation drive profile field is missing",
+                path=join_path(profile_path, field),
+            )
+        )
+
+    profile_schema = profile.get("schema")
+    if profile_schema != _ARTICULATION_DRIVE_SCHEMA:
+        diagnostics.append(
+            Diagnostic(
+                code="UNSUPPORTED_ARTICULATION_DRIVE_SCHEMA",
+                message=f"articulation drive schema must equal {_ARTICULATION_DRIVE_SCHEMA!r}",
+                path=join_path(profile_path, "schema"),
+                actual=profile_schema,
+            )
+        )
+
+    profile_backend = profile.get("backend")
+    supported_backends = frozenset(_ARTICULATION_DRIVE_SETTINGS)
+    if type(profile_backend) is not str or profile_backend not in supported_backends:
+        diagnostics.append(
+            Diagnostic(
+                code="UNSUPPORTED_ARTICULATION_DRIVE_BACKEND",
+                message="articulation drive backend must be mujoco or pybullet",
+                path=join_path(profile_path, "backend"),
+                actual=profile_backend,
+                suggestions=tuple(sorted(supported_backends)),
+            )
+        )
+    elif profile_backend != run_backend:
+        diagnostics.append(
+            Diagnostic(
+                code="ARTICULATION_DRIVE_BACKEND_MISMATCH",
+                message="articulation drive backend must equal the Run backend",
+                path=join_path(profile_path, "backend"),
+                actual=profile_backend,
+                expected=run_backend,
+            )
+        )
+    if component_variant != run_backend:
+        diagnostics.append(
+            Diagnostic(
+                code="ARTICULATION_DRIVE_VARIANT_BACKEND_MISMATCH",
+                message="articulation_drive requires an explicit component variant matching the Run backend",
+                path=join_path(profile_path, "backend"),
+                actual=component_variant,
+                expected=run_backend,
+            )
+        )
+
+    joints = profile.get("joints")
+    if type(joints) is not dict:
+        diagnostics.append(
+            Diagnostic(
+                code="ARTICULATION_DRIVE_JOINTS_MAPPING_REQUIRED",
+                message="articulation_drive.joints must be a mapping",
+                path=join_path(profile_path, "joints"),
+                actual=_safe_type_name(type(joints)),
+            )
+        )
+        return None
+    if not joints:
+        diagnostics.append(
+            Diagnostic(
+                code="ARTICULATION_DRIVE_JOINTS_REQUIRED",
+                message="articulation_drive.joints must contain at least one declared stable joint",
+                path=join_path(profile_path, "joints"),
+            )
+        )
+        return None
+
+    declared_value = component_semantics.get("joints", [])
+    declared_joints = set(declared_value) if type(declared_value) is list else set()
+    allowed_settings = (
+        _ARTICULATION_DRIVE_SETTINGS[profile_backend]
+        if isinstance(profile_backend, str) and profile_backend in _ARTICULATION_DRIVE_SETTINGS
+        else frozenset()
+    )
+    required_settings = (
+        _ARTICULATION_DRIVE_REQUIRED_SETTINGS[profile_backend]
+        if isinstance(profile_backend, str) and profile_backend in _ARTICULATION_DRIVE_REQUIRED_SETTINGS
+        else frozenset()
+    )
+    compiled_joints: dict[str, dict[str, float]] = {}
+    joints_path = join_path(profile_path, "joints")
+    for joint, settings in sorted(joints.items(), key=lambda item: str(item[0])):
+        joint_path = join_path(joints_path, joint) if isinstance(joint, str) else joints_path
+        if type(joint) is not str or not joint:
+            diagnostics.append(
+                Diagnostic(
+                    code="INVALID_ARTICULATION_DRIVE_JOINT_NAME",
+                    message="articulation drive joint names must be non-empty stable strings",
+                    path=joint_path,
+                    actual=joint,
+                )
+            )
+            continue
+        if joint not in declared_joints:
+            diagnostics.append(
+                Diagnostic(
+                    code="ARTICULATION_DRIVE_JOINT_NOT_FOUND",
+                    message="articulation drive joint is absent from the selected component semantics.joints",
+                    path=joint_path,
+                    actual=joint,
+                    suggestions=tuple(sorted(declared_joints)),
+                )
+            )
+        if type(settings) is not dict:
+            diagnostics.append(
+                Diagnostic(
+                    code="ARTICULATION_DRIVE_SETTINGS_MAPPING_REQUIRED",
+                    message="each articulation drive joint must map to an exact settings mapping",
+                    path=joint_path,
+                    actual=_safe_type_name(type(settings)),
+                )
+            )
+            continue
+        for field in sorted(set(settings) - allowed_settings):
+            diagnostics.append(
+                Diagnostic(
+                    code="UNKNOWN_ARTICULATION_DRIVE_SETTING",
+                    message=f"setting is not supported by the {profile_backend!r} drive profile",
+                    path=join_path(joint_path, field),
+                    actual=field,
+                    suggestions=tuple(sorted(allowed_settings)),
+                )
+            )
+        for field in sorted(required_settings - set(settings)):
+            diagnostics.append(
+                Diagnostic(
+                    code="ARTICULATION_DRIVE_SETTING_REQUIRED",
+                    message=f"required {profile_backend!r} articulation drive setting is missing",
+                    path=join_path(joint_path, field),
+                )
+            )
+
+        compiled_settings: dict[str, float] = {}
+        for field in sorted(allowed_settings & set(settings)):
+            setting_path = join_path(joint_path, field)
+            number = _finite_float(settings[field])
+            if number is None:
+                diagnostics.append(
+                    Diagnostic(
+                        code="ARTICULATION_DRIVE_FINITE_NUMBER_REQUIRED",
+                        message="articulation drive settings must be finite numbers and cannot be boolean",
+                        path=setting_path,
+                        actual=_safe_type_name(type(settings[field])),
+                    )
+                )
+                continue
+            if profile_backend == "mujoco" and number < 0.0:
+                diagnostics.append(
+                    Diagnostic(
+                        code="ARTICULATION_DRIVE_NONNEGATIVE_REQUIRED",
+                        message="MuJoCo position stiffness and damping must be nonnegative",
+                        path=setting_path,
+                        actual=number,
+                    )
+                )
+                continue
+            if profile_backend == "pybullet" and not 0.0 <= number <= 1.0:
+                diagnostics.append(
+                    Diagnostic(
+                        code="ARTICULATION_DRIVE_GAIN_OUT_OF_RANGE",
+                        message="PyBullet position and velocity gains must be within [0, 1]",
+                        path=setting_path,
+                        actual=number,
+                    )
+                )
+                continue
+            compiled_settings[field] = number
+        compiled_joints[joint] = compiled_settings
+
+    if len(diagnostics) != diagnostic_start:
+        return None
+    assert isinstance(profile_backend, str)
+    return {
+        "backend": profile_backend,
+        "joints": compiled_joints,
+        "schema": _ARTICULATION_DRIVE_SCHEMA,
+    }
+
+
+def _articulation_drive_profile_is_canonical(actual: Any, canonical: Any) -> bool:
+    if type(actual) is not type(canonical):
+        return False
+    if type(actual) is dict:
+        return set(actual) == set(canonical) and all(
+            _articulation_drive_profile_is_canonical(actual[key], canonical[key]) for key in canonical
+        )
+    if type(actual) is list:
+        return len(actual) == len(canonical) and all(
+            _articulation_drive_profile_is_canonical(left, right)
+            for left, right in zip(actual, canonical, strict=True)
+        )
+    return bool(actual == canonical)
+
+
 def _validate_articulated_initial_state(
     initial_state: dict[str, Any],
     component: ResolvedComponent,
@@ -4898,7 +5190,13 @@ def _validate_execution_plan_structure(plan: dict[str, Any], problems: list[str]
                 component_index[key] = component
 
     if isinstance(scenario, dict):
-        _validate_scenario_plan_structure(scenario, plan.get("entities"), component_index, problems)
+        _validate_scenario_plan_structure(
+            scenario,
+            plan.get("entities"),
+            component_index,
+            backend=backend,
+            problems=problems,
+        )
 
     provenance = plan.get("provenance")
     if isinstance(provenance, dict):
@@ -6173,6 +6471,8 @@ def _validate_scenario_plan_structure(
     scenario: dict[str, Any],
     entities: Any,
     component_index: dict[tuple[str, str, str], dict[str, Any]],
+    *,
+    backend: Any,
     problems: list[str],
 ) -> None:
     path = "lock.plan.scenario"
@@ -6243,12 +6543,14 @@ def _validate_scenario_plan_structure(
     if isinstance(scene, dict) and isinstance(entities, dict) and _flatten_entities(scene) != entities:
         problems.append("lock.plan.entities must equal the deterministic lowering of lock.plan.scenario.scene")
     if isinstance(scene, dict):
-        _validate_scene_component_joins(scene, component_index, problems)
+        _validate_scene_component_joins(scene, component_index, backend=backend, problems=problems)
 
 
 def _validate_scene_component_joins(
     scene: dict[str, Any],
     component_index: dict[tuple[str, str, str], dict[str, Any]],
+    *,
+    backend: Any,
     problems: list[str],
 ) -> None:
     root_path = "lock.plan.scenario.scene"
@@ -6271,6 +6573,7 @@ def _validate_scene_component_joins(
                 expected_kind="environment",
                 path=f"{root_path}.environment",
                 component_index=component_index,
+                backend=backend,
                 problems=problems,
             )
 
@@ -6300,6 +6603,7 @@ def _validate_scene_component_joins(
                 expected_kind=_GROUP_KIND[group],
                 path=entity_path,
                 component_index=component_index,
+                backend=backend,
                 problems=problems,
             )
     _validate_locked_sensor_mounts(scene, component_index, problems)
@@ -6378,6 +6682,7 @@ def _validate_locked_scene_entity(
     expected_kind: str,
     path: str,
     component_index: dict[tuple[str, str, str], dict[str, Any]],
+    backend: Any,
     problems: list[str],
 ) -> None:
     _validate_exact_lock_fields(entity, _PLAN_ENTITY_FIELDS, path, problems)
@@ -6436,6 +6741,45 @@ def _validate_locked_scene_entity(
         problems.append(f"{path}.capabilities must equal the resolved component capabilities")
     if entity.get("semantics") != resolved.get("semantics"):
         problems.append(f"{path}.semantics must equal the resolved component semantics")
+    params = entity.get("params")
+    semantics = resolved.get("semantics")
+    config_schema = resolved.get("config_schema")
+    if isinstance(params, dict) and isinstance(semantics, dict) and isinstance(config_schema, dict):
+        config_diagnostics: list[Diagnostic] = []
+        component_identity = resolved.get("identity")
+        _validate_config_schema(
+            params,
+            config_schema,
+            f"{path}.params",
+            config_diagnostics,
+            component=component_identity if isinstance(component_identity, str) else "<locked-component>",
+        )
+        problems.extend(
+            f"{item.code} [{item.path}]: {item.message}" for item in config_diagnostics
+        )
+        profile_diagnostics: list[Diagnostic] = []
+        canonical_profile = _compile_articulation_drive_profile(
+            params,
+            entity_kind=expected_kind,
+            run_backend=backend if isinstance(backend, str) else "",
+            component_variant=str(variant),
+            component_semantics=semantics,
+            component_config_schema=config_schema,
+            path=f"{path}.params",
+            diagnostics=profile_diagnostics,
+        )
+        problems.extend(
+            f"{item.code} [{item.path}]: {item.message}" for item in profile_diagnostics
+        )
+        authored_profile = params.get(_ARTICULATION_DRIVE_PARAM)
+        if canonical_profile is not None and not _articulation_drive_profile_is_canonical(
+            authored_profile,
+            canonical_profile,
+        ):
+            problems.append(
+                f"{path}.params.articulation_drive must use the canonical exact mapping shape "
+                "and floating-point setting values"
+            )
 
 
 def _locked_semantic_resource(resource: dict[str, Any]) -> dict[str, Any]:

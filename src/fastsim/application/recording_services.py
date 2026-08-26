@@ -720,7 +720,7 @@ def build_run_manifest(plan: ExecutionPlan, runtime: RuntimeService, control: Co
     control_targets = tuple(
         freeze(_portable_control_target(control.describe_target(resource))) for resource in control.target_resources()
     )
-    entity_contract = _portable_entity_contract(thaw(plan.entities))
+    entity_contract = _portable_entity_contract(thaw(plan.entities), backend=plan.backend)
     simulation_contract = {
         "control_targets": [thaw(item) for item in control_targets],
         "entities": entity_contract,
@@ -787,7 +787,11 @@ def _portable_observation_contract(observation: object) -> dict[str, object]:
     return {field: observation[field] for field in _PORTABLE_OBSERVATION_FIELDS}
 
 
-def _portable_entity_contract(entities: Mapping[str, object]) -> dict[str, object]:
+def _portable_entity_contract(
+    entities: Mapping[str, object],
+    *,
+    backend: str,
+) -> dict[str, object]:
     result: dict[str, object] = {}
     fields = (
         "component",
@@ -805,6 +809,9 @@ def _portable_entity_contract(entities: Mapping[str, object]) -> dict[str, objec
         if not isinstance(value, Mapping):
             raise TypeError("manifest entity records must be mappings")
         entity = {key: value.get(key) for key in fields if key in value}
+        params = entity.get("params")
+        if isinstance(params, Mapping):
+            entity["params"] = _portable_entity_params(value, params, backend=backend)
         component = entity.get("component")
         if isinstance(component, Mapping):
             entity["component"] = {
@@ -812,6 +819,61 @@ def _portable_entity_contract(entities: Mapping[str, object]) -> dict[str, objec
             }
         result[entity_id] = entity
     return result
+
+
+def _portable_entity_params(
+    entity: Mapping[str, object],
+    params: Mapping[str, object],
+    *,
+    backend: str,
+) -> dict[str, object]:
+    """Exclude only an exact, already-validated native drive profile."""
+
+    if "articulation_drive" not in params:
+        return dict(params)
+    if entity.get("kind") not in {"articulation", "robot"}:
+        raise ValueError("articulation_drive is valid only on articulation entities")
+    profile = params["articulation_drive"]
+    if not isinstance(profile, Mapping) or set(profile) != {"backend", "joints", "schema"}:
+        raise ValueError("articulation_drive has an invalid portable profile shape")
+    if profile["schema"] != "fastsim-articulation-drive-profile/1":
+        raise ValueError("articulation_drive has an unsupported schema")
+    profile_backend = profile["backend"]
+    if profile_backend not in {"mujoco", "pybullet"}:
+        raise ValueError("articulation_drive has an unsupported backend")
+    if profile_backend != backend:
+        raise ValueError("articulation_drive backend differs from the ExecutionPlan backend")
+    component = entity.get("component")
+    if not isinstance(component, Mapping) or component.get("variant") != profile_backend:
+        raise ValueError("articulation_drive backend differs from the selected component variant")
+    semantics = entity.get("semantics")
+    declared = None if not isinstance(semantics, Mapping) else semantics.get("joints")
+    if not isinstance(declared, (list, tuple)) or any(type(item) is not str for item in declared):
+        raise ValueError("articulation_drive requires declared stable joints")
+    joints = profile["joints"]
+    if not isinstance(joints, Mapping) or not joints or len(joints) > len(declared):
+        raise ValueError("articulation_drive joints have an invalid shape")
+    declared_set = set(declared)
+    for joint_name, settings in joints.items():
+        if type(joint_name) is not str or joint_name not in declared_set or not isinstance(settings, Mapping):
+            raise ValueError("articulation_drive contains an undeclared joint")
+        fields = set(settings)
+        if profile_backend == "mujoco":
+            valid_fields = fields == {"position_damping", "position_stiffness"}
+        else:
+            valid_fields = fields in ({"position_gain"}, {"position_gain", "velocity_gain"})
+        if not valid_fields:
+            raise ValueError("articulation_drive contains invalid joint settings")
+        for number in settings.values():
+            if type(number) is not float or not math.isfinite(number):
+                raise ValueError("articulation_drive settings must be canonical finite floats")
+            if profile_backend == "mujoco" and number < 0.0:
+                raise ValueError("MuJoCo articulation_drive settings must be nonnegative")
+            if profile_backend == "pybullet" and not 0.0 <= number <= 1.0:
+                raise ValueError("PyBullet articulation_drive gains must be in [0, 1]")
+    # Native calibration remains in the locked Plan and full provenance but is
+    # deliberately absent from the backend-neutral Replay compatibility digest.
+    return {key: value for key, value in params.items() if key != "articulation_drive"}
 
 
 def _reject_sensitive_or_host_specific(value: object, *, key: str = "") -> None:

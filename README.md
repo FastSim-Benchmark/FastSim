@@ -8,7 +8,7 @@ starts one simulator through UniRoboSim, and gives independently installed plugi
 scoped access to observations, scene queries, planning geometry, and asynchronous
 control.
 
-FastSim `0.1.0a7` is an alpha release. This repository is the clean vNext
+FastSim `0.1.0a8` is an alpha release. This repository is the clean vNext
 implementation: it intentionally does not accept legacy FastSim configuration or
 provide legacy import aliases.
 
@@ -70,11 +70,11 @@ backend provider.
 
 | Package | Current compatible version | Python | Notes |
 | --- | ---: | ---: | --- |
-| `fastsim` | `0.1.0a7` | 3.11, 3.12 | Pins `unirobosim==0.10.0` |
+| `fastsim` | `0.1.0a8` | 3.11, 3.12 | Pins `unirobosim==0.10.0` |
 | `unirobosim` | `0.10.0` | 3.11, 3.12 | Portable core; no simulator is bundled |
 | `unirobosim-isaaclab` | `0.10.1` | 3.12 | Requires a compatible Isaac Lab 3.0 / Isaac Sim 6.0 installation |
-| `unirobosim-mujoco` | `0.9.2` | 3.12 | Provider currently pins MuJoCo 3.11.0 |
-| `unirobosim-pybullet` | `0.9.2` | 3.11 | Provider currently pins PyBullet 3.2.7 |
+| `unirobosim-mujoco` | `0.9.3` | 3.12 | Provider currently pins MuJoCo 3.11.0 |
+| `unirobosim-pybullet` | `0.9.3` | 3.11 | Provider currently pins PyBullet 3.2.7 |
 
 The repositories are currently installed from source; the commands below do not
 assume that packages are available from PyPI. For a PyBullet development setup:
@@ -413,6 +413,16 @@ resolve to exactly one `simulation` resource in `model/vnd.usd`. MuJoCo's native
 provider can expose additional formats, but FastSim's current locked profile still
 admits URDF only. Asset conversion is an explicit preprocessing step, not an
 automatic side effect of changing `backend`.
+
+An articulation component may carry a backend-specific `articulation_drive`
+profile in the matching variant defaults. This is physical calibration owned by the
+component, not a Run-level tuning knob: MuJoCo accepts per-joint position stiffness
+and damping, while PyBullet accepts position and optional velocity gains. FastSim
+validates the profile against the selected backend and the component's declared
+stable joints, preserves it in the lock, and projects only this typed field to the
+adapter. Omission preserves the adapter's previous behavior. Backend-native drive
+calibration is excluded from the portable Replay compatibility digest only after
+this exact validation succeeds.
 
 ### Plugins: simple by default, explicit when needed
 

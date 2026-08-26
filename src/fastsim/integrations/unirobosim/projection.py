@@ -90,6 +90,9 @@ _COMPOSITE_SCENE_FIELDS = frozenset({"schema", "unbound_rigid_mode"})
 _COMPOSITE_UNBOUND_RIGID_MODES = frozenset({"authored", "kinematic"})
 _COMPOSITE_UNBOUND_RIGID_CAPABILITY = "scene.composite.unbound-rigid-mode@1"
 _EMBEDDED_ENTITY_BINDING_SCHEMA = "fastsim-embedded-entity/1"
+_FASTSIM_ARTICULATION_DRIVE_PROFILE_SCHEMA = "fastsim-articulation-drive-profile/1"
+_UNIROBOSIM_ARTICULATION_DRIVE_PROFILE_SCHEMA = "unirobosim-articulation-drive-profile/1"
+_UNIROBOSIM_ARTICULATION_DRIVE_PROFILE_METADATA_KEY = "unirobosim_articulation_drive_profile"
 _PLANNING_FRAME_DECLARATIONS_SCHEMA = "unirobosim.planning-frame-declarations/v2"
 _PLANNING_FRAME_KINDS = frozenset({"ee", "reference", "sensor", "tool"})
 _PLANNING_FRAME_SOURCE_KINDS = frozenset({"joint", "link", "native_named"})
@@ -1268,6 +1271,92 @@ def _procedural_metadata(entity_id: str, entity_kind: str, component: ResolvedCo
     }
 
 
+def _articulation_drive_profile(
+    *,
+    alias: BackendAlias,
+    component: ResolvedComponent,
+    entity_id: str,
+    entity_kind: str,
+    params: object,
+) -> dict[str, object] | None:
+    """Lower the one validated physical parameter without passing arbitrary params."""
+
+    if not isinstance(params, FrozenDict):
+        raise _lowering_error(f"entity {entity_id!r} params must be an immutable mapping")
+    if not params:
+        return None
+    if set(params) != {"articulation_drive"}:
+        raise _lowering_error(f"entity {entity_id!r} params contain unsupported physical fields")
+    if entity_kind not in {"articulation", "robot"}:
+        raise _lowering_error(f"entity {entity_id!r} articulation_drive requires an articulation kind")
+
+    profile = params["articulation_drive"]
+    if not isinstance(profile, FrozenDict) or set(profile) != {"backend", "joints", "schema"}:
+        raise _lowering_error(f"entity {entity_id!r} articulation_drive has an unsupported locked shape")
+    if profile["schema"] != _FASTSIM_ARTICULATION_DRIVE_PROFILE_SCHEMA:
+        raise _lowering_error(f"entity {entity_id!r} articulation_drive schema is unsupported")
+    backend = profile["backend"]
+    if type(backend) is not str or backend not in {"mujoco", "pybullet"}:
+        raise _lowering_error(f"entity {entity_id!r} articulation_drive backend is unsupported")
+    if backend != alias.alias:
+        raise _lowering_error(f"entity {entity_id!r} articulation_drive backend differs from the Run backend")
+    if component.variant != backend:
+        raise _lowering_error(f"entity {entity_id!r} articulation_drive backend differs from its component variant")
+
+    declared_joints = component.semantics.get("joints")
+    joints = profile["joints"]
+    if not isinstance(declared_joints, tuple) or not isinstance(joints, FrozenDict) or not joints:
+        raise _lowering_error(f"entity {entity_id!r} articulation_drive joints must be a non-empty immutable mapping")
+
+    projected_joints: dict[str, object] = {}
+    for joint_name, settings in joints.items():
+        if type(joint_name) is not str or joint_name not in declared_joints:
+            raise _lowering_error(
+                f"entity {entity_id!r} articulation_drive joint {joint_name!r} is not declared by the component"
+            )
+        if not isinstance(settings, FrozenDict):
+            raise _lowering_error(
+                f"entity {entity_id!r} articulation_drive joint {joint_name!r} settings must be immutable"
+            )
+        setting_names = set(settings)
+        if backend == "mujoco":
+            if setting_names != {"position_damping", "position_stiffness"}:
+                raise _lowering_error(
+                    f"entity {entity_id!r} articulation_drive joint {joint_name!r} has unsupported MuJoCo settings"
+                )
+        elif setting_names not in (
+            {"position_gain"},
+            {"position_gain", "velocity_gain"},
+        ):
+            raise _lowering_error(
+                f"entity {entity_id!r} articulation_drive joint {joint_name!r} has unsupported PyBullet settings"
+            )
+
+        projected_settings: dict[str, float] = {}
+        for setting_name, value in settings.items():
+            if type(value) is not float or not math.isfinite(value):
+                raise _lowering_error(
+                    f"entity {entity_id!r} articulation_drive joint {joint_name!r} values must be "
+                    "canonical finite floats"
+                )
+            if backend == "mujoco" and value < 0.0:
+                raise _lowering_error(
+                    f"entity {entity_id!r} articulation_drive joint {joint_name!r} values must be nonnegative"
+                )
+            if backend == "pybullet" and not 0.0 <= value <= 1.0:
+                raise _lowering_error(
+                    f"entity {entity_id!r} articulation_drive joint {joint_name!r} gains must be in [0, 1]"
+                )
+            projected_settings[setting_name] = value
+        projected_joints[joint_name] = projected_settings
+
+    return {
+        "schema": _UNIROBOSIM_ARTICULATION_DRIVE_PROFILE_SCHEMA,
+        "backend": backend,
+        "joints": projected_joints,
+    }
+
+
 def _project_physical_entity(
     api: Any,
     alias: BackendAlias,
@@ -1291,9 +1380,13 @@ def _project_physical_entity(
         raise _lowering_error(f"entity {entity_id!r} component requirements are not mapped by the physical projection")
     if entity["mount"] is not None:
         raise _lowering_error(f"entity {entity_id!r} mount cannot be represented")
-    params = entity["params"]
-    if not isinstance(params, FrozenDict) or params:
-        raise _lowering_error(f"entity {entity_id!r} params must be empty")
+    articulation_drive_profile = _articulation_drive_profile(
+        alias=alias,
+        component=component,
+        entity_id=entity_id,
+        entity_kind=entity_kind,
+        params=entity["params"],
+    )
     scale_values = _finite_vector(entity["scale"], 3, f"entity {entity_id!r} scale")
     scale = (scale_values[0], scale_values[1], scale_values[2])
     if any(value <= 0.0 for value in scale):
@@ -1358,6 +1451,8 @@ def _project_physical_entity(
         ),
         "fastsim_simulation_resource": simulation_resource_name,
     }
+    if articulation_drive_profile is not None:
+        metadata[_UNIROBOSIM_ARTICULATION_DRIVE_PROFILE_METADATA_KEY] = articulation_drive_profile
     if entity_kind == "environment" and _composite_unbound_rigid_mode(semantics) == "kinematic":
         metadata["composite_unbound_rigid_mode"] = "kinematic"
     if planning_reads_demanded:

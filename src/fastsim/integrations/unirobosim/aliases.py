@@ -79,7 +79,7 @@ _ALIASES = MappingProxyType(
             distribution="unirobosim-pybullet",
             entry_point_value="unirobosim_pybullet:create_provider",
             provider_id="bulletphysics.pybullet",
-            provider_version="0.9.2",
+            provider_version="0.9.3",
             contract_version="v0alpha5",
             provider_articulation_asset_formats=("model/vnd.urdf+xml",),
             fastsim_articulation_asset_formats=(_URDF,),
@@ -92,7 +92,7 @@ _ALIASES = MappingProxyType(
             distribution="unirobosim-mujoco",
             entry_point_value="unirobosim_mujoco:create_provider",
             provider_id="google-deepmind.mujoco",
-            provider_version="0.9.2",
+            provider_version="0.9.3",
             contract_version="v0alpha5",
             provider_articulation_asset_formats=(
                 "application/xml",

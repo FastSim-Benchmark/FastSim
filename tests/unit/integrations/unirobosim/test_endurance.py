@@ -46,7 +46,7 @@ def _descriptor(*, provider_id: str = "bulletphysics.pybullet") -> ProviderDescr
     return ProviderDescriptor(
         provider_id=provider_id,
         display_name="adversarial lifecycle Provider",
-        version="0.9.2",
+        version="0.9.3",
         contract_version="v0alpha5",
         capabilities=capabilities,
         supported_world_schema_versions=("unirobosim.world/v0alpha4", "unirobosim.world/v0alpha5"),
@@ -292,7 +292,7 @@ class _Distribution:
     def version(self) -> str:
         if self.mode == "discovery_provenance_mismatch":
             return "9.9.9"
-        return "0.9.2"
+        return "0.9.3"
 
 
 class _EntryPoint:

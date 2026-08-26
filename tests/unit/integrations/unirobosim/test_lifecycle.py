@@ -124,7 +124,7 @@ def descriptor(*, provider_id: str = "bulletphysics.pybullet") -> ProviderDescri
     return ProviderDescriptor(
         provider_id=provider_id,
         display_name="SDK-free unit Provider",
-        version="0.9.2",
+        version="0.9.3",
         contract_version="v0alpha5",
         capabilities=capabilities,
         supported_world_schema_versions=("unirobosim.world/v0alpha4", "unirobosim.world/v0alpha5"),
@@ -600,7 +600,7 @@ class RetryingHostileSessionProvider(Provider):
 @dataclass
 class Distribution:
     name: str = "unirobosim-pybullet"
-    version: str = "0.9.2"
+    version: str = "0.9.3"
 
 
 @dataclass
@@ -790,7 +790,7 @@ def test_runtime_lifecycle_state_cache_step_reset_and_cleanup(plan_factory) -> N
             "group": "unirobosim.backends",
             "value": "unirobosim_pybullet:create_provider",
             "distribution": "unirobosim-pybullet",
-            "version": "0.9.2",
+            "version": "0.9.3",
         }
         assert diagnostics["provider_descriptor"]["contract_version"] == "v0alpha5"
         assert diagnostics["provider_descriptor"]["capabilities"]
@@ -1099,7 +1099,7 @@ def test_provider_origin_diagnostics_are_lowered_to_exact_portable_builtins(plan
     entry.value = _NativeString("unirobosim_pybullet:create_provider", native)
     entry.dist = Distribution(
         name=_NativeString("unirobosim-pybullet", native),
-        version=_NativeString("0.9.2", native),
+        version=_NativeString("0.9.3", native),
     )
     adapter = _UniRoboSimAdapter(projection, entry_points=lambda: (entry,))
     try:
@@ -1296,8 +1296,8 @@ def test_unknown_observation_pair_is_typed_without_native_read(plan_factory, ent
 @pytest.mark.parametrize(
     ("value", "distribution", "version"),
     [
-        ("attacker:create_provider", "unirobosim-pybullet", "0.9.2"),
-        ("unirobosim_pybullet:create_provider", "other-distribution", "0.9.2"),
+        ("attacker:create_provider", "unirobosim-pybullet", "0.9.3"),
+        ("unirobosim_pybullet:create_provider", "other-distribution", "0.9.3"),
         ("unirobosim_pybullet:create_provider", "unirobosim-pybullet", "9.9.9"),
     ],
 )
@@ -1315,7 +1315,7 @@ def test_entry_point_provenance_mismatch_fails_before_load(
 
 
 @pytest.mark.parametrize("backend", ("pybullet", "mujoco"))
-def test_adapter_release_gate_rejects_091_and_accepts_092(plan_factory, backend: str) -> None:
+def test_adapter_release_gate_rejects_092_and_accepts_093(plan_factory, backend: str) -> None:
     plan = plan_factory(backend=backend)
     alias = backend_alias(backend)
     provider = Provider(provider_descriptor=descriptor(provider_id=alias.provider_id))
@@ -1323,7 +1323,7 @@ def test_adapter_release_gate_rejects_091_and_accepts_092(plan_factory, backend:
         provider,
         name=alias.alias,
         value=alias.entry_point_value,
-        dist=Distribution(alias.distribution, "0.9.1"),
+        dist=Distribution(alias.distribution, "0.9.2"),
     )
     rejected = adapter_for(plan, (legacy,))
 
@@ -1336,13 +1336,13 @@ def test_adapter_release_gate_rejects_091_and_accepts_092(plan_factory, backend:
         provider,
         name=alias.alias,
         value=alias.entry_point_value,
-        dist=Distribution(alias.distribution, "0.9.2"),
+        dist=Distribution(alias.distribution, "0.9.3"),
     )
     accepted = adapter_for(plan, (current,))
     accepted.prepare(plan, seed=project_execution_plan(plan).initial_generation_seed)
     try:
         assert current.load_calls == 1
-        assert accepted.diagnostics["selected_entry_point"]["version"] == "0.9.2"
+        assert accepted.diagnostics["selected_entry_point"]["version"] == "0.9.3"
     finally:
         accepted.close()
 

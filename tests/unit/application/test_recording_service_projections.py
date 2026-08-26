@@ -268,14 +268,14 @@ def test_manifest_retains_observation_provider_provenance_without_digesting_it()
     mujoco = _manifest_for(
         _logical_joint_observation(
             provider="unirobosim.mujoco.joints",
-            provider_version="0.9.2",
+            provider_version="0.9.3",
         )
     )
 
     assert isaac.observations[0]["provider"] == "unirobosim.isaaclab.joints"
     assert isaac.observations[0]["provider_version"] == "0.10.1"
     assert mujoco.observations[0]["provider"] == "unirobosim.mujoco.joints"
-    assert mujoco.observations[0]["provider_version"] == "0.9.2"
+    assert mujoco.observations[0]["provider_version"] == "0.9.3"
     assert isaac.simulation_contract_digest == mujoco.simulation_contract_digest
 
 
@@ -333,7 +333,7 @@ def test_manifest_digest_already_excludes_backend_alias_selected_variant_and_res
             "pose": {"quat_xyzw": [0.0, 0.0, 0.0, 1.0], "xyz_m": [0.0, 0.0, 0.0]},
             "resources": [{"name": "model", "resolved_uri": resource}],
             "scale": [1.0, 1.0, 1.0],
-            "semantics": {"category": "robot"},
+            "semantics": {"category": "robot", "joints": ["panda_joint1"]},
         }
         return replace(base_plan, backend=alias, entities=freeze({"robots.droid": entity}))
 
@@ -343,6 +343,149 @@ def test_manifest_digest_already_excludes_backend_alias_selected_variant_and_res
     assert isaac.backend["alias"] == "isaaclab"
     assert mujoco.backend["alias"] == "mujoco"
     assert isaac.simulation_contract_digest == mujoco.simulation_contract_digest
+
+
+def test_manifest_digest_excludes_backend_native_articulation_drive_profile_only() -> None:
+    base_plan = _plan({})
+
+    def backend_plan(backend: str, drive: dict[str, object], *, payload_mass: float = 0.0) -> ExecutionPlan:
+        entity = {
+            "component": {
+                "identity": "robot://fastsim/droid",
+                "manifest_sha256": "e" * 64,
+                "variant": backend,
+                "version": "1.0.0",
+            },
+            "enabled": True,
+            "id": "robots.droid",
+            "initial_state": {},
+            "kind": "robot",
+            "mount": None,
+            "params": {
+                "articulation_drive": drive,
+                "payload_mass_kg": payload_mass,
+            },
+            "pose": {"quat_xyzw": [0.0, 0.0, 0.0, 1.0], "xyz_m": [0.0, 0.0, 0.0]},
+            "resources": [],
+            "scale": [1.0, 1.0, 1.0],
+            "semantics": {"category": "robot", "joints": ["panda_joint1"]},
+        }
+        return replace(base_plan, backend=backend, entities=freeze({"robots.droid": entity}))
+
+    mujoco = _manifest_for(
+        plan=backend_plan(
+            "mujoco",
+            {
+                "schema": "fastsim-articulation-drive-profile/1",
+                "backend": "mujoco",
+                "joints": {
+                    "panda_joint1": {
+                        "position_stiffness": 800.0,
+                        "position_damping": 24.0,
+                    }
+                },
+            },
+        )
+    )
+    pybullet = _manifest_for(
+        plan=backend_plan(
+            "pybullet",
+            {
+                "schema": "fastsim-articulation-drive-profile/1",
+                "backend": "pybullet",
+                "joints": {"panda_joint1": {"position_gain": 0.1}},
+            },
+        )
+    )
+    changed_portable_param = _manifest_for(
+        plan=backend_plan(
+            "pybullet",
+            {
+                "schema": "fastsim-articulation-drive-profile/1",
+                "backend": "pybullet",
+                "joints": {"panda_joint1": {"position_gain": 0.1}},
+            },
+            payload_mass=1.0,
+        )
+    )
+
+    assert mujoco.simulation_contract_digest == pybullet.simulation_contract_digest
+    assert pybullet.simulation_contract_digest != changed_portable_param.simulation_contract_digest
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    (
+        {"portable_semantic": "left"},
+        {
+            "schema": "fastsim-articulation-drive-profile/1",
+            "backend": "pybullet",
+            "joints": {"panda_joint1": {"position_gain": 1}},
+        },
+    ),
+    ids=("unknown-shape", "noncanonical-number"),
+)
+def test_manifest_digest_fails_closed_for_malformed_articulation_drive(malformed: dict[str, object]) -> None:
+    base_plan = _plan({})
+    entity = {
+        "component": {
+            "identity": "robot://fastsim/droid",
+            "manifest_sha256": "e" * 64,
+            "variant": "pybullet",
+            "version": "1.0.0",
+        },
+        "enabled": True,
+        "id": "robots.droid",
+        "initial_state": {},
+        "kind": "robot",
+        "mount": None,
+        "params": {"articulation_drive": malformed},
+        "pose": {"quat_xyzw": [0.0, 0.0, 0.0, 1.0], "xyz_m": [0.0, 0.0, 0.0]},
+        "resources": [],
+        "scale": [1.0, 1.0, 1.0],
+        "semantics": {"joints": ["panda_joint1"]},
+    }
+    candidate = replace(base_plan, backend="pybullet", entities=freeze({"robots.droid": entity}))
+
+    with pytest.raises(ValueError, match="articulation_drive"):
+        _manifest_for(plan=candidate)
+
+
+def test_manifest_digest_rejects_drive_profile_for_a_different_plan_backend() -> None:
+    base_plan = _plan({})
+    entity = {
+        "component": {
+            "identity": "robot://fastsim/droid",
+            "manifest_sha256": "e" * 64,
+            "variant": "mujoco",
+            "version": "1.0.0",
+        },
+        "enabled": True,
+        "id": "robots.droid",
+        "initial_state": {},
+        "kind": "robot",
+        "mount": None,
+        "params": {
+            "articulation_drive": {
+                "schema": "fastsim-articulation-drive-profile/1",
+                "backend": "mujoco",
+                "joints": {
+                    "panda_joint1": {
+                        "position_stiffness": 800.0,
+                        "position_damping": 24.0,
+                    }
+                },
+            }
+        },
+        "pose": {"quat_xyzw": [0.0, 0.0, 0.0, 1.0], "xyz_m": [0.0, 0.0, 0.0]},
+        "resources": [],
+        "scale": [1.0, 1.0, 1.0],
+        "semantics": {"joints": ["panda_joint1"]},
+    }
+    candidate = replace(base_plan, backend="isaaclab", entities=freeze({"robots.droid": entity}))
+
+    with pytest.raises(ValueError, match="ExecutionPlan backend"):
+        _manifest_for(plan=candidate)
 
 
 def test_service_broker_rejects_event_subscribe_for_control_producers() -> None:

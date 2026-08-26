@@ -2,6 +2,16 @@
 
 [English](CHANGELOG.md) | 简体中文
 
+## 0.1.0a8
+
+- 增加由组件维护、按后端区分的 `articulation_drive`：MuJoCo 支持位置刚度与阻尼，
+  PyBullet 支持位置增益和速度增益。
+- 在编译与 Lock 边界校验并规范化驱动参数，只把有类型的驱动配置投影给 UniRoboSim；
+  任意后端私有参数仍会被拒绝。
+- 后端原生标定完整保留在锁定 Plan 与来源信息中；仅在失败关闭校验通过后，才不参与
+  可移植 Replay 兼容性摘要。
+- 内置 MuJoCo、PyBullet Provider 固定为 `0.9.3`；Isaac Lab 继续固定为 `0.10.1`。
+
 ## 0.1.0a7
 
 - 将终止阶段的 Control 接收门与 Runtime 暂停屏障合并到同一个线性化点，避免

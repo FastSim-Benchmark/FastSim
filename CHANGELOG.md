@@ -2,6 +2,18 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a8
+
+- Added a component-owned, backend-specific `articulation_drive` profile for
+  MuJoCo position stiffness/damping and PyBullet position/velocity gains.
+- Validate and canonicalize drive profiles at compile and lock boundaries, then
+  project only the typed profile to UniRoboSim; arbitrary native parameters remain
+  rejected.
+- Keep native calibration in the locked Plan and provenance while excluding it
+  from the portable Replay compatibility digest only after fail-closed validation.
+- Pin the built-in MuJoCo and PyBullet providers to `0.9.3`; Isaac Lab remains
+  pinned to `0.10.1`.
+
 ## 0.1.0a7
 
 - Coupled the terminal Control admission fence and Runtime pause barrier at one
