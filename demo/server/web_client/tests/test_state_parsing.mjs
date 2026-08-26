@@ -7,6 +7,9 @@ import {
   LifecycleDataGate,
   MemoryBearerToken,
   SingleFlightPollLane,
+  artifactApiPath,
+  artifactByteRanges,
+  artifactGenerationHeaders,
   buildApiUrl,
   buildServerPathLaunchRequest,
   buildTrackRequest,
@@ -27,6 +30,8 @@ import {
   lifecycleActionAllowed,
   loadPersistedBackendBaseUrl,
   mutationRequestHeaders,
+  normalizeArtifactCatalog,
+  normalizePluginDiagnostics,
   normalizeScene,
   normalizeBackendBaseUrl,
   normalizeLaunchStatus,
@@ -63,10 +68,113 @@ test("standalone HTML exposes the frozen launch controls without inline script",
     "launchButton",
     "launchState",
     "launchDetail",
+    "refreshPluginsButton",
+    "pluginRows",
+    "pluginFailureList",
+    "pluginEventList",
+    "refreshArtifactsButton",
+    "artifactRows",
+    "artifactPreview",
+    "artifactPreviewImage",
+    "artifactPreviewVideo",
+    "artifactPreviewText",
   ]) {
     assert.match(html, new RegExp(`id=["']${identifier}["']`));
   }
   assert.doesNotMatch(html, /<script(?![^>]+src=)[^>]*>/i);
+  assert.match(html, /media-src 'self' blob:/);
+});
+
+test("Run artifact helpers fence generations, paths, and bounded committed descriptors", () => {
+  const headers = artifactGenerationHeaders(7, { Accept: "application/json" });
+  assert.equal(headers.get("X-FastSim-Slot-Generation"), "7");
+  assert.equal(headers.get("Accept"), "application/json");
+  assert.throws(() => artifactGenerationHeaders(0), /positive slot generation/);
+  assert.throws(() => artifactGenerationHeaders(1.5), /positive slot generation/);
+  assert.deepEqual(artifactByteRanges(10, 4), [
+    { start: 0, end: 3 },
+    { start: 4, end: 7 },
+    { start: 8, end: 9 },
+  ]);
+  assert.throws(() => artifactByteRanges(0), /positive safe integer/);
+  assert.throws(() => artifactByteRanges(10, 65 * 1024 * 1024), /chunk length is invalid/);
+
+  assert.equal(
+    artifactApiPath("records/episode-01.fsr"),
+    "/api/v1/run/artifacts/records/episode-01.fsr",
+  );
+  for (const unsafe of ["../secret.txt", "/absolute.txt", "nested//file.txt", "space name.txt", "a\\b.txt"]) {
+    assert.throws(() => artifactApiPath(unsafe), /name is invalid/);
+  }
+
+  const catalog = normalizeArtifactCatalog({
+    schema: "fastsim-run-artifacts/1",
+    slot_generation: 7,
+    artifacts: [{
+      name: "records/episode-01.fsr",
+      type: "recording",
+      media_type: "application/vnd.fastsim.fsr",
+      size_bytes: 4096,
+      status: "committed",
+      preview_supported: false,
+    }, {
+      name: "reports/summary.json",
+      type: "data",
+      media_type: "application/json",
+      size_bytes: 80,
+      status: "committed",
+      preview_supported: true,
+    }, {
+      name: "videos/too-large.mp4",
+      type: "video",
+      media_type: "video/mp4",
+      size_bytes: 64 * 1024 * 1024 + 1,
+      status: "committed",
+      preview_supported: true,
+    }],
+    count: 3,
+    truncated: false,
+    limit: 256,
+  }, 7);
+  assert.equal(catalog.generation, 7);
+  assert.equal(catalog.artifacts.length, 3);
+  assert.equal(catalog.artifacts[1].previewSupported, true);
+  assert.equal(catalog.artifacts[2].previewSupported, false);
+  assert.throws(() => normalizeArtifactCatalog({
+    schema: "fastsim-run-artifacts/1",
+    slot_generation: 8,
+    artifacts: [],
+  }, 7), /generation is stale/);
+  assert.throws(() => normalizeArtifactCatalog({
+    schema: "fastsim-run-artifacts/1",
+    slot_generation: 7,
+    artifacts: [{
+      name: "../secret.txt",
+      type: "text",
+      media_type: "text/plain",
+      size_bytes: 1,
+      status: "committed",
+      preview_supported: true,
+    }],
+  }, 7), /descriptor is invalid/);
+});
+
+test("plugin diagnostics retain bounded exact statuses, failures, and events", () => {
+  const diagnostics = normalizePluginDiagnostics({
+    status: {
+      state: "running",
+      failures: [{ instance: "recorder", phase: "finalize", error_type: "TimeoutError", fatal: false }],
+    },
+  }, [{
+    status: { instance: "recorder", role: "data_sink", state: "running", active_task_count: 1 },
+  }], {
+    events: [{ sequence: 11, instance: "recorder", topic: "artifact.committed", payload: { name: "run.fsr" } }],
+  });
+  assert.equal(diagnostics.host.state, "running");
+  assert.equal(diagnostics.statuses[0].instance, "recorder");
+  assert.equal(diagnostics.failures[0].phase, "finalize");
+  assert.equal(diagnostics.events[0].sequence, 11);
+  assert.equal(Object.isFrozen(diagnostics.events), true);
 });
 
 test("launch secrets have no browser persistence path", () => {
@@ -674,6 +782,53 @@ test("direct client preserves typed FastSim HTTP failures", async () => {
   await assert.rejects(
     client.request("/health/ready"),
     (error) => error.status === 503 && error.code === "run_not_ready" && error.retryable === true,
+  );
+});
+
+test("direct client can preserve successful JSON artifacts as exact bytes", async () => {
+  const source = '{"schema":"artifact/1","value":7}\n';
+  const fetchOptions = [];
+  const client = new DirectFastSimClient("https://sim.example", {
+    fetchImpl: async (_url, options) => {
+      fetchOptions.push(options);
+      return new Response(source, {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+
+  const automatic = await client.request("/api/v1/run/artifacts/report.json");
+  assert.deepEqual(automatic.body, { schema: "artifact/1", value: 7 });
+
+  const raw = await client.request(
+    "/api/v1/run/artifacts/report.json",
+    { responseMode: "arrayBuffer" },
+  );
+  assert.ok(raw.body instanceof ArrayBuffer);
+  assert.equal(new TextDecoder().decode(raw.body), source);
+  assert.equal(Object.hasOwn(fetchOptions[1], "responseMode"), false);
+  await assert.rejects(
+    client.request("/health/live", { responseMode: "text" }),
+    /response mode must be auto or arrayBuffer/,
+  );
+  assert.equal(fetchOptions.length, 2);
+});
+
+test("raw response mode still parses typed JSON failures", async () => {
+  const client = new DirectFastSimClient("https://sim.example", {
+    fetchImpl: async () => new Response(JSON.stringify({
+      error: { code: "stale_slot_generation", message: "generation changed", retryable: false },
+    }), { status: 409, headers: { "Content-Type": "application/problem+json" } }),
+  });
+  await assert.rejects(
+    client.request(
+      "/api/v1/run/artifacts/report.json",
+      { responseMode: "arrayBuffer" },
+    ),
+    (error) => (
+      error.status === 409 && error.code === "stale_slot_generation" && error.retryable === false
+    ),
   );
 });
 

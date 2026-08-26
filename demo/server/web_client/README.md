@@ -11,6 +11,24 @@ UTF-8 text and upload it for a single launch.
 
 ## Run it locally
 
+The shortest path from the repository root is:
+
+```bash
+./demo/server/web_client/start_all.sh
+```
+
+Then open <http://127.0.0.1:8090>. The script starts FastSim Server and the independent
+static frontend together; `Ctrl+C` stops both. To keep their logs separate or restart
+one side independently, run `start_server.sh` and `start_web.sh` in two terminals.
+
+The defaults are port `8010` for the backend and `8090` for the frontend. Override
+them without editing the scripts, for example:
+
+```bash
+FASTSIM_SERVER_PORT=8011 FASTSIM_WEB_PORT=8091 \
+  ./demo/server/web_client/start_all.sh
+```
+
 You need two independent terminals. The first terminal owns the simulation; the
 second only serves HTML, CSS, and JavaScript.
 
@@ -22,6 +40,7 @@ public; the absolute directory remains Server-side:
 ```bash
 fastsim-server \
   --launch-root demos=/absolute/path/to/FastSim/demo \
+  --output-root /absolute/path/to/FastSim/outputs \
   --host 127.0.0.1 \
   --port 8000 \
   --browser-origin http://127.0.0.1:8080
@@ -34,6 +53,11 @@ control API.
 You may repeat `--launch-root alias=/absolute/directory` to expose more controlled
 roots. An existing positional startup remains supported, but it occupies the only Run
 slot until that Run is terminally closed.
+
+`--output-root` is optional. When present, the Server gives every Run-slot generation
+its own private output directory and enables the **Committed artifacts** panel. Create
+the directory before starting the Server. It is an output destination, not a launch
+or asset root.
 
 ### Terminal 2: serve the static frontend
 
@@ -111,7 +135,9 @@ After connection, the client uses FastSim Server routes directly:
 - lifecycle: prepare, start, pause, resume, step, reset, stop, and close;
 - Run identity, coherent state, simulation tick, observed FPS, and real-time factor;
 - scene entity poses plus robot and general-articulation joint state;
-- plugin host and per-instance status;
+- plugin host and per-instance status, recent events, and bounded failure details;
+- committed Run outputs with safe preview or download for FSR, video, structured
+  data, images, logs, and reports;
 - asynchronous operation history and cancellation;
 - portable control targets and generic `ControlTrack` submission;
 - scene-camera PNG from `sensors.overview` or another sensor entity.
@@ -148,6 +174,28 @@ disconnect and backend
 switches invalidate the old gate generation so a stale completion cannot restart
 polling on a new connection. Polling also pauses while the tab is hidden, and camera
 polling can be disabled independently.
+
+## Plugin diagnostics and Run outputs
+
+The plugin panel reads the public host snapshot, exact status for each advertised
+instance, and the sequence-cursor event endpoint. All values are rendered as text;
+plugin payloads are never interpreted as HTML. **Refresh** performs an immediate read
+without changing the simulation lifecycle.
+
+The output panel is enabled when the Server was started with `--output-root`. It lists
+only non-empty, allowlisted regular files from the current Run-slot generation:
+`.fsr`, `.mp4`, `.webm`, `.json`, `.jsonl`, `.csv`, `.png`, `.jpg`, `.jpeg`, `.txt`,
+`.log`, and `.md`. Hidden, temporary, unknown, symbolic-link, FIFO, and other special
+files do not appear. Text, data, and report previews are limited to 1 MiB; image and
+video previews use the lower of 64 MiB and the Server's advertised limit. FSR is downloaded and
+opened with `fsr_viewer` rather than parsed by this control plane.
+
+The browser refreshes the list only when a Run becomes active or terminally returns
+to idle, or when the operator presses **Refresh**. There is no per-tick filesystem
+scan. Small downloads use a bounded Blob. Files above 64 MiB use 16 MiB HTTP Range
+chunks and the browser File System Access API, so the complete recording is not held
+in memory. Browsers without that API can still use the same authenticated ranged HTTP
+endpoint from an external download client.
 
 ## Launch a Run
 
@@ -282,6 +330,8 @@ launch discovery and its five UI states, exact launch payloads, root/path traver
 rejection, strict UTF-8 upload and advertised byte limits, forced fetch security
 options, HTTP error propagation, state parsing, generic Track construction, PNG
 validation, polling single-flight/generation behavior, idle/cold-Run suppression, and
-lifecycle data-plane gating and cancellation.
+lifecycle data-plane gating and cancellation. They also validate artifact generation
+fences, safe paths and bounded Range chunks, catalog descriptors, plugin diagnostics,
+and the required output-panel DOM surface.
 
 Return to the [Server demo index](../README.md).

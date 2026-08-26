@@ -13,6 +13,11 @@ const LAUNCH_REQUEST_SCHEMA = "fastsim-run-launch/1";
 const LAUNCH_SLOT_STATES = new Set(["idle", "launching", "active", "closing", "quarantined"]);
 const LAUNCH_TARGET_STATES = new Set(["open", "prepared", "running"]);
 const CONFIG_FILE_FORMATS = new Set([".yaml", ".yml", ".json", ".toml"]);
+const ARTIFACT_TYPES = new Set(["recording", "video", "data", "table", "image", "text", "log", "report"]);
+const ARTIFACT_PATH_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}(\/[A-Za-z0-9][A-Za-z0-9._-]{0,127})*$/;
+const TEXT_PREVIEW_BYTES = 1024 * 1024;
+const BLOB_DOWNLOAD_BYTES = 64 * 1024 * 1024;
+const ARTIFACT_DOWNLOAD_CHUNK_BYTES = 16 * 1024 * 1024;
 const LAUNCH_ROOT_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 const SLOT_GUARDED_POST_PATHS = new Set([
   "/api/v1/run/prepare",
@@ -144,6 +149,103 @@ export function runMutationHeaders(launchStatus, expectedGeneration = null, supp
     String(requireActiveSlotGeneration(launchStatus, expectedGeneration)),
   );
   return headers;
+}
+
+export function artifactGenerationHeaders(generation, suppliedHeaders = {}) {
+  if (!Number.isSafeInteger(generation) || generation <= 0) {
+    throw new Error("Run artifact reads require a positive slot generation");
+  }
+  const headers = new Headers(suppliedHeaders);
+  headers.set("X-FastSim-Slot-Generation", String(generation));
+  return headers;
+}
+
+export function artifactApiPath(name) {
+  if (typeof name !== "string" || !ARTIFACT_PATH_PATTERN.test(name)) {
+    throw new Error("Run artifact name is invalid");
+  }
+  return `/api/v1/run/artifacts/${name.split("/").map(encodeURIComponent).join("/")}`;
+}
+
+export function normalizeArtifactCatalog(payload, expectedGeneration) {
+  if (payload?.schema !== "fastsim-run-artifacts/1") throw new Error("Run artifact catalog schema is invalid");
+  if (
+    !Number.isSafeInteger(payload.slot_generation) || payload.slot_generation <= 0 ||
+    payload.slot_generation !== expectedGeneration
+  ) {
+    throw new Error("Run artifact catalog generation is stale");
+  }
+  if (!Array.isArray(payload.artifacts) || payload.artifacts.length > 4096) {
+    throw new Error("Run artifact catalog is not a bounded sequence");
+  }
+  const artifacts = payload.artifacts.map((item) => {
+    if (
+      !item || typeof item !== "object" || typeof item.name !== "string" ||
+      !ARTIFACT_PATH_PATTERN.test(item.name) || !ARTIFACT_TYPES.has(item.type) ||
+      typeof item.media_type !== "string" || item.media_type.length > 128 ||
+      !Number.isSafeInteger(item.size_bytes) || item.size_bytes <= 0 ||
+      item.status !== "committed" || typeof item.preview_supported !== "boolean"
+    ) {
+      throw new Error("Run artifact descriptor is invalid");
+    }
+    return Object.freeze({
+      name: item.name,
+      type: item.type,
+      mediaType: item.media_type,
+      sizeBytes: item.size_bytes,
+      status: item.status,
+      previewSupported: item.preview_supported && item.size_bytes <= BLOB_DOWNLOAD_BYTES,
+    });
+  });
+  return Object.freeze({
+    generation: payload.slot_generation,
+    artifacts: Object.freeze(artifacts),
+    truncated: payload.truncated === true,
+    limit: Number.isSafeInteger(payload.limit) ? payload.limit : artifacts.length,
+  });
+}
+
+export function normalizePluginDiagnostics(hostPayload, exactPayloads = [], eventPayload = {}) {
+  const host = hostPayload?.status ?? hostPayload;
+  const statuses = exactPayloads
+    .slice(0, 32)
+    .map((item) => item?.status ?? item)
+    .filter((item) => item && typeof item.instance === "string" && item.instance.length <= 128);
+  const failures = [];
+  for (const failure of [...(Array.isArray(host?.failures) ? host.failures : []), ...statuses.map((item) => item.failure)]) {
+    if (!failure || typeof failure !== "object") continue;
+    failures.push(Object.freeze({
+      instance: String(failure.instance ?? "unknown").slice(0, 128),
+      phase: String(failure.phase ?? "unknown").slice(0, 128),
+      errorType: String(failure.error_type ?? "error").slice(0, 128),
+      fatal: failure.fatal === true,
+    }));
+    if (failures.length >= 64) break;
+  }
+  const events = (Array.isArray(eventPayload?.events) ? eventPayload.events : [])
+    .slice(0, 200)
+    .filter((item) => item && Number.isSafeInteger(item.sequence) && item.sequence > 0)
+    .map((item) => Object.freeze({
+      sequence: item.sequence,
+      instance: String(item.instance ?? "unknown").slice(0, 128),
+      topic: String(item.topic ?? "event").slice(0, 128),
+      payload: item.payload ?? null,
+    }));
+  return Object.freeze({ host: host ?? null, statuses: Object.freeze(statuses), failures: Object.freeze(failures), events: Object.freeze(events) });
+}
+
+export function artifactByteRanges(totalBytes, chunkBytes = ARTIFACT_DOWNLOAD_CHUNK_BYTES) {
+  if (!Number.isSafeInteger(totalBytes) || totalBytes <= 0) {
+    throw new RangeError("artifact byte length must be a positive safe integer");
+  }
+  if (!Number.isSafeInteger(chunkBytes) || chunkBytes <= 0 || chunkBytes > BLOB_DOWNLOAD_BYTES) {
+    throw new RangeError("artifact chunk length is invalid");
+  }
+  const ranges = [];
+  for (let start = 0; start < totalBytes; start += chunkBytes) {
+    ranges.push(Object.freeze({ start, end: Math.min(totalBytes - 1, start + chunkBytes - 1) }));
+  }
+  return Object.freeze(ranges);
 }
 
 export function mutationRequestHeaders(
@@ -798,11 +900,15 @@ export class DirectFastSimClient {
     if (this.closed) throw new ApiProblem(0, "client_closed", "This FastSim Server connection is closed");
     const {
       deadlineMs = requestDeadlineMs(path, options.method ?? "GET"),
+      responseMode = "auto",
       signal: externalSignal,
       ...fetchOptions
     } = options;
     if (!Number.isFinite(deadlineMs) || deadlineMs <= 0 || deadlineMs > MAX_REQUEST_DEADLINE_MS) {
       throw new RangeError(`request deadline must be between 1 and ${MAX_REQUEST_DEADLINE_MS} milliseconds`);
+    }
+    if (!["auto", "arrayBuffer"].includes(responseMode)) {
+      throw new RangeError("response mode must be auto or arrayBuffer");
     }
 
     const controller = new AbortController();
@@ -830,11 +936,13 @@ export class DirectFastSimClient {
         directRequestOptions({ ...fetchOptions, signal: controller.signal }, this.tokenVault),
       )), abortPromise]);
       const contentType = response.headers.get("content-type") ?? "";
+      const acceptedResponse = accepted.includes(response.status);
+      const parseJson = contentType.includes("json") && (responseMode === "auto" || !acceptedResponse);
       const body = await Promise.race([
-        contentType.includes("json") ? response.json() : response.arrayBuffer(),
+        parseJson ? response.json() : response.arrayBuffer(),
         abortPromise,
       ]);
-      if (!accepted.includes(response.status)) {
+      if (!acceptedResponse) {
         const error = body?.error ?? {};
         throw new ApiProblem(
           response.status,
@@ -913,6 +1021,13 @@ function replaceWithEmptyRow(body, columnCount, message) {
   body.replaceChildren(row);
 }
 
+function replaceListMessage(body, message) {
+  const item = document.createElement("li");
+  item.className = "muted";
+  item.textContent = message;
+  body.replaceChildren(item);
+}
+
 const runtime = {
   connected: false,
   serverLive: false,
@@ -931,6 +1046,13 @@ const runtime = {
   cameraUrl: null,
   pollCounter: 0,
   lastPluginInstances: [],
+  lastPluginHost: null,
+  pluginEvents: [],
+  pluginEventCursor: 0,
+  pluginGeneration: 0,
+  artifacts: [],
+  artifactGeneration: 0,
+  artifactPreviewUrl: null,
   lastConnectionError: null,
   launchStatus: null,
   launchSlotState: "unknown",
@@ -1138,6 +1260,12 @@ function clearSimulationView(message = "Connect to a FastSim Server to receive s
   runtime.previousClock = null;
   runtime.pollCounter = 0;
   runtime.lastPluginInstances = [];
+  runtime.lastPluginHost = null;
+  runtime.pluginEvents = [];
+  runtime.pluginEventCursor = 0;
+  runtime.pluginGeneration = 0;
+  runtime.artifacts = [];
+  runtime.artifactGeneration = 0;
   byId("runName").textContent = "—";
   byId("backend").textContent = "backend —";
   byId("lifecycle").textContent = "cold";
@@ -1153,6 +1281,12 @@ function clearSimulationView(message = "Connect to a FastSim Server to receive s
   badge(byId("controlSupport"), "Waiting", "neutral");
   replaceWithEmptyRow(byId("entityRows"), 3, "No live scene state.");
   replaceWithEmptyRow(byId("operationRows"), 4, "No operations.");
+  replaceWithEmptyRow(byId("pluginRows"), 4, "No plugin status.");
+  replaceWithEmptyRow(byId("artifactRows"), 5, "No committed outputs.");
+  replaceListMessage(byId("pluginFailureList"), "No plugin failures.");
+  replaceListMessage(byId("pluginEventList"), "No plugin events.");
+  byId("artifactSummary").textContent = "No Run artifact generation selected.";
+  resetArtifactPreview();
   byId("startValues").value = "";
   byId("targetValues").value = "";
   renderTargets();
@@ -1215,6 +1349,10 @@ async function pollLaunchStatus(ticket = null, connectionGeneration = runtime.co
     if (!ticketCurrent(ticket) || !connectionCurrent(connectionGeneration)) return null;
     const status = normalizeLaunchStatus(payload);
     const previousStatus = runtime.launchStatus;
+    const generationChanged = previousStatus?.generation !== status.generation;
+    const artifactRefreshBoundary = Number.isSafeInteger(status.generation) && status.generation > 0 && (
+      previousStatus?.slotState !== status.slotState && ["active", "idle"].includes(status.slotState)
+    );
     runtime.launchStatus = status;
     runtime.launchSlotState = status.slotState;
     runtime.launchDiscoveryError = "";
@@ -1225,6 +1363,14 @@ async function pollLaunchStatus(ticket = null, connectionGeneration = runtime.co
           ? "The remote Run closed. Launch another configuration when ready."
           : "The remote Run slot is quarantined; data polling remains disabled."
         : `The remote Run changed to generation ${status.generation}; stale Run data was cleared.`);
+    }
+    if (generationChanged) {
+      runtime.pluginEventCursor = 0;
+      runtime.pluginEvents = [];
+      runtime.pluginGeneration = status.generation;
+      runtime.artifacts = [];
+      runtime.artifactGeneration = 0;
+      resetArtifactPreview();
     }
     if (status.slotState === "active") {
       runtime.launchSubmitError = "";
@@ -1238,6 +1384,8 @@ async function pollLaunchStatus(ticket = null, connectionGeneration = runtime.co
     renderLaunchPresentation();
     updateLaunchAvailability();
     updateControlAvailability();
+    updateArtifactAvailability();
+    if (artifactRefreshBoundary) await refreshArtifacts(ticket, { silent: true });
     return status;
   } catch (error) {
     if (!ticketCurrent(ticket) || !connectionCurrent(connectionGeneration)) return null;
@@ -1702,26 +1850,319 @@ async function cancelOperation(operationId) {
   }
 }
 
-async function pollPlugins(ticket = null) {
-  if (runtime.pollCounter % 4 !== 1) return;
+async function pollPlugins(ticket = null, { force = false } = {}) {
+  if (!force && runtime.pollCounter % 4 !== 1) return;
   const requestOptions = ticketRequestOptions(ticket);
   try {
     const hostPayload = await jsonGet("/api/v1/plugins/status", [200], requestOptions);
     const host = hostPayload.status;
     const instances = host?.instances ?? [];
-    const exactStatuses = await Promise.all(instances.slice(0, 32).map(async (instance) => {
-      const name = encodeURIComponent(instance.instance);
-      return jsonGet(`/api/v1/plugins/${name}/status`, [200], requestOptions);
-    }));
+    const generation = runtime.launchStatus?.generation ?? 0;
+    if (runtime.pluginGeneration !== generation) {
+      runtime.pluginGeneration = generation;
+      runtime.pluginEventCursor = 0;
+      runtime.pluginEvents = [];
+    }
+    const [exactResults, eventResult] = await Promise.all([
+      Promise.allSettled(instances.slice(0, 32).map(async (instance) => {
+        const name = encodeURIComponent(instance.instance);
+        return jsonGet(`/api/v1/plugins/${name}/status`, [200], requestOptions);
+      })),
+      jsonGet(
+        `/api/v1/plugins/events?after_sequence=${runtime.pluginEventCursor}&limit=200`,
+        [200],
+        requestOptions,
+      ).then((value) => ({ value }), (error) => ({ error })),
+    ]);
     if (!ticketCurrent(ticket)) return;
-    runtime.lastPluginInstances = exactStatuses;
+    const eventPayload = eventResult.value ?? { events: [] };
+    const exactStatuses = exactResults
+      .filter((item) => item.status === "fulfilled")
+      .map((item) => item.value);
+    const diagnostics = normalizePluginDiagnostics(hostPayload, exactStatuses, eventPayload);
+    runtime.lastPluginHost = diagnostics.host;
+    runtime.lastPluginInstances = diagnostics.statuses;
+    runtime.pluginEvents = [...runtime.pluginEvents, ...diagnostics.events].slice(-200);
+    if (Number.isSafeInteger(eventPayload.next_after_sequence)) {
+      runtime.pluginEventCursor = Math.max(runtime.pluginEventCursor, eventPayload.next_after_sequence);
+    }
     byId("pluginHostState").textContent = host?.state ?? "unavailable";
     byId("pluginCount").textContent = `${instances.length} instances · exact status ${runtime.lastPluginInstances.length}`;
+    renderPluginDiagnostics(diagnostics.failures);
   } catch (error) {
     if (!ticketCurrent(ticket)) return;
     byId("pluginHostState").textContent = error.status === 501 ? "unsupported" : "unavailable";
     byId("pluginCount").textContent = "0 instances";
+    replaceWithEmptyRow(byId("pluginRows"), 4, error.status === 501 ? "Plugin status is unsupported." : "Plugin status is unavailable.");
   }
+}
+
+function renderPluginDiagnostics(failures = []) {
+  if (!runtime.lastPluginInstances.length) {
+    replaceWithEmptyRow(byId("pluginRows"), 4, "No plugin instances.");
+  } else {
+    byId("pluginRows").replaceChildren(...runtime.lastPluginInstances.map((status) => {
+      const row = document.createElement("tr");
+      const instance = document.createElement("td");
+      const identity = document.createElement("code");
+      identity.textContent = status.instance;
+      instance.append(identity);
+      const role = document.createElement("td");
+      role.textContent = status.role ?? "—";
+      const state = document.createElement("td");
+      state.textContent = status.state ?? "unknown";
+      const tasks = document.createElement("td");
+      tasks.textContent = Number.isSafeInteger(status.active_task_count) ? String(status.active_task_count) : "—";
+      row.append(instance, role, state, tasks);
+      return row;
+    }));
+  }
+  if (!failures.length) {
+    replaceListMessage(byId("pluginFailureList"), "No plugin failures.");
+  } else {
+    byId("pluginFailureList").replaceChildren(...failures.map((failure) => {
+      const item = document.createElement("li");
+      item.className = failure.fatal ? "error" : "";
+      item.textContent = `${failure.instance} · ${failure.phase} · ${failure.errorType}${failure.fatal ? " · fatal" : ""}`;
+      return item;
+    }));
+  }
+  if (!runtime.pluginEvents.length) {
+    replaceListMessage(byId("pluginEventList"), "No plugin events.");
+  } else {
+    byId("pluginEventList").replaceChildren(...[...runtime.pluginEvents].reverse().map((event) => {
+      const item = document.createElement("li");
+      const payload = event.payload === null ? "" : ` · ${JSON.stringify(event.payload).slice(0, 180)}`;
+      item.textContent = `#${event.sequence} ${event.instance}/${event.topic}${payload}`;
+      return item;
+    }));
+  }
+}
+
+function updateArtifactAvailability() {
+  const generation = runtime.launchStatus?.generation ?? 0;
+  byId("refreshArtifactsButton").disabled = !(
+    runtime.connected && runtime.serverLive && Number.isSafeInteger(generation) && generation > 0
+  );
+  byId("refreshPluginsButton").disabled = !dataPlanePollingAllowed(dataPlaneRuntimeSnapshot());
+}
+
+function formatArtifactBytes(value) {
+  if (!Number.isSafeInteger(value) || value < 0) return "—";
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let size = value;
+  let unit = 0;
+  while (size >= 1024 && unit < units.length - 1) {
+    size /= 1024;
+    unit += 1;
+  }
+  return `${size >= 10 || unit === 0 ? size.toFixed(0) : size.toFixed(1)} ${units[unit]}`;
+}
+
+async function refreshArtifacts(ticket = null, { silent = false } = {}) {
+  const generation = runtime.launchStatus?.generation ?? 0;
+  if (!runtime.connected || !runtime.serverLive || !Number.isSafeInteger(generation) || generation <= 0) {
+    updateArtifactAvailability();
+    return;
+  }
+  try {
+    const headers = artifactGenerationHeaders(generation);
+    const payload = await jsonGet(
+      "/api/v1/run/artifacts",
+      [200],
+      { ...ticketRequestOptions(ticket), headers },
+    );
+    if (!ticketCurrent(ticket) || runtime.launchStatus?.generation !== generation) return;
+    const catalog = normalizeArtifactCatalog(payload, generation);
+    runtime.artifactGeneration = catalog.generation;
+    runtime.artifacts = [...catalog.artifacts];
+    renderArtifacts(catalog.truncated);
+  } catch (error) {
+    if (!ticketCurrent(ticket)) return;
+    runtime.artifacts = [];
+    runtime.artifactGeneration = generation;
+    replaceWithEmptyRow(
+      byId("artifactRows"),
+      5,
+      error.status === 501 ? "Run artifact access is not configured." : "Run artifacts are unavailable.",
+    );
+    byId("artifactSummary").textContent = error.status === 501
+      ? "Start FastSim Server with --output-root to expose committed outputs."
+      : `Generation ${generation} · ${error.message}`;
+    if (!silent && error.status !== 501) appendEvent(`Run artifacts: ${error.message}`, "error");
+  } finally {
+    updateArtifactAvailability();
+  }
+}
+
+function renderArtifacts(truncated = false) {
+  const artifacts = runtime.artifacts;
+  byId("artifactSummary").textContent = `Generation ${runtime.artifactGeneration} · ${artifacts.length} committed output${artifacts.length === 1 ? "" : "s"}${truncated ? " · list truncated" : ""}`;
+  if (!artifacts.length) {
+    replaceWithEmptyRow(byId("artifactRows"), 5, "No committed outputs in this Run generation.");
+    return;
+  }
+  byId("artifactRows").replaceChildren(...artifacts.map((artifact) => {
+    const row = document.createElement("tr");
+    const name = document.createElement("td");
+    const code = document.createElement("code");
+    code.textContent = artifact.name;
+    name.append(code);
+    const type = document.createElement("td");
+    type.textContent = artifact.type;
+    const size = document.createElement("td");
+    size.textContent = formatArtifactBytes(artifact.sizeBytes);
+    const status = document.createElement("td");
+    status.textContent = artifact.status;
+    const actions = document.createElement("td");
+    actions.className = "table-actions";
+    if (artifact.previewSupported) {
+      const preview = document.createElement("button");
+      preview.className = "compact secondary";
+      preview.textContent = "Preview";
+      preview.addEventListener("click", () => void previewArtifact(artifact));
+      actions.append(preview);
+    }
+    const download = document.createElement("button");
+    download.className = "compact";
+    download.textContent = "Download";
+    download.addEventListener("click", () => void downloadArtifact(artifact));
+    actions.append(download);
+    row.append(name, type, size, status, actions);
+    return row;
+  }));
+}
+
+async function fetchArtifact(artifact) {
+  const generation = runtime.artifactGeneration;
+  const connectionGeneration = runtime.connectionGeneration;
+  const { response, body } = await request(
+    artifactApiPath(artifact.name),
+    {
+      headers: artifactGenerationHeaders(generation),
+      deadlineMs: MAX_REQUEST_DEADLINE_MS,
+      responseMode: "arrayBuffer",
+    },
+    [200],
+  );
+  if (!connectionCurrent(connectionGeneration) || runtime.artifactGeneration !== generation) {
+    throw new ApiProblem(409, "stale_slot_generation", "Run artifact generation changed during transfer");
+  }
+  if (
+    response.headers.get("x-fastsim-artifact-name") !== artifact.name ||
+    Number(response.headers.get("x-fastsim-slot-generation")) !== generation ||
+    Number(response.headers.get("x-fastsim-total-bytes")) !== artifact.sizeBytes
+  ) {
+    throw new ApiProblem(500, "artifact_identity_mismatch", "Run artifact response identity is inconsistent");
+  }
+  return new Blob([body], { type: artifact.mediaType });
+}
+
+async function downloadArtifact(artifact) {
+  try {
+    if (artifact.sizeBytes > BLOB_DOWNLOAD_BYTES) {
+      await downloadLargeArtifact(artifact);
+      appendEvent(`Downloaded ${artifact.name}`, "success");
+      return;
+    }
+    const blob = await fetchArtifact(artifact);
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = artifact.name.split("/").at(-1);
+    anchor.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    appendEvent(`Downloaded ${artifact.name}`, "success");
+  } catch (error) {
+    appendEvent(`Artifact download failed: ${error.message}`, "error");
+  }
+}
+
+async function downloadLargeArtifact(artifact) {
+  if (typeof window.showSaveFilePicker !== "function") {
+    throw new Error("files above 64 MiB require a browser with the File System Access API; use the ranged HTTP endpoint otherwise");
+  }
+  const generation = runtime.artifactGeneration;
+  const connectionGeneration = runtime.connectionGeneration;
+  const handle = await window.showSaveFilePicker({ suggestedName: artifact.name.split("/").at(-1) });
+  const writable = await handle.createWritable();
+  let completed = false;
+  try {
+    for (const { start, end } of artifactByteRanges(artifact.sizeBytes)) {
+      const headers = artifactGenerationHeaders(generation, { Range: `bytes=${start}-${end}` });
+      const { response, body } = await request(
+        artifactApiPath(artifact.name),
+        { headers, deadlineMs: MAX_REQUEST_DEADLINE_MS, responseMode: "arrayBuffer" },
+        [206],
+      );
+      if (!connectionCurrent(connectionGeneration) || runtime.artifactGeneration !== generation) {
+        throw new ApiProblem(409, "stale_slot_generation", "Run artifact generation changed during transfer");
+      }
+      const expectedRange = `bytes ${start}-${end}/${artifact.sizeBytes}`;
+      if (
+        response.headers.get("content-range") !== expectedRange ||
+        response.headers.get("x-fastsim-artifact-name") !== artifact.name ||
+        Number(response.headers.get("x-fastsim-slot-generation")) !== generation ||
+        Number(response.headers.get("x-fastsim-total-bytes")) !== artifact.sizeBytes ||
+        body.byteLength !== end - start + 1
+      ) {
+        throw new ApiProblem(500, "artifact_identity_mismatch", "Run artifact range identity is inconsistent");
+      }
+      await writable.write({ type: "write", position: start, data: body });
+    }
+    await writable.close();
+    completed = true;
+  } finally {
+    if (!completed) {
+      try { await writable.abort(); } catch { /* The browser may have already closed the destination. */ }
+    }
+  }
+}
+
+async function previewArtifact(artifact) {
+  try {
+    if (artifact.sizeBytes > BLOB_DOWNLOAD_BYTES) throw new Error("browser preview exceeds 64 MiB");
+    const blob = await fetchArtifact(artifact);
+    resetArtifactPreview();
+    byId("artifactPreview").hidden = false;
+    byId("artifactPreviewTitle").textContent = artifact.name;
+    if (artifact.type === "image") {
+      runtime.artifactPreviewUrl = URL.createObjectURL(blob);
+      byId("artifactPreviewImage").src = runtime.artifactPreviewUrl;
+      byId("artifactPreviewImage").hidden = false;
+    } else if (artifact.type === "video") {
+      runtime.artifactPreviewUrl = URL.createObjectURL(blob);
+      byId("artifactPreviewVideo").src = runtime.artifactPreviewUrl;
+      byId("artifactPreviewVideo").hidden = false;
+    } else {
+      if (artifact.sizeBytes > TEXT_PREVIEW_BYTES) throw new Error("text preview exceeds 1 MiB");
+      const text = await blob.text();
+      let formatted = text;
+      if (artifact.mediaType.includes("json") && artifact.type === "data") {
+        try { formatted = JSON.stringify(JSON.parse(text), null, 2); } catch { /* JSONL remains line-oriented text. */ }
+      }
+      byId("artifactPreviewText").textContent = formatted.slice(0, TEXT_PREVIEW_BYTES);
+      byId("artifactPreviewText").hidden = false;
+    }
+  } catch (error) {
+    resetArtifactPreview();
+    appendEvent(`Artifact preview failed: ${error.message}`, "error");
+  }
+}
+
+function resetArtifactPreview() {
+  if (runtime.artifactPreviewUrl) URL.revokeObjectURL(runtime.artifactPreviewUrl);
+  runtime.artifactPreviewUrl = null;
+  const preview = byId("artifactPreview");
+  if (!preview) return;
+  preview.hidden = true;
+  byId("artifactPreviewImage").hidden = true;
+  byId("artifactPreviewImage").removeAttribute("src");
+  byId("artifactPreviewVideo").pause();
+  byId("artifactPreviewVideo").hidden = true;
+  byId("artifactPreviewVideo").removeAttribute("src");
+  byId("artifactPreviewText").hidden = true;
+  byId("artifactPreviewText").textContent = "";
 }
 
 async function pollCamera(ticket = null) {
@@ -1861,6 +2302,7 @@ function renderConnectionControls() {
     : "No FastSim Server selected";
   updateControlAvailability();
   updateLaunchAvailability();
+  updateArtifactAvailability();
 }
 
 async function connectBackend() {
@@ -1961,6 +2403,9 @@ function bootstrap() {
   byId("startValues").addEventListener("input", updateControlAvailability);
   byId("submitTrackButton").addEventListener("click", () => void submitTrack());
   byId("refreshOperationsButton").addEventListener("click", () => void pollOperations());
+  byId("refreshPluginsButton").addEventListener("click", () => void pollPlugins(null, { force: true }));
+  byId("refreshArtifactsButton").addEventListener("click", () => void refreshArtifacts());
+  byId("closeArtifactPreviewButton").addEventListener("click", resetArtifactPreview);
   byId("clearEventsButton").addEventListener("click", () => { byId("eventLog").replaceChildren(); });
   byId("stateRate").addEventListener("change", restartPolling);
   byId("cameraRate").addEventListener("change", restartPolling);
@@ -1980,6 +2425,7 @@ function bootstrap() {
     runtime.tokenVault.clear();
     clearLaunchInputs();
     if (runtime.cameraUrl) URL.revokeObjectURL(runtime.cameraUrl);
+    resetArtifactPreview();
   });
 }
 

@@ -10,6 +10,23 @@
 
 ## 本地运行
 
+最快的方式是在仓库根目录执行：
+
+```bash
+./demo/server/web_client/start_all.sh
+```
+
+然后打开 <http://127.0.0.1:8090>。这个脚本会同时启动 FastSim Server 和独立的静态
+前端；按 `Ctrl+C` 会停止二者。如果希望分别查看日志或单独重启其中一端，则在两个终端
+分别执行 `start_server.sh` 和 `start_web.sh`。
+
+默认后端端口为 `8010`，前端端口为 `8090`。无需编辑脚本即可覆盖，例如：
+
+```bash
+FASTSIM_SERVER_PORT=8011 FASTSIM_WEB_PORT=8091 \
+  ./demo/server/web_client/start_all.sh
+```
+
 需要两个彼此独立的终端。第一个终端持有仿真，第二个终端只托管 HTML、CSS 和
 JavaScript。
 
@@ -21,6 +38,7 @@ JavaScript。
 ```bash
 fastsim-server \
   --launch-root demos=/absolute/path/to/FastSim/demo \
+  --output-root /absolute/path/to/FastSim/outputs \
   --host 127.0.0.1 \
   --port 8000 \
   --browser-origin http://127.0.0.1:8080
@@ -31,6 +49,10 @@ fastsim-server \
 
 可以重复填写 `--launch-root 别名=/绝对目录`，有控制地开放多个根目录。原有的位置参数
 启动方式仍受支持，但预加载 Run 会占用唯一 Run 槽位，直到执行 terminal close。
+
+`--output-root` 是可选项。启用后，Server 会为每个 Run 槽位代次创建独立的私有输出
+目录，并开放 **Committed artifacts** 面板。启动前需自行创建该目录。它只是输出目标，
+不是配置启动根目录，也不是资产根目录。
 
 ### 终端 2：独立托管静态前端
 
@@ -99,7 +121,8 @@ Disconnect 还会中止浏览器中所有尚未完成的 HTTP 请求，因此即
 - prepare、start、pause、resume、step、reset、stop、close 生命周期控制；
 - Run 身份、一致状态、仿真 tick、实测 FPS 和实时倍率；
 - 场景实体位姿，以及机器人和普通铰接物体的关节状态；
-- Plugin Host 和每个插件实例的状态；
+- Plugin Host、每个插件实例的状态、近期事件和受限的失败详情；
+- 已提交的 Run 输出，可安全预览或下载 FSR、视频、结构化数据、图片、日志和报告；
 - 异步 operation 历史与取消；
 - 可移植 control target 和通用 `ControlTrack` 提交；
 - 来自 `sensors.overview` 或其他传感器实体的场景相机 PNG。
@@ -128,6 +151,25 @@ operation 状态。无论 lifecycle 命令来自当前页面，还是由其他�
 仍为 active 时才单次读取 `/api/v1/run`，随后重新开放门禁并恢复相应轮询。
 提交异常通过 `finally` 恢复门禁；断开和切换 backend 会让旧门禁代次失效，因此旧操作
 完成后无法重启新连接的轮询。标签页隐藏时也会暂停轮询，相机轮询可以单独关闭。
+
+## 插件诊断与 Run 输出
+
+插件面板会读取公开的 Host 快照、每个已公布实例的精确状态，以及按 sequence cursor
+分页的事件接口。所有字段都只作为文本渲染，插件 payload 不会被解释成 HTML。点击
+**Refresh** 可以立即读取一次，不会改变仿真生命周期。
+
+Server 使用 `--output-root` 启动后，输出面板才会启用。面板只列出当前 Run 槽位代次中
+非空、在白名单内的普通文件：`.fsr`、`.mp4`、`.webm`、`.json`、`.jsonl`、`.csv`、
+`.png`、`.jpg`、`.jpeg`、`.txt`、`.log` 和 `.md`。隐藏文件、临时文件、未知格式、
+符号链接、FIFO 及其他特殊文件不会显示。文本、数据和报告预览最多 1 MiB；图片和视频
+取 64 MiB 与 Server 公布上限中的较小值。FSR 不在控制台内解析，应下载后用
+`fsr_viewer` 打开。
+
+浏览器只会在 Run 进入 active、terminal close 后回到 idle，或者运维者点击 **Refresh**
+时刷新列表，不会逐 tick 扫描文件系统。小文件使用有上限的 Blob 下载；超过 64 MiB 的
+文件使用 16 MiB HTTP Range 分块和浏览器 File System Access API 直接写盘，不把整份
+录制放进内存。不支持该 API 的浏览器仍可通过同一个带认证的 Range HTTP 接口，交给
+外部下载工具处理。
 
 ## 启动一次仿真
 
@@ -246,6 +288,7 @@ node --test demo/server/web_client/tests/test_state_parsing.mjs
 精确启动 payload、根目录/路径穿越拒绝、严格 UTF-8 上传与 Server 公布的字节限制、
 强制 fetch 安全选项、HTTP 错误传播、状态解析、通用 Track 构造、PNG 验证、轮询
 single-flight/代次行为、idle/cold Run 重型读取抑制，以及 lifecycle 数据面门禁和在途
-取消。
+取消。测试还会验证产物代次门禁、安全路径与有界 Range 分块、catalog descriptor、
+插件诊断，以及输出面板必需的 DOM 结构。
 
 返回 [Server 示例目录](../README.zh-CN.md)。

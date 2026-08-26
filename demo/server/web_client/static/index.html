@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="dark">
     <meta name="referrer" content="no-referrer">
-    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' blob:; style-src 'self'; script-src 'self'; connect-src http: https:; object-src 'none'; base-uri 'none'; form-action 'none'">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' blob:; media-src 'self' blob:; style-src 'self'; script-src 'self'; connect-src http: https:; object-src 'none'; base-uri 'none'; form-action 'none'">
     <title>FastSim Remote Control Plane</title>
     <link rel="stylesheet" href="./styles.css">
   </head>
@@ -212,6 +212,52 @@
               <tbody id="operationRows"><tr><td colspan="4" class="empty">No operations.</td></tr></tbody>
             </table>
           </div>
+        </article>
+
+        <article class="panel plugins-panel">
+          <div class="section-heading">
+            <div><p class="eyebrow">PLUGIN RUNTIME</p><h2>Instances, events, and failures</h2></div>
+            <button id="refreshPluginsButton" class="compact">Refresh</button>
+          </div>
+          <div class="table-wrap compact-table">
+            <table>
+              <thead><tr><th>Instance</th><th>Role</th><th>State</th><th>Tasks</th></tr></thead>
+              <tbody id="pluginRows"><tr><td colspan="4" class="empty">No plugin status.</td></tr></tbody>
+            </table>
+          </div>
+          <div class="diagnostic-split">
+            <section>
+              <h3>Failures</h3>
+              <ol id="pluginFailureList" class="event-log compact-log"><li class="muted">No plugin failures.</li></ol>
+            </section>
+            <section>
+              <h3>Recent events</h3>
+              <ol id="pluginEventList" class="event-log compact-log"><li class="muted">No plugin events.</li></ol>
+            </section>
+          </div>
+        </article>
+
+        <article class="panel outputs-panel">
+          <div class="section-heading">
+            <div><p class="eyebrow">RUN OUTPUTS</p><h2>Committed artifacts</h2></div>
+            <button id="refreshArtifactsButton" class="compact">Refresh</button>
+          </div>
+          <p id="artifactSummary" class="hint">No Run artifact generation selected.</p>
+          <div class="table-wrap compact-table">
+            <table>
+              <thead><tr><th>Name</th><th>Type</th><th>Size</th><th>Status</th><th></th></tr></thead>
+              <tbody id="artifactRows"><tr><td colspan="5" class="empty">No committed outputs.</td></tr></tbody>
+            </table>
+          </div>
+          <section id="artifactPreview" class="artifact-preview" hidden>
+            <div class="preview-heading">
+              <strong id="artifactPreviewTitle">Preview</strong>
+              <button id="closeArtifactPreviewButton" class="compact secondary">Close</button>
+            </div>
+            <img id="artifactPreviewImage" alt="Selected Run artifact preview" hidden>
+            <video id="artifactPreviewVideo" controls preload="metadata" hidden></video>
+            <pre id="artifactPreviewText" class="codebox" hidden></pre>
+          </section>
         </article>
 
         <article class="panel diagnostics-panel">
