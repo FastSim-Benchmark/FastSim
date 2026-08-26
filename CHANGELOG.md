@@ -2,6 +2,15 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a11
+
+- Pin the built-in Isaac Lab provider to `0.10.2`. The adapter bounds native Kit
+  startup to 30 seconds and retries once only when a live isolated worker returns
+  no startup reply; deterministic startup errors still fail immediately.
+- Keep the provider identity and UniRoboSim `v0alpha6` contract unchanged. The
+  previous `0.10.1` distribution is rejected by the exact release matrix rather
+  than being silently substituted.
+
 ## 0.1.0a10
 
 - Separate live channel delivery from ordered recording. `channel_sequence`

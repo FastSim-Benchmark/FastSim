@@ -2,6 +2,14 @@
 
 [English](CHANGELOG.md) | 简体中文
 
+## 0.1.0a11
+
+- 内置 Isaac Lab Provider 精确固定到 `0.10.2`。Adapter 将原生 Kit 启动等待限制为
+  30 秒，并且只在仍存活的隔离 Worker 没有返回启动响应时清理并重试一次；确定性的
+  启动错误仍立即失败。
+- Provider 标识与 UniRoboSim `v0alpha6` 契约保持不变。旧的 `0.10.1` Distribution
+  会被精确发布矩阵拒绝，不会被静默替换。
+
 ## 0.1.0a10
 
 - 将实时通道分发与有序录制拆分：`channel_sequence` 对所有到期实时项排序，可选的
