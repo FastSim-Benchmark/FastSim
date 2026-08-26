@@ -117,9 +117,10 @@ always scaled to fit without cropping. A dropdown provides **All cameras** and o
 checkbox per discovered RGB camera; only checked cameras are requested, and multiple
 frames use an adaptive grid. Session, launch, lifecycle, and generic target controls are
 kept in the left rail. Scene state, plugins, operations, and committed outputs share
-the right inspector. The bottom dock contains the event console and latest public
-state; it can be collapsed or resized so it does not take space from the camera when
-it is not needed.
+the right inspector. The resizable bottom dock contains the event console, latest
+public state, per-joint command-versus-state curves, and process-performance charts.
+Opening a chart tab activates only the data stream that chart needs; collapsing or
+leaving it closes that demand.
 
 Rearranging these panels does not change the client/server boundary. Every displayed
 value and every control action still uses the public FastSim Server HTTP API.
@@ -140,7 +141,8 @@ The Connection panel contains:
 - **Live** and **Ready** — separate results from `GET /health/live` and
   `GET /health/ready`. A `200` readiness response with
   `application_opened: false` means the Server is accepting work but no Run is open;
-  the page displays **Run cold** and **Connected · cold**, not **Ready**.
+  the page displays **Run cold** while the connection itself remains **Connected**;
+  it does not claim that a Run is ready.
 
 After the health check, the page reads `GET /api/v1/launch`. It does not guess which
 roots, formats, or upload size the Server permits.
@@ -186,6 +188,10 @@ After connection, the client uses FastSim Server routes directly:
   data, images, logs, and reports;
 - asynchronous operation history and cancellation;
 - portable control targets and generic `ControlTrack` submission;
+- a per-joint target editor with one named numeric row per axis, plus live comparison
+  of authoritative backend-applied commands and measured joint state;
+- demand-driven FastSim Server process charts for simulation FPS, CPU, resident
+  memory, and process-attributed GPU memory when NVML is available;
 - automatic RGB-camera discovery plus selected-camera JPEG (when advertised) or PNG
   frames from `sensors.overview`, `sensors.side`, or another Scenario camera entity;
 - a bounded cursor-based Server log stream in the bottom console, including cold and
@@ -205,14 +211,13 @@ Run, preventing a delayed command for generation N from reaching generation N+1.
 Launch requests and operation queries or cancellation are supervisor-level calls and
 do not carry this header.
 
-Health, launch-slot status, lightweight Run status, operation status, Server logs,
-simulation data, and selected camera frames use independent single-flight lanes. The
-log lane remains available for cold and failed Runs. An idle slot polls only health,
-`/api/v1/launch`, and `/api/v1/operations`; it never calls Run data endpoints. An
-active but `cold`, `open`, or otherwise unprepared Run adds low-rate `/api/v1/run`, but
-does not request plugin status, capabilities, targets, state, control state, scene
-state, scene catalogs, or camera frames. Those data-plane reads start only in
-`prepared`, `running`, or `paused`.
+After transport discovery, one WebSocket session carries Run, operation, log, state,
+scene, control, and plugin updates. Selected scene cameras use WebRTC when the Server
+advertises it; compatibility snapshots use independent single-flight requests. The
+client does not keep periodic GET loops for data already supplied by the realtime
+session. Before realtime is available, the fallback lanes remain bounded and
+single-flight. An idle or unprepared Run never requests Run data-plane endpoints;
+those reads begin only in `prepared`, `running`, or `paused`.
 
 Every active `lifecycle.*` operation closes a runtime read gate. The client stops and
 aborts in-flight Run status, simulation, plugin, control, scene, and camera polls;

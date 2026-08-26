@@ -11,7 +11,7 @@ import math
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, fields, is_dataclass
 from enum import Enum, StrEnum
@@ -207,12 +207,14 @@ class ControlAuditSubscription:
         max_item_bytes: int,
         overload: ControlAuditOverloadPolicy,
         on_close: Callable[[ControlAuditSubscription], None],
+        kinds: Iterable[ControlAuditKind | str] | None = None,
     ) -> None:
         self._capacity = _bounded_capacity(capacity)
         self._max_item_bytes = _bounded_item_bytes(max_item_bytes)
         self._capacity_bytes = self._capacity * self._max_item_bytes
         self._overload = _overload(overload)
         self._on_close = on_close
+        self._kinds = _audit_kinds(kinds)
         self._items: deque[ControlAuditEnvelope] = deque()
         self._gaps: deque[ControlAuditGap] = deque()
         self._queued_bytes = 0
@@ -272,6 +274,12 @@ class ControlAuditSubscription:
         with self._condition:
             return self._closed
 
+    @property
+    def kinds(self) -> frozenset[ControlAuditKind] | None:
+        """Return the selected kinds, or ``None`` when all kinds are selected."""
+
+        return self._kinds
+
     def get(self, timeout: float | None = None) -> ControlAuditStreamItem:
         wait_timeout = _timeout(timeout)
         with self._condition:
@@ -322,6 +330,10 @@ class ControlAuditSubscription:
             self._queued_bytes += envelope.estimated_size_bytes
             self._condition.notify()
             return True
+
+    def _accepts(self, kind: ControlAuditKind) -> bool:
+        kinds = self._kinds
+        return kinds is None or kind in kinds
 
     def _overflow_locked(self, incoming: ControlAuditEnvelope, reason: str, *, drop_oldest: bool) -> bool:
         if self._overload is ControlAuditOverloadPolicy.FAIL_RUN:
@@ -454,8 +466,10 @@ class ControlAuditHub:
         capacity: int,
         max_item_bytes: int,
         overload: ControlAuditOverloadPolicy = ControlAuditOverloadPolicy.FAIL_RUN,
+        *,
+        kinds: Iterable[ControlAuditKind | str] | None = None,
     ) -> ControlAuditSubscription:
-        subscription = ControlAuditSubscription(capacity, max_item_bytes, overload, self._remove)
+        subscription = ControlAuditSubscription(capacity, max_item_bytes, overload, self._remove, kinds)
         with self._lock:
             if self._closed:
                 raise ControlAuditSubscriptionClosedError("control audit hub is closed")
@@ -550,7 +564,7 @@ class ControlAuditHub:
         if not self._subscriptions:
             return None
         with self._publish_lock:
-            subscriptions = self._subscriptions
+            subscriptions = tuple(subscription for subscription in self._subscriptions if subscription._accepts(kind))
             if not subscriptions:
                 return None
             self._sequence += 1
@@ -685,6 +699,24 @@ def _overload(value: ControlAuditOverloadPolicy) -> ControlAuditOverloadPolicy:
         return value if isinstance(value, ControlAuditOverloadPolicy) else ControlAuditOverloadPolicy(value)
     except (TypeError, ValueError) as error:
         raise ValueError("invalid control audit overload policy") from error
+
+
+def _audit_kinds(values: Iterable[ControlAuditKind | str] | None) -> frozenset[ControlAuditKind] | None:
+    if values is None:
+        return None
+    if isinstance(values, (str, bytes)):
+        raise TypeError("control audit kinds must be an iterable of kinds")
+    try:
+        result = frozenset(
+            value if isinstance(value, ControlAuditKind) else ControlAuditKind(value) for value in values
+        )
+    except TypeError:
+        raise TypeError("control audit kinds must be an iterable of kinds") from None
+    except ValueError:
+        raise ValueError("invalid control audit kind") from None
+    if not result:
+        raise ValueError("control audit kinds cannot be empty")
+    return result
 
 
 def _timeout(value: float | None) -> float | None:

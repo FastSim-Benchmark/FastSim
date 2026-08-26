@@ -54,6 +54,7 @@ from fastsim.control import (
     BoundControlService,
     ChunkTicket,
     ControlAuditHub,
+    ControlAuditKind,
     ControlAuditOverloadPolicy,
     ControlAuditStreamItem,
     ControlAuditSubscription,
@@ -474,12 +475,24 @@ class _ScopedControlAuditSubscription:
 
 
 class _ControlAuditGrant:
-    __slots__ = ("_hub", "_instance", "_lock", "_subscriptions", "_token")
+    __slots__ = ("_hub", "_instance", "_kinds", "_lock", "_subscriptions", "_token")
 
-    def __init__(self, hub: ControlAuditHub, token: _RevocationToken, instance: str) -> None:
-        self._hub: ControlAuditHub | None = hub
+    def __init__(
+        self,
+        hub: ControlAuditHub | Callable[[], ControlAuditHub],
+        token: _RevocationToken,
+        instance: str,
+        *,
+        kinds: frozenset[ControlAuditKind] | None = None,
+    ) -> None:
+        if not isinstance(hub, ControlAuditHub) and not callable(hub):
+            raise TypeError("control audit grant requires a hub or hub factory")
+        if kinds is not None and (not kinds or any(not isinstance(kind, ControlAuditKind) for kind in kinds)):
+            raise TypeError("control audit grant kinds must be a non-empty ControlAuditKind set or None")
+        self._hub: ControlAuditHub | Callable[[], ControlAuditHub] | None = hub
         self._token = token
         self._instance = instance
+        self._kinds = kinds
         self._lock = threading.Lock()
         self._subscriptions: set[_ScopedControlAuditSubscription] = set()
 
@@ -495,15 +508,15 @@ class _ControlAuditGrant:
     ) -> _ScopedControlAuditSubscription:
         self._token.require_active(self.service_id)
         with self._lock:
-            hub = self._hub
-        if hub is None:
-            raise self._token.revoked_error(self.service_id) from None
-        root = hub.subscribe(capacity, max_item_bytes, overload)
-        scoped = _ScopedControlAuditSubscription(root, self._token, self)
-        with self._lock:
-            if self._hub is None:
-                root.close()
+            source = self._hub
+            if source is None:
                 raise self._token.revoked_error(self.service_id) from None
+            hub = source() if callable(source) else source
+            if not isinstance(hub, ControlAuditHub):
+                raise TypeError("control audit hub factory returned an invalid value")
+            self._hub = hub
+            root = hub.subscribe(capacity, max_item_bytes, overload, kinds=self._kinds)
+            scoped = _ScopedControlAuditSubscription(root, self._token, self)
             self._subscriptions.add(scoped)
         return scoped
 
@@ -1202,6 +1215,7 @@ class ApplicationServiceGrant:
     scene: object
     frames: object
     geometry: object
+    applied_frames: _ControlAuditGrant | None = None
 
 
 class ServiceBroker:
@@ -1654,6 +1668,13 @@ class ServiceBroker:
                 generation=self._runtime.snapshot.generation,
             )
             revocables.extend(cast(_RevocableGrant, value) for value in planning.values())
+            applied_frame_grant = _ControlAuditGrant(
+                lambda: self._control.audit_hub,
+                token,
+                instance,
+                kinds=frozenset({ControlAuditKind.APPLIED_FRAME}),
+            )
+            revocables.append(applied_frame_grant)
             grant = ApplicationServiceGrant(
                 authority=canonical_authority,
                 control=control_grant,
@@ -1662,6 +1683,7 @@ class ServiceBroker:
                 scene=planning["scene.query"],
                 frames=planning["frame.query"],
                 geometry=planning["scene.geometry"],
+                applied_frames=applied_frame_grant,
             )
             self._application_record = _GrantRecord(
                 instance=instance,

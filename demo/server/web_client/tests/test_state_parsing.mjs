@@ -3,13 +3,24 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import {
+  BoundedTimeSeries,
+  chartDomain,
+  jointCurveOptions,
+  normalizeProcessMetrics,
+} from "../static/live_charts.mjs";
+
+import {
   DirectFastSimClient,
   LifecycleDataGate,
   MemoryBearerToken,
+  RealtimeStreamStore,
   SingleFlightPollLane,
   artifactApiPath,
   artifactByteRanges,
   artifactGenerationHeaders,
+  appliedControlBatchItems,
+  appliedJointCommandSamples,
+  axisEditorValidation,
   buildApiUrl,
   buildServerPathLaunchRequest,
   buildTrackRequest,
@@ -18,12 +29,14 @@ import {
   cameraResponseMetadata,
   clearBearerToken,
   connectionHealthPresentation,
+  connectionProblemPresentation,
   computePerformance,
   directRequestOptions,
   disconnectDirectTransport,
   discoverCameraEntities,
   dataPlanePollingAllowed,
   extractClock,
+  groupSceneRows,
   hasActiveLifecycleOperation,
   isLoopbackBackendHostname,
   isTopLevelBrowsingContext,
@@ -45,13 +58,19 @@ import {
   persistBackendBaseUrl,
   pngDimensions,
   pollingLanePolicy,
+  parseAxisValues,
   readConfigUploadFile,
   reconcileCameraSelection,
+  realtimeGenerationChange,
+  realtimeRunScopeGeneration,
+  resetRunScopedRealtimeStreams,
   requestDeadlineMs,
   requireActiveSlotGeneration,
   runMutationHeaders,
   selectCameraImageCodec,
   selectedCameraRequestIds,
+  serverSelectionPresentation,
+  tooltipViewportPosition,
 } from "../static/app.mjs";
 
 async function waitUntil(predicate, message) {
@@ -73,8 +92,12 @@ test("standalone HTML preserves the complete control-plane DOM contract without 
     "transportInstallHint",
     "retryMediaButton",
     "processSummary",
+    "serverSummary",
     "embeddingBlocked",
     "backendUrl",
+    "connectionProblem",
+    "connectionProblemTitle",
+    "connectionProblemDetail",
     "bearerToken",
     "connectButton",
     "disconnectButton",
@@ -107,12 +130,20 @@ test("standalone HTML preserves the complete control-plane DOM contract without 
     "rtf",
     "pluginHostState",
     "pluginCount",
+    "pluginExactCount",
     "lifecycleButtons",
     "controlSupport",
+    "controlTargetCount",
+    "controlTick",
     "targetSelect",
     "spaceSelect",
     "startValues",
+    "startValuesState",
+    "copyStartValuesButton",
     "targetValues",
+    "targetValuesState",
+    "targetValuesHelp",
+    "trackSubmitState",
     "trackDuration",
     "preemptControl",
     "submitTrackButton",
@@ -126,7 +157,7 @@ test("standalone HTML preserves the complete control-plane DOM contract without 
     "cameraPlaceholder",
     "cameraMeta",
     "sceneState",
-    "entityRows",
+    "sceneGroups",
     "refreshOperationsButton",
     "operationRows",
     "refreshPluginsButton",
@@ -142,9 +173,24 @@ test("standalone HTML preserves the complete control-plane DOM contract without 
     "artifactPreviewTitle",
     "closeArtifactPreviewButton",
     "artifactSummary",
+    "artifactGenerationValue",
+    "artifactCountValue",
     "clearEventsButton",
     "eventLog",
     "rawState",
+    "consoleTabJoints",
+    "consolePaneJoints",
+    "jointChartState",
+    "jointSeriesSelect",
+    "jointChartCanvas",
+    "jointChartEmpty",
+    "consoleTabPerformance",
+    "consolePanePerformance",
+    "performanceChartState",
+    "performanceFpsChart",
+    "performanceCpuChart",
+    "performanceGpuChart",
+    "performanceRamChart",
     "buttonTooltip",
   ]) {
     const matches = html.match(new RegExp(`id=["']${identifier}["']`, "g")) ?? [];
@@ -153,8 +199,9 @@ test("standalone HTML preserves the complete control-plane DOM contract without 
   const lifecycleActions = [...html.matchAll(/data-action=["']([^"']+)["']/g)].map((match) => match[1]).sort();
   assert.deepEqual(lifecycleActions, ["close", "pause", "prepare", "reset", "resume", "start", "step", "stop"]);
   assert.match(html, /<main(?:\s|>)/i);
-  for (const identifier of ["entityRows", "operationRows", "pluginRows", "artifactRows"])
+  for (const identifier of ["operationRows", "pluginRows", "artifactRows"])
     assert.match(html, new RegExp(`<tbody[^>]*id=["']${identifier}["']`, "i"));
+  assert.match(html, /<div[^>]*id=["']sceneGroups["'][^>]*class=["'][^"']*scene-groups/i);
   assert.match(html, /<div[^>]*id=["']cameraImage["'][^>]*class=["'][^"']*camera-grid/i);
   assert.doesNotMatch(html, /<script(?![^>]+src=)[^>]*>/i);
   assert.match(html, /media-src 'self' blob:/);
@@ -169,26 +216,76 @@ test("workbench keeps the live camera central with monitor rails and a bottom co
   assert.match(html, /id=["']monitorRail["']/);
   assert.match(html, /id=["']consoleDock["'][^>]*class=["'][^"']*console-dock/);
   assert.equal((html.match(/role=["']separator["']/g) ?? []).length, 3);
-  assert.equal((html.match(/data-workbench-tab=/g) ?? []).length, 9);
+  assert.equal((html.match(/data-workbench-tab=/g) ?? []).length, 11);
   assert.match(css, /\.camera-tile-frame img,\s*\.camera-tile-frame video\s*\{[^}]*object-fit:\s*contain/s);
   assert.match(css, /grid-template-columns:\s*var\(--left-width\) 6px minmax\(480px, 1fr\) 6px var\(--right-width\)/);
   assert.match(css, /grid-template-rows:\s*52px minmax\(340px, 1fr\) 6px var\(--console-height\)/);
   assert.doesNotMatch(css, /radial-gradient/);
+  assert.match(html, /<dl[^>]*class=["'][^"']*status-strip[^"']*["'][^>]*aria-label=["']Run metrics["']/);
+  assert.match(html, /id=["']serverSummary["'][^>]*data-state=["']idle["'][^>]*role=["']status["']/);
+  assert.match(html, /class=["']server-summary-label["']>Server<\/span>/);
+  assert.match(html, /id=["']processSummary["'][^>]*>Not selected<\/strong>/);
+  assert.equal((html.match(/class=["'][^"']*run-metric(?:\s|["'])/g) ?? []).length, 6);
+  assert.match(css, /\.server-summary-value\s*\{[^}]*text-overflow:\s*ellipsis/s);
+  assert.match(css, /\.run-metric dd\s*\{[^}]*font-variant-numeric:\s*tabular-nums/s);
+  assert.doesNotMatch(html, /<dd[^>]*class=["'][^"']*(?:^|\s)empty(?:\s|$)[^"']*["']/);
+  assert.match(css, /\.run-metric dd\.metric-empty\s*\{/);
+  assert.match(css, /#cameraPlaceholder\s*\{[^}]*position:\s*absolute[^}]*inset:\s*0[^}]*display:\s*grid[^}]*place-items:\s*center/s);
+  assert.match(css, /#cameraPlaceholder\s*\{[^}]*background:\s*var\(--canvas\)/s);
 });
 
-test("every static and dynamic button exposes an unclipped delegated tooltip contract", () => {
+test("button help follows the pointer, flips inside the viewport, and remains focus-accessible", () => {
   const html = readFileSync(new URL("../static/index.html", import.meta.url), "utf8");
   const source = readFileSync(new URL("../static/app.mjs", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../static/styles.css", import.meta.url), "utf8");
   const buttons = html.match(/<button\b[^>]*>/g) ?? [];
   assert.ok(buttons.length > 20);
   for (const button of buttons) assert.match(button, /data-tooltip=["'][^"']{12,}["']/);
   assert.match(html, /id=["']buttonTooltip["'][^>]*role=["']tooltip["']/);
   assert.match(source, /document\.addEventListener\("pointerover"/);
+  assert.match(source, /document\.addEventListener\("pointermove"/);
+  assert.match(source, /translate3d\(/);
   assert.match(source, /document\.addEventListener\("focusin"/);
+  assert.match(source, /aria-describedby/);
+  assert.match(source, /:focus-visible/);
   assert.equal((source.match(/\.dataset\.tooltip\s*=/g) ?? []).length, 3);
+  assert.doesNotMatch(source, /\.title\s*=\s*[^;]*dataset\.tooltip/);
+  assert.match(css, /\.button-tooltip\s*\{[^}]*position:\s*fixed[^}]*left:\s*0/s);
+  assert.doesNotMatch(css, /\.button-tooltip\s*\{[^}]*right:\s*16px/s);
   assert.match(html, />Prepare Run<\/button>/);
   assert.match(html, />Step 1 Tick<\/button>/);
   assert.match(html, />Terminal Close<\/button>/);
+  const lifecycleButtons = html.match(/<button\s+data-action=["'][^"']+["'][^>]*>/g) ?? [];
+  assert.equal(lifecycleButtons.length, 8);
+  for (const button of lifecycleButtons) {
+    assert.doesNotMatch(button, /\s·\s/);
+    assert.doesNotMatch(button, /\b(?:Open|Prepared|Running|Paused) only\b/i);
+  }
+
+  assert.deepEqual(tooltipViewportPosition({
+    anchorX: 100,
+    anchorY: 120,
+    tooltipWidth: 240,
+    tooltipHeight: 80,
+    viewportWidth: 1000,
+    viewportHeight: 700,
+  }), { left: 114, top: 134 });
+  assert.deepEqual(tooltipViewportPosition({
+    anchorX: 990,
+    anchorY: 690,
+    tooltipWidth: 240,
+    tooltipHeight: 80,
+    viewportWidth: 1000,
+    viewportHeight: 700,
+  }), { left: 736, top: 596 });
+  assert.deepEqual(tooltipViewportPosition({
+    anchorX: 2,
+    anchorY: 2,
+    tooltipWidth: 1200,
+    tooltipHeight: 900,
+    viewportWidth: 1000,
+    viewportHeight: 700,
+  }), { left: 8, top: 8 });
 });
 
 test("Run artifact helpers fence generations, paths, and bounded committed descriptors", () => {
@@ -442,7 +539,7 @@ test("health presentation distinguishes a live cold Server from an opened Run", 
   assert.deepEqual(connectionHealthPresentation(200, { application_opened: true }), {
     readyLabel: "Ready",
     readyKind: "online",
-    connectionLabel: "Connected · ready",
+    connectionLabel: "Connected",
     connectionKind: "online",
   });
   assert.deepEqual(connectionHealthPresentation(200, {
@@ -451,15 +548,113 @@ test("health presentation distinguishes a live cold Server from an opened Run", 
   }), {
     readyLabel: "Run cold",
     readyKind: "warning",
-    connectionLabel: "Connected · cold",
+    connectionLabel: "Connected",
     connectionKind: "warning",
   });
   assert.deepEqual(connectionHealthPresentation(503, { application_opened: false }), {
     readyLabel: "Run not ready",
     readyKind: "warning",
-    connectionLabel: "Connected · cold",
+    connectionLabel: "Connected",
     connectionKind: "warning",
   });
+});
+
+test("a configured URL is presented as connected only after the Server health check succeeds", () => {
+  assert.deepEqual(serverSelectionPresentation({
+    connected: false,
+    serverLive: false,
+    backendBaseUrl: "http://127.0.0.1:8010",
+  }), { value: "Not selected", state: "idle" });
+  assert.deepEqual(serverSelectionPresentation({
+    connected: true,
+    serverLive: false,
+    backendBaseUrl: "http://127.0.0.1:8010",
+  }), { value: "Checking connection", state: "checking" });
+  assert.deepEqual(serverSelectionPresentation({
+    connected: true,
+    serverLive: true,
+    backendBaseUrl: "http://127.0.0.1:8010",
+  }), { value: "http://127.0.0.1:8010", state: "connected" });
+
+  const source = readFileSync(new URL("../static/app.mjs", import.meta.url), "utf8");
+  assert.match(source, /async function pollConnection[\s\S]*?catch \(error\)[\s\S]*?stopAllPolling\(\)/);
+  assert.match(source, /async function pollConnection[\s\S]*?catch \(error\)[\s\S]*?runtime\.connected = false/);
+  assert.match(source, /async function pollConnection[\s\S]*?catch \(error\)[\s\S]*?runtime\.connecting = false/);
+  assert.match(source, /disconnectButton["']\)\.disabled = !runtime\.connected \|\| runtime\.connecting/);
+  assert.match(source, /update\.state === "reconnecting"[\s\S]*?runtime\.serverLive = false[\s\S]*?connection\.start\(1000\)/);
+  assert.match(source, /async function pollConnection[\s\S]*?catch \(error\)[\s\S]*?appendEvent\(detail, "error"\)/);
+  assert.deepEqual(connectionProblemPresentation(
+    { code: "network_error", message: "Failed to fetch" },
+    "http://127.0.0.1:8010",
+  ), {
+    title: "Server unavailable",
+    detail: "No FastSim Server responded at http://127.0.0.1:8010. Check the address and start the Server, then connect again.",
+  });
+});
+
+test("generation changes read the new Run generation from the realtime payload", () => {
+  assert.equal(realtimeGenerationChange({
+    type: "generation.changed",
+    generation: 0,
+    payload: { generation: 7, run_id: "run-7" },
+  }), 7);
+  assert.equal(realtimeGenerationChange({ type: "generation.changed", generation: 3 }), 3);
+  assert.throws(
+    () => realtimeGenerationChange({ type: "generation.changed", generation: -1, payload: {} }),
+    /valid slot generation/,
+  );
+});
+
+test("generation changes discard every cached Run-scoped realtime stream", () => {
+  const store = new RealtimeStreamStore();
+  store.acceptSession("epoch-a");
+  for (const [index, stream] of [
+    "state",
+    "scene/scenario",
+    "scene/catalog",
+    "scene/state",
+    "control_state",
+    "control_applied",
+    "plugin/status",
+    "plugin/event",
+  ].entries()) {
+    assert.equal(store.apply({
+      type: "stream.snapshot",
+      stream,
+      server_epoch: "epoch-a",
+      sequence: index + 1,
+      generation: 4,
+      payload: { revision: 1, value: { stream, generation: 4 } },
+    }, 4).status, "applied");
+  }
+  assert.equal(store.apply({
+    type: "stream.snapshot",
+    stream: "run",
+    server_epoch: "epoch-a",
+    sequence: 20,
+    generation: 0,
+    payload: { revision: 1, value: { slot: "active" } },
+  }, 0).status, "applied");
+
+  resetRunScopedRealtimeStreams(store);
+
+  assert.deepEqual(store.resume().cursors, { run: 20 });
+  assert.equal(store.apply({
+    type: "stream.snapshot",
+    stream: "scene/catalog",
+    server_epoch: "epoch-a",
+    sequence: 21,
+    generation: 5,
+    payload: { revision: 2, value: { entities: ["sensors.overview"] } },
+  }, 5).status, "applied");
+});
+
+test("Run scope remains warm while launching and closes on same-generation idle transitions", () => {
+  assert.equal(realtimeRunScopeGeneration({ slotState: "launching", generation: 8 }, 8), 8);
+  assert.equal(realtimeRunScopeGeneration({ slotState: "active", generation: 8 }, 0), 8);
+  assert.equal(realtimeRunScopeGeneration({ slotState: "closing", generation: 8 }, 8), 0);
+  assert.equal(realtimeRunScopeGeneration({ slotState: "idle", generation: 8 }, 8), 0);
+  assert.equal(realtimeRunScopeGeneration({ slotState: "quarantined", generation: 8 }, 8), 0);
 });
 
 test("Run writes bind to the current positive slot generation and reject stale submissions before fetch", async () => {
@@ -1097,6 +1292,26 @@ test("normalizes real object poses and robot or articulation joints", () => {
   assert.equal(rows[1].articulation.positions[0], 0.25);
 });
 
+test("scene groups place populated entity types first and keep empty groups compact at the end", () => {
+  const rows = [
+    { entityId: "sensors.overview", kind: "camera_sensor", pose: null, articulation: null },
+    { entityId: "objects.cube", kind: "rigid_body", pose: null, articulation: null },
+    { entityId: "articulations.door", kind: "articulation", pose: null, articulation: {} },
+  ];
+  const groups = groupSceneRows(rows);
+  assert.deepEqual(groups.slice(0, 3).map((group) => group.id), ["objects", "articulations", "sensors"]);
+  assert.deepEqual(groups.slice(0, 3).map((group) => group.rows.length), [1, 1, 1]);
+  assert.equal(groups.findIndex((group) => group.id === "robots"), 3);
+  assert.ok(groups.slice(3).every((group) => group.rows.length === 0));
+
+  const html = readFileSync(new URL("../static/index.html", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../static/styles.css", import.meta.url), "utf8");
+  assert.doesNotMatch(html, /id=["']entityRows["']/);
+  assert.match(css, /\.scene-groups\s*\{[^}]*overflow:\s*auto/s);
+  assert.match(css, /\.scene-group\[data-empty=["']true["']\][^{]*\{[^}]*background:\s*transparent/s);
+  assert.match(css, /\.scene-group\[data-empty=["']true["']\] \.scene-group-header\s*\{[^}]*min-height:\s*29px/s);
+});
+
 test("discovers RGB cameras from catalog and immutable Scenario, then requests only selections", () => {
   const cameras = discoverCameraEntities({
     entities: [
@@ -1188,6 +1403,43 @@ test("builds a generic Track only from a discovered target descriptor", () => {
   assert.throws(() => buildTrackRequest(null, space, "0", "1", 0.5, false), /select a discovered target/);
 });
 
+test("control editor separates read-only observed state from validated per-axis targets", () => {
+  const html = readFileSync(new URL("../static/index.html", import.meta.url), "utf8");
+  const source = readFileSync(new URL("../static/app.mjs", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../static/styles.css", import.meta.url), "utf8");
+  assert.match(html, /<output[^>]*id=["']startValues["'][^>]*aria-live=["']polite["']/);
+  assert.doesNotMatch(html, /<(?:input|textarea)[^>]*id=["']startValues["']/);
+  assert.match(html, /id=["']targetValues["'][^>]*role=["']group["']/);
+  assert.doesNotMatch(html, /<(?:input|textarea)[^>]*id=["']targetValues["']/);
+  assert.match(source, /input\.type\s*=\s*["']number["']/);
+  assert.match(source, /input\.dataset\.axisIndex/);
+  assert.match(source, /name\.title\s*=\s*axis\.name/);
+  assert.match(source, /input\.setAttribute\(["']aria-invalid["']/);
+  assert.match(source, /navigator\.clipboard\?\.writeText/);
+  assert.match(source, /setTrackSubmitState\(["']Submitting["']/);
+  assert.match(source, /setTrackSubmitState\(["']Accepted["']/);
+  assert.match(source, /setTrackSubmitState\(["']Rejected["']/);
+  assert.match(css, /\.axis-current-list\s*\{[^}]*user-select:\s*text/s);
+  assert.match(css, /\.axis-target-list\s*\{[^}]*overflow-y:\s*auto/s);
+
+  assert.deepEqual(axisEditorValidation(["0.1", "-0.2"], 2), {
+    valid: true,
+    validCount: 2,
+    expectedCount: 2,
+    values: [0.1, -0.2],
+    message: "All 2 target values are valid.",
+  });
+  assert.deepEqual(axisEditorValidation(["0.1", ""], 2), {
+    valid: false,
+    validCount: 1,
+    expectedCount: 2,
+    values: [0.1, Number.NaN],
+    message: "Enter 2 finite target values (1/2 valid).",
+  });
+  assert.deepEqual(parseAxisValues(["0.1", "-0.2"], 2, "Target values"), [0.1, -0.2]);
+  assert.throws(() => parseAxisValues([""], 1, "Target values"), /exactly 1 finite/);
+});
+
 test("uses control state ordered values instead of canonical scene joint IDs or zero", () => {
   const target = {
     binding_role: "robot",
@@ -1219,6 +1471,139 @@ test("uses control state ordered values instead of canonical scene joint IDs or 
   assert.deepEqual(observedStartValues(control, target, space), [0.31, -0.42]);
   assert.notDeepEqual(observedStartValues(control, target, space), sceneWithCanonicalHashes.articulation_states[0].positions);
   assert.equal(observedStartValues({ state: { world: { values: {} } } }, target, space), null);
+});
+
+test("reads mixed-unit scalar joint state samples encoded as shape-one vectors", () => {
+  const target = { binding_role: "robot", entity_id: "robots.droid", resource_group: "arm" };
+  const space = {
+    command_space_id: "joint.position@1",
+    axes: [{ name: "joint_a", units: ["rad"] }, { name: "joint_b", units: ["m"] }],
+  };
+  const control = { state: { world: { values: {
+    "robots.droid.joint_position.joint_a": { value: [0.25], shape: [1] },
+    "robots.droid.joint_position.joint_b": { value: [0.04], shape: [1] },
+  } } } };
+  assert.deepEqual(observedStartValues(control, target, space), [0.25, 0.04]);
+});
+
+test("live joint charts discover portable joint axes and decode backend-applied command frames", () => {
+  const targets = [{
+    entity_id: "robots.droid",
+    resource_group: "arm",
+    command_spaces: [{
+      command_space_id: "joint.position@1",
+      axes: [{ name: "joint_1", units: ["rad"] }, { name: "joint_2", units: ["rad"] }],
+    }, {
+      command_space_id: "base.twist@1",
+      axes: [{ name: "vx", units: ["m/s"] }],
+    }],
+  }];
+  const options = jointCurveOptions(targets);
+  assert.deepEqual(options.map((option) => option.label), [
+    "robots.droid / arm / joint_1",
+    "robots.droid / arm / joint_2",
+  ]);
+  const samples = appliedJointCommandSamples({
+    apply_sim_time_s: 1.25,
+    commands: [{
+      resource: { entity_id: { value: "robots.droid" }, group: { value: "arm" } },
+      command_space: { value: "joint.position@1" },
+      axes: ["joint_1", "joint_2"],
+      values: [0.3, -0.4],
+      units: ["rad", "rad"],
+    }],
+  });
+  assert.deepEqual(samples.map(({ time, entityId, resourceGroup, axis, value, unit }) => (
+    { time, entityId, resourceGroup, axis, value, unit }
+  )), [
+    { time: 1.25, entityId: "robots.droid", resourceGroup: "arm", axis: "joint_1", value: 0.3, unit: "rad" },
+    { time: 1.25, entityId: "robots.droid", resourceGroup: "arm", axis: "joint_2", value: -0.4, unit: "rad" },
+  ]);
+  assert.equal(appliedJointCommandSamples({
+    kind: "applied_frame",
+    payload: {
+      apply_sim_time_s: 1.5,
+      commands: [{
+        resource: { entity_id: "robots.droid", group: "arm" },
+        command_space: "joint.position@1",
+        axes: ["joint_1"],
+        values: [0.8],
+        units: ["rad"],
+      }],
+    },
+  })[0].value, 0.8);
+  assert.deepEqual(appliedJointCommandSamples({ kind: "gap", payload: { dropped: 2 } }), []);
+  assert.deepEqual(appliedJointCommandSamples({
+    apply_sim_time_s: "1.5",
+    commands: [],
+  }), []);
+  assert.deepEqual(appliedJointCommandSamples({
+    apply_sim_time_s: 1.5,
+    commands: [{
+      resource: { entity_id: "robots.droid", group: "arm" },
+      command_space: "joint.position@1",
+      axes: ["joint_1"],
+      values: ["0.8"],
+      units: ["rad"],
+    }],
+  }), []);
+  const batch = {
+    schema: "fastsim-control-applied-batch/1",
+    items: [{ kind: "gap", item_count: 2, first_tick: 18, last_tick: 19 }],
+  };
+  assert.deepEqual(appliedControlBatchItems(batch), batch.items);
+  assert.throws(() => appliedControlBatchItems({ schema: "unknown", items: [] }), /fastsim-control-applied-batch\/1/);
+});
+
+test("live chart buffers are bounded and process metrics use the frozen portable schema", () => {
+  const series = new BoundedTimeSeries(3);
+  assert.equal(series.append({ time: 0, value: 1 }), true);
+  assert.equal(series.append({ time: 1, value: 2 }), true);
+  assert.equal(series.append({ time: 2, value: 3 }), true);
+  assert.equal(series.append({ time: 3, value: 4 }), true);
+  assert.deepEqual(series.values(), [
+    { time: 1, value: 2, breakBefore: false },
+    { time: 2, value: 3, breakBefore: false },
+    { time: 3, value: 4, breakBefore: false },
+  ]);
+  assert.equal(series.append({ time: 2.5, value: 9 }), false);
+  assert.equal(series.append({ time: 4, value: 5, breakBefore: true }), true);
+  assert.equal(series.values().at(-1).breakBefore, true);
+  assert.deepEqual(chartDomain([{ samples: series.values() }]), {
+    xMin: 2,
+    xMax: 4,
+    yMin: 2.84,
+    yMax: 5.16,
+  });
+  assert.deepEqual(normalizeProcessMetrics({
+    schema: "fastsim-process-metrics/1",
+    sampled_at: 10.5,
+    pid: 42,
+    cpu_percent: 81.25,
+    rss_bytes: 1024,
+    gpu_memory_bytes: null,
+    gpu_memory_available: false,
+    gpu_memory_unavailable_reason: "NVML unavailable",
+  }), {
+    sampledAt: 10.5,
+    pid: 42,
+    cpuPercent: 81.25,
+    rssBytes: 1024,
+    gpuMemoryBytes: null,
+    gpuMemoryAvailable: false,
+    gpuMemoryUnavailableReason: "NVML unavailable",
+  });
+  assert.equal(normalizeProcessMetrics({
+    schema: "fastsim-process-metrics/1",
+    sampled_at: "2026-08-27T00:00:10Z",
+    pid: 42,
+    cpu_percent: 0,
+    rss_bytes: 1024,
+    gpu_memory_bytes: 0,
+    gpu_memory_available: true,
+    gpu_memory_unavailable_reason: null,
+  }).sampledAt, Date.parse("2026-08-27T00:00:10Z") / 1000);
+  assert.throws(() => normalizeProcessMetrics({ schema: "unknown" }), /fastsim-process-metrics\/1/);
 });
 
 test("reads exact PNG IHDR dimensions", () => {

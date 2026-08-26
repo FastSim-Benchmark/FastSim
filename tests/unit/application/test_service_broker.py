@@ -38,10 +38,13 @@ from fastsim.application.output import RunOutputManager
 from fastsim.application.services import ServiceBroker
 from fastsim.control import (
     ActuatorResource,
+    AppliedControlFrame,
+    AppliedTrackCommand,
     ChunkAdmission,
     ControlAuditEnvelope,
     ControlAuditGap,
     ControlAuditHub,
+    ControlAuditKind,
     ControlAuditOverloadPolicy,
     ControlChunk,
     ControlEvent,
@@ -56,6 +59,7 @@ from fastsim.control import (
     ResourceCapability,
     ResourceGroupId,
     WorldDependencyStamp,
+    applied_frame_to_dict,
     default_passthrough_registry,
     describe_control_target,
 )
@@ -442,6 +446,93 @@ def test_direct_application_policy_tolerates_the_observe_submit_tick_race(monkey
     policy = executor.open_policies[-1]
     assert policy.source_id == "application"
     assert policy.max_observation_age_sim_s == pytest.approx(0.25)
+
+
+def test_application_applied_frame_grant_is_lazy_filtered_bounded_and_revoked(monkeypatch) -> None:
+    class RevocablePlanningRead:
+        async def _revoke(self, deadline: float) -> None:
+            del deadline
+
+    monkeypatch.setattr(
+        service_implementation,
+        "application_planning_service_grants",
+        lambda provider, token, **identity: {
+            "scene.query": RevocablePlanningRead(),
+            "frame.query": RevocablePlanningRead(),
+            "scene.geometry": RevocablePlanningRead(),
+        },
+    )
+
+    class AuditProbeExecutor(_Executor):
+        def __init__(self) -> None:
+            super().__init__()
+            self.hub = ControlAuditHub()
+            self.audit_accesses = 0
+
+        @property
+        def audit_hub(self) -> ControlAuditHub:
+            self.audit_accesses += 1
+            return self.hub
+
+    plan = _plan({})
+    kernel = RuntimeKernel(plan, _Backend(), run_id="run-1")
+    executor = AuditProbeExecutor()
+    runtime = RuntimeService(kernel)
+    broker = ServiceBroker(plan, runtime, ControlService(executor))
+    grant = broker.grant_application()
+
+    assert grant.applied_frames is not None
+    assert executor.audit_accesses == 0
+    subscription = grant.applied_frames.subscribe(1, 4096, ControlAuditOverloadPolicy.DROP_OLDEST)
+    assert executor.audit_accesses == 1
+    assert executor.hub.subscriber_count == 1
+
+    event = ControlEvent(
+        sequence=1,
+        kind=ControlEventKind.SESSION_HEARTBEAT,
+        generation=1,
+        sim_tick=1,
+        sim_time_s=0.01,
+        received_monotonic_ns=1,
+        session_id="session-audit",
+    )
+    assert executor.hub.publish_event(event) is None
+    assert subscription.queued_items == 0
+
+    frame = AppliedControlFrame(
+        chunk_id="chunk-audit",
+        session_id="session-audit",
+        generation=1,
+        apply_tick=2,
+        apply_sim_time_s=0.02,
+        elapsed_s=0.01,
+        commands=(
+            AppliedTrackCommand(
+                track_id="arm",
+                resource=ActuatorResource(EntityId("robots.franka"), ResourceGroupId("arm")),
+                controller="joint.passthrough@1",
+                command_space="joint.position@1",
+                axes=("joint1",),
+                values=(0.25,),
+                units=("rad",),
+                frame=None,
+            ),
+        ),
+    )
+    executor.hub.publish_applied_frame(frame)
+    envelope = subscription.get(0)
+    assert isinstance(envelope, ControlAuditEnvelope)
+    assert envelope.kind is ControlAuditKind.APPLIED_FRAME
+    assert applied_frame_to_dict(envelope.payload)["commands"][0]["values"] == [0.25]
+
+    async def revoke() -> None:
+        await broker.revoke_application("application test cleanup")
+        assert subscription.closed
+        assert executor.hub.subscriber_count == 0
+        await broker.close()
+
+    asyncio.run(revoke())
+    runtime.close()
 
 
 def test_application_revocation_synchronously_fences_live_session_writers_before_cleanup_completes() -> None:

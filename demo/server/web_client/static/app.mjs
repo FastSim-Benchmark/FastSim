@@ -8,6 +8,12 @@ import {
   chooseTransportPlan,
   normalizeTransportCapabilities,
 } from "./realtime.mjs";
+import {
+  BoundedTimeSeries,
+  drawTimeSeriesChart,
+  jointCurveOptions,
+  normalizeProcessMetrics,
+} from "./live_charts.mjs";
 
 export {
   RealtimeMediaClient,
@@ -45,6 +51,18 @@ const ARTIFACT_DOWNLOAD_CHUNK_BYTES = 16 * 1024 * 1024;
 const LAUNCH_ROOT_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 const CAMERA_ENTITY_PATTERN = /^sensors\.[A-Za-z][A-Za-z0-9_-]{0,127}$/;
 const SERVER_LOG_LEVELS = new Set(["debug", "info", "warning", "error"]);
+const CONTROL_APPLIED_BATCH_SCHEMA = "fastsim-control-applied-batch/1";
+const LIVE_CHART_HISTORY_LIMIT = 600;
+const RUN_SCOPED_STREAMS = Object.freeze([
+  "state",
+  "scene/scenario",
+  "scene/catalog",
+  "scene/state",
+  "control_state",
+  "control_applied",
+  "plugin/status",
+  "plugin/event",
+]);
 const LIFECYCLE_ACTIONS_BY_STATE = Object.freeze({
   open: new Set(["prepare", "close"]),
   prepared: new Set(["start", "reset", "close"]),
@@ -148,7 +166,7 @@ export function connectionHealthPresentation(readyStatus, readyBody = {}) {
     return Object.freeze({
       readyLabel: "Ready",
       readyKind: "online",
-      connectionLabel: "Connected · ready",
+      connectionLabel: "Connected",
       connectionKind: "online",
     });
   }
@@ -156,16 +174,69 @@ export function connectionHealthPresentation(readyStatus, readyBody = {}) {
     return Object.freeze({
       readyLabel: "Run cold",
       readyKind: "warning",
-      connectionLabel: "Connected · cold",
+      connectionLabel: "Connected",
       connectionKind: "warning",
     });
   }
   return Object.freeze({
     readyLabel: "Run not ready",
     readyKind: "warning",
-    connectionLabel: "Connected · cold",
+    connectionLabel: "Connected",
     connectionKind: "warning",
   });
+}
+
+export function serverSelectionPresentation({ connected = false, serverLive = false, backendBaseUrl = null } = {}) {
+  if (connected && serverLive && typeof backendBaseUrl === "string" && backendBaseUrl) {
+    return Object.freeze({ value: backendBaseUrl, state: "connected" });
+  }
+  if (connected) return Object.freeze({ value: "Checking connection", state: "checking" });
+  return Object.freeze({ value: "Not selected", state: "idle" });
+}
+
+export function connectionProblemPresentation(error = {}, backendBaseUrl = "") {
+  const address = typeof backendBaseUrl === "string" && backendBaseUrl ? backendBaseUrl : "the selected address";
+  if (error?.status === 401) {
+    return Object.freeze({
+      title: "Authentication failed",
+      detail: `FastSim Server at ${address} rejected the bearer token. Update the token and connect again.`,
+    });
+  }
+  if (error?.code === "browser_origin_forbidden") {
+    return Object.freeze({
+      title: "Browser origin rejected",
+      detail: `FastSim Server at ${address} does not allow this Web Client origin. Update the Server origin policy.`,
+    });
+  }
+  if (error?.status === 426) {
+    return Object.freeze({
+      title: "Secure connection required",
+      detail: `FastSim Server at ${address} requires HTTPS. Enter its secure URL and connect again.`,
+    });
+  }
+  return Object.freeze({
+    title: "Server unavailable",
+    detail: `No FastSim Server responded at ${address}. Check the address and start the Server, then connect again.`,
+  });
+}
+
+export function realtimeGenerationChange(envelope = {}) {
+  const candidate = envelope?.payload?.generation ?? envelope?.generation;
+  if (!Number.isSafeInteger(candidate) || candidate < 0) {
+    throw new Error("generation.changed did not contain a valid slot generation");
+  }
+  return candidate;
+}
+
+export function realtimeRunScopeGeneration(launchStatus, currentGeneration = 0) {
+  if (launchStatus?.slotState === "active") {
+    const generation = launchStatus.generation;
+    return Number.isSafeInteger(generation) && generation > 0 ? generation : 0;
+  }
+  if (launchStatus?.slotState === "launching") {
+    return Number.isSafeInteger(currentGeneration) && currentGeneration > 0 ? currentGeneration : 0;
+  }
+  return 0;
 }
 
 export function requireActiveSlotGeneration(launchStatus, expectedGeneration = null) {
@@ -623,6 +694,33 @@ export function clampRate(value, minimum, maximum, fallback) {
   return Number.isFinite(numeric) ? Math.min(maximum, Math.max(minimum, numeric)) : fallback;
 }
 
+export function tooltipViewportPosition({
+  anchorX,
+  anchorY,
+  tooltipWidth,
+  tooltipHeight,
+  viewportWidth,
+  viewportHeight,
+  offset = 14,
+  edge = 8,
+} = {}) {
+  const values = [anchorX, anchorY, tooltipWidth, tooltipHeight, viewportWidth, viewportHeight, offset, edge];
+  if (values.some((value) => !Number.isFinite(value)) || tooltipWidth < 0 || tooltipHeight < 0 ||
+      viewportWidth <= 0 || viewportHeight <= 0 || offset < 0 || edge < 0) {
+    throw new Error("tooltip placement requires finite viewport geometry");
+  }
+  const maximumLeft = Math.max(edge, viewportWidth - edge - tooltipWidth);
+  const maximumTop = Math.max(edge, viewportHeight - edge - tooltipHeight);
+  let left = anchorX + offset;
+  let top = anchorY + offset;
+  if (left + tooltipWidth > viewportWidth - edge) left = anchorX - offset - tooltipWidth;
+  if (top + tooltipHeight > viewportHeight - edge) top = anchorY - offset - tooltipHeight;
+  return Object.freeze({
+    left: Math.min(maximumLeft, Math.max(edge, left)),
+    top: Math.min(maximumTop, Math.max(edge, top)),
+  });
+}
+
 export function extractClock(payload) {
   const value = payload?.state ?? payload;
   const tick = value?.sim_tick ?? value?.world?.sim_tick;
@@ -661,6 +759,57 @@ export function normalizeScene(catalogPayload, statePayload) {
     pose: poses.get(entityId) ?? null,
     articulation: articulations.get(entityId) ?? null,
   }));
+}
+
+const SCENE_GROUP_DEFINITIONS = Object.freeze([
+  Object.freeze({ id: "robots", label: "Robots" }),
+  Object.freeze({ id: "objects", label: "Objects" }),
+  Object.freeze({ id: "articulations", label: "Articulations" }),
+  Object.freeze({ id: "sensors", label: "Sensors" }),
+  Object.freeze({ id: "environment", label: "Environment" }),
+  Object.freeze({ id: "lights", label: "Lights" }),
+  Object.freeze({ id: "other", label: "Other" }),
+]);
+
+function sceneGroupId(row) {
+  const kind = String(row?.kind ?? "").toLowerCase();
+  const entityId = String(row?.entityId ?? "").toLowerCase();
+  const root = entityId.split(/[./]/, 1)[0];
+  if (kind.includes("robot") || root === "robot" || root === "robots") return "robots";
+  if (kind.includes("articulation") || root === "articulation" || root === "articulations") {
+    return "articulations";
+  }
+  if (
+    kind.includes("sensor") || kind.includes("camera") || kind.includes("lidar") ||
+    root === "sensor" || root === "sensors"
+  ) return "sensors";
+  if (
+    kind.includes("rigid") || kind.includes("object") || kind.includes("deformable") ||
+    kind.includes("fluid") || kind.includes("particle") || root === "object" || root === "objects"
+  ) return "objects";
+  if (
+    kind.includes("environment") || kind.includes("scene") || kind.includes("terrain") ||
+    kind.includes("ground") || ["environment", "environments", "scene", "world"].includes(root)
+  ) return "environment";
+  if (kind.includes("light") || root === "light" || root === "lights") return "lights";
+  return "other";
+}
+
+export function groupSceneRows(rows) {
+  const groups = SCENE_GROUP_DEFINITIONS.map((definition, order) => ({
+    ...definition,
+    order,
+    rows: [],
+  }));
+  const byId = new Map(groups.map((group) => [group.id, group]));
+  for (const row of Array.isArray(rows) ? rows : []) byId.get(sceneGroupId(row)).rows.push(row);
+  return Object.freeze(groups
+    .sort((left, right) => Number(left.rows.length === 0) - Number(right.rows.length === 0) || left.order - right.order)
+    .map((group) => Object.freeze({
+      id: group.id,
+      label: group.label,
+      rows: Object.freeze([...group.rows]),
+    })));
 }
 
 function boundedCameraLabel(value, fallback) {
@@ -817,12 +966,40 @@ export function normalizeServerLogPage(payload, expectedAfterSequence) {
   });
 }
 
+export function axisEditorValidation(rawValues, expectedCount) {
+  if (!Number.isSafeInteger(expectedCount) || expectedCount < 0) {
+    throw new Error("axis editor expected count must be a non-negative safe integer");
+  }
+  const source = Array.isArray(rawValues) ? rawValues : [];
+  const values = source.map((item) => {
+    if (typeof item === "number") return item;
+    if (typeof item !== "string" || item.trim() === "") return Number.NaN;
+    return Number(item.trim());
+  });
+  const validCount = values.filter(Number.isFinite).length;
+  const valid = source.length === expectedCount && validCount === expectedCount;
+  return Object.freeze({
+    valid,
+    validCount,
+    expectedCount,
+    values: Object.freeze(values),
+    message: valid
+      ? `All ${expectedCount} target values are valid.`
+      : `Enter ${expectedCount} finite target values (${validCount}/${expectedCount} valid).`,
+  });
+}
+
 export function parseAxisValues(raw, expectedCount, label) {
-  const values = raw.split(",").map((item) => Number(item.trim()));
-  if (values.length !== expectedCount || values.some((value) => !Number.isFinite(value))) {
+  const source = Array.isArray(raw)
+    ? raw
+    : typeof raw === "string"
+      ? raw.split(",")
+      : [];
+  const validation = axisEditorValidation(source, expectedCount);
+  if (!validation.valid) {
     throw new Error(`${label} requires exactly ${expectedCount} finite comma-separated values`);
   }
-  return values;
+  return [...validation.values];
 }
 
 export function buildTrackRequest(target, commandSpace, startValues, finalValues, duration, preempt) {
@@ -884,7 +1061,10 @@ export function observedStartValues(controlPayload, target, commandSpace) {
     if (Array.isArray(value) && value.length === axes.length && value.every(Number.isFinite)) return [...value];
   }
 
-  const scalarValues = axes.map((axis) => worldValues[`${target.entity_id}.${spaceStem}.${axis}`]?.value);
+  const scalarValues = axes.map((axis) => {
+    const raw = worldValues[`${target.entity_id}.${spaceStem}.${axis}`]?.value;
+    return Array.isArray(raw) && raw.length === 1 ? raw[0] : raw;
+  });
   if (scalarValues.every(Number.isFinite)) return scalarValues;
 
   for (const sample of Object.values(observations)) {
@@ -895,6 +1075,48 @@ export function observedStartValues(controlPayload, target, commandSpace) {
     ) return [...value];
   }
   return null;
+}
+
+export function appliedJointCommandSamples(payload) {
+  const envelopePayload = payload?.payload ?? payload;
+  const frame = envelopePayload?.frame ?? envelopePayload?.applied_frame ?? envelopePayload;
+  const simTime = frame?.apply_sim_time_s;
+  const commands = Array.isArray(frame?.commands) ? frame.commands : [];
+  if (typeof simTime !== "number" || !Number.isFinite(simTime)) return Object.freeze([]);
+  const samples = [];
+  for (const command of commands) {
+    const resource = command?.resource ?? {};
+    const entityId = String(command?.entity_id ?? resource?.entity_id?.value ?? resource?.entity_id ?? "");
+    const resourceGroup = String(command?.resource_group ?? resource?.group?.value ?? resource?.group ?? "");
+    const commandSpace = String(command?.command_space?.value ?? command?.command_space ?? "");
+    const axes = Array.isArray(command?.axes) ? command.axes : [];
+    const values = Array.isArray(command?.values) ? command.values : [];
+    const units = Array.isArray(command?.units) ? command.units : [];
+    axes.forEach((axis, index) => {
+      const value = values[index];
+      if (
+        !entityId || !resourceGroup || typeof axis !== "string" ||
+        typeof value !== "number" || !Number.isFinite(value)
+      ) return;
+      samples.push(Object.freeze({
+        time: simTime,
+        entityId,
+        resourceGroup,
+        commandSpace,
+        axis,
+        value,
+        unit: typeof units[index] === "string" ? units[index] : "",
+      }));
+    });
+  }
+  return Object.freeze(samples);
+}
+
+export function appliedControlBatchItems(payload) {
+  if (payload?.schema !== CONTROL_APPLIED_BATCH_SCHEMA || !Array.isArray(payload.items)) {
+    throw new Error(`applied control stream must use schema ${CONTROL_APPLIED_BATCH_SCHEMA}`);
+  }
+  return Object.freeze([...payload.items]);
 }
 
 export function pngDimensions(bytes) {
@@ -1228,6 +1450,7 @@ function replaceListMessage(body, message) {
 
 const runtime = {
   connected: false,
+  connecting: false,
   serverLive: false,
   client: null,
   backendBaseUrl: null,
@@ -1256,6 +1479,8 @@ const runtime = {
   sceneState: null,
   scenarioScene: null,
   controlState: null,
+  observedControlValues: null,
+  trackSubmitting: false,
   previousClock: null,
   cameras: [],
   selectedCameraIds: new Set(),
@@ -1275,6 +1500,22 @@ const runtime = {
   artifacts: [],
   artifactGeneration: 0,
   artifactPreviewUrl: null,
+  activeConsolePanel: "consolePaneEvents",
+  jointOptions: [],
+  jointStateSeries: new BoundedTimeSeries(LIVE_CHART_HISTORY_LIMIT),
+  jointCommandSeries: new BoundedTimeSeries(LIVE_CHART_HISTORY_LIMIT),
+  latestAppliedCommands: new Map(),
+  jointCommandBreakPending: false,
+  jointCommandGapCount: 0,
+  lastAppliedStreamError: null,
+  performanceSeries: {
+    fps: new BoundedTimeSeries(LIVE_CHART_HISTORY_LIMIT),
+    cpu: new BoundedTimeSeries(LIVE_CHART_HISTORY_LIMIT),
+    gpu: new BoundedTimeSeries(LIVE_CHART_HISTORY_LIMIT),
+    ram: new BoundedTimeSeries(LIVE_CHART_HISTORY_LIMIT),
+  },
+  metricsSupported: null,
+  lastMetricsError: null,
   lastConnectionError: null,
   launchStatus: null,
   launchSlotState: "unknown",
@@ -1346,7 +1587,7 @@ function renderTransportState(label, kind, detail = "") {
   const state = byId("transportState");
   if (state) badge(state, label, kind);
   const copy = byId("transportDetail");
-  if (copy) copy.textContent = detail;
+  if (copy) summaryValue(copy, detail || label, { empty: kind === "neutral", tone: kind });
 }
 
 function renderTransportWarning(warning = null, installHint = "") {
@@ -1472,6 +1713,8 @@ function realtimeRequestId(prefix) {
 function subscriptionOptions(channel) {
   if (channel === "state") return { max_hz: clampRate(byId("stateRate").value, 0.2, 10, 2), delta: true };
   if (channel === "control_state") return { max_hz: 20, delta: true };
+  if (channel === "control_applied") return { max_hz: 30, delta: false };
+  if (channel === "metrics") return { max_hz: 1, delta: false };
   if (channel === "scene") return { max_hz: Math.min(30, clampRate(byId("stateRate").value, 0.2, 10, 2)), delta: true };
   if (channel === "plugin") return { delta: true };
   return { delta: true };
@@ -1480,6 +1723,7 @@ function subscriptionOptions(channel) {
 function openRealtimeSubscription(channel, generation = runtime.realtimeGeneration) {
   if (!realtimeActive() || !runtime.transportDiscovery.realtime.channels.includes(channel)) return;
   if (runtime.realtimeSubscriptions.has(channel)) return;
+  if ([...runtime.realtimeRequestChannels.values()].some((pending) => pending.channel === channel && !pending.cancelled)) return;
   if (RUN_SCOPED_CHANNELS.has(channel) && (!Number.isSafeInteger(generation) || generation <= 0)) return;
   const requestId = realtimeRequestId(`subscribe-${channel.replaceAll("_", "-")}`);
   runtime.realtimeRequestChannels.set(requestId, { channel, generation });
@@ -1497,6 +1741,9 @@ function openRealtimeSubscription(channel, generation = runtime.realtimeGenerati
 function closeRealtimeSubscription(channel) {
   const subscription = runtime.realtimeSubscriptions.get(channel);
   runtime.realtimeSubscriptions.delete(channel);
+  for (const [requestId, pending] of runtime.realtimeRequestChannels) {
+    if (pending.channel === channel) runtime.realtimeRequestChannels.set(requestId, { ...pending, cancelled: true });
+  }
   if (subscription && realtimeActive()) {
     runtime.realtimeSession.send({
       schema: REALTIME_SCHEMA,
@@ -1516,19 +1763,30 @@ function subscribeRealtimeChannels(generation) {
   }
 }
 
+export function resetRunScopedRealtimeStreams(store) {
+  if (!store || typeof store.reset !== "function") {
+    throw new TypeError("run-scoped stream reset requires a realtime store");
+  }
+  for (const stream of RUN_SCOPED_STREAMS) store.reset(stream);
+}
+
 function replaceRunScopedSubscriptions(generation) {
   for (const channel of RUN_SCOPED_CHANNELS) closeRealtimeSubscription(channel);
+  resetRunScopedRealtimeStreams(runtime.realtimeSession?.store);
   runtime.realtimeGeneration = Number.isSafeInteger(generation) && generation > 0 ? generation : 0;
   runtime.mediaClient?.close();
   runtime.webRtcStreams.clear();
   runtime.mediaMetadata.clear();
   if (runtime.realtimeGeneration > 0) {
-    for (const channel of RUN_SCOPED_CHANNELS) openRealtimeSubscription(channel, runtime.realtimeGeneration);
+    for (const channel of ["state", "scene", "control_state", "plugin"]) {
+      openRealtimeSubscription(channel, runtime.realtimeGeneration);
+    }
   }
+  reconcileLiveChartData();
 }
 
 function streamChannel(stream) {
-  if (stream === "run" || stream === "state" || stream === "control_state" || stream === "operation" || stream === "log") return stream;
+  if (["run", "state", "control_state", "control_applied", "operation", "log", "metrics"].includes(stream)) return stream;
   if (stream.startsWith("scene/")) return "scene";
   if (stream.startsWith("plugin/")) return "plugin";
   return null;
@@ -1545,7 +1803,6 @@ function applyRealtimeLaunchAndRun(value) {
   const previousStatus = runtime.launchStatus;
   const generationChanged = previousStatus?.generation !== status.generation;
   const preserved = {
-    capabilities: runtime.capabilities,
     discovery: runtime.transportDiscovery,
     plan: runtime.transportPlan,
   };
@@ -1553,7 +1810,6 @@ function applyRealtimeLaunchAndRun(value) {
     clearSimulationView(status.slotState === "idle"
       ? "The remote Run closed. Launch another configuration when ready."
       : `The remote Run changed to generation ${status.generation}; stale data and media were cleared.`);
-    runtime.capabilities = preserved.capabilities;
     runtime.transportDiscovery = preserved.discovery;
     runtime.transportPlan = preserved.plan;
   }
@@ -1565,8 +1821,9 @@ function applyRealtimeLaunchAndRun(value) {
     runtime.pluginEvents = [];
     runtime.pluginGeneration = status.generation;
     resetArtifactPreview();
-    replaceRunScopedSubscriptions(status.slotState === "active" ? status.generation : 0);
   }
+  const scopedGeneration = realtimeRunScopeGeneration(status, runtime.realtimeGeneration);
+  if (scopedGeneration !== runtime.realtimeGeneration) replaceRunScopedSubscriptions(scopedGeneration);
   if (status.slotState === "active" && value.run) {
     runtime.applicationOpened = value.run.application_opened === true || value.run.lifecycle_state !== "cold";
     renderRun(value.run);
@@ -1630,8 +1887,7 @@ function applyRealtimePlugin(stream, value) {
     const diagnostics = normalizePluginDiagnostics({ status: host }, (host?.instances ?? []).map((status) => ({ status })), {});
     runtime.lastPluginHost = host;
     runtime.lastPluginInstances = [...diagnostics.statuses];
-    byId("pluginHostState").textContent = host?.state ?? "unavailable";
-    byId("pluginCount").textContent = `${runtime.lastPluginInstances.length} instances`;
+    renderPluginSummary(host?.state ?? "Unavailable", host?.instances?.length ?? 0, runtime.lastPluginInstances.length);
     renderPluginDiagnostics(diagnostics.failures);
   } else if (stream === "plugin/event") {
     const incoming = Array.isArray(value?.events)
@@ -1692,6 +1948,10 @@ function renderRealtimeStream(stream, value) {
   else if (stream === "control_state") {
     runtime.controlState = value;
     renderControlState();
+  } else if (stream === "control_applied") {
+    applyControlAppliedFrame(value);
+  } else if (stream === "metrics") {
+    applyProcessMetrics(value);
   } else if (stream === "scene/scenario") {
     runtime.scenarioScene = value;
     refreshRealtimeCameraDiscovery();
@@ -1719,6 +1979,15 @@ async function handleRealtimeEnvelope(envelope) {
     const pending = runtime.realtimeRequestChannels.get(envelope.request_id);
     if (!pending) return;
     runtime.realtimeRequestChannels.delete(envelope.request_id);
+    if (pending.cancelled) {
+      runtime.realtimeSession.send({
+        schema: REALTIME_SCHEMA,
+        type: "subscription.close",
+        request_id: realtimeRequestId(`unsubscribe-${pending.channel.replaceAll("_", "-")}`),
+        subscription_id: envelope.subscription_id,
+      });
+      return;
+    }
     runtime.realtimeSubscriptions.set(pending.channel, {
       id: envelope.subscription_id,
       generation: pending.generation,
@@ -1750,12 +2019,20 @@ async function handleRealtimeEnvelope(envelope) {
     return;
   }
   if (envelope.type === "generation.changed") {
-    replaceRunScopedSubscriptions(envelope.generation);
+    replaceRunScopedSubscriptions(realtimeGenerationChange(envelope));
     return;
   }
   if (envelope.type === "error") {
+    const pending = runtime.realtimeRequestChannels.get(envelope.request_id);
+    if (pending) runtime.realtimeRequestChannels.delete(envelope.request_id);
     const message = `${envelope.error?.code ?? "realtime_error"}: ${envelope.error?.message ?? "Realtime request failed"}`;
     appendEvent(message, "error");
+    if (pending?.channel === "control_applied") {
+      badge(byId("jointChartState"), "Command stream unavailable", "warning");
+      byId("jointChartState").title = envelope.error?.message ?? "The applied-control stream could not be opened.";
+    } else if (pending?.channel === "metrics") {
+      badge(byId("performanceChartState"), "Metrics unavailable", "warning");
+    }
     if (["media_provider_unavailable", "media_negotiation_failed", "webrtc_extra_missing"].includes(envelope.error?.code)) {
       handleMediaState({ state: "failed" });
     }
@@ -1774,6 +2051,7 @@ function handleRealtimeSessionState(update) {
       `Session ${String(update.detail?.id ?? "").slice(0, 12) || "active"}`,
     );
     subscribeRealtimeChannels(runtime.realtimeGeneration);
+    reconcileLiveChartData();
     if (
       runtime.transportPlan?.media === "webrtc" &&
       runtime.launchStatus?.generation === runtime.realtimeGeneration
@@ -1781,7 +2059,13 @@ function handleRealtimeSessionState(update) {
     else ensureDataPolling();
   } else if (update.state === "reconnecting" || update.state === "reconnect-failed") {
     runtime.mediaClient?.close({ signal: false });
+    runtime.serverLive = false;
+    badge(byId("connectionBadge"), "Reconnecting", "warning");
     renderTransportState("WSS reconnecting", "warning", update.detail?.message ?? `Retry in ${update.detail?.delayMs ?? 0} ms`);
+    renderConnectionControls();
+    if (runtime.connected && !document.hidden && !getPollingLanes().connection.active) {
+      getPollingLanes().connection.start(1000);
+    }
   } else if (["ticketing", "socket-opening", "authenticating"].includes(update.state)) {
     renderTransportState("Opening WSS", "warning", update.state.replaceAll("-", " "));
   }
@@ -1883,6 +2167,7 @@ function getPollingLanes() {
       logs: new SingleFlightPollLane(pollLogs),
       simulation: new SingleFlightPollLane(pollSimulation),
       camera: new SingleFlightPollLane(pollCamera),
+      metrics: new SingleFlightPollLane(pollProcessMetrics),
     };
   }
   return pollingLanes;
@@ -1901,10 +2186,13 @@ function appendEvent(message, kind = "") {
   const source = document.createElement("span");
   source.className = "log-source";
   source.textContent = "web";
+  const eventName = document.createElement("span");
+  eventName.className = "log-event";
+  eventName.textContent = kind === "error" ? "client.error" : kind === "success" ? "client.ready" : "client.info";
   const content = document.createElement("span");
   content.className = "log-message";
   content.textContent = message;
-  item.append(time, levelElement, source, content);
+  item.append(time, levelElement, source, eventName, content);
   if (kind) item.className = kind;
   const log = byId("eventLog");
   const pinnedToBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 24;
@@ -1929,11 +2217,13 @@ function appendServerLogEntry(entry) {
   const source = document.createElement("span");
   source.className = "log-source";
   source.textContent = entry.source;
-  source.title = entry.event;
+  const eventName = document.createElement("span");
+  eventName.className = "log-event";
+  eventName.textContent = entry.event;
   const message = document.createElement("span");
   message.className = "log-message";
   message.textContent = entry.message;
-  item.append(time, level, source, message);
+  item.append(time, level, source, eventName, message);
   const log = byId("eventLog");
   const pinnedToBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 24;
   log.append(item);
@@ -2016,6 +2306,40 @@ function badge(element, text, kind) {
   element.className = `badge ${kind}`;
 }
 
+function metric(element, text, { empty = false } = {}) {
+  element.textContent = text;
+  element.classList.toggle("metric-empty", empty);
+}
+
+function summaryValue(element, text, { empty = false, tone = "" } = {}) {
+  element.textContent = text;
+  element.classList.toggle("summary-empty", empty);
+  if (tone) element.dataset.tone = tone;
+  else delete element.dataset.tone;
+}
+
+function stateTone(value) {
+  const state = String(value ?? "").toLowerCase();
+  if (["running", "ready", "active", "online", "completed", "succeeded"].includes(state)) return "online";
+  if (["starting", "stopping", "waiting", "paused", "pending", "degraded"].includes(state)) return "warning";
+  if (["failed", "error", "offline", "unavailable", "fatal"].includes(state)) return "error";
+  return "neutral";
+}
+
+function clearConnectionProblem() {
+  byId("connectionProblem").hidden = true;
+  byId("connectionProblemTitle").textContent = "";
+  byId("connectionProblemDetail").textContent = "";
+  byId("backendUrl").setAttribute("aria-invalid", "false");
+}
+
+function showConnectionProblem(problem) {
+  byId("connectionProblemTitle").textContent = problem.title;
+  byId("connectionProblemDetail").textContent = problem.detail;
+  byId("connectionProblem").hidden = false;
+  byId("backendUrl").setAttribute("aria-invalid", "true");
+}
+
 function updateControlAvailability() {
   for (const button of document.querySelectorAll("[data-action]")) {
     button.disabled = !lifecycleActionAllowed({
@@ -2029,12 +2353,15 @@ function updateControlAvailability() {
       allowedLifecycleActions: runtime.allowedLifecycleActions,
     });
   }
+  const space = selectedSpace();
+  const targetValidation = axisEditorValidation(targetEditorRawValues(), space?.axes?.length ?? 0);
+  renderTargetValidation(targetValidation);
   byId("submitTrackButton").disabled = !(
     runtime.connected && runtime.serverLive && runtime.launchSlotState === "active" && runtime.applicationOpened &&
     Number.isSafeInteger(runtime.launchStatus?.generation) && runtime.launchStatus.generation > 0 &&
-    !runtime.lifecycleDataGate.blocked &&
+    !runtime.lifecycleDataGate.blocked && !runtime.trackSubmitting &&
     DATA_READY_LIFECYCLE_STATES.has(runtime.lifecycle) && runtime.targets.length &&
-    byId("startValues").value.trim()
+    Array.isArray(runtime.observedControlValues) && runtime.observedControlValues.length > 0 && targetValidation.valid
   );
 }
 
@@ -2147,6 +2474,8 @@ function clearSimulationView(message = "Connect to a FastSim Server to receive s
   runtime.sceneState = null;
   runtime.scenarioScene = null;
   runtime.controlState = null;
+  runtime.observedControlValues = null;
+  runtime.trackSubmitting = false;
   runtime.previousClock = null;
   runtime.pollCounter = 0;
   runtime.lastPluginInstances = [];
@@ -2159,30 +2488,36 @@ function clearSimulationView(message = "Connect to a FastSim Server to receive s
   runtime.cameraDiscoveryGeneration = 0;
   runtime.artifacts = [];
   runtime.artifactGeneration = 0;
-  byId("runName").textContent = "—";
-  byId("backend").textContent = "—";
+  clearJointChartHistory();
+  clearPerformanceHistory();
+  badge(byId("jointChartState"), "Inactive", "neutral");
+  metric(byId("runName"), "No active run", { empty: true });
+  metric(byId("backend"), "Not selected", { empty: true });
   byId("lifecycle").textContent = "cold";
-  byId("runId").textContent = "Run ID —";
-  byId("tick").textContent = "—";
-  byId("simTime").textContent = "—";
-  byId("fps").textContent = "—";
-  byId("rtf").textContent = "—";
+  summaryValue(byId("runId"), "None", { empty: true });
+  metric(byId("tick"), "Waiting", { empty: true });
+  metric(byId("simTime"), "Waiting", { empty: true });
+  metric(byId("fps"), "Waiting", { empty: true });
+  metric(byId("rtf"), "Waiting", { empty: true });
   byId("rawState").textContent = "—";
-  byId("pluginHostState").textContent = "—";
-  byId("pluginCount").textContent = "0 instances";
+  renderPluginSummary("Unavailable", 0, 0);
   badge(byId("sceneState"), "Waiting", "neutral");
   badge(byId("controlSupport"), "Waiting", "neutral");
-  replaceWithEmptyRow(byId("entityRows"), 3, "No live scene state.");
+  summaryValue(byId("controlTargetCount"), "0", { empty: true });
+  summaryValue(byId("controlTick"), "Waiting", { empty: true });
+  renderSceneGroups([]);
   replaceWithEmptyRow(byId("operationRows"), 4, "No operations.");
   replaceWithEmptyRow(byId("pluginRows"), 4, "No plugin status.");
   replaceWithEmptyRow(byId("artifactRows"), 5, "No committed outputs.");
   replaceListMessage(byId("pluginFailureList"), "No plugin failures.");
   replaceListMessage(byId("pluginEventList"), "No plugin events.");
-  byId("artifactSummary").textContent = "No Run artifact generation selected.";
+  renderArtifactSummary(null, 0);
   resetArtifactPreview();
-  byId("startValues").value = "";
-  byId("targetValues").value = "";
+  setTrackSubmitState("Not submitted", "neutral");
   renderTargets();
+  renderJointOptions();
+  renderJointChart();
+  renderPerformanceCharts();
   updateControlAvailability();
   resetCamera(message);
 }
@@ -2198,40 +2533,51 @@ async function pollConnection(ticket = null) {
     ]);
     if (!ticketCurrent(ticket) || !runtime.connected || connectionGeneration !== runtime.connectionGeneration) return;
     runtime.serverLive = live.response.status === 200;
+    runtime.connecting = false;
     runtime.applicationOpened = ready.body?.application_opened === true;
     runtime.lastConnectionError = null;
     const healthPresentation = connectionHealthPresentation(ready.response.status, ready.body);
     badge(byId("liveState"), "Live", "online");
     badge(byId("readyState"), healthPresentation.readyLabel, healthPresentation.readyKind);
     badge(byId("connectionBadge"), healthPresentation.connectionLabel, healthPresentation.connectionKind);
+    renderConnectionControls();
     updateControlAvailability();
     if (!realtimeStateChannelActive() && pollingLanes?.connection.active) ensureControlPlanePolling();
     if (dataPlanePollingAllowed(dataPlaneRuntimeSnapshot())) ensureDataPolling();
     else stopDataPolling();
+    return true;
   } catch (error) {
     if (!ticketCurrent(ticket) || !runtime.connected || connectionGeneration !== runtime.connectionGeneration) return;
     const wasLive = runtime.serverLive;
+    const problem = connectionProblemPresentation(error, runtime.backendBaseUrl);
+    const connectionLabel = problem.title === "Server unavailable" ? "Server unreachable" : problem.title;
+    const detail = `${wasLive ? "Connection lost" : "Connection failed"}: ${error.message}`;
+    stopAllPolling();
+    stopRealtimeTransport();
+    runtime.client?.close();
+    runtime.tokenVault.clear();
+    runtime.client = null;
+    runtime.connected = false;
+    runtime.connecting = false;
     runtime.serverLive = false;
     runtime.applicationOpened = false;
     runtime.lifecycle = "cold";
-    byId("lifecycle").textContent = "cold";
-    const connectionLabel = error?.status === 401
-      ? "Authentication failed"
-      : error?.code === "browser_origin_forbidden"
-        ? "Origin rejected"
-        : error?.status === 426
-          ? "TLS required"
-          : "Server unreachable";
-    badge(byId("liveState"), connectionLabel, "offline");
-    badge(byId("readyState"), "Unknown", "offline");
-    badge(byId("connectionBadge"), connectionLabel, "offline");
-    stopDataPolling();
-    updateControlAvailability();
-    updateLaunchAvailability();
-    if (wasLive || runtime.lastConnectionError !== error.message) {
-      appendEvent(`${wasLive ? "Connection lost" : "Connection failed"}: ${error.message}`, "error");
-    }
+    runtime.transportDiscovery = null;
+    runtime.transportPlan = null;
+    runtime.connectionGeneration += 1;
+    runtime.lifecycleDataGate.reset(runtime.connectionGeneration);
     runtime.lastConnectionError = error.message;
+    resetLaunchView();
+    clearSimulationView("FastSim Server is unavailable. Check the URL and start the Server before reconnecting.");
+    badge(byId("liveState"), connectionLabel, "offline");
+    badge(byId("readyState"), "Not connected", "neutral");
+    badge(byId("connectionBadge"), connectionLabel, "offline");
+    renderTransportState("Offline", "neutral", "Reconnect after the FastSim Server is available.");
+    renderTransportWarning();
+    renderConnectionControls();
+    showConnectionProblem(problem);
+    appendEvent(detail, "error");
+    return false;
   }
 }
 
@@ -2358,9 +2704,10 @@ function renderRun(run) {
     ? run.allowed_lifecycle_actions.filter((action) => KNOWN_LIFECYCLE_ACTIONS.has(action))
     : null;
   byId("lifecycle").textContent = runtime.lifecycle;
-  byId("runName").textContent = run.name ?? "Run";
-  byId("backend").textContent = run.backend ?? "—";
-  byId("runId").textContent = `Run ID ${run.run_id ?? "—"}`;
+  metric(byId("runName"), run.name ?? "Unnamed run");
+  metric(byId("backend"), run.backend ?? "Not reported", { empty: run.backend == null });
+  summaryValue(byId("runId"), run.run_id ?? "None", { empty: run.run_id == null });
+  byId("runId").title = run.run_id ?? "";
   updateControlAvailability();
 }
 
@@ -2371,25 +2718,295 @@ function renderState(payload) {
     badge(byId("connectionBadge"), "Invalid state clock", "offline");
     return;
   }
+  if (
+    runtime.previousClock && runtime.previousClock.generation === clock.generation &&
+    (clock.tick < runtime.previousClock.tick || clock.simTime < runtime.previousClock.simTime)
+  ) clearJointChartHistory();
   const performance = computePerformance(runtime.previousClock, clock, performanceNow());
   runtime.previousClock = performance.sample;
-  byId("tick").textContent = String(clock.tick);
-  byId("simTime").textContent = `${clock.simTime.toFixed(3)} s`;
-  byId("fps").textContent = performance.tickFps === null ? "—" : performance.tickFps.toFixed(1);
-  byId("rtf").textContent = performance.realTimeFactor === null ? "—" : `${performance.realTimeFactor.toFixed(2)}×`;
+  metric(byId("tick"), String(clock.tick));
+  metric(byId("simTime"), `${clock.simTime.toFixed(3)} s`);
+  metric(byId("fps"), performance.tickFps === null ? "Sampling" : performance.tickFps.toFixed(1), {
+    empty: performance.tickFps === null,
+  });
+  metric(byId("rtf"), performance.realTimeFactor === null ? "Sampling" : `${performance.realTimeFactor.toFixed(2)}×`, {
+    empty: performance.realTimeFactor === null,
+  });
+  samplePerformanceFps(performance);
   if (realtimeStateChannelActive() && runtime.targets.length === 0) {
     void ensureCapabilitiesAndTargets().catch((error) => appendEvent(`Control discovery: ${error.message}`, "error"));
   }
 }
 
 function renderControlState() {
-  refreshObservedStartValues();
+  if (byId("leftPaneControl")?.hidden === false) refreshObservedStartValues();
   const clock = extractClock(runtime.controlState?.state?.world);
-  const suffix = clock ? ` · control tick ${clock.tick}` : "";
-  badge(byId("controlSupport"), `${runtime.targets.length} targets${suffix}`, "online");
+  badge(byId("controlSupport"), "Supported", "online");
+  summaryValue(byId("controlTargetCount"), String(runtime.targets.length), { empty: runtime.targets.length === 0 });
+  summaryValue(byId("controlTick"), clock ? String(clock.tick) : "Waiting", { empty: clock === null });
+  sampleSelectedJointState(clock);
 }
 
 function performanceNow() { return typeof performance === "undefined" ? Date.now() : performance.now(); }
+
+function consoleDockVisible() { return !document.body.classList.contains("console-collapsed"); }
+
+function jointPanelActive() {
+  return runtime.activeConsolePanel === "consolePaneJoints" && consoleDockVisible() && !document.hidden;
+}
+
+function performancePanelActive() {
+  return runtime.activeConsolePanel === "consolePanePerformance" && consoleDockVisible() && !document.hidden;
+}
+
+function selectedJointOption() {
+  const key = byId("jointSeriesSelect")?.value ?? "";
+  return runtime.jointOptions.find((option) => option.key === key) ?? null;
+}
+
+function clearJointChartHistory() {
+  runtime.jointStateSeries.clear();
+  runtime.jointCommandSeries.clear();
+  runtime.latestAppliedCommands.clear();
+  runtime.jointCommandBreakPending = false;
+  runtime.jointCommandGapCount = 0;
+  runtime.lastAppliedStreamError = null;
+  byId("jointChartState").title = "";
+}
+
+function renderJointOptions() {
+  const select = byId("jointSeriesSelect");
+  if (!select) return;
+  const previous = select.value;
+  runtime.jointOptions = [...jointCurveOptions(runtime.targets)];
+  select.replaceChildren();
+  if (!runtime.jointOptions.length) {
+    select.add(new Option("No joint-position target discovered", ""));
+    select.disabled = true;
+    clearJointChartHistory();
+    renderJointChart("No joint-position target is available in this Run.");
+    return;
+  }
+  for (const option of runtime.jointOptions) select.add(new Option(option.label, option.key));
+  select.disabled = false;
+  select.value = runtime.jointOptions.some((option) => option.key === previous) ? previous : runtime.jointOptions[0].key;
+  if (select.value !== previous) clearJointChartHistory();
+  renderJointChart();
+}
+
+function sampleSelectedJointState(clock = null) {
+  if (!jointPanelActive()) return;
+  const option = selectedJointOption();
+  if (!option) return renderJointChart("Choose a joint to begin live sampling.");
+  const target = runtime.targets[option.targetIndex];
+  const space = target?.command_spaces?.[option.spaceIndex];
+  const values = observedStartValues(runtime.controlState, target, space);
+  const sampleClock = clock ?? extractClock(runtime.controlState?.state?.world);
+  const value = values?.[option.axisIndex];
+  if (sampleClock && Number.isFinite(value)) runtime.jointStateSeries.append({ time: sampleClock.simTime, value });
+  renderJointChart();
+}
+
+function applyControlAppliedFrame(payload) {
+  if (!jointPanelActive()) return;
+  const option = selectedJointOption();
+  if (!option) return;
+  let frames;
+  try {
+    frames = appliedControlBatchItems(payload);
+    runtime.lastAppliedStreamError = null;
+  } catch (error) {
+    badge(byId("jointChartState"), "Invalid command stream", "offline");
+    if (runtime.lastAppliedStreamError !== error.message) appendEvent(`Applied control stream: ${error.message}`, "error");
+    runtime.lastAppliedStreamError = error.message;
+    return;
+  }
+  for (const frame of frames) {
+    if (frame?.kind === "gap") {
+      const itemCount = Number.isSafeInteger(frame.item_count) && frame.item_count > 0 ? frame.item_count : 1;
+      runtime.jointCommandGapCount += itemCount;
+      runtime.jointCommandBreakPending = true;
+      badge(byId("jointChartState"), `Gap: ${runtime.jointCommandGapCount} frame${runtime.jointCommandGapCount === 1 ? "" : "s"}`, "warning");
+      const firstTick = Number.isSafeInteger(frame.first_tick) ? frame.first_tick : "?";
+      const lastTick = Number.isSafeInteger(frame.last_tick) ? frame.last_tick : "?";
+      byId("jointChartState").title = `Applied-control data was dropped between ticks ${firstTick} and ${lastTick}.`;
+      continue;
+    }
+    const samples = appliedJointCommandSamples(frame);
+    for (const sample of samples) {
+      const key = `${sample.entityId}\u0000${sample.resourceGroup}\u0000${sample.axis}`;
+      runtime.latestAppliedCommands.set(key, sample);
+      if (
+        sample.entityId === option.entityId && sample.resourceGroup === option.resourceGroup &&
+        sample.axis === option.axis && (!sample.commandSpace || sample.commandSpace === option.commandSpace)
+      ) {
+        runtime.jointCommandSeries.append({
+          time: sample.time,
+          value: sample.value,
+          breakBefore: runtime.jointCommandBreakPending,
+        });
+        runtime.jointCommandBreakPending = false;
+      }
+    }
+  }
+  renderJointChart();
+}
+
+function renderJointChart(message = "") {
+  const canvas = byId("jointChartCanvas");
+  const empty = byId("jointChartEmpty");
+  if (!canvas || !empty) return;
+  const option = selectedJointOption();
+  const series = [
+    { label: "Command", color: "#ef8d62", samples: runtime.jointCommandSeries.values() },
+    { label: "State", color: "#4ca5e8", samples: runtime.jointStateSeries.values() },
+  ];
+  const hasSamples = series.some((entry) => entry.samples.length);
+  empty.hidden = hasSamples;
+  if (!hasSamples) {
+    empty.textContent = message || (jointPanelActive()
+      ? "Waiting for applied commands and measured joint state."
+      : "Open Joint Curves to start live sampling.");
+    const context = canvas.getContext?.("2d");
+    context?.clearRect(0, 0, canvas.width, canvas.height);
+    return;
+  }
+  drawTimeSeriesChart(canvas, {
+    series,
+    xLabel: "Simulation time (s)",
+    yLabel: option?.unit ? `Position (${option.unit})` : "Position",
+  });
+}
+
+function clearPerformanceHistory() {
+  for (const series of Object.values(runtime.performanceSeries)) series.clear();
+  runtime.performanceOriginS = null;
+  runtime.lastMetricsError = null;
+  byId("performancePid").textContent = "PID —";
+  byId("performanceFpsValue").textContent = "—";
+  byId("performanceCpuValue").textContent = "—";
+  byId("performanceGpuValue").textContent = "—";
+  byId("performanceGpuValue").title = "";
+  byId("performanceRamValue").textContent = "—";
+  badge(byId("performanceChartState"), "Inactive", "neutral");
+}
+
+function performanceElapsedTime(sampledAt) {
+  runtime.performanceOriginS ??= sampledAt;
+  return Math.max(0, sampledAt - runtime.performanceOriginS);
+}
+
+function formatMebibytes(bytes) { return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`; }
+
+function applyProcessMetrics(payload) {
+  if (!performancePanelActive()) return;
+  let metrics;
+  try { metrics = normalizeProcessMetrics(payload); } catch (error) {
+    badge(byId("performanceChartState"), "Invalid metrics", "offline");
+    if (runtime.lastMetricsError !== error.message) appendEvent(`Performance metrics: ${error.message}`, "error");
+    runtime.lastMetricsError = error.message;
+    return;
+  }
+  runtime.metricsSupported = true;
+  runtime.lastMetricsError = null;
+  const time = performanceElapsedTime(metrics.sampledAt);
+  runtime.performanceSeries.cpu.append({ time, value: metrics.cpuPercent });
+  runtime.performanceSeries.ram.append({ time, value: metrics.rssBytes / (1024 * 1024) });
+  if (metrics.gpuMemoryBytes !== null) {
+    runtime.performanceSeries.gpu.append({ time, value: metrics.gpuMemoryBytes / (1024 * 1024) });
+  }
+  byId("performancePid").textContent = `PID ${metrics.pid}`;
+  byId("performanceCpuValue").textContent = `${metrics.cpuPercent.toFixed(1)}%`;
+  byId("performanceRamValue").textContent = formatMebibytes(metrics.rssBytes);
+  byId("performanceGpuValue").textContent = metrics.gpuMemoryBytes === null
+    ? "Unavailable"
+    : formatMebibytes(metrics.gpuMemoryBytes);
+  byId("performanceGpuValue").title = metrics.gpuMemoryUnavailableReason ?? "";
+  badge(byId("performanceChartState"), "Live at 1 Hz", "online");
+  renderPerformanceCharts();
+}
+
+function samplePerformanceFps(performanceSample) {
+  if (!performancePanelActive() || performanceSample.tickFps === null) return;
+  const sampledAt = Date.now() / 1000;
+  runtime.performanceSeries.fps.append({ time: performanceElapsedTime(sampledAt), value: performanceSample.tickFps });
+  byId("performanceFpsValue").textContent = `${performanceSample.tickFps.toFixed(1)} FPS`;
+  renderPerformanceCharts();
+}
+
+function renderPerformanceCharts() {
+  if (!performancePanelActive()) return;
+  const definitions = [
+    ["performanceFpsChart", runtime.performanceSeries.fps, "FPS"],
+    ["performanceCpuChart", runtime.performanceSeries.cpu, "CPU (%)"],
+    ["performanceGpuChart", runtime.performanceSeries.gpu, "GPU memory (MiB)"],
+    ["performanceRamChart", runtime.performanceSeries.ram, "Memory (MiB)"],
+  ];
+  for (const [id, series, label] of definitions) {
+    drawTimeSeriesChart(byId(id), {
+      series: [{ label, color: "#4ca5e8", samples: series.values() }],
+      xLabel: "Wall time (s)",
+      yLabel: label,
+    });
+  }
+}
+
+async function pollProcessMetrics(ticket = null) {
+  if (!performancePanelActive() || !runtime.connected || !runtime.serverLive || runtime.metricsSupported === false) return;
+  try {
+    const payload = await jsonGet("/api/v1/metrics/process", [200], ticketRequestOptions(ticket));
+    if (!ticketCurrent(ticket) || !performancePanelActive()) return;
+    applyProcessMetrics(payload);
+  } catch (error) {
+    if (!ticketCurrent(ticket) || !performancePanelActive()) return;
+    if (error?.status === 404 || error?.status === 501) {
+      runtime.metricsSupported = false;
+      getPollingLanes().metrics.stop();
+      badge(byId("performanceChartState"), "Unsupported", "warning");
+      return;
+    }
+    badge(byId("performanceChartState"), "Unavailable", "offline");
+    if (runtime.lastMetricsError !== error.message) appendEvent(`Performance metrics: ${error.message}`, "error");
+    runtime.lastMetricsError = error.message;
+  }
+}
+
+function reconcileLiveChartData() {
+  const metricsRealtime = realtimeActive() && runtime.transportDiscovery?.realtime.channels.includes("metrics");
+  if (performancePanelActive() && runtime.connected && runtime.serverLive) {
+    badge(byId("performanceChartState"), "Sampling", "warning");
+    if (metricsRealtime) {
+      getPollingLanes().metrics.stop();
+      openRealtimeSubscription("metrics", 0);
+    } else if (runtime.metricsSupported !== false && !getPollingLanes().metrics.active) {
+      getPollingLanes().metrics.start(1000);
+    }
+  } else {
+    getPollingLanes().metrics.stop();
+    closeRealtimeSubscription("metrics");
+    if (!performancePanelActive()) badge(byId("performanceChartState"), "Inactive", "neutral");
+  }
+
+  const appliedRealtime = realtimeActive() && runtime.transportDiscovery?.realtime.channels.includes("control_applied");
+  if (jointPanelActive() && runtime.connected && runtime.serverLive && runtime.realtimeGeneration > 0) {
+    if (appliedRealtime) {
+      openRealtimeSubscription("control_applied", runtime.realtimeGeneration);
+      if (runtime.jointCommandGapCount > 0) {
+        badge(
+          byId("jointChartState"),
+          `Gap: ${runtime.jointCommandGapCount} frame${runtime.jointCommandGapCount === 1 ? "" : "s"}`,
+          "warning",
+        );
+      } else badge(byId("jointChartState"), "Live", "online");
+    } else {
+      badge(byId("jointChartState"), "Command stream unavailable", "warning");
+    }
+    sampleSelectedJointState();
+  } else {
+    closeRealtimeSubscription("control_applied");
+    if (!jointPanelActive()) badge(byId("jointChartState"), "Inactive", "neutral");
+  }
+}
 
 async function ensureCapabilitiesAndTargets(ticket = null) {
   const requestOptions = ticketRequestOptions(ticket);
@@ -2405,7 +3022,8 @@ async function ensureCapabilitiesAndTargets(ticket = null) {
     renderTargets();
   }
   const supported = runtime.capabilities?.writes?.control !== false;
-  badge(byId("controlSupport"), supported ? `${runtime.targets.length} targets` : "Unsupported", supported ? "online" : "warning");
+  badge(byId("controlSupport"), supported ? "Supported" : "Unsupported", supported ? "online" : "warning");
+  summaryValue(byId("controlTargetCount"), String(runtime.targets.length), { empty: runtime.targets.length === 0 });
   updateControlAvailability();
 }
 
@@ -2454,24 +3072,115 @@ async function ensureCameraDiscovery(ticket = null) {
 function renderScene() {
   const rows = normalizeScene(runtime.sceneCatalog, runtime.sceneState);
   badge(byId("sceneState"), `${rows.length} entities`, rows.length ? "online" : "neutral");
-  if (!rows.length) {
-    replaceWithEmptyRow(byId("entityRows"), 3, "No published entity state.");
-    return;
+  renderSceneGroups(rows);
+  if (rows.length) refreshObservedStartValues();
+}
+
+function sceneTableRow(row) {
+  const tr = document.createElement("tr");
+  const identity = document.createElement("td");
+  const identityBlock = document.createElement("span");
+  identityBlock.className = "scene-entity-identity";
+  const kind = document.createElement("span");
+  kind.className = "scene-entity-kind";
+  kind.textContent = row.kind;
+  const entityId = document.createElement("code");
+  entityId.textContent = row.entityId;
+  identityBlock.append(kind, entityId);
+  identity.append(identityBlock);
+
+  const pose = document.createElement("td");
+  const xyz = Array.isArray(row.pose?.xyz_m) ? row.pose.xyz_m.slice(0, 3) : [];
+  if (xyz.length === 3) {
+    const vector = document.createElement("span");
+    vector.className = "scene-vector";
+    for (const [index, axis] of ["X", "Y", "Z"].entries()) {
+      const item = document.createElement("span");
+      item.className = `scene-axis scene-axis-${axis.toLowerCase()}`;
+      const label = document.createElement("span");
+      label.className = "scene-axis-label";
+      label.textContent = axis;
+      const value = document.createElement("span");
+      value.className = "scene-axis-value";
+      value.textContent = Number.isFinite(Number(xyz[index])) ? Number(xyz[index]).toFixed(3) : "—";
+      item.append(label, value);
+      vector.append(item);
+    }
+    pose.append(vector);
+  } else {
+    pose.textContent = "—";
   }
-  byId("entityRows").replaceChildren(...rows.map((row) => {
-    const tr = document.createElement("tr");
-    const identity = document.createElement("td");
-    identity.textContent = `${row.kind} / ${row.entityId}`;
-    const pose = document.createElement("td");
-    pose.textContent = row.pose?.xyz_m?.map((value) => Number(value).toFixed(3)).join(", ") ?? "—";
-    const joints = document.createElement("td");
-    joints.textContent = row.articulation
-      ? row.articulation.joint_ids.map((name, index) => `${name}=${Number(row.articulation.positions[index]).toFixed(3)} ${row.articulation.position_units[index]}`).join(" · ")
-      : "—";
-    tr.append(identity, pose, joints);
-    return tr;
+
+  const joints = document.createElement("td");
+  const jointIds = Array.isArray(row.articulation?.joint_ids) ? row.articulation.joint_ids : [];
+  if (jointIds.length) {
+    const list = document.createElement("span");
+    list.className = "scene-joint-list";
+    jointIds.forEach((name, index) => {
+      const item = document.createElement("span");
+      item.className = "scene-joint";
+      const jointName = document.createElement("span");
+      jointName.className = "scene-joint-name";
+      jointName.textContent = name;
+      const value = document.createElement("span");
+      value.className = "scene-joint-value";
+      const numeric = Number(row.articulation.positions?.[index]);
+      value.textContent = Number.isFinite(numeric) ? numeric.toFixed(3) : "—";
+      const unit = document.createElement("span");
+      unit.className = "scene-joint-unit";
+      unit.textContent = row.articulation.position_units?.[index] ?? "";
+      item.append(jointName, value, unit);
+      list.append(item);
+    });
+    joints.append(list);
+  } else {
+    joints.textContent = "—";
+  }
+  tr.append(identity, pose, joints);
+  return tr;
+}
+
+function renderSceneGroups(rows) {
+  const groups = groupSceneRows(rows);
+  byId("sceneGroups").replaceChildren(...groups.map((group) => {
+    const section = document.createElement("section");
+    section.className = "scene-group";
+    section.dataset.group = group.id;
+    section.dataset.empty = group.rows.length ? "false" : "true";
+    section.setAttribute("aria-labelledby", `sceneGroupHeading-${group.id}`);
+
+    const header = document.createElement("div");
+    header.className = "scene-group-header";
+    const heading = document.createElement("h3");
+    heading.id = `sceneGroupHeading-${group.id}`;
+    heading.textContent = group.label;
+    const count = document.createElement("span");
+    count.className = "scene-group-count";
+    count.textContent = String(group.rows.length);
+    count.setAttribute("aria-label", `${group.rows.length} entities`);
+    header.append(heading, count);
+    section.append(header);
+
+    if (group.rows.length) {
+      const tableWrap = document.createElement("div");
+      tableWrap.className = "scene-group-table";
+      const table = document.createElement("table");
+      const tableHead = document.createElement("thead");
+      const headRow = document.createElement("tr");
+      for (const label of ["Entity", "Pose XYZ", "Joints"]) {
+        const th = document.createElement("th");
+        th.textContent = label;
+        headRow.append(th);
+      }
+      tableHead.append(headRow);
+      const body = document.createElement("tbody");
+      body.replaceChildren(...group.rows.map(sceneTableRow));
+      table.append(tableHead, body);
+      tableWrap.append(table);
+      section.append(tableWrap);
+    }
+    return section;
   }));
-  refreshObservedStartValues();
 }
 
 function renderTargets() {
@@ -2480,6 +3189,7 @@ function renderTargets() {
   if (!runtime.targets.length) {
     select.add(new Option("No controllable robot, articulation, or object", ""));
     renderSpaces();
+    renderJointOptions();
     return;
   }
   runtime.targets.forEach((target, index) => {
@@ -2487,6 +3197,7 @@ function renderTargets() {
   });
   select.value = "0";
   renderSpaces();
+  renderJointOptions();
 }
 
 function selectedTarget() {
@@ -2507,6 +3218,7 @@ function renderSpaces() {
   if (!target?.command_spaces?.length) {
     select.add(new Option("No portable command space", ""));
     byId("targetDescriptor").textContent = "This entity does not advertise a portable physical control target.";
+    clearControlEditor("Select a controllable target and command space.");
     return;
   }
   target.command_spaces.forEach((space, index) => select.add(new Option(space.command_space_id, String(index))));
@@ -2514,12 +3226,141 @@ function renderSpaces() {
   updateTargetEditor();
 }
 
+function setTrackSubmitState(text, kind) {
+  badge(byId("trackSubmitState"), text, kind);
+}
+
+function clearControlEditor(message) {
+  runtime.observedControlValues = null;
+  const empty = document.createElement("span");
+  empty.className = "axis-values-empty";
+  empty.textContent = message;
+  byId("startValues").replaceChildren(empty);
+  badge(byId("startValuesState"), "Not observed", "neutral");
+  byId("copyStartValuesButton").disabled = true;
+  byId("targetValues").replaceChildren();
+  badge(byId("targetValuesState"), "Waiting", "neutral");
+  const help = byId("targetValuesHelp");
+  help.className = "field-message";
+  help.textContent = message;
+  setTrackSubmitState("Not submitted", "neutral");
+}
+
+function targetEditorRawValues() {
+  return [...byId("targetValues").querySelectorAll("input[data-axis-index]")].map((input) => input.value);
+}
+
+function renderTargetValidation(validation) {
+  const space = selectedSpace();
+  const help = byId("targetValuesHelp");
+  if (!space?.axes?.length) {
+    badge(byId("targetValuesState"), "Waiting", "neutral");
+    help.className = "field-message";
+    help.textContent = "Select a target and command space.";
+    return;
+  }
+  const inputs = [...byId("targetValues").querySelectorAll("input[data-axis-index]")];
+  inputs.forEach((input) => {
+    const valid = input.value.trim() !== "" && Number.isFinite(Number(input.value));
+    input.setAttribute("aria-invalid", valid ? "false" : "true");
+  });
+  badge(
+    byId("targetValuesState"),
+    validation.valid ? "Ready" : `${validation.validCount}/${validation.expectedCount}`,
+    validation.valid ? "online" : "warning",
+  );
+  help.className = `field-message ${validation.valid ? "success" : "error"}`;
+  help.textContent = validation.message;
+}
+
+function renderObservedControlValues(space, values) {
+  const output = byId("startValues");
+  if (values === null) {
+    const empty = document.createElement("span");
+    empty.className = "axis-values-empty";
+    empty.textContent = "No matching values in the latest control state.";
+    output.replaceChildren(empty);
+    badge(byId("startValuesState"), "Unavailable", "warning");
+    byId("copyStartValuesButton").disabled = true;
+    return;
+  }
+  output.replaceChildren(...space.axes.map((axis, index) => {
+    const row = document.createElement("span");
+    row.className = "axis-current-row";
+    const name = document.createElement("span");
+    name.className = "axis-name";
+    name.textContent = axis.name;
+    name.title = axis.name;
+    const value = document.createElement("span");
+    value.className = "axis-current-value";
+    value.textContent = Number(values[index]).toFixed(6);
+    const unit = document.createElement("span");
+    unit.className = "axis-unit";
+    unit.textContent = axis.units?.[0] ?? "—";
+    row.append(name, value, unit);
+    return row;
+  }));
+  badge(byId("startValuesState"), "Live", "online");
+  byId("copyStartValuesButton").disabled = false;
+}
+
+async function copyObservedControlValues() {
+  const space = selectedSpace();
+  const values = runtime.observedControlValues;
+  if (!space?.axes?.length || !Array.isArray(values) || values.length !== space.axes.length) return;
+  const copy = space.axes.map((axis, index) => (
+    `${axis.name}\t${Number(values[index]).toFixed(6)}\t${axis.units?.[0] ?? ""}`
+  )).join("\n");
+  try {
+    if (typeof navigator.clipboard?.writeText !== "function") throw new Error("Clipboard API is unavailable");
+    await navigator.clipboard.writeText(copy);
+    badge(byId("startValuesState"), "Copied", "online");
+  } catch (error) {
+    badge(byId("startValuesState"), "Copy failed", "offline");
+    appendEvent(`Copy current values: ${error.message}`, "error");
+  }
+}
+
 function updateTargetEditor() {
   const target = selectedTarget();
   const space = selectedSpace();
-  if (!target || !space) return;
-  const axisCount = space.axes?.length ?? 0;
-  byId("targetValues").value = Array(axisCount).fill("0").join(", ");
+  if (!target || !space?.axes?.length) {
+    clearControlEditor("Select a target and command space.");
+    updateControlAvailability();
+    return;
+  }
+  runtime.observedControlValues = observedStartValues(runtime.controlState, target, space);
+  renderObservedControlValues(space, runtime.observedControlValues);
+  byId("targetValues").replaceChildren(...space.axes.map((axis, index) => {
+    const label = document.createElement("label");
+    label.className = "axis-target-row";
+    label.htmlFor = `targetAxisValue${index}`;
+    const name = document.createElement("span");
+    name.className = "axis-name";
+    name.textContent = axis.name;
+    name.title = axis.name;
+    const input = document.createElement("input");
+    input.id = `targetAxisValue${index}`;
+    input.type = "number";
+    input.step = "any";
+    input.inputMode = "decimal";
+    input.autocomplete = "off";
+    input.dataset.axisIndex = String(index);
+    input.dataset.edited = "false";
+    input.value = runtime.observedControlValues === null ? "" : Number(runtime.observedControlValues[index]).toFixed(6);
+    input.setAttribute("aria-label", `Target ${axis.name} in ${axis.units?.[0] ?? "the advertised unit"}`);
+    input.setAttribute("aria-describedby", "targetValuesHelp");
+    input.addEventListener("input", () => {
+      input.dataset.edited = "true";
+      if (!runtime.trackSubmitting) setTrackSubmitState("Edited", "neutral");
+      updateControlAvailability();
+    });
+    const unit = document.createElement("span");
+    unit.className = "axis-unit";
+    unit.textContent = axis.units?.[0] ?? "—";
+    label.append(name, input, unit);
+    return label;
+  }));
   byId("targetDescriptor").textContent = JSON.stringify({
     entity_id: target.entity_id,
     resource_group: target.resource_group,
@@ -2527,33 +3368,37 @@ function updateTargetEditor() {
     axes: space.axes,
     controllers: space.controller_ids,
   }, null, 2);
-  refreshObservedStartValues();
+  setTrackSubmitState("Not submitted", "neutral");
+  updateControlAvailability();
 }
 
 function refreshObservedStartValues() {
   const target = selectedTarget();
   const space = selectedSpace();
-  if (!target || !space) return;
+  if (!target || !space?.axes?.length) return;
   const values = observedStartValues(runtime.controlState, target, space);
+  runtime.observedControlValues = values;
+  renderObservedControlValues(space, values);
   if (values !== null) {
-    byId("startValues").value = values.map((value) => Number(value).toFixed(6)).join(", ");
-    byId("startValues").placeholder = "latest values from /api/v1/control/state";
-  } else if (!byId("startValues").matches(":focus")) {
-    byId("startValues").value = "";
-    byId("startValues").placeholder = "unavailable; enter verified current values";
+    [...byId("targetValues").querySelectorAll("input[data-axis-index]")].forEach((input, index) => {
+      if (input.dataset.edited !== "true") input.value = Number(values[index]).toFixed(6);
+    });
   }
   updateControlAvailability();
 }
 
 async function submitTrack() {
   const connectionGeneration = runtime.connectionGeneration;
+  runtime.trackSubmitting = true;
+  setTrackSubmitState("Submitting", "warning");
+  updateControlAvailability();
   try {
     const expectedSlotGeneration = requireActiveSlotGeneration(runtime.launchStatus);
     const payload = buildTrackRequest(
       selectedTarget(),
       selectedSpace(),
-      byId("startValues").value,
-      byId("targetValues").value,
+      runtime.observedControlValues,
+      targetEditorRawValues(),
       byId("trackDuration").value,
       byId("preemptControl").checked,
     );
@@ -2564,10 +3409,15 @@ async function submitTrack() {
       expectedSlotGeneration,
     );
     if (!connectionCurrent(connectionGeneration)) return;
+    setTrackSubmitState("Accepted", "online");
     void watchOperation(submitted.operation_id, connectionGeneration);
   } catch (error) {
     if (!connectionCurrent(connectionGeneration)) return;
+    setTrackSubmitState("Rejected", "offline");
     appendEvent(`Track rejected: ${error.message}`, "error");
+  } finally {
+    runtime.trackSubmitting = false;
+    if (connectionCurrent(connectionGeneration)) updateControlAvailability();
   }
 }
 
@@ -2687,6 +3537,7 @@ async function lifecycleAction(action) {
         await pollLaunchStatus(null, connectionGeneration);
         if (runtime.launchSlotState === "active") await pollRunStatus(null, connectionGeneration);
       }
+      if (operation.state === "succeeded" && action === "reset") clearJointChartHistory();
       reachedTerminal = true;
     }
   } catch (error) {
@@ -2783,8 +3634,7 @@ function renderOperations(operations) {
       const cancel = document.createElement("button");
       cancel.className = "compact danger secondary";
       cancel.textContent = "Cancel";
-      cancel.dataset.tooltip = "Cancellable queued or running operation only · request cancellation; terminal state is reported asynchronously";
-      cancel.title = cancel.dataset.tooltip;
+      cancel.dataset.tooltip = "Request cancellation for this queued or running operation. Terminal state is reported asynchronously.";
       cancel.setAttribute("aria-label", `Cancel operation ${operation.operation_id}`);
       cancel.addEventListener("click", () => void cancelOperation(operation.operation_id));
       action.append(cancel);
@@ -2842,15 +3692,23 @@ async function pollPlugins(ticket = null, { force = false } = {}) {
     if (Number.isSafeInteger(eventPayload.next_after_sequence)) {
       runtime.pluginEventCursor = Math.max(runtime.pluginEventCursor, eventPayload.next_after_sequence);
     }
-    byId("pluginHostState").textContent = host?.state ?? "unavailable";
-    byId("pluginCount").textContent = `${instances.length} instances · exact status ${runtime.lastPluginInstances.length}`;
+    renderPluginSummary(host?.state ?? "Unavailable", instances.length, runtime.lastPluginInstances.length);
     renderPluginDiagnostics(diagnostics.failures);
   } catch (error) {
     if (!ticketCurrent(ticket)) return;
-    byId("pluginHostState").textContent = error.status === 501 ? "unsupported" : "unavailable";
-    byId("pluginCount").textContent = "0 instances";
+    renderPluginSummary(error.status === 501 ? "Unsupported" : "Unavailable", 0, 0);
     replaceWithEmptyRow(byId("pluginRows"), 4, error.status === 501 ? "Plugin status is unsupported." : "Plugin status is unavailable.");
   }
+}
+
+function renderPluginSummary(state, instances, exact) {
+  const normalizedState = String(state || "Unavailable");
+  summaryValue(byId("pluginHostState"), normalizedState, {
+    empty: ["unsupported", "unavailable"].includes(normalizedState.toLowerCase()),
+    tone: stateTone(normalizedState),
+  });
+  summaryValue(byId("pluginCount"), String(instances), { empty: instances === 0 });
+  summaryValue(byId("pluginExactCount"), String(exact), { empty: exact === 0 });
 }
 
 function renderPluginDiagnostics(failures = []) {
@@ -2864,11 +3722,21 @@ function renderPluginDiagnostics(failures = []) {
       identity.textContent = status.instance;
       instance.append(identity);
       const role = document.createElement("td");
-      role.textContent = status.role ?? "—";
+      const roleValue = document.createElement("span");
+      roleValue.className = "plugin-role-value";
+      roleValue.textContent = status.role ?? "—";
+      role.append(roleValue);
       const state = document.createElement("td");
-      state.textContent = status.state ?? "unknown";
+      const stateValue = document.createElement("span");
+      stateValue.className = "plugin-state-value";
+      stateValue.dataset.tone = stateTone(status.state);
+      stateValue.textContent = status.state ?? "unknown";
+      state.append(stateValue);
       const tasks = document.createElement("td");
-      tasks.textContent = Number.isSafeInteger(status.active_task_count) ? String(status.active_task_count) : "—";
+      const taskValue = document.createElement("span");
+      taskValue.className = "plugin-task-value";
+      taskValue.textContent = Number.isSafeInteger(status.active_task_count) ? String(status.active_task_count) : "—";
+      tasks.append(taskValue);
       row.append(instance, role, state, tasks);
       return row;
     }));
@@ -2878,8 +3746,22 @@ function renderPluginDiagnostics(failures = []) {
   } else {
     byId("pluginFailureList").replaceChildren(...failures.map((failure) => {
       const item = document.createElement("li");
-      item.className = failure.fatal ? "error" : "";
-      item.textContent = `${failure.instance} · ${failure.phase} · ${failure.errorType}${failure.fatal ? " · fatal" : ""}`;
+      item.className = failure.fatal ? "error" : "warning";
+      const instance = document.createElement("span");
+      instance.className = "plugin-event-instance";
+      instance.textContent = failure.instance;
+      const phase = document.createElement("span");
+      phase.className = "plugin-event-phase";
+      phase.textContent = failure.phase;
+      const type = document.createElement("span");
+      type.className = "plugin-event-type";
+      type.textContent = failure.errorType;
+      item.append(instance, phase, type);
+      if (failure.fatal) {
+        const fatal = document.createElement("strong");
+        fatal.textContent = "Fatal";
+        item.append(fatal);
+      }
       return item;
     }));
   }
@@ -2888,11 +3770,39 @@ function renderPluginDiagnostics(failures = []) {
   } else {
     byId("pluginEventList").replaceChildren(...[...runtime.pluginEvents].reverse().map((event) => {
       const item = document.createElement("li");
-      const payload = event.payload === null ? "" : ` · ${JSON.stringify(event.payload).slice(0, 180)}`;
-      item.textContent = `#${event.sequence} ${event.instance}/${event.topic}${payload}`;
+      const sequence = document.createElement("span");
+      sequence.className = "plugin-event-sequence";
+      sequence.textContent = `#${event.sequence}`;
+      const instance = document.createElement("span");
+      instance.className = "plugin-event-instance";
+      instance.textContent = event.instance;
+      const topic = document.createElement("span");
+      topic.className = "plugin-event-topic";
+      topic.textContent = event.topic;
+      item.append(sequence, instance, topic);
+      if (event.payload !== null) {
+        const payload = document.createElement("span");
+        payload.className = "plugin-event-payload";
+        payload.textContent = JSON.stringify(event.payload).slice(0, 180);
+        item.append(payload);
+      }
       return item;
     }));
   }
+}
+
+function renderArtifactSummary(generation, count, { truncated = false, message = "" } = {}) {
+  const validGeneration = Number.isSafeInteger(generation) && generation > 0;
+  summaryValue(byId("artifactGenerationValue"), validGeneration ? String(generation) : "None", {
+    empty: !validGeneration,
+  });
+  summaryValue(byId("artifactCountValue"), truncated ? `${count}+` : String(count), {
+    empty: count === 0,
+    tone: count > 0 ? "online" : "",
+  });
+  const status = byId("artifactSummary");
+  status.hidden = !message;
+  status.textContent = message;
 }
 
 function updateArtifactAvailability() {
@@ -2942,9 +3852,11 @@ async function refreshArtifacts(ticket = null, { silent = false } = {}) {
       5,
       error.status === 501 ? "Run artifact access is not configured." : "Run artifacts are unavailable.",
     );
-    byId("artifactSummary").textContent = error.status === 501
-      ? "Start FastSim Server with --output-root to expose committed outputs."
-      : `Generation ${generation} · ${error.message}`;
+    renderArtifactSummary(generation, 0, {
+      message: error.status === 501
+        ? "Start FastSim Server with --output-root to expose committed outputs."
+        : `Artifacts are unavailable for generation ${generation}: ${error.message}`,
+    });
     if (!silent && error.status !== 501) appendEvent(`Run artifacts: ${error.message}`, "error");
   } finally {
     updateArtifactAvailability();
@@ -2953,7 +3865,7 @@ async function refreshArtifacts(ticket = null, { silent = false } = {}) {
 
 function renderArtifacts(truncated = false) {
   const artifacts = runtime.artifacts;
-  byId("artifactSummary").textContent = `Generation ${runtime.artifactGeneration} · ${artifacts.length} committed output${artifacts.length === 1 ? "" : "s"}${truncated ? " · list truncated" : ""}`;
+  renderArtifactSummary(runtime.artifactGeneration, artifacts.length, { truncated });
   if (!artifacts.length) {
     replaceWithEmptyRow(byId("artifactRows"), 5, "No committed outputs in this Run generation.");
     return;
@@ -2976,8 +3888,7 @@ function renderArtifacts(truncated = false) {
       const preview = document.createElement("button");
       preview.className = "compact secondary";
       preview.textContent = "Preview";
-      preview.dataset.tooltip = "Committed artifact in the current Run generation · load a bounded local preview without changing the artifact";
-      preview.title = preview.dataset.tooltip;
+      preview.dataset.tooltip = "Load a bounded local preview of this committed artifact without changing it.";
       preview.setAttribute("aria-label", `Preview artifact ${artifact.name}`);
       preview.addEventListener("click", () => void previewArtifact(artifact));
       actions.append(preview);
@@ -2985,8 +3896,7 @@ function renderArtifacts(truncated = false) {
     const download = document.createElement("button");
     download.className = "compact";
     download.textContent = "Download";
-    download.dataset.tooltip = "Committed artifact in the current Run generation · download exact bytes with generation and Range fencing";
-    download.title = download.dataset.tooltip;
+    download.dataset.tooltip = "Download the exact committed artifact bytes with generation and Range fencing.";
     download.setAttribute("aria-label", `Download artifact ${artifact.name}`);
     download.addEventListener("click", () => void downloadArtifact(artifact));
     actions.append(download);
@@ -3150,8 +4060,8 @@ function renderCameraPicker() {
   all.checked = runtime.cameras.length > 0 && selectedCount === runtime.cameras.length;
   all.indeterminate = selectedCount > 0 && selectedCount < runtime.cameras.length;
   byId("cameraPickerLabel").textContent = runtime.cameras.length
-    ? `Cameras · ${selectedCount}/${runtime.cameras.length}`
-    : "Cameras · none";
+    ? `Cameras ${selectedCount}/${runtime.cameras.length}`
+    : "Cameras none";
   if (!runtime.cameras.length) {
     const empty = document.createElement("span");
     empty.className = "camera-menu-empty";
@@ -3305,9 +4215,11 @@ function updateCameraSummary() {
   else if (!byId("cameraEnabled").checked) badge(byId("cameraState"), "Media off", "neutral");
   else if (failed) badge(byId("cameraState"), `${live}/${selected.length} live`, "warning");
   else badge(byId("cameraState"), live ? `${live}/${selected.length} live` : `${selected.length} waiting`, live ? "online" : "neutral");
-  byId("cameraMeta").textContent = runtime.cameras.length
-    ? `${selected.length} selected · ${live} live · ${runtime.cameras.length} discovered`
-    : "No RGB cameras discovered from this Run.";
+  summaryValue(
+    byId("cameraMeta"),
+    runtime.cameras.length ? `${selected.length} of ${runtime.cameras.length} selected` : "None discovered",
+    { empty: runtime.cameras.length === 0, tone: live > 0 ? "online" : failed > 0 ? "warning" : "" },
+  );
 }
 
 async function pollCamera(ticket = null) {
@@ -3434,6 +4346,7 @@ function stopAllPolling() {
   pollingLanes.run.stop();
   pollingLanes.operations.stop();
   pollingLanes.logs.stop();
+  pollingLanes.metrics.stop();
   stopDataPolling();
 }
 
@@ -3469,10 +4382,14 @@ function ensureDataPolling() {
 
 function restartPolling() {
   stopAllPolling();
-  if (document.hidden || !runtime.connected) return;
+  if (document.hidden || !runtime.connected) {
+    reconcileLiveChartData();
+    return;
+  }
   if (realtimeStateChannelActive()) {
     if (snapshotCameraActive()) ensureDataPolling();
     syncMediaSelection();
+    reconcileLiveChartData();
     return;
   }
   const lanes = getPollingLanes();
@@ -3488,19 +4405,20 @@ function restartPolling() {
     lanes.simulation.start(intervals.stateMs);
     if (snapshotCameraActive() && byId("cameraEnabled").checked) lanes.camera.start(intervals.cameraMs);
   }
+  reconcileLiveChartData();
 }
 
 function renderConnectionControls() {
-  byId("connectButton").disabled = runtime.connected;
-  byId("disconnectButton").disabled = !runtime.connected;
-  byId("backendUrl").disabled = runtime.connected;
-  byId("bearerToken").disabled = runtime.connected;
+  byId("connectButton").disabled = runtime.connected || runtime.connecting;
+  byId("disconnectButton").disabled = !runtime.connected || runtime.connecting;
+  byId("backendUrl").disabled = runtime.connected || runtime.connecting;
+  byId("bearerToken").disabled = runtime.connected || runtime.connecting;
   byId("tokenState").textContent = runtime.tokenVault.configured
     ? "Bearer token held in memory"
     : "No bearer token";
-  byId("processSummary").textContent = runtime.connected && runtime.backendBaseUrl
-    ? runtime.backendBaseUrl
-    : "No FastSim Server selected";
+  const server = serverSelectionPresentation(runtime);
+  byId("processSummary").textContent = server.value;
+  byId("serverSummary").dataset.state = server.state;
   updateControlAvailability();
   updateLaunchAvailability();
   updateArtifactAvailability();
@@ -3510,6 +4428,9 @@ async function connectBackend() {
   stopAllPolling();
   stopRealtimeTransport();
   runtime.client?.close();
+  clearConnectionProblem();
+  runtime.connecting = true;
+  renderConnectionControls();
   try {
     const baseUrl = normalizeBackendBaseUrl(byId("backendUrl").value, window.location.protocol);
     captureBearerToken(byId("bearerToken"), runtime.tokenVault);
@@ -3523,8 +4444,11 @@ async function connectBackend() {
     runtime.realtimeLogSequences.clear();
     runtime.logDisplayGeneration = 0;
     runtime.logsSupported = null;
+    runtime.metricsSupported = null;
+    clearPerformanceHistory();
     runtime.transportDiscovery = null;
     runtime.transportPlan = null;
+    runtime.lastConnectionError = null;
     for (const item of byId("eventLog").querySelectorAll(".server-log")) item.remove();
     runtime.connectionGeneration += 1;
     const connectionGeneration = runtime.connectionGeneration;
@@ -3535,13 +4459,12 @@ async function connectBackend() {
     badge(byId("readyState"), "Checking", "neutral");
     renderConnectionControls();
     appendEvent(`Connecting directly to ${baseUrl}.`);
-    await pollConnection();
+    const connected = await pollConnection();
+    if (!connected || !connectionCurrent(connectionGeneration)) return;
+    reconcileLiveChartData();
+    const realtimeStarted = await discoverTransport();
     if (!connectionCurrent(connectionGeneration)) return;
-    if (runtime.serverLive) {
-      const realtimeStarted = await discoverTransport();
-      if (!connectionCurrent(connectionGeneration)) return;
-      if (!realtimeStarted) await pollLaunchStatus(null, connectionGeneration);
-    }
+    if (!realtimeStarted) await pollLaunchStatus(null, connectionGeneration);
     if (connectionCurrent(connectionGeneration) && !runtime.transportPlan?.fatal) restartPolling();
   } catch (error) {
     stopRealtimeTransport();
@@ -3549,9 +4472,11 @@ async function connectBackend() {
     runtime.tokenVault.clear();
     runtime.client = null;
     runtime.connected = false;
+    runtime.connecting = false;
     runtime.serverLive = false;
     resetLaunchView();
     badge(byId("connectionBadge"), "Disconnected", "offline");
+    showConnectionProblem(connectionProblemPresentation(error, runtime.backendBaseUrl ?? byId("backendUrl").value));
     appendEvent(`Connection rejected: ${error.message}`, "error");
     renderConnectionControls();
   }
@@ -3565,6 +4490,7 @@ function disconnectBackend() {
     runtime.connectionGeneration += 1;
     runtime.lifecycleDataGate.reset(runtime.connectionGeneration);
     runtime.connected = false;
+    runtime.connecting = false;
     runtime.client?.close();
   });
   runtime.serverLive = false;
@@ -3579,8 +4505,10 @@ function disconnectBackend() {
   badge(byId("readyState"), "Not connected", "neutral");
   renderTransportState("Offline", "neutral", "Connect to discover realtime and media capabilities.");
   renderTransportWarning();
+  clearConnectionProblem();
   clearSimulationView("Client disconnected. The FastSim Run was not stopped or closed.");
   renderConnectionControls();
+  reconcileLiveChartData();
   appendEvent(`Disconnected from ${previous ?? "FastSim Server"}. The simulation was left unchanged.`, "success");
 }
 
@@ -3601,6 +4529,13 @@ function installWorkbenchTabs() {
       const panel = byId(candidate.dataset.tabTarget);
       panel.hidden = !selected;
     }
+    if (group === "console") {
+      runtime.activeConsolePanel = tab.dataset.tabTarget;
+      reconcileLiveChartData();
+      if (runtime.activeConsolePanel === "consolePaneJoints") requestAnimationFrame(() => renderJointChart());
+      if (runtime.activeConsolePanel === "consolePanePerformance") requestAnimationFrame(() => renderPerformanceCharts());
+    }
+    if (group === "left" && tab.dataset.tabTarget === "leftPaneControl") refreshObservedStartValues();
     if (focus) tab.focus();
   };
 
@@ -3690,43 +4625,112 @@ function installWorkbenchLayout() {
     id: "consoleSplitter",
     cssVariable: "--console-height",
     axis: "y",
-    min: 140,
-    max: 520,
-    initial: Math.max(180, Math.min(250, Math.round(window.innerHeight * .27))),
+    min: 180,
+    max: 640,
+    initial: Math.max(300, Math.min(360, Math.round(window.innerHeight * .36))),
   });
   byId("consoleCollapse").addEventListener("click", () => {
     const collapsed = document.body.classList.toggle("console-collapsed");
     const button = byId("consoleCollapse");
     button.textContent = collapsed ? "Expand" : "Collapse";
     button.setAttribute("aria-expanded", collapsed ? "false" : "true");
+    reconcileLiveChartData();
   });
 }
 
 function installButtonTooltips() {
   const tooltip = byId("buttonTooltip");
   let activeButton = null;
-  const show = (button) => {
+  let hoveredButton = null;
+  let focusedButton = null;
+  let anchor = null;
+  let tooltipSize = null;
+  const setDescribedBy = (button, enabled) => {
+    if (!button) return;
+    const tokens = new Set((button.getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean));
+    if (enabled) tokens.add(tooltip.id);
+    else tokens.delete(tooltip.id);
+    if (tokens.size) button.setAttribute("aria-describedby", [...tokens].join(" "));
+    else button.removeAttribute("aria-describedby");
+  };
+  const place = (nextAnchor) => {
+    if (!nextAnchor || tooltip.hidden) return;
+    anchor = nextAnchor;
+    if (tooltipSize === null) {
+      const bounds = tooltip.getBoundingClientRect();
+      tooltipSize = { width: bounds.width, height: bounds.height };
+    }
+    const position = tooltipViewportPosition({
+      anchorX: anchor.x,
+      anchorY: anchor.y,
+      tooltipWidth: tooltipSize.width,
+      tooltipHeight: tooltipSize.height,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+    });
+    tooltip.style.transform = `translate3d(${position.left}px, ${position.top}px, 0)`;
+  };
+  const focusAnchor = (button) => {
+    const bounds = button.getBoundingClientRect();
+    return { x: bounds.right, y: bounds.bottom };
+  };
+  const show = (button, nextAnchor) => {
     const copy = button?.dataset?.tooltip;
     if (!copy) return;
+    if (activeButton !== button) setDescribedBy(activeButton, false);
     activeButton = button;
-    button.title = copy;
+    setDescribedBy(button, true);
     tooltip.textContent = copy;
     tooltip.hidden = false;
+    tooltipSize = null;
+    place(nextAnchor);
   };
-  const hide = (button) => {
-    if (activeButton !== button) return;
+  const hide = () => {
+    setDescribedBy(activeButton, false);
     activeButton = null;
+    anchor = null;
+    tooltipSize = null;
     tooltip.hidden = true;
     tooltip.textContent = "";
   };
-  for (const button of document.querySelectorAll("button[data-tooltip]")) button.title = button.dataset.tooltip;
-  document.addEventListener("pointerover", (event) => show(event.target.closest?.("button[data-tooltip]")));
+  const focusIsVisible = () => {
+    try {
+      return focusedButton?.matches(":focus-visible") === true;
+    } catch {
+      return focusedButton === document.activeElement;
+    }
+  };
+  document.addEventListener("pointerover", (event) => {
+    const button = event.target.closest?.("button[data-tooltip]");
+    if (!button) return;
+    hoveredButton = button;
+    show(button, { x: event.clientX, y: event.clientY });
+  });
+  document.addEventListener("pointermove", (event) => {
+    if (hoveredButton) place({ x: event.clientX, y: event.clientY });
+  });
   document.addEventListener("pointerout", (event) => {
     const button = event.target.closest?.("button[data-tooltip]");
-    if (button && !button.contains(event.relatedTarget)) hide(button);
+    if (!button || button.contains(event.relatedTarget)) return;
+    hoveredButton = null;
+    if (focusedButton && focusIsVisible()) show(focusedButton, focusAnchor(focusedButton));
+    else hide();
   });
-  document.addEventListener("focusin", (event) => show(event.target.closest?.("button[data-tooltip]")));
-  document.addEventListener("focusout", (event) => hide(event.target.closest?.("button[data-tooltip]")));
+  document.addEventListener("focusin", (event) => {
+    focusedButton = event.target.closest?.("button[data-tooltip]") ?? null;
+    if (focusedButton && !hoveredButton) show(focusedButton, focusAnchor(focusedButton));
+  });
+  document.addEventListener("focusout", (event) => {
+    const button = event.target.closest?.("button[data-tooltip]");
+    if (button === focusedButton) focusedButton = null;
+    if (hoveredButton) return;
+    hide();
+  });
+  window.addEventListener("resize", () => {
+    tooltipSize = null;
+    if (activeButton && anchor) place(anchor);
+  });
+  window.addEventListener("blur", hide);
 }
 
 function bootstrap() {
@@ -3765,7 +4769,11 @@ function bootstrap() {
   }
   byId("targetSelect").addEventListener("change", renderSpaces);
   byId("spaceSelect").addEventListener("change", updateTargetEditor);
-  byId("startValues").addEventListener("input", updateControlAvailability);
+  byId("jointSeriesSelect").addEventListener("change", () => {
+    clearJointChartHistory();
+    sampleSelectedJointState();
+  });
+  byId("copyStartValuesButton").addEventListener("click", () => void copyObservedControlValues());
   byId("submitTrackButton").addEventListener("click", () => void submitTrack());
   byId("refreshOperationsButton").addEventListener("click", () => void pollOperations());
   byId("refreshPluginsButton").addEventListener("click", () => void pollPlugins(null, { force: true }));
@@ -3808,6 +4816,11 @@ function bootstrap() {
       if (runtime.transportPlan?.media === "webrtc") syncMediaSelection();
       else restartPolling();
     } else restartPolling();
+    reconcileLiveChartData();
+  });
+  window.addEventListener("resize", () => {
+    if (jointPanelActive()) renderJointChart();
+    if (performancePanelActive()) renderPerformanceCharts();
   });
   window.addEventListener("beforeunload", () => {
     stopAllPolling();
@@ -3827,6 +4840,7 @@ function renderEmbeddingBlocked() {
   panel.hidden = false;
   badge(byId("connectionBadge"), "Embedded page blocked", "offline");
   byId("processSummary").textContent = "Open this control plane in a top-level tab";
+  byId("serverSummary").dataset.state = "blocked";
 }
 
 if (typeof document !== "undefined") {

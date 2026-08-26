@@ -455,4 +455,6 @@ test("static workbench exposes WSS/WebRTC CSP, centered video, and explicit demo
   assert.match(css, /\.transport-warning\s*\{/);
   assert.doesNotMatch(css, /radial-gradient/);
   assert.match(script, /--media-mode webrtc/);
+  assert.match(script, /CONDA_ENV="\$\{FASTSIM_CONDA_ENV:-\}"/);
+  assert.match(script, /command -v fastsim-server/);
 });

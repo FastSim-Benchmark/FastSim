@@ -7,10 +7,19 @@ from fastsim.control.audit import (
     ControlAuditEnvelope,
     ControlAuditGap,
     ControlAuditHub,
+    ControlAuditKind,
     ControlAuditOverloadPolicy,
 )
-from fastsim.control.contracts import ControlEvent, ControlEventKind
+from fastsim.control.contracts import (
+    ActuatorResource,
+    AppliedControlFrame,
+    AppliedTrackCommand,
+    ControlEvent,
+    ControlEventKind,
+    ResourceGroupId,
+)
 from fastsim.control.errors import ControlAuditOverflowError, ControlAuditSubscriptionClosedError
+from fastsim.runtime import EntityId
 
 
 def _event(sequence: int) -> ControlEvent:
@@ -22,6 +31,29 @@ def _event(sequence: int) -> ControlEvent:
         sim_time_s=sequence / 60,
         received_monotonic_ns=1_000 + sequence,
         session_id="session-audit",
+    )
+
+
+def _applied_frame(tick: int = 1) -> AppliedControlFrame:
+    return AppliedControlFrame(
+        chunk_id="chunk-audit",
+        session_id="session-audit",
+        generation=1,
+        apply_tick=tick,
+        apply_sim_time_s=tick / 60,
+        elapsed_s=tick / 60,
+        commands=(
+            AppliedTrackCommand(
+                track_id="arm",
+                resource=ActuatorResource(EntityId("robots.droid"), ResourceGroupId("arm")),
+                controller="joint.passthrough@1",
+                command_space="joint.position@1",
+                axes=("joint_1",),
+                values=(0.25,),
+                units=("rad",),
+                frame=None,
+            ),
+        ),
     )
 
 
@@ -43,6 +75,34 @@ def test_zero_subscribers_has_no_sequence_allocation_or_retention(monkeypatch: p
     assert hub.subscriber_count == 0
     assert hub.published_count == 0
     assert allocations == 0
+
+
+def test_kind_filtered_subscription_only_creates_selected_envelopes_and_is_reversible() -> None:
+    hub = ControlAuditHub()
+    subscription = hub.subscribe(
+        2,
+        4096,
+        ControlAuditOverloadPolicy.DROP_OLDEST,
+        kinds=(ControlAuditKind.APPLIED_FRAME,),
+    )
+
+    assert subscription.kinds == frozenset({ControlAuditKind.APPLIED_FRAME})
+    assert hub.publish_event(_event(1)) is None
+    assert hub.published_count == 0
+    assert subscription.queued_items == 0
+
+    frame = _applied_frame()
+    envelope = hub.publish_applied_frame(frame)
+    assert envelope is not None
+    assert envelope.kind is ControlAuditKind.APPLIED_FRAME
+    assert envelope.payload is frame
+    assert subscription.get(0) is envelope
+
+    subscription.close()
+    assert hub.subscriber_count == 0
+    before = hub.published_count
+    assert hub.publish_applied_frame(_applied_frame(2)) is None
+    assert hub.published_count == before
 
 
 @pytest.mark.parametrize(

@@ -13,7 +13,10 @@
     <header class="topbar">
       <div class="brand">
         <strong>FastSim Server</strong>
-        <span id="processSummary">No server selected</span>
+        <span id="serverSummary" class="server-summary" data-state="idle" role="status" aria-live="polite">
+          <span class="server-summary-label">Server</span>
+          <strong id="processSummary" class="server-summary-value">Not selected</strong>
+        </span>
       </div>
       <div class="session-status">
         <span id="transportState" class="badge neutral">Transport offline</span>
@@ -40,8 +43,12 @@
           <div class="section-block">
             <div class="section-title"><h2>Connection</h2><span id="tokenState">No token</span></div>
             <label>Server URL
-              <input id="backendUrl" type="url" inputmode="url" value="http://127.0.0.1:8000" placeholder="https://simulation.example.com" autocomplete="url" spellcheck="false">
+              <input id="backendUrl" type="url" inputmode="url" value="http://127.0.0.1:8000" placeholder="https://simulation.example.com" autocomplete="url" spellcheck="false" aria-invalid="false" aria-describedby="connectionProblemDetail">
             </label>
+            <div id="connectionProblem" class="connection-problem" role="alert" aria-live="assertive" hidden>
+              <strong id="connectionProblemTitle">Server unavailable</strong>
+              <span id="connectionProblemDetail"></span>
+            </div>
             <label>Bearer token <span class="optional">memory only</span>
               <input id="bearerToken" type="password" placeholder="Optional token" autocomplete="new-password" spellcheck="false">
             </label>
@@ -80,7 +87,7 @@
                 <option value="open">Open</option>
               </select>
             </label>
-            <button id="launchButton" data-tooltip="Idle slot only · launch the selected trusted configuration to the chosen initial state" class="primary full" type="button" disabled>Launch Run</button>
+            <button id="launchButton" data-tooltip="Launch the selected trusted configuration when the Server Run slot is idle." class="primary full" type="button" disabled>Launch Run</button>
           </div>
         </section>
 
@@ -88,14 +95,14 @@
           <div class="section-block">
             <div class="section-title"><h2>Lifecycle</h2><strong id="lifecycle">cold</strong></div>
             <div id="lifecycleButtons" class="lifecycle-grid">
-              <button data-action="prepare" data-tooltip="Open only · initializes resources, scene, and plugins without continuously advancing physics · becomes Prepared" aria-describedby="prepareHelp" type="button">Prepare Run</button>
-              <button data-action="start" data-tooltip="Prepared only · starts continuous physics advancement · becomes Running" aria-describedby="startHelp" class="primary" type="button">Start Run</button>
-              <button data-action="pause" data-tooltip="Running only · pauses continuous physics after the current boundary · becomes Paused" aria-describedby="pauseHelp" type="button">Pause Run</button>
-              <button data-action="resume" data-tooltip="Paused only · resumes continuous physics advancement · becomes Running" aria-describedby="resumeHelp" type="button">Resume Run</button>
-              <button data-action="step" data-tooltip="Paused only · advances exactly one physics tick and remains Paused" aria-describedby="stepHelp" type="button">Step 1 Tick</button>
-              <button data-action="reset" data-tooltip="Prepared, Running, or Paused · resets the Run to its configured initial state" aria-describedby="resetHelp" type="button">Reset Run</button>
-              <button data-action="stop" data-tooltip="Running or Paused · stops execution and drains active control · only Terminal Close remains" aria-describedby="stopHelp" class="danger ghost" type="button">Stop Run</button>
-              <button data-action="close" data-tooltip="Any open Run state · terminal and irreversible · runs plugin post-processing, releases resources, and frees the Run slot" aria-describedby="closeHelp" class="danger" type="button">Terminal Close</button>
+              <button data-action="prepare" data-tooltip="Initialize the configured scene, resources, and plugins without advancing physics." aria-describedby="prepareHelp" type="button">Prepare Run</button>
+              <button data-action="start" data-tooltip="Start continuous physics simulation." aria-describedby="startHelp" class="primary" type="button">Start Run</button>
+              <button data-action="pause" data-tooltip="Pause physics after the current tick while keeping the simulation loaded." aria-describedby="pauseHelp" type="button">Pause Run</button>
+              <button data-action="resume" data-tooltip="Resume continuous physics simulation." aria-describedby="resumeHelp" type="button">Resume Run</button>
+              <button data-action="step" data-tooltip="Advance physics by one tick while remaining paused." aria-describedby="stepHelp" type="button">Step 1 Tick</button>
+              <button data-action="reset" data-tooltip="Restore the simulation to its configured initial state." aria-describedby="resetHelp" type="button">Reset Run</button>
+              <button data-action="stop" data-tooltip="Stop execution, drain active controls, and leave the Run ready to close." aria-describedby="stopHelp" class="danger ghost" type="button">Stop Run</button>
+              <button data-action="close" data-tooltip="Run plugin post-processing, release simulation resources, and close the Run." aria-describedby="closeHelp" class="danger" type="button">Terminal Close</button>
             </div>
             <div class="sr-only">
               <span id="prepareHelp">Allowed in Open. Initializes resources, scene, and plugins without continuously advancing physics, then becomes Prepared.</span>
@@ -121,23 +128,44 @@
         <section id="leftPaneControl" class="rail-pane" data-tab-panel="left" role="tabpanel" aria-labelledby="leftTabControl" hidden>
           <div class="section-block">
             <div class="section-title"><h2>Target command</h2><span id="controlSupport" class="badge neutral">Waiting</span></div>
+            <dl class="key-value-strip control-summary" aria-label="Control state summary">
+              <div><dt>Targets</dt><dd id="controlTargetCount" class="summary-empty">0</dd></div>
+              <div><dt>Control tick</dt><dd id="controlTick" class="summary-empty">Waiting</dd></div>
+            </dl>
             <label>Target
               <select id="targetSelect"><option value="">No discovered targets</option></select>
             </label>
             <label>Command space
               <select id="spaceSelect"><option value="">Select a target first</option></select>
             </label>
-            <label>Start values
-              <input id="startValues" type="text" placeholder="latest observed values">
-            </label>
-            <label>Target values
-              <input id="targetValues" type="text" placeholder="0.0, -0.4, 0.2">
-            </label>
+            <section class="control-values" aria-labelledby="currentValuesHeading">
+              <div class="control-values-heading">
+                <h3 id="currentValuesHeading">Current values</h3>
+                <div class="control-values-actions">
+                  <button id="copyStartValuesButton" data-tooltip="Copy the latest observed values, axis names, and units; this never changes control state" class="tiny ghost" type="button" disabled>Copy</button>
+                  <span id="startValuesState" class="badge neutral">Not observed</span>
+                </div>
+              </div>
+              <output id="startValues" class="axis-current-list" aria-live="polite" aria-label="Latest observed control values">
+                <span class="axis-values-empty">Select a target and command space.</span>
+              </output>
+            </section>
+            <section class="control-values" aria-labelledby="targetValuesHeading">
+              <div class="control-values-heading">
+                <h3 id="targetValuesHeading">Target values</h3>
+                <span id="targetValuesState" class="badge neutral">Waiting</span>
+              </div>
+              <div id="targetValues" class="axis-target-list" role="group" aria-labelledby="targetValuesHeading" aria-describedby="targetValuesHelp"></div>
+              <p id="targetValuesHelp" class="field-message" aria-live="polite">Select a target and command space.</p>
+            </section>
             <div class="field-grid">
               <label>Duration <span><input id="trackDuration" type="number" min="0.02" max="60" step="0.05" value="0.8"> s</span></label>
               <label class="check-row"><input id="preemptControl" type="checkbox"> Preempt</label>
             </div>
-            <button id="submitTrackButton" data-tooltip="Prepared, Running, or Paused · submit one generic Track for the selected target and command space" class="primary full" type="button">Submit Track</button>
+            <div class="track-submit-row">
+              <button id="submitTrackButton" data-tooltip="Submit one generic Track for the selected target and command space while the Run can accept control." class="primary" type="button">Submit Track</button>
+              <span id="trackSubmitState" class="badge neutral" role="status" aria-live="polite">Not submitted</span>
+            </div>
             <pre id="targetDescriptor" class="codebox">A discovered physical control target appears here.</pre>
           </div>
         </section>
@@ -146,18 +174,24 @@
       <button id="controlRailSplitter" data-tooltip="Resize the left control rail; drag, use arrow keys, or double-click to restore its default width" class="splitter splitter-vertical" type="button" role="separator" aria-label="Resize control rail" aria-orientation="vertical" aria-controls="controlRail cameraWorkspace" aria-valuemin="260" aria-valuemax="460" aria-valuenow="316"></button>
 
       <section id="cameraWorkspace" class="camera-workspace" aria-label="Live simulation viewport">
-        <div class="status-strip">
-          <span><small>Run</small><strong id="runName">—</strong></span>
-          <span><small>Backend</small><strong id="backend">—</strong></span>
-          <span><small>Tick</small><strong id="tick">—</strong></span>
-          <span><small>Sim time</small><strong id="simTime">—</strong></span>
-          <span><small>FPS</small><strong id="fps">—</strong></span>
-          <span><small>RTF</small><strong id="rtf">—</strong></span>
-        </div>
+        <dl class="status-strip" aria-label="Run metrics">
+          <div class="run-metric run-metric-identity"><dt>Run</dt><dd id="runName" class="metric-empty">No active run</dd></div>
+          <div class="run-metric run-metric-identity"><dt>Backend</dt><dd id="backend" class="metric-empty">Not selected</dd></div>
+          <div class="run-metric"><dt>Tick</dt><dd id="tick" class="metric-empty">Waiting</dd></div>
+          <div class="run-metric"><dt>Sim time</dt><dd id="simTime" class="metric-empty">Waiting</dd></div>
+          <div class="run-metric"><dt>FPS</dt><dd id="fps" class="metric-empty">Waiting</dd></div>
+          <div class="run-metric"><dt>RTF</dt><dd id="rtf" class="metric-empty">Waiting</dd></div>
+        </dl>
         <div class="viewport-toolbar">
-          <div class="viewport-title"><strong>Scene Cameras</strong><span id="cameraMeta">Discovering cameras…</span><span id="transportDetail">Connect to discover transport capabilities.</span></div>
+          <div class="viewport-title">
+            <strong>Scene Cameras</strong>
+            <dl class="key-value-strip viewport-summary" aria-label="Camera transport summary">
+              <div><dt>Cameras</dt><dd id="cameraMeta" class="summary-empty">Discovering</dd></div>
+              <div><dt>Transport</dt><dd id="transportDetail" class="summary-empty">Not connected</dd></div>
+            </dl>
+          </div>
           <details id="cameraEntity" class="camera-picker">
-            <summary id="cameraPickerLabel">Cameras · discovering</summary>
+            <summary id="cameraPickerLabel">Cameras discovering</summary>
             <div class="camera-picker-menu">
               <label class="camera-option camera-option-all"><input id="cameraSelectAll" type="checkbox" disabled> <span>All cameras</span></label>
               <div id="cameraOptions" class="camera-options"><span class="camera-menu-empty">No cameras discovered.</span></div>
@@ -187,16 +221,18 @@
 
         <section id="rightPaneScene" class="rail-pane monitor-pane" data-tab-panel="right" role="tabpanel" aria-labelledby="rightTabScene">
           <div class="pane-toolbar"><strong>Entities</strong><span id="sceneState" class="badge neutral">Waiting</span></div>
-          <div class="table-wrap fill-table">
-            <table>
-              <thead><tr><th>Entity</th><th>Pose XYZ</th><th>Joints</th></tr></thead>
-              <tbody id="entityRows"><tr><td colspan="3" class="empty">No live scene state.</td></tr></tbody>
-            </table>
-          </div>
+          <div id="sceneGroups" class="scene-groups" aria-live="polite"></div>
         </section>
 
         <section id="rightPanePlugins" class="rail-pane monitor-pane" data-tab-panel="right" role="tabpanel" aria-labelledby="rightTabPlugins" hidden>
-          <div class="pane-toolbar"><span><strong>Plugin host</strong> <span id="pluginHostState">—</span> · <span id="pluginCount">0 instances</span></span><button id="refreshPluginsButton" data-tooltip="Prepared, Running, or Paused · refresh Plugin Host status, exact instance state, failures, and recent events" class="tiny" type="button">Refresh</button></div>
+          <div class="pane-toolbar">
+            <dl class="key-value-strip plugin-summary" aria-label="Plugin host summary">
+              <div><dt>State</dt><dd id="pluginHostState" class="summary-empty">Unavailable</dd></div>
+              <div><dt>Instances</dt><dd id="pluginCount" class="summary-empty">0</dd></div>
+              <div><dt>Exact</dt><dd id="pluginExactCount" class="summary-empty">0</dd></div>
+            </dl>
+            <button id="refreshPluginsButton" data-tooltip="Refresh Plugin Host status, instance state, failures, and recent events." class="tiny" type="button">Refresh</button>
+          </div>
           <div class="table-wrap plugin-table">
             <table>
               <thead><tr><th>Instance</th><th>Role</th><th>State</th><th>Tasks</th></tr></thead>
@@ -204,13 +240,13 @@
             </table>
           </div>
           <div class="monitor-log-grid">
-            <section><h3>Failures</h3><ol id="pluginFailureList" class="event-log"><li class="muted">No plugin failures.</li></ol></section>
-            <section><h3>Recent events</h3><ol id="pluginEventList" class="event-log"><li class="muted">No plugin events.</li></ol></section>
+            <section><h3>Failures</h3><ol id="pluginFailureList" class="event-log plugin-event-log"><li class="muted">No plugin failures.</li></ol></section>
+            <section><h3>Recent events</h3><ol id="pluginEventList" class="event-log plugin-event-log"><li class="muted">No plugin events.</li></ol></section>
           </div>
         </section>
 
         <section id="rightPaneOperations" class="rail-pane monitor-pane" data-tab-panel="right" role="tabpanel" aria-labelledby="rightTabOperations" hidden>
-          <div class="pane-toolbar"><strong>Asynchronous operations</strong><button id="refreshOperationsButton" data-tooltip="Connected Server only · refresh bounded operation history without changing any operation" class="tiny" type="button">Refresh</button></div>
+          <div class="pane-toolbar"><strong>Asynchronous operations</strong><button id="refreshOperationsButton" data-tooltip="Refresh bounded operation history without changing any operation." class="tiny" type="button">Refresh</button></div>
           <div class="table-wrap fill-table">
             <table>
               <thead><tr><th>Kind</th><th>State</th><th>Operation</th><th></th></tr></thead>
@@ -220,8 +256,12 @@
         </section>
 
         <section id="rightPaneOutputs" class="rail-pane monitor-pane" data-tab-panel="right" role="tabpanel" aria-labelledby="rightTabOutputs" hidden>
-          <div class="pane-toolbar"><strong>Committed outputs</strong><button id="refreshArtifactsButton" data-tooltip="Active Run generation only · refresh the committed artifact catalog without scanning continuously" class="tiny" type="button">Refresh</button></div>
-          <p id="artifactSummary" class="status-copy">No Run artifact generation selected.</p>
+          <div class="pane-toolbar"><strong>Committed outputs</strong><button id="refreshArtifactsButton" data-tooltip="Refresh the committed artifact catalog for the active Run generation." class="tiny" type="button">Refresh</button></div>
+          <dl class="key-value-strip output-summary" aria-label="Run artifact summary">
+            <div><dt>Generation</dt><dd id="artifactGenerationValue" class="summary-empty">None</dd></div>
+            <div><dt>Outputs</dt><dd id="artifactCountValue" class="summary-empty">0</dd></div>
+          </dl>
+          <p id="artifactSummary" class="inline-status" role="status" hidden></p>
           <div class="table-wrap output-table">
             <table>
               <thead><tr><th>Name</th><th>Type</th><th>Size</th><th>Status</th><th></th></tr></thead>
@@ -238,26 +278,48 @@
       </aside>
     </main>
 
-    <button id="consoleSplitter" data-tooltip="Resize the bottom console; drag, use arrow keys, or double-click to restore its default height" class="splitter splitter-horizontal" type="button" role="separator" aria-label="Resize console" aria-orientation="horizontal" aria-controls="controlWorkbench consoleDock" aria-valuemin="140" aria-valuemax="520" aria-valuenow="250"></button>
+    <button id="consoleSplitter" data-tooltip="Resize the bottom console; drag, use arrow keys, or double-click to restore its default height" class="splitter splitter-horizontal" type="button" role="separator" aria-label="Resize console" aria-orientation="horizontal" aria-controls="controlWorkbench consoleDock" aria-valuemin="180" aria-valuemax="640" aria-valuenow="360"></button>
 
     <section id="consoleDock" class="console-dock" aria-label="Control plane console">
       <div class="console-header">
         <div class="tabs console-tabs" role="tablist" aria-label="Console views">
           <button id="consoleTabEvents" data-tooltip="Show the Server's bounded structured log stream and local transport diagnostics" data-workbench-tab="console" data-tab-target="consolePaneEvents" role="tab" aria-controls="consolePaneEvents" aria-selected="true" type="button">Console</button>
           <button id="consoleTabState" data-tooltip="Show the latest bounded public state payload for the active Run; read-only" data-workbench-tab="console" data-tab-target="consolePaneState" role="tab" aria-controls="consolePaneState" aria-selected="false" tabindex="-1" type="button">Public State</button>
+          <button id="consoleTabJoints" data-tooltip="Compare the selected joint's applied command and measured state over simulation time" data-workbench-tab="console" data-tab-target="consolePaneJoints" role="tab" aria-controls="consolePaneJoints" aria-selected="false" tabindex="-1" type="button">Joint Curves</button>
+          <button id="consoleTabPerformance" data-tooltip="Sample and plot FastSim Server process performance while this tab is open" data-workbench-tab="console" data-tab-target="consolePanePerformance" role="tab" aria-controls="consolePanePerformance" aria-selected="false" tabindex="-1" type="button">Performance</button>
         </div>
         <div class="console-actions">
-          <span id="runId">Run ID —</span>
+          <span class="console-run-summary"><span>Run ID</span><strong id="runId">None</strong></span>
           <button id="clearEventsButton" data-tooltip="Clear only the log rows currently rendered in this tab; Server history and cursor state are unchanged" class="tiny ghost" type="button">Clear</button>
           <button id="consoleCollapse" data-tooltip="Collapse or expand the bottom console; logging and the remote Run continue unchanged" class="tiny ghost" type="button" aria-expanded="true" aria-controls="consoleContent">Collapse</button>
         </div>
       </div>
       <div id="consoleContent" class="console-content">
         <section id="consolePaneEvents" class="console-pane" data-tab-panel="console" role="tabpanel" aria-labelledby="consoleTabEvents">
-          <ol id="eventLog" class="event-log console-log" role="log" aria-live="polite"><li class="muted"><span class="log-time">—</span><span class="log-level">INFO</span><span class="log-source">web</span><span class="log-message">Control plane ready.</span></li></ol>
+          <ol id="eventLog" class="event-log console-log" role="log" aria-live="polite"><li class="log-entry info"><span class="log-time">—</span><span class="log-level">INFO</span><span class="log-source">web</span><span class="log-event">client.ready</span><span class="log-message">Control plane ready.</span></li></ol>
         </section>
         <section id="consolePaneState" class="console-pane" data-tab-panel="console" role="tabpanel" aria-labelledby="consoleTabState" hidden>
           <pre id="rawState" class="codebox raw-state">—</pre>
+        </section>
+        <section id="consolePaneJoints" class="console-pane live-chart-pane" data-tab-panel="console" role="tabpanel" aria-labelledby="consoleTabJoints" hidden>
+          <div class="live-chart-toolbar">
+            <div class="live-chart-heading"><strong>Joint command and state</strong><span id="jointChartState" class="badge neutral">Inactive</span></div>
+            <label class="inline-chart-select"><span>Joint</span><select id="jointSeriesSelect"><option value="">Start a controllable Run</option></select></label>
+            <div class="chart-legend" aria-label="Joint curve legend"><span class="legend-command">Command</span><span class="legend-state">State</span></div>
+          </div>
+          <div class="live-chart-stage">
+            <canvas id="jointChartCanvas" aria-label="Selected joint command and measured state over simulation time"></canvas>
+            <div id="jointChartEmpty" class="chart-empty">Open this tab during a controllable Run, then choose a joint.</div>
+          </div>
+        </section>
+        <section id="consolePanePerformance" class="console-pane performance-pane" data-tab-panel="console" role="tabpanel" aria-labelledby="consoleTabPerformance" hidden>
+          <div class="performance-toolbar"><strong>Server process performance</strong><span id="performanceChartState" class="badge neutral">Inactive</span><span id="performancePid">PID —</span></div>
+          <div class="performance-grid">
+            <article class="performance-chart"><header><strong>Simulation FPS</strong><span id="performanceFpsValue">—</span></header><canvas id="performanceFpsChart" aria-label="Simulation FPS over wall time"></canvas></article>
+            <article class="performance-chart"><header><strong>CPU</strong><span id="performanceCpuValue">—</span></header><canvas id="performanceCpuChart" aria-label="FastSim Server process CPU utilization over wall time"></canvas></article>
+            <article class="performance-chart"><header><strong>GPU memory</strong><span id="performanceGpuValue">—</span></header><canvas id="performanceGpuChart" aria-label="FastSim Server process GPU memory usage over wall time"></canvas></article>
+            <article class="performance-chart"><header><strong>Memory</strong><span id="performanceRamValue">—</span></header><canvas id="performanceRamChart" aria-label="FastSim Server process resident memory over wall time"></canvas></article>
+          </div>
         </section>
       </div>
     </section>

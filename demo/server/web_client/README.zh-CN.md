@@ -105,8 +105,9 @@ python -m http.server 8080 --bind 127.0.0.1 --directory demo/server/web_client/s
 客户端采用固定的工程工作台布局，而不是需要不断向下滚动的卡片仪表盘。中央区域以真实
 所选场景相机画面为主，画面始终按比例完整缩放，不会裁剪。相机下拉菜单提供
 **All cameras** 和逐相机复选框；页面只请求选中的相机，多路画面自动排成网格。左侧集中放置连接、启动、生命周期
-和通用目标控制；右侧检查器容纳场景状态、插件、异步操作和已提交输出；底部 Dock 放置
-事件控制台与最新公开状态，并可折叠或调整高度，不需要时不会挤占相机区域。
+和通用目标控制；右侧检查器容纳场景状态、插件、异步操作和已提交输出；可调整高度的底部 Dock
+放置事件控制台、最新公开状态、逐关节命令/状态对比曲线和进程性能曲线。只有打开某个
+曲线页签时才会订阅它所需的数据；离开页签或折叠 Dock 后会立即释放该需求。
 
 面板布局变化不会改变前后端边界。所有显示数据和控制操作仍只通过公开的 FastSim Server
 HTTP API 完成。
@@ -125,8 +126,8 @@ Connection 面板包含：
   配置。
 - **Live** 与 **Ready**：分别显示 `GET /health/live` 和 `GET /health/ready` 的真实
   结果。如果 readiness 返回 `200`，但 `application_opened: false`，表示 Server 可以
-  接收工作、但当前没有打开 Run；页面会显示 **Run cold** 和
-  **Connected · cold**，不会误显示为 **Ready**。
+  接收工作、但当前没有打开 Run；页面会显示 **Run cold**，连接状态仍为
+  **Connected**，不会误宣称 Run 已经 **Ready**。
 
 健康检查后，页面会读取 `GET /api/v1/launch`，不会自行猜测 Server 允许的根目录、
 配置格式或上传大小。
@@ -164,6 +165,10 @@ Disconnect 还会中止浏览器中所有尚未完成的 HTTP 请求，因此即
 - 已提交的 Run 输出，可安全预览或下载 FSR、视频、结构化数据、图片、日志和报告；
 - 异步 operation 历史与取消；
 - 可移植 control target 和通用 `ControlTrack` 提交；
+- 逐关节的目标值编辑器，每个轴都有独立的名称和数值输入，并实时对比后端实际执行的
+  控制命令与测得的关节状态；
+- 按需采样 FastSim Server 进程的仿真 FPS、CPU、常驻内存，以及 NVML 可用时归属于当前
+  进程的 GPU 显存；
 - 自动发现 RGB 相机，并按后端能力读取所选相机的 JPEG（优先）或 PNG；Demo 包含
   `sensors.overview` 和 `sensors.side`；
 - 底部控制台通过有界 cursor 读取 Server 结构化日志，Run 处于 cold 或 failed 时仍可用。
@@ -178,13 +183,11 @@ Disconnect 还会中止浏览器中所有尚未完成的 HTTP 请求，因此即
 `409 stale_slot_generation`，从而避免本应发给第 N 代 Run 的延迟命令落到第 N+1 代。
 Launch 请求、operation 查询与 operation 取消属于 supervisor 层调用，不携带该请求头。
 
-健康状态、Run 槽位状态、轻量 Run 状态、operation 状态、Server 日志、仿真数据和所选
-相机分别使用独立的 single-flight 轮询通道；日志在 cold/failed Run 也持续可读。空槽位只轮询健康接口、`/api/v1/launch` 和
-`/api/v1/operations`，绝不会访问 Run 数据接口。槽位 active、但 Run 仍为 `cold`、
-`open` 或其他尚未 prepare 的状态时，才增加低频 `/api/v1/run`；此时仍不会请求插件
-状态、capabilities、control targets、仿真状态、control state、scene state、scene
-catalog 或相机画面。只有生命周期进入 `prepared`、`running` 或 `paused` 后，数据面
-读取才会启动。
+传输能力发现完成后，Run、operation、日志、状态、场景、控制和插件更新共用一条 WebSocket
+会话。Server 支持时，所选场景相机通过 WebRTC 传输；兼容快照模式才使用独立的
+single-flight 请求。已由实时会话提供的数据不再保留周期 GET 循环。实时传输不可用时，回退
+通道仍然有界且严格 single-flight。空槽位或尚未 prepare 的 Run 不会请求 Run 数据面；
+只有生命周期进入 `prepared`、`running` 或 `paused` 后才会开始这些读取。
 
 任意活跃的 `lifecycle.*` operation 都会关闭运行时读取门禁。页面会停止并取消尚未
 完成的 Run 状态、仿真、插件、控制、场景和相机轮询，只继续轮询健康、Run 槽位和

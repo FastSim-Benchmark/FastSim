@@ -8,12 +8,23 @@ export const REALTIME_CHANNELS = Object.freeze([
   "state",
   "scene",
   "control_state",
+  "control_applied",
+  "plugin",
+  "operation",
+  "log",
+  "metrics",
+]);
+const REQUIRED_REALTIME_CHANNELS = Object.freeze([
+  "run",
+  "state",
+  "scene",
+  "control_state",
   "plugin",
   "operation",
   "log",
 ]);
 
-export const RUN_SCOPED_CHANNELS = new Set(["state", "scene", "control_state", "plugin"]);
+export const RUN_SCOPED_CHANNELS = new Set(["state", "scene", "control_state", "control_applied", "plugin"]);
 const MEDIA_MODES = new Set(["webrtc", "snapshot", "auto"]);
 const MEDIA_TRANSPORTS = new Set(["webrtc", "snapshot", "unavailable"]);
 const RECONNECT_DELAYS_MS = Object.freeze([250, 500, 1000, 2000, 4000, 10_000]);
@@ -96,7 +107,7 @@ export function normalizeTransportCapabilities(capabilities = {}) {
 
 export function chooseTransportPlan(discovery) {
   const realtimeReady = discovery?.realtime?.enabled === true &&
-    REALTIME_CHANNELS.every((channel) => discovery.realtime.channels.includes(channel));
+    REQUIRED_REALTIME_CHANNELS.every((channel) => discovery.realtime.channels.includes(channel));
   const media = discovery?.media ?? {};
   const snapshotReady = media.snapshot?.jpeg === true;
   const reason = media.fallbackReason ?? Object.freeze({

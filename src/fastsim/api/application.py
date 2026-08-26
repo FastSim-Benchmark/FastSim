@@ -20,6 +20,7 @@ from fastsim.api.authority import ApplicationAuthority, normalize_application_au
 from fastsim.api.frames import FrameQuery, FrameQueryError
 from fastsim.api.geometry import GeometryQuery, GeometryRepresentation, SceneGeometryError
 from fastsim.api.output import RunOutputPolicy
+from fastsim.api.recording import ScopedControlAuditSubscription
 from fastsim.api.scene import SceneQuery, SceneQueryError
 from fastsim.api.services import (
     ControlCommandSpaceDescriptor,
@@ -49,6 +50,7 @@ from fastsim.control import (
     ChunkResult,
     ChunkStatus,
     CommandSpaceId,
+    ControlAuditOverloadPolicy,
     ControlChunk,
     ControlContext,
     ControlFrame,
@@ -243,6 +245,25 @@ class _ApplicationControlManager:
     async def context(self, timeout: float | None = None) -> ControlContext:
         session = await self._ensure_session(timeout)
         return await session.observe(timeout)
+
+    def subscribe_applied_frames(
+        self,
+        *,
+        capacity: int,
+        max_item_bytes: int,
+        overload: ControlAuditOverloadPolicy | str,
+    ) -> ScopedControlAuditSubscription:
+        """Open the application's filtered view of authoritative applied frames."""
+
+        if self._closed:
+            raise ApplicationControlError("CLOSED", "application control is closed") from None
+        grant = self._grant.applied_frames
+        if grant is None:
+            raise ApplicationControlError(
+                "APPLIED_FRAME_STREAM_UNAVAILABLE",
+                "applied control frame streaming is unavailable",
+            ) from None
+        return grant.subscribe(capacity, max_item_bytes, overload)
 
     async def submit_joints(
         self,
@@ -556,6 +577,33 @@ class ApplicationControlClient:
         manager = await self._application._manager()
         effective_timeout = self._application._effective_timeout(timeout)
         return cast(ControlContext, await self._application._invoke_control(manager.context(effective_timeout)))
+
+    async def subscribe_applied_frames(
+        self,
+        *,
+        capacity: int = 64,
+        max_item_bytes: int = 1_048_576,
+        overload: ControlAuditOverloadPolicy | str = ControlAuditOverloadPolicy.DROP_OLDEST,
+    ) -> ScopedControlAuditSubscription:
+        """Subscribe to bounded, history-free ``APPLIED_FRAME`` audit envelopes.
+
+        Every non-gap item is a :class:`ControlAuditEnvelope` whose kind is
+        ``APPLIED_FRAME`` and whose payload is an :class:`AppliedControlFrame`.
+        The payload is directly serializable with ``applied_frame_to_dict`` or
+        ``encode_applied_frame``. Closing this revocable subscription removes
+        its audit demand immediately.
+        """
+
+        manager = await self._application._manager()
+
+        async def subscribe() -> ScopedControlAuditSubscription:
+            return manager.subscribe_applied_frames(
+                capacity=capacity,
+                max_item_bytes=max_item_bytes,
+                overload=overload,
+            )
+
+        return cast(ScopedControlAuditSubscription, await self._application._invoke_control(subscribe()))
 
     async def submit_joints(
         self,

@@ -41,6 +41,7 @@ from fastsim.control import (
     ChunkProgress,
     ChunkResult,
     ChunkStatus,
+    ControlAuditOverloadPolicy,
     ControlContext,
     ControlFrame,
     ControlTrack,
@@ -594,6 +595,30 @@ def test_blocking_control_convenience_releases_terminal_operation() -> None:
         assert tracks_operation.released == 1
 
     asyncio.run(scenario())
+
+
+def test_application_control_client_opens_applied_frame_stream_with_lossy_bounded_defaults() -> None:
+    marker = object()
+    calls = []
+
+    class _Manager:
+        def subscribe_applied_frames(self, *, capacity, max_item_bytes, overload):
+            calls.append((capacity, max_item_bytes, overload))
+            return marker
+
+    class _Application:
+        async def _manager(self):
+            return _Manager()
+
+        async def _invoke_control(self, operation):
+            return await operation
+
+    async def scenario() -> None:
+        subscription = await ApplicationControlClient(_Application()).subscribe_applied_frames()
+        assert subscription is marker
+
+    asyncio.run(scenario())
+    assert calls == [(64, 1_048_576, ControlAuditOverloadPolicy.DROP_OLDEST)]
 
 
 class _FakeRoot:
