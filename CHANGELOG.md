@@ -2,6 +2,17 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a12
+
+- Pin the built-in Isaac Lab provider to `0.10.3` for its startup-stage protocol.
+  Provider identity, entry point, and UniRoboSim `v0alpha6` contract remain
+  unchanged; discovery continues to fail closed for every other distribution
+  version.
+- No FastSim public API changed. Existing Run Manifest provenance remains exact,
+  including recordings made with the previous provider release.
+- Align the official Record `0.3.3` and managed Replay `0.2.10` release train with
+  the a12 observation, terminal-cut, and output-readback contracts.
+
 ## 0.1.0a11
 
 - Pin the built-in Isaac Lab provider to `0.10.2`. The adapter bounds native Kit

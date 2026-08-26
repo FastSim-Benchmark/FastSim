@@ -652,7 +652,7 @@ def _isaaclab_adapter(projection):
     provider_descriptor = ProviderDescriptor(
         provider_id="nvidia.isaaclab",
         display_name="SDK-free Isaac Lab profile Provider",
-        version="0.10.2",
+        version="0.10.3",
         contract_version="v0alpha6",
         capabilities=CapabilitySet(FAKE_CAPABILITIES),
         supported_world_schema_versions=(
@@ -666,7 +666,7 @@ def _isaaclab_adapter(projection):
         provider,
         name="isaaclab",
         value="unirobosim_isaaclab:create_easy_provider",
-        dist=Distribution(name="unirobosim-isaaclab", version="0.10.2"),
+        dist=Distribution(name="unirobosim-isaaclab", version="0.10.3"),
     )
     adapter = _UniRoboSimAdapter(projection, entry_points=lambda: (entry,))
     return adapter, provider
@@ -864,7 +864,7 @@ def test_mixed_axis_virtual_base_closes_planning_state_observation_and_control_u
         provider._descriptor = ProviderDescriptor(
             provider_id="nvidia.isaaclab",
             display_name="SDK-free Isaac Lab profile Provider",
-            version="0.10.2",
+            version="0.10.3",
             contract_version="v0alpha6",
             capabilities=CapabilitySet(FAKE_CAPABILITIES),
             supported_world_schema_versions=(
@@ -877,7 +877,7 @@ def test_mixed_axis_virtual_base_closes_planning_state_observation_and_control_u
             provider,
             name="isaaclab",
             value="unirobosim_isaaclab:create_easy_provider",
-            dist=Distribution(name="unirobosim-isaaclab", version="0.10.2"),
+            dist=Distribution(name="unirobosim-isaaclab", version="0.10.3"),
         )
     else:
         entry = EntryPoint(provider)
@@ -2178,7 +2178,7 @@ def test_position_controller_convergence_uses_position_deltas_units_and_merged_p
         provider._descriptor = ProviderDescriptor(
             provider_id="nvidia.isaaclab",
             display_name="SDK-free Isaac Lab profile Provider",
-            version="0.10.2",
+            version="0.10.3",
             contract_version="v0alpha6",
             capabilities=CapabilitySet(FAKE_CAPABILITIES),
             supported_world_schema_versions=(
@@ -2191,7 +2191,7 @@ def test_position_controller_convergence_uses_position_deltas_units_and_merged_p
             provider,
             name="isaaclab",
             value="unirobosim_isaaclab:create_easy_provider",
-            dist=Distribution(name="unirobosim-isaaclab", version="0.10.2"),
+            dist=Distribution(name="unirobosim-isaaclab", version="0.10.3"),
         )
     else:
         entry = EntryPoint(provider)
