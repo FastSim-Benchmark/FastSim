@@ -112,6 +112,7 @@ def _with_camera_observation_demand(
     *,
     sensor_hz: dict[str, float] | None = None,
     role: str = "extension",
+    recording: bool = False,
     horizontal_fov_degrees: float = 60.0,
 ) -> ExecutionPlan:
     params = _camera_params()
@@ -130,6 +131,8 @@ def _with_camera_observation_demand(
         },
         "role": role,
     }
+    if recording:
+        plugin["requirements"]["recording_sources"] = ["observations"]
     runtime = thaw(candidate.runtime)
     runtime["sensor_hz"] = {} if sensor_hz is None else sensor_hz
     return _seal(replace(candidate, plugins=freeze({"observer": plugin}), runtime=freeze(runtime)))

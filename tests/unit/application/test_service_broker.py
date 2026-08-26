@@ -80,6 +80,7 @@ from fastsim.runtime import (
     ObservationSnapshot,
     RuntimeKernel,
     RuntimeService,
+    SubscriptionOverflowPolicy,
 )
 
 
@@ -878,6 +879,58 @@ def test_scoped_channel_subscription_rejects_string_overflow_fail_closed() -> No
 
     with pytest.raises(TypeError, match="must be SubscriptionOverflowPolicy"):
         service.subscribe_channels(overflow="drop_oldest")  # type: ignore[arg-type]
+
+
+def test_record_and_evaluation_coexist_without_evaluation_bandwidth_entering_record_queue() -> None:
+    evaluation_channels = [f"camera.evaluation.{index}" for index in range(32)]
+    record = _plugin(
+        "plugin://example/record",
+        role="data_consumer",
+        observe=["sensor.selected"],
+        services=["observations"],
+    )
+    record["requirements"]["observation_demand"] = ["sensor.selected"]
+    record["requirements"]["recording_sources"] = ["observations"]
+    evaluation = _plugin(
+        "plugin://example/evaluation",
+        role="data_consumer",
+        observe=evaluation_channels,
+        services=["observations"],
+    )
+    evaluation["requirements"]["observation_demand"] = evaluation_channels
+    plan = _plan({"evaluation": evaluation, "record": record})
+    broker, kernel, _ = _broker(plan)
+    for index, channel in enumerate(evaluation_channels):
+        kernel.observations.register(_Provider(channel, float(index)))
+    kernel.observations.register(_Provider("sensor.selected", 99.0))
+    record_service = broker.grant(PluginBinding.from_plan(plan, "record")).require("observations")
+    evaluation_service = broker.grant(PluginBinding.from_plan(plan, "evaluation")).require("observations")
+    record_subscription = record_service.subscribe_channels(
+        capacity=1,
+        overflow=SubscriptionOverflowPolicy.DISCONNECT,
+    )
+    evaluation_subscription = evaluation_service.subscribe_channels(capacity=64)
+    kernel.observations.begin_generation(1)
+
+    for tick in range(10):
+        kernel.observations.collect(
+            tick=tick,
+            sim_time_seconds=tick / 60.0,
+            generation=1,
+            read=lambda *_: None,
+        )
+        item = record_subscription.get(0.1)
+        assert isinstance(item, ObservationChannelEnvelope)
+        assert item.sample.key.value == "sensor.selected"
+        assert item.channel_sequence == (tick + 1) * 33
+        assert record_subscription.dropped == 0
+        assert not record_subscription.closed
+        evaluation_items = [evaluation_subscription.get(0.1) for _ in evaluation_channels]
+        assert [entry.sample.key.value for entry in evaluation_items] == evaluation_channels
+        assert evaluation_subscription.dropped == 0
+
+    record_subscription.close()
+    evaluation_subscription.close()
 
 
 def test_run_info_is_minimal_and_event_publish_is_bounded_namespaced_and_frozen() -> None:

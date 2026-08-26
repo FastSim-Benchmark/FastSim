@@ -632,11 +632,73 @@ def test_channel_capture_orders_each_due_channel_and_reset_barrier_without_globa
     assert [item.sample.key.value for item in reset.channels] == ["sensor.a", "sensor.b"]
     items = [subscription.get(1) for _ in range(6)]
     assert [item.channel_sequence for item in items] == [1, 2, 3, 4, 5, 6]
+    assert [item.capture_sequence for item in items] == [1, 2, 3, 4, 5, 6]
     assert [item.record_sequence for item in items] == [1, 2, 3, 4, 5, 6]
     assert isinstance(items[3], ObservationChannelGenerationBarrier)
     assert all(isinstance(item, (ObservationChannelEnvelope, ObservationChannelGenerationBarrier)) for item in items)
     assert hub.recording_sequence == 6
     subscription.close()
+    hub.close()
+
+
+def test_recording_capture_does_not_hide_uncaptured_channels_from_live_subscribers() -> None:
+    last = 0
+
+    def allocate() -> int:
+        nonlocal last
+        last += 1
+        return last
+
+    keys = ("robot.joint_position", "camera.rgb", "diagnostics.temperature")
+    hub = ObservationHub(
+        run_id="capture-with-live-consumer",
+        channel_record_sequence_allocator=allocate,
+        channel_capture_keys=keys[:2],
+    )
+    for index, key in enumerate(keys):
+        hub.register(
+            FunctionProvider(
+                descriptor(key, dtype="int64"),
+                lambda context, value=index: np.asarray([value + context.sim_tick], dtype=np.int64),
+            )
+        )
+    live = hub.subscribe_channels(capacity=8)
+    hub.begin_generation(1)
+    hub.collect(tick=0, sim_time_seconds=0.0, generation=1, read=lambda *_: None)
+
+    items = [live.get(1) for _ in keys]
+    assert [item.sample.key.value for item in items] == list(keys)
+    assert [item.channel_sequence for item in items] == [1, 2, 3]
+    assert [item.capture_sequence for item in items] == [1, 2, None]
+    assert [item.record_sequence for item in items] == [1, 2, None]
+    assert {item.schema_version for item in items} == {"fastsim.observation-channel-envelope/v2"}
+    assert hub.recording_sequence == 2
+
+    replay = hub.subscribe_channels(capacity=8, replay_history=True, from_record_sequence=1)
+    captured = [replay.get(1), replay.get(1)]
+    assert [item.sample.key.value for item in captured] == list(keys[:2])
+    assert [item.capture_sequence for item in captured] == [1, 2]
+    assert [item.record_sequence for item in captured] == [1, 2]
+    with pytest.raises(TimeoutError):
+        replay.get(0)
+
+    filtered_replay = hub.subscribe_channels(
+        capacity=1,
+        replay_history=True,
+        from_record_sequence=1,
+        _filter_keys=("camera.rgb",),
+    )
+    filtered = filtered_replay.get(1)
+    assert filtered.sample.key.value == "camera.rgb"
+    assert filtered.capture_sequence == 2
+    assert filtered.record_sequence == 2
+    assert filtered_replay.dropped == 0
+    with pytest.raises(TimeoutError):
+        filtered_replay.get(0)
+
+    live.close()
+    replay.close()
+    filtered_replay.close()
     hub.close()
 
 

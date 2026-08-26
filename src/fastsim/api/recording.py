@@ -269,7 +269,7 @@ class TerminalSemanticCut:
 
     ``observation_sequence`` identifies the active mutually exclusive
     observation capture lane: legacy snapshot/barrier sequence when no locked
-    explicit demand exists, or channel/barrier ``channel_sequence`` when it
+    explicit demand exists, or channel/barrier ``capture_sequence`` when it
     does.  Consumers must not assume it is always a snapshot sequence.
     """
 

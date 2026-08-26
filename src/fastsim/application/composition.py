@@ -20,8 +20,6 @@ from typing import Protocol
 from fastsim.api.authority import ApplicationAuthority, normalize_application_authority
 from fastsim.api.output import RUN_OUTPUT_SERVICE_KEY, RunOutputPolicy
 from fastsim.api.recording import (
-    CONTROL_AUDIT_SERVICE_KEY,
-    EVENT_SUBSCRIBE_SERVICE_KEY,
     RUN_LIFECYCLE_SERVICE_KEY,
     RunCompletionOutcome,
     RunTerminalPolicy,
@@ -36,6 +34,7 @@ from fastsim.api.snapshots import (
 from fastsim.control import ControlService
 from fastsim.integrations.unirobosim.composition import compose_unirobosim_runtime
 from fastsim.plan import ExecutionPlan, content_digest
+from fastsim.plan._recording_capture import recording_capture_owner
 from fastsim.plugins.discovery import InstalledPluginRegistry
 from fastsim.plugins.events import (
     PluginFactoryProvenance,
@@ -1673,26 +1672,8 @@ def _broker_close_at(broker: _ServiceBroker, reason: str, deadline: float | None
 
 
 def _plan_recording_sources(plan: ExecutionPlan) -> frozenset[RecordingSource]:
-    service_sources = {
-        CONTROL_AUDIT_SERVICE_KEY: RecordingSource.CONTROL_AUDIT,
-        EVENT_SUBSCRIBE_SERVICE_KEY: RecordingSource.PLUGIN_EVENT,
-        RUN_LIFECYCLE_SERVICE_KEY: RecordingSource.LIFECYCLE,
-        "observations": RecordingSource.OBSERVATION,
-    }
-    selected: set[RecordingSource] = set()
-    for instance, record in plan.plugins.items():
-        if not isinstance(record, Mapping):
-            raise ValueError(f"compiled plugin {instance!r} is not a mapping")
-        if record.get("role") != "data_consumer":
-            continue
-        access = record.get("access")
-        if not isinstance(access, Mapping):
-            raise ValueError(f"compiled plugin {instance!r} has no immutable access mapping")
-        services = access.get("services")
-        if not isinstance(services, tuple) or any(type(item) is not str for item in services):
-            raise ValueError(f"compiled plugin {instance!r} has malformed service access")
-        selected.update(service_sources[service] for service in services if service in service_sources)
-    return frozenset(selected)
+    owner = recording_capture_owner(plan)
+    return frozenset() if owner is None else frozenset(RecordingSource(source) for source in owner.sources)
 
 
 def _validate_plan(plan: object) -> None:

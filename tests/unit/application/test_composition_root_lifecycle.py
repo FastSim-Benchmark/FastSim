@@ -714,6 +714,20 @@ def _with_plugin_services(plan: ExecutionPlan, services: dict[str, list[str]]) -
     )
 
 
+def _with_recording_sources(
+    plan: ExecutionPlan,
+    instance: str,
+    sources: list[str],
+) -> ExecutionPlan:
+    values = thaw(plan.plugins)
+    values[instance]["requirements"]["recording_sources"] = sorted(sources)
+    provisional = replace(plan, plugins=freeze(values), digest="0" * 64)
+    return replace(
+        provisional,
+        digest=content_digest(provisional.to_dict(include_digest=False, portable=True)),
+    )
+
+
 async def _compose(
     plan: ExecutionPlan,
     trace: list[str],
@@ -860,9 +874,16 @@ def test_preflight_is_native_free_and_lifecycle_order_is_exact() -> None:
 def test_ordered_capture_context_exists_before_bundle_and_identity_is_retained() -> None:
     async def scenario() -> None:
         trace: list[str] = []
-        plan = _with_plugin_services(
-            _plan({"recordA": "data_consumer", "recordB": "data_consumer"}),
-            {"recordA": ["event.subscribe"], "recordB": ["run.lifecycle"]},
+        plan = _with_recording_sources(
+            _with_plugin_services(
+                _plan({"recordA": "data_consumer", "recordB": "data_consumer"}),
+                {
+                    "recordA": ["event.subscribe", "run.lifecycle"],
+                    "recordB": ["run.info"],
+                },
+            ),
+            "recordA",
+            ["event.subscribe", "run.lifecycle"],
         )
         received: list[RecordingCaptureContext] = []
 
@@ -902,13 +923,44 @@ def test_ordered_capture_context_exists_before_bundle_and_identity_is_retained()
     asyncio.run(scenario())
 
 
+def test_multiple_capture_owners_are_rejected_before_runtime_bundle_creation() -> None:
+    async def scenario() -> None:
+        plan = _with_plugin_services(
+            _plan({"recordA": "data_consumer", "recordB": "data_consumer"}),
+            {"recordA": ["control.audit"], "recordB": ["run.lifecycle"]},
+        )
+        plan = _with_recording_sources(plan, "recordA", ["control.audit"])
+        plan = _with_recording_sources(plan, "recordB", ["run.lifecycle"])
+        bundle_calls = 0
+
+        def forbidden_bundle_factory(compiled: ExecutionPlan, *, run_id: str):
+            nonlocal bundle_calls
+            del compiled, run_id
+            bundle_calls += 1
+            raise AssertionError("ambiguous capture must fail before runtime composition")
+
+        with pytest.raises(ValueError, match="multiple ordered recording capture owners"):
+            await CompositionRoot.open_plan(
+                plan,
+                run_id="multiple-capture-owners",
+                runtime_bundle_factory=forbidden_bundle_factory,
+            )
+        assert bundle_calls == 0
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("mode", ["missing", "replacement"])
 def test_ordered_capture_rejects_bundle_that_does_not_retain_exact_identity(mode: str) -> None:
     async def scenario() -> None:
         trace: list[str] = []
-        plan = _with_plugin_services(
-            _plan({"record": "data_consumer"}),
-            {"record": ["control.audit"]},
+        plan = _with_recording_sources(
+            _with_plugin_services(
+                _plan({"record": "data_consumer"}),
+                {"record": ["control.audit"]},
+            ),
+            "record",
+            ["control.audit"],
         )
 
         def bundle_factory(
@@ -968,9 +1020,13 @@ def test_ordered_control_capture_gates_producer_start_until_prepare_subscribes(
 ) -> None:
     async def scenario() -> None:
         trace: list[str] = []
-        plan = _with_plugin_services(
-            _plan({"record": "data_consumer"}),
-            {"record": ["control.audit"]},
+        plan = _with_recording_sources(
+            _with_plugin_services(
+                _plan({"record": "data_consumer"}),
+                {"record": ["control.audit"]},
+            ),
+            "record",
+            ["control.audit"],
         )
         capture_ref: list[RecordingCaptureContext] = []
 
@@ -1836,9 +1892,13 @@ def test_completion_request_runs_boundary_cut_finalizer_and_outcome_vertical(
 ) -> None:
     async def scenario() -> None:
         trace: list[str] = []
-        plan = _with_plugin_services(
-            _plan({"record": "data_consumer"}),
-            {"record": ["run.lifecycle"]},
+        plan = _with_recording_sources(
+            _with_plugin_services(
+                _plan({"record": "data_consumer"}),
+                {"record": ["run.lifecycle"]},
+            ),
+            "record",
+            ["run.lifecycle"],
         )
         component = ResolvedComponent(
             requested="plugin://test/record",
@@ -2029,20 +2089,24 @@ def test_real_control_completion_drains_priority_pause_barrier_at_one_committed_
         run_id = "terminal-real-control-run"
         arm = ActuatorResource(EntityId("robots.droid"), ResourceGroupId("arm"))
         trace: list[str] = []
-        plan = _with_plugin_services(
-            _plan(
+        plan = _with_recording_sources(
+            _with_plugin_services(
+                _plan(
+                    {
+                        "record": "data_consumer",
+                        "terminal_ui": "interface",
+                        "extension": "extension",
+                        "driver": "control_producer",
+                    }
+                ),
                 {
-                    "record": "data_consumer",
-                    "terminal_ui": "interface",
-                    "extension": "extension",
-                    "driver": "control_producer",
-                }
+                    "record": ["run.lifecycle", "event.publish"],
+                    "terminal_ui": ["run.lifecycle", "event.publish"],
+                    "extension": ["event.publish"],
+                },
             ),
-            {
-                "record": ["run.lifecycle", "event.publish"],
-                "terminal_ui": ["run.lifecycle", "event.publish"],
-                "extension": ["event.publish"],
-            },
+            "record",
+            ["run.lifecycle"],
         )
         provisional_control = replace(
             plan,

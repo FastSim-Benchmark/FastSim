@@ -18,6 +18,9 @@ from typing import Any
 
 from fastsim.diagnostics import Diagnostic
 from fastsim.plan import ResolvedComponent, thaw
+from fastsim.plan._recording_capture import (
+    RECORDING_CAPTURE_SERVICE_KEYS as PLUGIN_RECORDING_SOURCE_SERVICE_KEYS,
+)
 from fastsim.plan.immutable import _safe_type_name
 
 from .config_components import compile_plugin_configuration_declaration
@@ -30,6 +33,7 @@ _PLUGIN_SEMANTIC_FIELDS = {
     "role",
     "runtime",
     "observation_demand",
+    "recording_sources",
     "scenario_inputs",
     "services",
     "session",
@@ -432,6 +436,10 @@ def apply_plugin_access_limit(
     if "observation_demand" in effective_requirements:
         effective_requirements["observation_demand"] = sorted(
             set(effective_requirements["observation_demand"]) & set(effective_allowed["observe"])
+        )
+    if "recording_sources" in effective_requirements:
+        effective_requirements["recording_sources"] = sorted(
+            set(effective_requirements["recording_sources"]) & set(effective_allowed["services"])
         )
     return effective_requirements, effective_defaults, listed
 
@@ -2215,6 +2223,15 @@ def validate_plugin_manifest_v2_semantics(
         path=f"{path}.observation_demand",
         diagnostics=diagnostics,
     )
+    recording_sources = _compile_recording_sources(
+        plugin.get("recording_sources"),
+        present="recording_sources" in plugin,
+        role=role,
+        declared_services=frozenset((*services["required"], *services["optional"])),
+        observation_demand=observation_demand,
+        path=f"{path}.recording_sources",
+        diagnostics=diagnostics,
+    )
     control = _compile_control_discovery(
         plugin.get("control"),
         present="control" in plugin,
@@ -2273,12 +2290,94 @@ def validate_plugin_manifest_v2_semantics(
         "control": control,
         "configuration": configuration,
         "observation_demand": observation_demand,
+        "recording_sources": recording_sources,
         "role": role,
         "runtime": runtime,
         "scenario_inputs": scenario_inputs,
         "service_dependencies": services,
         "session_defaults": session_defaults,
     }
+
+
+def _compile_recording_sources(
+    value: Any,
+    *,
+    present: bool,
+    role: str,
+    declared_services: frozenset[str],
+    observation_demand: dict[str, Any] | None,
+    path: str,
+    diagnostics: list[Diagnostic],
+) -> list[str] | None:
+    """Validate explicit ownership of the one globally ordered capture."""
+
+    if not present:
+        return None
+    sources = _validated_unique_strings(value)
+    if sources is None:
+        diagnostics.append(
+            Diagnostic(
+                code="INVALID_PLUGIN_RECORDING_SOURCES",
+                message="recording_sources must be a list of unique public source-service keys",
+                path=path,
+                actual=value,
+                suggestions=tuple(sorted(PLUGIN_RECORDING_SOURCE_SERVICE_KEYS)),
+            )
+        )
+        sources = []
+    elif not sources:
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_RECORDING_SOURCES_EMPTY",
+                message="recording_sources must be non-empty when declared; omit the field otherwise",
+                path=path,
+                actual=value,
+                suggestions=tuple(sorted(PLUGIN_RECORDING_SOURCE_SERVICE_KEYS)),
+            )
+        )
+    unsupported = sorted(set(sources) - PLUGIN_RECORDING_SOURCE_SERVICE_KEYS)
+    if unsupported:
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_RECORDING_SOURCE_UNSUPPORTED",
+                message="recording_sources contains a service that cannot own ordered capture",
+                path=path,
+                actual=unsupported,
+                suggestions=tuple(sorted(PLUGIN_RECORDING_SOURCE_SERVICE_KEYS)),
+            )
+        )
+        sources = sorted(set(sources) - set(unsupported))
+    if role != "data_consumer":
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_RECORDING_SOURCES_ROLE_REQUIRED",
+                message="recording_sources is valid only for a data_consumer Plugin",
+                path=path,
+                actual=role,
+                suggestions=("data_consumer",),
+            )
+        )
+    undeclared = sorted(set(sources) - declared_services)
+    if undeclared:
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_RECORDING_SOURCE_SERVICE_UNDECLARED",
+                message="every recording source must also be declared in services.required or services.optional",
+                path=path,
+                actual=undeclared,
+                suggestions=tuple(sorted(declared_services)),
+            )
+        )
+        sources = sorted(set(sources) - set(undeclared))
+    if "observations" in sources and observation_demand is None:
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_RECORDING_OBSERVATION_DEMAND_REQUIRED",
+                message="the observations recording source requires an observation_demand declaration",
+                path=path,
+            )
+        )
+    return sorted(sources)
 
 
 def _compile_dynamic_binding_policy(
@@ -2701,6 +2800,7 @@ def compile_plugin_semantics(
         "control": compiled["control"],
         "configuration": compiled["configuration"],
         "observation_demand": compiled["observation_demand"],
+        "recording_sources": compiled["recording_sources"],
         "role": compiled["role"],
         "scenario_inputs": compiled["scenario_inputs"],
         "service_dependencies": compiled["service_dependencies"],
@@ -2782,6 +2882,7 @@ def materialize_plugin_requirements(
     scenario_sections: frozenset[str],
     artifacts: dict[str, dict[str, Any]],
     observation_demand: dict[str, Any] | None,
+    recording_sources: list[str] | None,
     config: dict[str, Any],
     path: str,
     diagnostics: list[Diagnostic],
@@ -2863,6 +2964,11 @@ def materialize_plugin_requirements(
         requirements["artifacts"] = copy.deepcopy(artifacts)
     if compiled_observation_demand is not None:
         requirements["observation_demand"] = list(compiled_observation_demand)
+    if recording_sources is not None:
+        effective_recording_sources = sorted(set(recording_sources) & set(requirements["services"]))
+        if "observations" in effective_recording_sources and not compiled_observation_demand:
+            effective_recording_sources.remove("observations")
+        requirements["recording_sources"] = effective_recording_sources
     return requirements
 
 
@@ -3195,6 +3301,7 @@ def compile_plugin_access(
 
 __all__ = (
     "PLUGIN_PUBLIC_SERVICE_KEYS",
+    "PLUGIN_RECORDING_SOURCE_SERVICE_KEYS",
     "apply_plugin_access_limit",
     "compile_plugin_access",
     "compile_plugin_access_limits",

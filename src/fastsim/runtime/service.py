@@ -134,12 +134,14 @@ class ObservationService:
         *,
         replay_history: bool = False,
         from_record_sequence: int | None = None,
+        _filter_keys: frozenset[str] | None = None,
     ) -> ObservationChannelSubscription:
         return self.__hub.subscribe_channels(
             capacity,
             overflow,
             replay_history=replay_history,
             from_record_sequence=from_record_sequence,
+            _filter_keys=_filter_keys,
         )
 
 

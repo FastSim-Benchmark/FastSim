@@ -36,8 +36,8 @@ from .errors import (
 
 OBSERVATION_SCHEMA_VERSION = "fastsim.observation/1"
 OBSERVATION_BARRIER_SCHEMA_VERSION = "fastsim.observation-generation-barrier/v1"
-OBSERVATION_CHANNEL_SCHEMA_VERSION = "fastsim.observation-channel-envelope/v1"
-OBSERVATION_CHANNEL_BARRIER_SCHEMA_VERSION = "fastsim.observation-channel-generation-barrier/v1"
+OBSERVATION_CHANNEL_SCHEMA_VERSION = "fastsim.observation-channel-envelope/v2"
+OBSERVATION_CHANNEL_BARRIER_SCHEMA_VERSION = "fastsim.observation-channel-generation-barrier/v2"
 _FRAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]*$|^none$")
 _FRAME_ROOTS = {"none", "world", "base", "tool", "sensor"}
 _UNITS = {
@@ -476,6 +476,7 @@ class ObservationChannelEnvelope:
     sample: ObservationSample
     schema_version: str = OBSERVATION_CHANNEL_SCHEMA_VERSION
     record_sequence: int | None = None
+    capture_sequence: int | None = None
 
     def __post_init__(self) -> None:
         run_id = _canonical_schema_string(self.run_id, "observation channel run_id")
@@ -530,6 +531,15 @@ class ObservationChannelEnvelope:
             "record_sequence",
             _optional_record_sequence(self.record_sequence, "observation channel record_sequence"),
         )
+        object.__setattr__(
+            self,
+            "capture_sequence",
+            _optional_record_sequence(self.capture_sequence, "observation channel capture_sequence"),
+        )
+        if (self.capture_sequence is None) != (self.record_sequence is None):
+            raise ObservationSchemaError(
+                "observation channel capture_sequence and record_sequence must be present together"
+            )
 
     @property
     def key(self) -> ObservationKey:
@@ -548,6 +558,7 @@ class ObservationChannelGenerationBarrier:
     schema_version: str = OBSERVATION_CHANNEL_BARRIER_SCHEMA_VERSION
     event: str = "generation_barrier"
     record_sequence: int | None = None
+    capture_sequence: int | None = None
 
     def __post_init__(self) -> None:
         run_id = _canonical_schema_string(self.run_id, "channel generation barrier run_id")
@@ -584,6 +595,15 @@ class ObservationChannelGenerationBarrier:
             "record_sequence",
             _optional_record_sequence(self.record_sequence, "channel generation barrier record_sequence"),
         )
+        object.__setattr__(
+            self,
+            "capture_sequence",
+            _optional_record_sequence(self.capture_sequence, "channel generation barrier capture_sequence"),
+        )
+        if (self.capture_sequence is None) != (self.record_sequence is None):
+            raise ObservationSchemaError(
+                "channel generation barrier capture_sequence and record_sequence must be present together"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -742,13 +762,19 @@ class ObservationChannelSubscription:
         capacity: int,
         overflow: SubscriptionOverflowPolicy,
         current_generation: int,
+        filter_keys: frozenset[str] | None = None,
     ):
         if not isinstance(capacity, int) or isinstance(capacity, bool) or capacity <= 0:
             raise ValueError("channel subscription capacity must be a positive integer")
         if type(overflow) is not SubscriptionOverflowPolicy:
             raise TypeError("channel subscription overflow must be SubscriptionOverflowPolicy")
+        if filter_keys is not None and type(filter_keys) is not frozenset:
+            raise TypeError("channel subscription filter_keys must be an exact frozenset or None")
+        if filter_keys is not None and any(type(key) is not str or not key for key in filter_keys):
+            raise TypeError("channel subscription filter_keys must contain exact non-empty strings")
         self._capacity = capacity
         self._overflow = overflow
+        self._filter_keys = filter_keys
         self._items: deque[ObservationChannelStreamItem] = deque()
         self._delivered_generation = current_generation
         self._dropped = 0
@@ -766,6 +792,8 @@ class ObservationChannelSubscription:
             return self._closed
 
     def _publish(self, item: ObservationChannelStreamItem) -> bool:
+        if not self._accepts(item):
+            return True
         disconnect = False
         with self._condition:
             if self._closed:
@@ -816,14 +844,22 @@ class ObservationChannelSubscription:
         return not disconnect
 
     def _bootstrap(self, items: tuple[ObservationChannelStreamItem, ...]) -> None:
+        accepted = tuple(item for item in items if self._accepts(item))
         with self._condition:
             if self._closed or self._items:
                 raise RuntimeError("observation channel subscription cannot be bootstrapped")
-            if len(items) > self._capacity:
+            if len(accepted) > self._capacity:
                 raise RecordingHistoryUnavailableError("observation channel replay exceeds subscription capacity")
-            self._items.extend(items)
-            if items:
+            self._items.extend(accepted)
+            if accepted:
                 self._condition.notify_all()
+
+    def _accepts(self, item: ObservationChannelStreamItem) -> bool:
+        return (
+            isinstance(item, ObservationChannelGenerationBarrier)
+            or self._filter_keys is None
+            or item.sample.key.value in self._filter_keys
+        )
 
     def get(self, timeout: float | None = None) -> ObservationChannelStreamItem:
         timeout = normalize_timeout(timeout, "observation channel subscription timeout")
@@ -904,6 +940,7 @@ class ObservationHub:
         self._rate_policy = rate_policy
         self._once_channels = once
         self._channel_sequence = 0
+        self._channel_capture_sequence = 0
         self._capture_history: deque[ObservationStreamItem] | None = (
             deque(maxlen=history_capacity) if record_sequence_allocator is not None else None
         )
@@ -935,7 +972,7 @@ class ObservationHub:
 
         with self._lock:
             if self._channel_record_sequence_allocator is not None:
-                return self._channel_sequence
+                return self._channel_capture_sequence
             if self._record_sequence_allocator is not None:
                 return self._sequence
             return 0
@@ -1029,17 +1066,20 @@ class ObservationHub:
                     )
                     self._append_capture_history_locked(barrier)
                     self._channel_sequence += 1
+                    capture_sequence = None
+                    channel_record_sequence = None
+                    if self._channel_record_sequence_allocator is not None:
+                        self._channel_capture_sequence += 1
+                        capture_sequence = self._channel_capture_sequence
+                        channel_record_sequence = self._channel_record_sequence_allocator()
                     channel_barrier = ObservationChannelGenerationBarrier(
                         run_id=self._run_id,
                         previous_generation=previous,
                         generation=generation,
                         channel_sequence=self._channel_sequence,
                         captured_monotonic_ns=captured_monotonic_ns,
-                        record_sequence=(
-                            None
-                            if self._channel_record_sequence_allocator is None
-                            else self._channel_record_sequence_allocator()
-                        ),
+                        record_sequence=channel_record_sequence,
+                        capture_sequence=capture_sequence,
                     )
                     self._append_channel_capture_history_locked(channel_barrier)
                 self._generation = generation
@@ -1225,9 +1265,13 @@ class ObservationHub:
             self._append_capture_history_locked(snapshot)
             channel_envelopes: list[ObservationChannelEnvelope] = []
             for key, sample in snapshot.values.items():
-                if self._channel_record_sequence_allocator is not None and key not in self._channel_capture_keys:
-                    continue
                 self._channel_sequence += 1
+                capture_sequence = None
+                channel_record_sequence = None
+                if self._channel_record_sequence_allocator is not None and key in self._channel_capture_keys:
+                    self._channel_capture_sequence += 1
+                    capture_sequence = self._channel_capture_sequence
+                    channel_record_sequence = self._channel_record_sequence_allocator()
                 envelope = ObservationChannelEnvelope(
                     run_id=self._run_id,
                     generation=generation,
@@ -1237,11 +1281,8 @@ class ObservationHub:
                     channel_sequence=self._channel_sequence,
                     captured_monotonic_ns=captured_monotonic_ns,
                     sample=sample,
-                    record_sequence=(
-                        self._channel_record_sequence_allocator()
-                        if self._channel_record_sequence_allocator is not None and key in self._channel_capture_keys
-                        else None
-                    ),
+                    record_sequence=channel_record_sequence,
+                    capture_sequence=capture_sequence,
                 )
                 channel_envelopes.append(envelope)
                 self._append_channel_capture_history_locked(envelope)
@@ -1373,6 +1414,7 @@ class ObservationHub:
         *,
         replay_history: bool = False,
         from_record_sequence: int | None = None,
+        _filter_keys: Iterable[str] | None = None,
     ) -> ObservationChannelSubscription:
         """Subscribe to due channels without changing the legacy snapshot stream."""
 
@@ -1382,13 +1424,19 @@ class ObservationHub:
             raise ValueError("from_record_sequence must be a positive exact integer or None")
         if from_record_sequence is not None and not replay_history:
             raise ValueError("from_record_sequence requires replay_history=True")
+        filter_keys = None if _filter_keys is None else _canonical_channel_set(_filter_keys, "channel filter keys")
         with self._lock:
             if self._closed:
                 raise RuntimeError("observation hub is closed")
             self._channel_subscriptions = {
                 subscription for subscription in self._channel_subscriptions if not subscription.closed
             }
-            subscription = ObservationChannelSubscription(capacity, overflow, self._generation)
+            subscription = ObservationChannelSubscription(
+                capacity,
+                overflow,
+                self._generation,
+                filter_keys,
+            )
             if replay_history:
                 history = self._channel_capture_history
                 if history is None:
@@ -1573,6 +1621,8 @@ def _optional_record_sequence(value: object, label: str) -> int | None:
 
 
 def _canonical_channel_set(values: Iterable[str], label: str) -> frozenset[str]:
+    if isinstance(values, str):
+        raise TypeError(f"{label} must be an iterable of channel strings, not one string")
     try:
         items = tuple(values)
     except TypeError as error:

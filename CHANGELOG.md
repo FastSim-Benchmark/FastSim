@@ -2,6 +2,21 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a10
+
+- Separate live channel delivery from ordered recording. `channel_sequence`
+  orders every due live channel item; optional `capture_sequence` orders only
+  captured items and is the terminal observation fence. The channel envelope
+  and barrier schemas are versioned as `v2`.
+- Continue publishing uncaptured but demanded channels to live subscribers while
+  allocating no global Record sequence and retaining no ordered history for them.
+- Add mixed-consumer regression coverage proving that enabling Record neither
+  changes another consumer's values nor introduces gaps in the capture sequence.
+- Require the sole ordered-capture owner to declare Manifest
+  `recording_sources`; ordinary data consumers no longer allocate a sequencer or
+  capture history. Record and Evaluation can coexist with channel filtering
+  applied before each subscriber queue.
+
 ## 0.1.0a9
 
 - Added an opt-in, independently stamped observation-channel stream while

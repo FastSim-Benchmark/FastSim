@@ -2,6 +2,18 @@
 
 [English](CHANGELOG.md) | 简体中文
 
+## 0.1.0a10
+
+- 将实时通道分发与有序录制拆分：`channel_sequence` 对所有到期实时项排序，可选的
+  `capture_sequence` 只对实际录制项排序，并作为终止观测 Fence。通道 Envelope 与
+  Barrier 契约升级为 `v2`。
+- 未被录制但已 demand 的通道仍会发布给实时订阅者，同时不会分配全局 Record 序号，
+  也不会进入有序录制历史。
+- 增加混合消费者回归，验证启用 Record 不会改变其他消费者收到的值，也不会在录制
+  序号中产生空洞。
+- 唯一的有序捕获所有者必须在 Manifest 中声明 `recording_sources`；普通数据消费者不再
+  分配排序器或录制历史。Record 可与 Evaluation 并存，通道过滤在进入各自订阅队列前完成。
+
 ## 0.1.0a9
 
 - 新增按需启用、逐通道独立时间戳与序号的观测流，同时保留原有快照查询和订阅 API。

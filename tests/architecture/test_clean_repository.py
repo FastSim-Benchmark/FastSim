@@ -24,7 +24,7 @@ FORBIDDEN_INTERNAL_EDGES = {
     "config": {"control", "integrations", "runtime"},
     "control": {"config", "integrations", "plugins"},
     "diagnostics": {"config", "control", "integrations", "plugins", "runtime"},
-    "integrations": {"api", "assets", "config", "diagnostics", "plugins"},
+    "integrations": {"api", "application", "assets", "config", "diagnostics", "plugins"},
     "plan": {"api", "assets", "config", "control", "diagnostics", "integrations", "plugins", "runtime"},
     "plugins": {"integrations"},
     "runtime": {"config", "control", "integrations", "plugins"},

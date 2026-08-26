@@ -6,7 +6,7 @@ import pytest
 
 from fastsim.config import write_config_file
 from fastsim.diagnostics import ConfigCompileError
-from fastsim.plan import CompiledObservationDemand, thaw
+from fastsim.plan import CompiledObservationDemand, content_digest, thaw
 
 
 def _codes(error: ConfigCompileError) -> set[str]:
@@ -94,6 +94,12 @@ def _register_record(component_world) -> None:
                         "streams.cameras.*.quaternion_xyzw",
                     ],
                 },
+                "recording_sources": [
+                    "run.lifecycle",
+                    "observations",
+                    "event.subscribe",
+                    "control.audit",
+                ],
                 "role": "data_consumer",
                 "services": {
                     "optional": ["observations"],
@@ -115,9 +121,7 @@ def _run(plugin: object) -> dict:
         "backend": "mujoco",
         "name": "record-demand",
         "plugins": {"record": plugin},
-        "scenario": {
-            "scene": {"sensors": {"overview": {"use": "sensor://example/overview"}}}
-        },
+        "scenario": {"scene": {"sensors": {"overview": {"use": "sensor://example/overview"}}}},
         "schema": "fastsim/2",
     }
 
@@ -153,6 +157,12 @@ def test_explicit_selectors_materialize_exact_plan_demand(component_world) -> No
         "sensors.overview.camera.rgb",
     ]
     assert plugin["requirements"]["observation_demand"] == expected
+    assert plugin["requirements"]["recording_sources"] == [
+        "control.audit",
+        "event.subscribe",
+        "observations",
+        "run.lifecycle",
+    ]
     assert plugin["requirements"]["observation_channels"] == expected
     assert plugin["access"]["observe"] == expected
     assert "observations" in plugin["access"]["services"]
@@ -182,6 +192,21 @@ def test_all_numeric_expansion_excludes_media_and_is_sorted(component_world) -> 
     )
 
 
+def test_empty_compiled_demand_removes_optional_observation_capture_source(component_world) -> None:
+    _register_camera(component_world)
+    _register_record(component_world)
+    compiled = component_world.compiler().compile_mapping(_run({"use": "plugin://fastsim/record"}))
+
+    record = thaw(compiled.execution_plan.plugins)["record"]
+    assert record["requirements"]["observation_demand"] == []
+    assert "observations" not in record["requirements"]["services"]
+    assert record["requirements"]["recording_sources"] == [
+        "control.audit",
+        "event.subscribe",
+        "run.lifecycle",
+    ]
+
+
 def test_disabled_record_and_legacy_plugin_do_not_create_compiled_demand(component_world) -> None:
     _register_camera(component_world)
     _register_record(component_world)
@@ -205,9 +230,7 @@ def test_disabled_record_and_legacy_plugin_do_not_create_compiled_demand(compone
             }
         },
     )
-    legacy = component_world.compiler().compile_mapping(
-        _run({"use": "plugin://example/legacy-observer"})
-    )
+    legacy = component_world.compiler().compile_mapping(_run({"use": "plugin://example/legacy-observer"}))
     legacy_plugin = thaw(legacy.execution_plan.plugins)["record"]
     assert legacy_plugin["requirements"]["observation_channels"]
     assert "observation_demand" not in legacy_plugin["requirements"]
@@ -222,9 +245,7 @@ def test_unknown_selected_channel_is_rejected(component_world) -> None:
             "config": {
                 "streams": {
                     "observations": {
-                        "include": {
-                            "missing": {"channel": "sensors.overview.camera.missing"}
-                        },
+                        "include": {"missing": {"channel": "sensors.overview.camera.missing"}},
                         "mode": "explicit",
                     }
                 }
@@ -292,6 +313,138 @@ def test_demand_is_narrowed_by_explicit_access(component_world) -> None:
     )
 
 
+def test_recording_sources_are_narrowed_by_author_and_deployment_access(component_world) -> None:
+    _register_camera(component_world)
+    _register_record(component_world)
+    plugin = {
+        "access": {
+            "control": {},
+            "observe": [],
+            "services": [
+                "control.audit",
+                "event.subscribe",
+                "observations",
+                "run.lifecycle",
+                "run.manifest",
+                "run.output",
+            ],
+        },
+        "config": {
+            "streams": {
+                "cameras": {
+                    "overview": {
+                        "intrinsics": "sensors.overview.camera.intrinsics",
+                        "quaternion_xyzw": "sensors.overview.camera.extrinsics.quaternion_xyzw",
+                        "rgb": "sensors.overview.camera.rgb",
+                        "translation": "sensors.overview.camera.extrinsics.translation",
+                    }
+                }
+            }
+        },
+        "use": "plugin://fastsim/record",
+    }
+    authored = component_world.compiler().compile_mapping(_run(plugin))
+    authored_record = thaw(authored.execution_plan.plugins)["record"]
+    assert authored_record["requirements"]["recording_sources"] == [
+        "control.audit",
+        "event.subscribe",
+        "run.lifecycle",
+    ]
+
+    deployment = component_world.compiler(
+        plugin_access_limits={
+            "plugin://fastsim/record": {
+                "control": {},
+                "observe": [],
+                "services": [
+                    "control.audit",
+                    "event.subscribe",
+                    "run.lifecycle",
+                    "run.manifest",
+                    "run.output",
+                ],
+            }
+        }
+    ).compile_mapping(
+        _run(
+            {
+                "config": plugin["config"],
+                "use": "plugin://fastsim/record",
+            }
+        )
+    )
+    deployment_record = thaw(deployment.execution_plan.plugins)["record"]
+    assert deployment_record["requirements"]["recording_sources"] == [
+        "control.audit",
+        "event.subscribe",
+        "run.lifecycle",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("role", "sources", "services", "observation_demand", "expected"),
+    [
+        (
+            "data_consumer",
+            [],
+            {"optional": [], "required": []},
+            None,
+            "PLUGIN_RECORDING_SOURCES_EMPTY",
+        ),
+        (
+            "extension",
+            ["run.lifecycle"],
+            {"optional": ["run.lifecycle"], "required": []},
+            None,
+            "PLUGIN_RECORDING_SOURCES_ROLE_REQUIRED",
+        ),
+        (
+            "data_consumer",
+            ["run.output"],
+            {"optional": ["run.output"], "required": []},
+            None,
+            "PLUGIN_RECORDING_SOURCE_UNSUPPORTED",
+        ),
+        (
+            "data_consumer",
+            ["run.lifecycle"],
+            {"optional": [], "required": []},
+            None,
+            "PLUGIN_RECORDING_SOURCE_SERVICE_UNDECLARED",
+        ),
+        (
+            "data_consumer",
+            ["observations"],
+            {"optional": ["observations"], "required": []},
+            None,
+            "PLUGIN_RECORDING_OBSERVATION_DEMAND_REQUIRED",
+        ),
+    ],
+)
+def test_recording_source_manifest_diagnostics_are_specific(
+    component_world,
+    role: str,
+    sources: list[str],
+    services: dict[str, list[str]],
+    observation_demand: dict | None,
+    expected: str,
+) -> None:
+    plugin = {
+        "recording_sources": sources,
+        "role": role,
+        "services": services,
+    }
+    if observation_demand is not None:
+        plugin["observation_demand"] = observation_demand
+    with pytest.raises(ConfigCompileError) as caught:
+        component_world.register(
+            f"plugin://example/invalid-recording-{expected.lower().replace('_', '-')}",
+            "plugin",
+            semantics={"plugin": plugin},
+        )
+    assert expected in _codes(caught.value)
+
+
 def test_observation_demand_roundtrips_through_verified_lock(component_world, tmp_path) -> None:
     _register_camera(component_world)
     _register_record(component_world)
@@ -314,4 +467,32 @@ def test_observation_demand_roundtrips_through_verified_lock(component_world, tm
     assert verification.valid, verification.problems
     assert CompiledObservationDemand.from_plan(locked.execution_plan) == (
         CompiledObservationDemand.from_plan(compiled.execution_plan)
+    )
+
+
+def test_recomputed_lock_cannot_forge_recording_source_ownership(component_world, tmp_path) -> None:
+    _register_camera(component_world)
+    _register_record(component_world)
+    compiled = component_world.compiler().compile_mapping(
+        _run(
+            {
+                "config": {"streams": {"observations": {"mode": "all_numeric"}}},
+                "use": "plugin://fastsim/record",
+            }
+        )
+    )
+    lock = compiled.lock_dict()
+    lock["plan"]["plugins"]["record"]["requirements"]["recording_sources"].append("run.output")
+    lock["plan"]["plugins"]["record"]["requirements"]["recording_sources"].sort()
+    plan_without_digest = copy.deepcopy(lock["plan"])
+    plan_without_digest.pop("digest")
+    lock["plan"]["digest"] = content_digest(plan_without_digest)
+    lock["lock_digest"] = content_digest({"plan": lock["plan"], "resource_locations": lock["resource_locations"]})
+    path = write_config_file(tmp_path / "forged-recording.lock.yaml", lock)
+
+    verification = component_world.compiler().verify_lock(path)
+    assert not verification.valid
+    assert any(
+        "recording_sources must equal the authorized locked Manifest declaration" in problem
+        for problem in verification.problems
     )

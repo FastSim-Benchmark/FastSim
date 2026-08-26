@@ -24,6 +24,7 @@ from fastsim.control import (
     TerminalPolicy,
 )
 from fastsim.plan import ExecutionPlan
+from fastsim.plan._recording_capture import recording_capture_owner
 from fastsim.runtime import (
     RecordingCaptureContext,
     RecordingSource,
@@ -187,6 +188,17 @@ def compose_unirobosim_runtime(
         raise TypeError("recording_capture must be an exact RecordingCaptureContext or None")
     if recording_capture is not None and recording_capture.run_id != run_id:
         raise ValueError("recording_capture and runtime must share run_id")
+    capture_owner = recording_capture_owner(plan)
+    if capture_owner is None and recording_capture is not None:
+        raise ValueError("recording_capture requires one explicit ExecutionPlan capture owner")
+    if capture_owner is not None and recording_capture is None:
+        raise ValueError("ExecutionPlan capture owner requires a composition-owned recording_capture")
+    if (
+        capture_owner is not None
+        and recording_capture is not None
+        and recording_capture.selected_sources != frozenset(RecordingSource(source) for source in capture_owner.sources)
+    ):
+        raise ValueError("recording_capture selected_sources do not match the locked capture owner")
 
     return _compose_unirobosim_runtime(
         plan,
@@ -302,36 +314,12 @@ def _compose_unirobosim_runtime(
 
 
 def _recording_observation_demand(plan: ExecutionPlan) -> tuple[str, ...]:
-    """Return one exact data-consumer demand or fail closed on ambiguous capture."""
+    """Return only the explicit capture owner's authorized channel demand."""
 
-    consumers: list[tuple[str, tuple[str, ...]]] = []
-    for instance, record in plan.plugins.items():
-        if not isinstance(record, Mapping) or record.get("role") != "data_consumer":
-            continue
-        access = record.get("access")
-        requirements = record.get("requirements")
-        if not isinstance(access, Mapping) or not isinstance(requirements, Mapping):
-            raise ValueError(f"compiled plugin {instance!r} has malformed recording requirements")
-        services = access.get("services")
-        if not isinstance(services, tuple) or "observations" not in services:
-            continue
-        demand = requirements.get("observation_demand")
-        if demand is None:
-            consumers.append((instance, ()))
-            continue
-        if not isinstance(demand, tuple) or any(type(channel) is not str for channel in demand):
-            raise ValueError(f"compiled plugin {instance!r} has malformed observation demand")
-        allowed = access.get("observe")
-        if not isinstance(allowed, tuple) or any(type(channel) is not str for channel in allowed):
-            raise ValueError(f"compiled plugin {instance!r} has malformed observation access")
-        consumers.append((instance, tuple(sorted(set(demand) & set(allowed)))))
-    if any(demand for _, demand in consumers) and len(consumers) != 1:
-        names = ", ".join(instance for instance, _ in consumers)
-        raise ValueError(
-            "ordered per-channel observation capture requires exactly one observations data_consumer; "
-            f"configured: {names}"
-        )
-    return consumers[0][1] if len(consumers) == 1 else ()
+    owner = recording_capture_owner(plan)
+    if owner is None or RecordingSource.OBSERVATION.value not in owner.sources:
+        return ()
+    return owner.observation_demand
 
 
 def _plan_requests_control_audit(plan: ExecutionPlan) -> bool:

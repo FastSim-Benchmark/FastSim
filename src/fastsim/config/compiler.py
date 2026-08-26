@@ -65,6 +65,7 @@ from .config_components import (
 )
 from .ingress import _detach_config_source, _resolve_config_path
 from .plugin_contract import (
+    PLUGIN_RECORDING_SOURCE_SERVICE_KEYS,
     apply_plugin_access_limit,
     compile_plugin_access,
     compile_plugin_access_limits,
@@ -2013,6 +2014,7 @@ class ConfigCompiler:
                 scenario_sections=scenario_sections,
                 artifacts=artifacts,
                 observation_demand=semantics["observation_demand"],
+                recording_sources=semantics["recording_sources"],
                 config=config,
                 path=path,
                 diagnostics=diagnostics,
@@ -2044,6 +2046,10 @@ class ConfigCompiler:
                 access_defaults["services"] = [
                     service for service in access_defaults["services"] if service != "observations"
                 ]
+            if "recording_sources" in requirements:
+                requirements["recording_sources"] = sorted(
+                    set(requirements["recording_sources"]) & set(requirements["services"])
+                )
             missing_required_after_policy = sorted(
                 set(semantics["service_dependencies"]["required"]) - set(requirements["services"])
             )
@@ -2096,6 +2102,14 @@ class ConfigCompiler:
                 path=path,
                 diagnostics=diagnostics,
             )
+            if "recording_sources" in requirements:
+                recording_sources = sorted(set(requirements["recording_sources"]) & set(access["services"]))
+                if "observations" in recording_sources:
+                    demand = requirements.get("observation_demand")
+                    effective_demand = set(demand) & set(access["observe"]) if isinstance(demand, list) else set()
+                    if not effective_demand:
+                        recording_sources.remove("observations")
+                requirements["recording_sources"] = recording_sources
             for service in sorted(
                 (set(semantics["service_dependencies"]["required"]) & set(requirements["services"]))
                 - set(access["services"])
@@ -2231,8 +2245,7 @@ class ConfigCompiler:
                     Diagnostic(
                         code="PLUGIN_PRESET_ADVANCED_CONFIG_CONFLICT",
                         message=(
-                            "preset mode accepts only preset and params; "
-                            "use explicit component composition instead"
+                            "preset mode accepts only preset and params; use explicit component composition instead"
                         ),
                         path=f"{path}.config.{field}",
                     )
@@ -4874,8 +4887,7 @@ def _articulation_drive_profile_is_canonical(actual: Any, canonical: Any) -> boo
         )
     if type(actual) is list:
         return len(actual) == len(canonical) and all(
-            _articulation_drive_profile_is_canonical(left, right)
-            for left, right in zip(actual, canonical, strict=True)
+            _articulation_drive_profile_is_canonical(left, right) for left, right in zip(actual, canonical, strict=True)
         )
     return bool(actual == canonical)
 
@@ -5212,6 +5224,7 @@ def _validate_execution_plan_structure(plan: dict[str, Any], problems: list[str]
 
     plugins = plan.get("plugins")
     if isinstance(plugins, dict):
+        capture_owners: list[str] = []
         for name, plugin in sorted(plugins.items(), key=lambda item: str(item[0])):
             path = f"lock.plan.plugins.{name}"
             if not isinstance(name, str) or _IDENTIFIER_RE.fullmatch(name) is None:
@@ -5220,6 +5233,14 @@ def _validate_execution_plan_structure(plan: dict[str, Any], problems: list[str]
                 problems.append(f"{path} must be a mapping")
                 continue
             _validate_plan_plugin_structure(plugin, path, component_index, scenario, problems)
+            requirements = plugin.get("requirements")
+            recording_sources = requirements.get("recording_sources") if isinstance(requirements, dict) else None
+            if isinstance(recording_sources, list) and recording_sources:
+                capture_owners.append(str(name))
+        if len(capture_owners) > 1:
+            problems.append(
+                "lock.plan.plugins declares more than one ordered recording capture owner: " + ", ".join(capture_owners)
+            )
 
 
 def _validate_plan_provenance(
@@ -6184,6 +6205,37 @@ def _normalized_locked_plugin_scenario_inputs(component: Any) -> dict[str, str] 
     return None if diagnostics else result
 
 
+def _normalized_locked_plugin_recording_sources(
+    component: Any,
+) -> tuple[bool, list[str]] | None:
+    semantics = component.get("semantics") if isinstance(component, dict) else None
+    plugin_semantics = semantics.get("plugin") if isinstance(semantics, dict) else None
+    if not isinstance(plugin_semantics, dict):
+        return None
+    if "recording_sources" not in plugin_semantics:
+        return False, []
+    raw = plugin_semantics.get("recording_sources")
+    if (
+        not isinstance(raw, list)
+        or any(type(source) is not str for source in raw)
+        or not raw
+        or len(raw) != len(set(raw))
+        or not set(raw) <= PLUGIN_RECORDING_SOURCE_SERVICE_KEYS
+        or plugin_semantics.get("role") != "data_consumer"
+    ):
+        return None
+    services = plugin_semantics.get("services")
+    if not isinstance(services, dict):
+        return None
+    required = services.get("required")
+    optional = services.get("optional")
+    if not isinstance(required, list) or not isinstance(optional, list):
+        return None
+    if not set(raw) <= set(required) | set(optional):
+        return None
+    return True, sorted(raw)
+
+
 def _select_locked_config_values(config: dict[str, Any], selector: str) -> dict[tuple[str, ...], tuple[Any, str]]:
     parts = selector.split(".")
     selected: dict[tuple[str, ...], tuple[Any, str]] = {}
@@ -6754,9 +6806,7 @@ def _validate_locked_scene_entity(
             config_diagnostics,
             component=component_identity if isinstance(component_identity, str) else "<locked-component>",
         )
-        problems.extend(
-            f"{item.code} [{item.path}]: {item.message}" for item in config_diagnostics
-        )
+        problems.extend(f"{item.code} [{item.path}]: {item.message}" for item in config_diagnostics)
         profile_diagnostics: list[Diagnostic] = []
         canonical_profile = _compile_articulation_drive_profile(
             params,
@@ -6768,9 +6818,7 @@ def _validate_locked_scene_entity(
             path=f"{path}.params",
             diagnostics=profile_diagnostics,
         )
-        problems.extend(
-            f"{item.code} [{item.path}]: {item.message}" for item in profile_diagnostics
-        )
+        problems.extend(f"{item.code} [{item.path}]: {item.message}" for item in profile_diagnostics)
         authored_profile = params.get(_ARTICULATION_DRIVE_PARAM)
         if canonical_profile is not None and not _articulation_drive_profile_is_canonical(
             authored_profile,
@@ -7109,6 +7157,7 @@ def _validate_plan_plugin_structure(
         elif locked_inputs is not None:
             problems.append(f"{path}.requirements.scenario_inputs must be absent when the Plugin Manifest omits it")
         _validate_locked_required_scenario_inputs(plugin, scenario, path, problems)
+        _validate_locked_plugin_recording_sources(plugin, resolved, path, problems)
 
 
 def _validate_plan_plugin_configuration(
@@ -7143,9 +7192,7 @@ def _validate_plan_plugin_configuration(
         return
     _validate_exact_lock_fields(value, _PLUGIN_CONFIGURATION_LOCK_FIELDS, f"{path}.configuration", problems)
     if value.get("schema") != PLUGIN_CONFIGURATION_LOCK_SCHEMA:
-        problems.append(
-            f"{path}.configuration.schema must equal {PLUGIN_CONFIGURATION_LOCK_SCHEMA!r}"
-        )
+        problems.append(f"{path}.configuration.schema must equal {PLUGIN_CONFIGURATION_LOCK_SCHEMA!r}")
 
     preset = value.get("preset")
     if preset is not None:
@@ -7166,10 +7213,14 @@ def _validate_plan_plugin_configuration(
             )
             problems.extend(f"{item.code}: {item.path}: {item.message}" for item in compiled_diagnostics)
             host = plugin.get("component")
-            expected_host = {
-                "identity": host.get("identity"),
-                "version": host.get("version"),
-            } if isinstance(host, dict) else {}
+            expected_host = (
+                {
+                    "identity": host.get("identity"),
+                    "version": host.get("version"),
+                }
+                if isinstance(host, dict)
+                else {}
+            )
             if compiled.get("host") != expected_host:
                 problems.append(f"{path}.configuration.preset is locked to a different Plugin Host release")
 
@@ -7314,7 +7365,13 @@ def _validate_plan_plugin_requirements(value: Any, path: str, problems: list[str
     if not isinstance(value, dict):
         return
     required_fields = {"bindings", "control_groups", "observation_channels", "services"}
-    allowed_fields = {*required_fields, "artifacts", "observation_demand", "scenario_inputs"}
+    allowed_fields = {
+        *required_fields,
+        "artifacts",
+        "observation_demand",
+        "recording_sources",
+        "scenario_inputs",
+    }
     for field in sorted(required_fields - set(value), key=str):
         problems.append(f"{path} is missing required field {field!r}")
     for field in sorted(set(value) - allowed_fields, key=str):
@@ -7322,8 +7379,10 @@ def _validate_plan_plugin_requirements(value: Any, path: str, problems: list[str
     for field in ("bindings", "control_groups"):
         if not isinstance(value.get(field), dict):
             problems.append(f"{path}.{field} must be a mapping")
-    for field in ("observation_channels", "observation_demand", "services"):
+    for field in ("observation_channels", "observation_demand", "recording_sources", "services"):
         if field == "observation_demand" and field not in value:
+            continue
+        if field == "recording_sources" and field not in value:
             continue
         _validate_lock_string_list(value.get(field), f"{path}.{field}", problems)
     control_groups = value.get("control_groups")
@@ -7400,6 +7459,51 @@ def _validate_plan_plugin_requirements(value: Any, path: str, problems: list[str
                     "none",
                 }:
                     problems.append(f"{path}.scenario_inputs.{section} must equal 'required', 'optional', or 'none'")
+
+
+def _validate_locked_plugin_recording_sources(
+    plugin: dict[str, Any],
+    component: dict[str, Any] | None,
+    path: str,
+    problems: list[str],
+) -> None:
+    declaration = _normalized_locked_plugin_recording_sources(component)
+    if declaration is None:
+        problems.append(f"{path}.requirements.recording_sources cannot be derived from locked Plugin semantics")
+        return
+    present, declared = declaration
+    requirements = plugin.get("requirements")
+    access = plugin.get("access")
+    if not isinstance(requirements, dict) or not isinstance(access, dict):
+        return
+    locked = requirements.get("recording_sources")
+    if not present:
+        if locked is not None:
+            problems.append(f"{path}.requirements.recording_sources must be absent when the Plugin Manifest omits it")
+        return
+    if not isinstance(locked, list):
+        problems.append(f"{path}.requirements.recording_sources must be a list")
+        return
+    requirement_services = requirements.get("services")
+    access_services = access.get("services")
+    if not isinstance(requirement_services, list) or not isinstance(access_services, list):
+        return
+    expected = sorted(set(declared) & set(requirement_services) & set(access_services))
+    demand = requirements.get("observation_demand")
+    observe = access.get("observe")
+    authorized_observation_demand = (
+        set(demand) & set(observe) if isinstance(demand, list) and isinstance(observe, list) else set()
+    )
+    if "observations" in expected and not authorized_observation_demand:
+        expected.remove("observations")
+    if locked != expected:
+        problems.append(f"{path}.requirements.recording_sources must equal the authorized locked Manifest declaration")
+    if locked and plugin.get("role") != "data_consumer":
+        problems.append(f"{path}.requirements.recording_sources requires role data_consumer")
+    if "observations" in locked and not authorized_observation_demand:
+        problems.append(
+            f"{path}.requirements.recording_sources observations requires non-empty authorized observation_demand"
+        )
 
 
 def _validate_locked_required_scenario_inputs(

@@ -786,6 +786,7 @@ class _ObservationGrant:
                     overflow,
                     replay_history=replay_history,
                     from_record_sequence=from_record_sequence,
+                    _filter_keys=self._allowed,
                 ),
                 self._token,
                 self,
