@@ -18,6 +18,7 @@ import {
   artifactApiPath,
   artifactByteRanges,
   artifactGenerationHeaders,
+  activeRunResponseCurrent,
   appliedControlBatchItems,
   appliedJointCommandSamples,
   axisEditorValidation,
@@ -31,6 +32,7 @@ import {
   connectionHealthPresentation,
   connectionProblemPresentation,
   computePerformance,
+  controlSupportPresentation,
   directRequestOptions,
   disconnectDirectTransport,
   discoverCameraEntities,
@@ -64,6 +66,7 @@ import {
   realtimeGenerationChange,
   realtimeRunScopeGeneration,
   resetRunScopedRealtimeStreams,
+  runDiscoveryRequiresInvalidation,
   requestDeadlineMs,
   requireActiveSlotGeneration,
   runMutationHeaders,
@@ -914,6 +917,35 @@ test("Run replacement and closing-to-idle transitions invalidate every old per-R
   ), false);
 });
 
+test("dynamic Run discovery is generation-fenced and control support has one stable authority", () => {
+  const idle = { slotState: "idle", generation: 0 };
+  const launching = { slotState: "launching", generation: 1 };
+  const activeOne = { slotState: "active", generation: 1 };
+  const activeTwo = { slotState: "active", generation: 2 };
+  assert.equal(runDiscoveryRequiresInvalidation(null, idle), true);
+  assert.equal(runDiscoveryRequiresInvalidation(idle, launching), true);
+  assert.equal(runDiscoveryRequiresInvalidation(launching, activeOne), false);
+  assert.equal(runDiscoveryRequiresInvalidation(activeOne, activeTwo), true);
+
+  assert.equal(activeRunResponseCurrent(activeOne, 1), true);
+  assert.equal(activeRunResponseCurrent(activeOne, 0), false);
+  assert.equal(activeRunResponseCurrent(activeOne, 2), false);
+  assert.equal(activeRunResponseCurrent({ slotState: "closing", generation: 1 }, 1), false);
+
+  assert.deepEqual(controlSupportPresentation(null, 0, 1), {
+    label: "Discovering", kind: "neutral", supported: false, resolved: false,
+  });
+  assert.deepEqual(controlSupportPresentation({ writes: { control: true } }, 1, 1), {
+    label: "Supported", kind: "online", supported: true, resolved: true,
+  });
+  assert.deepEqual(controlSupportPresentation({ writes: { control: false } }, 1, 1), {
+    label: "Unsupported", kind: "warning", supported: false, resolved: true,
+  });
+  assert.deepEqual(controlSupportPresentation({ writes: { control: true } }, 1, 2), {
+    label: "Discovering", kind: "neutral", supported: false, resolved: false,
+  });
+});
+
 test("builds exact server-path launch payload and rejects traversal or unauthorized roots", () => {
   assert.deepEqual(
     buildServerPathLaunchRequest(
@@ -1271,15 +1303,24 @@ test("extracts a coherent clock and computes observed FPS and real-time factor",
 
 test("normalizes real object poses and robot or articulation joints", () => {
   const rows = normalizeScene(
-    { entities: [{ entity_id: "objects.cube", kind: "rigid_body" }, { entity_id: "robots.arm", kind: "robot" }] },
+    {
+      entities: [
+        { entity_id: "objects.red_cube", authored_name: "red_cube", kind: "rigid_body" },
+        { entity_id: "robots.arm", authored_name: "arm", kind: "robot" },
+      ],
+      articulations: [{
+        entity_id: "robots.arm",
+        joints: [{ joint_id: "joint.778d0b", authored_name: "shoulder_pan" }],
+      }],
+    },
     { state: {
       entity_states: [
-        { entity_id: "objects.cube", pose: { xyz_m: [1, 2, 3] } },
+        { entity_id: "objects.red_cube", pose: { xyz_m: [1, 2, 3] } },
         { entity_id: "robots.arm", pose: { xyz_m: [0, 0, 0] } },
       ],
       articulation_states: [{
         entity_id: "robots.arm",
-        joint_ids: ["joint_1"],
+        joint_ids: ["joint.778d0b"],
         positions: [0.25],
         velocities: [0],
         position_units: ["rad"],
@@ -1287,9 +1328,35 @@ test("normalizes real object poses and robot or articulation joints", () => {
       }],
     } },
   );
-  assert.equal(rows[0].entityId, "objects.cube");
+  assert.equal(rows[0].entityId, "objects.red_cube");
+  assert.equal(rows[0].displayName, "red_cube");
   assert.deepEqual(rows[0].pose.xyz_m, [1, 2, 3]);
+  assert.equal(rows[1].displayName, "arm");
+  assert.deepEqual(rows[1].joints, [{ jointId: "joint.778d0b", displayName: "shoulder_pan" }]);
   assert.equal(rows[1].articulation.positions[0], 0.25);
+});
+
+test("scene display names fall back to concise leaves while retaining canonical identities", () => {
+  const rows = normalizeScene({}, { state: {
+    entity_states: [{ entity_id: "objects.red_cube", pose: null }],
+    articulation_states: [{
+      entity_id: "robots.arm",
+      joint_ids: ["joint.internal.shoulder_7c91"],
+      positions: [0],
+    }],
+  } });
+  assert.equal(rows[0].displayName, "red_cube");
+  assert.equal(rows[0].entityId, "objects.red_cube");
+  assert.equal(rows[1].displayName, "arm");
+  assert.deepEqual(rows[1].joints, [{
+    jointId: "joint.internal.shoulder_7c91",
+    displayName: "shoulder_7c91",
+  }]);
+
+  const source = readFileSync(new URL("../static/app.mjs", import.meta.url), "utf8");
+  assert.match(source, /Canonical entity ID:/);
+  assert.match(source, /Canonical joint ID:/);
+  assert.doesNotMatch(source, /kind\.textContent\s*=\s*row\.kind/);
 });
 
 test("scene groups place populated entity types first and keep empty groups compact at the end", () => {

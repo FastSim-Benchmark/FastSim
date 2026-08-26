@@ -331,7 +331,7 @@ class FakePeer {
   close() { this.closed = true; }
 }
 
-test("media serializes camera reconfiguration and maps multiple tracks without event streams", async () => {
+test("media serializes camera reconfiguration and isolates tracks from a shared event stream", async () => {
   const signals = [];
   const peers = [];
   const tracks = [];
@@ -398,9 +398,15 @@ test("media serializes camera reconfiguration and maps multiple tracks without e
     assert.equal(configure.cameras.length, 2);
 
     const videoTrack = { addEventListener() {}, stop() {} };
-    peers[0].emit("track", { track: videoTrack, streams: [], transceiver: { mid: "0" } });
+    const wrongSharedStream = { tracks: [{ id: "wrong-first-track" }, videoTrack] };
+    peers[0].emit("track", {
+      track: videoTrack,
+      streams: [wrongSharedStream],
+      transceiver: { mid: "0" },
+    });
     assert.equal(tracks[0].entityId, "sensors.overview");
     assert.deepEqual(tracks[0].stream.tracks, [videoTrack]);
+    assert.notEqual(tracks[0].stream, wrongSharedStream);
 
     await media.handleSignal({
       schema: MEDIA_SIGNAL_SCHEMA,
@@ -414,6 +420,18 @@ test("media serializes camera reconfiguration and maps multiple tracks without e
         { entity_id: "sensors.side", mid: "1", track_id: "track-side", width: 1280, height: 720, max_fps: 24 },
       ],
     });
+    const overviewTrack = { id: "overview", addEventListener() {}, stop() {} };
+    const sideTrack = { id: "side", addEventListener() {}, stop() {} };
+    const sharedStream = { tracks: [overviewTrack, sideTrack] };
+    peers[0].emit("track", { track: overviewTrack, streams: [sharedStream], transceiver: { mid: "0" } });
+    peers[0].emit("track", { track: sideTrack, streams: [sharedStream], transceiver: { mid: "1" } });
+    assert.equal(tracks.at(-2).entityId, "sensors.overview");
+    assert.equal(tracks.at(-1).entityId, "sensors.side");
+    assert.deepEqual(tracks.at(-2).stream.tracks, [overviewTrack]);
+    assert.deepEqual(tracks.at(-1).stream.tracks, [sideTrack]);
+    assert.notEqual(tracks.at(-2).stream, tracks.at(-1).stream);
+    assert.notEqual(tracks.at(-2).stream, sharedStream);
+    assert.notEqual(tracks.at(-1).stream, sharedStream);
     peers[0].emit("icecandidate", { candidate: { toJSON: () => ({ candidate: "candidate:1" }) } });
     const outboundIce = signals.at(-1);
     assert.equal(outboundIce.type, "media.ice");

@@ -737,9 +737,13 @@ export class RealtimeMediaClient {
         return;
       }
       event.track.addEventListener?.("ended", () => this.onTrackEnded(descriptor.entityId));
-      const stream = event.streams?.[0] ?? (
-        typeof globalThis.MediaStream === "function" ? new globalThis.MediaStream([event.track]) : null
-      );
+      // aiortc may place every outbound video track in one shared WebRTC stream.
+      // Binding that shared stream to multiple <video> elements makes each tile
+      // render the stream's first video track.  Keep the transport track-to-camera
+      // descriptor as the authority and expose one stream per received track.
+      const stream = typeof globalThis.MediaStream === "function"
+        ? new globalThis.MediaStream([event.track])
+        : null;
       this.onTrack(descriptor.entityId, event.track, stream, descriptor);
     });
     peer.addEventListener("datachannel", (event) => {

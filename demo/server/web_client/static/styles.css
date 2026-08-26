@@ -443,14 +443,13 @@ label > span { display: flex; align-items: center; gap: 5px; }
 .scene-group-count { color: #a5adb5; font: 11.5px/1 "DejaVu Sans Mono", Consolas, monospace; font-variant-numeric: tabular-nums; }
 .scene-group-table { overflow-x: auto; border-top: 1px solid var(--border); }
 .scene-entity-identity { display: grid; gap: 2px; }
-.scene-entity-kind { color: #8fa4b4; font-size: 10.5px; line-height: 14px; text-transform: uppercase; }
-.scene-entity-identity code { color: #d9e1e7; }
-.scene-group[data-group="robots"] .scene-entity-kind { color: #78add4; }
-.scene-group[data-group="objects"] .scene-entity-kind { color: #78bd9e; }
-.scene-group[data-group="articulations"] .scene-entity-kind { color: #d0a768; }
-.scene-group[data-group="sensors"] .scene-entity-kind { color: #b394cd; }
-.scene-group[data-group="environment"] .scene-entity-kind { color: #78b8bd; }
-.scene-group[data-group="lights"] .scene-entity-kind { color: #d1bd70; }
+.scene-entity-name { color: #d9e1e7; font-weight: 600; }
+.scene-group[data-group="robots"] .scene-entity-name { color: #82b7dd; }
+.scene-group[data-group="objects"] .scene-entity-name { color: #82c8a8; }
+.scene-group[data-group="articulations"] .scene-entity-name { color: #d8b371; }
+.scene-group[data-group="sensors"] .scene-entity-name { color: #bca0d5; }
+.scene-group[data-group="environment"] .scene-entity-name { color: #81c2c7; }
+.scene-group[data-group="lights"] .scene-entity-name { color: #dac676; }
 .scene-vector { display: flex; min-width: max-content; flex-wrap: wrap; gap: 3px 7px; }
 .scene-axis { display: inline-flex; align-items: baseline; gap: 3px; }
 .scene-axis-label { font-size: 10px; font-weight: 700; }

@@ -537,6 +537,35 @@ export function launchTransitionRequiresRunReset(previousStatus, nextStatus) {
   return generationReplaced || runDeparted;
 }
 
+export function runDiscoveryRequiresInvalidation(previousStatus, nextStatus) {
+  if (!nextStatus) return false;
+  if (!previousStatus) return true;
+  return previousStatus.generation !== nextStatus.generation || (
+    nextStatus.slotState === "launching" && previousStatus.slotState !== "launching"
+  );
+}
+
+export function activeRunResponseCurrent(status, expectedGeneration) {
+  return status?.slotState === "active" && Number.isSafeInteger(expectedGeneration) &&
+    expectedGeneration > 0 && status.generation === expectedGeneration;
+}
+
+export function controlSupportPresentation(capabilities, capabilityGeneration, activeGeneration) {
+  if (!Number.isSafeInteger(activeGeneration) || activeGeneration <= 0) {
+    return Object.freeze({ label: "Waiting", kind: "neutral", supported: false, resolved: false });
+  }
+  if (capabilities === null || capabilityGeneration !== activeGeneration) {
+    return Object.freeze({ label: "Discovering", kind: "neutral", supported: false, resolved: false });
+  }
+  const supported = capabilities?.writes?.control === true;
+  return Object.freeze({
+    label: supported ? "Supported" : "Unsupported",
+    kind: supported ? "online" : "warning",
+    supported,
+    resolved: true,
+  });
+}
+
 export function normalizeRelativeConfigPath(rawPath, formats = [...CONFIG_FILE_FORMATS]) {
   if (
     typeof rawPath !== "string" || rawPath.length === 0 ||
@@ -750,15 +779,42 @@ export function normalizeScene(catalogPayload, statePayload) {
   const catalog = catalogPayload ?? {};
   const state = statePayload?.state ?? statePayload ?? {};
   const descriptors = new Map((catalog.entities ?? []).map((item) => [item.entity_id, item]));
+  const articulationDescriptors = new Map(
+    (catalog.articulations ?? []).map((item) => [item.entity_id, item]),
+  );
   const poses = new Map((state.entity_states ?? []).map((item) => [item.entity_id, item.pose]));
   const articulations = new Map((state.articulation_states ?? []).map((item) => [item.entity_id, item]));
   const identifiers = new Set([...descriptors.keys(), ...poses.keys(), ...articulations.keys()]);
-  return [...identifiers].sort().map((entityId) => ({
-    entityId,
-    kind: descriptors.get(entityId)?.kind ?? entityId.split(".", 1)[0] ?? "entity",
-    pose: poses.get(entityId) ?? null,
-    articulation: articulations.get(entityId) ?? null,
-  }));
+  return [...identifiers].sort().map((entityId) => {
+    const descriptor = descriptors.get(entityId);
+    const articulation = articulations.get(entityId) ?? null;
+    const jointDescriptors = new Map(
+      (articulationDescriptors.get(entityId)?.joints ?? []).map((joint) => [joint.joint_id, joint]),
+    );
+    const authoredName = typeof descriptor?.authored_name === "string"
+      ? descriptor.authored_name.trim()
+      : "";
+    const fallbackName = String(entityId).split(/[./]/).filter(Boolean).at(-1) ?? String(entityId);
+    return {
+      entityId,
+      displayName: authoredName && authoredName !== entityId ? authoredName : fallbackName,
+      kind: descriptor?.kind ?? entityId.split(".", 1)[0] ?? "entity",
+      pose: poses.get(entityId) ?? null,
+      articulation,
+      joints: (articulation?.joint_ids ?? []).map((jointId) => {
+        const jointDescriptor = jointDescriptors.get(jointId);
+        const jointAuthoredName = typeof jointDescriptor?.authored_name === "string"
+          ? jointDescriptor.authored_name.trim()
+          : "";
+        return {
+          jointId,
+          displayName: jointAuthoredName && jointAuthoredName !== jointId
+            ? jointAuthoredName
+            : String(jointId).split(/[./:]/).filter(Boolean).at(-1) ?? String(jointId),
+        };
+      }),
+    };
+  });
 }
 
 const SCENE_GROUP_DEFINITIONS = Object.freeze([
@@ -1459,7 +1515,10 @@ const runtime = {
   applicationOpened: false,
   lifecycle: "cold",
   allowedLifecycleActions: null,
+  transportCapabilities: null,
   capabilities: null,
+  capabilitiesGeneration: 0,
+  capabilitiesRequest: null,
   transportDiscovery: null,
   transportPlan: null,
   realtimeSession: null,
@@ -1475,6 +1534,8 @@ const runtime = {
   webRtcStreams: new Map(),
   clientId: null,
   targets: [],
+  targetsGeneration: 0,
+  targetsRequest: null,
   sceneCatalog: null,
   sceneState: null,
   scenarioScene: null,
@@ -1564,6 +1625,36 @@ function dataPlaneRuntimeSnapshot() {
     lifecycle: runtime.lifecycle,
     lifecycleBlocked: runtime.lifecycleDataGate.blocked,
   };
+}
+
+function activeRunGeneration() {
+  const status = runtime.launchStatus;
+  return activeRunResponseCurrent(status, status?.generation) ? status.generation : 0;
+}
+
+function renderControlSupport() {
+  const presentation = controlSupportPresentation(
+    runtime.capabilities,
+    runtime.capabilitiesGeneration,
+    activeRunGeneration(),
+  );
+  badge(byId("controlSupport"), presentation.label, presentation.kind);
+  summaryValue(byId("controlTargetCount"), String(runtime.targets.length), {
+    empty: runtime.targets.length === 0,
+  });
+  return presentation;
+}
+
+function invalidateRunDiscovery() {
+  runtime.capabilities = null;
+  runtime.capabilitiesGeneration = 0;
+  runtime.capabilitiesRequest = null;
+  runtime.targets = [];
+  runtime.targetsGeneration = 0;
+  runtime.targetsRequest = null;
+  renderTargets();
+  renderControlSupport();
+  updateControlAvailability();
 }
 
 function realtimeActive() {
@@ -1802,6 +1893,7 @@ function applyRealtimeLaunchAndRun(value) {
   const status = normalizeLaunchStatus(value.launch);
   const previousStatus = runtime.launchStatus;
   const generationChanged = previousStatus?.generation !== status.generation;
+  const discoveryInvalidated = runDiscoveryRequiresInvalidation(previousStatus, status);
   const preserved = {
     discovery: runtime.transportDiscovery,
     plan: runtime.transportPlan,
@@ -1816,6 +1908,7 @@ function applyRealtimeLaunchAndRun(value) {
   runtime.launchStatus = status;
   runtime.launchSlotState = status.slotState;
   runtime.launchDiscoveryError = "";
+  if (discoveryInvalidated) invalidateRunDiscovery();
   if (generationChanged) {
     switchDisplayedLogGeneration(status.generation);
     runtime.pluginEvents = [];
@@ -2113,7 +2206,7 @@ async function startRealtimeTransport() {
 
 async function discoverTransport() {
   const capabilities = await jsonGet("/api/v1/capabilities");
-  runtime.capabilities = capabilities;
+  runtime.transportCapabilities = capabilities;
   runtime.transportDiscovery = normalizeTransportCapabilities(capabilities);
   runtime.transportPlan = chooseTransportPlan(runtime.transportDiscovery);
   renderTransportWarning(runtime.transportPlan.warning, runtime.transportPlan.installHint);
@@ -2469,7 +2562,11 @@ function clearSimulationView(message = "Connect to a FastSim Server to receive s
   runtime.lifecycle = "cold";
   runtime.allowedLifecycleActions = null;
   runtime.capabilities = null;
+  runtime.capabilitiesGeneration = 0;
+  runtime.capabilitiesRequest = null;
   runtime.targets = [];
+  runtime.targetsGeneration = 0;
+  runtime.targetsRequest = null;
   runtime.sceneCatalog = null;
   runtime.sceneState = null;
   runtime.scenarioScene = null;
@@ -2562,6 +2659,7 @@ async function pollConnection(ticket = null) {
     runtime.serverLive = false;
     runtime.applicationOpened = false;
     runtime.lifecycle = "cold";
+    runtime.transportCapabilities = null;
     runtime.transportDiscovery = null;
     runtime.transportPlan = null;
     runtime.connectionGeneration += 1;
@@ -2589,12 +2687,14 @@ async function pollLaunchStatus(ticket = null, connectionGeneration = runtime.co
     const status = normalizeLaunchStatus(payload);
     const previousStatus = runtime.launchStatus;
     const generationChanged = previousStatus?.generation !== status.generation;
+    const discoveryInvalidated = runDiscoveryRequiresInvalidation(previousStatus, status);
     const artifactRefreshBoundary = Number.isSafeInteger(status.generation) && status.generation > 0 && (
       previousStatus?.slotState !== status.slotState && ["active", "idle"].includes(status.slotState)
     );
     runtime.launchStatus = status;
     runtime.launchSlotState = status.slotState;
     runtime.launchDiscoveryError = "";
+    if (discoveryInvalidated) invalidateRunDiscovery();
     if (launchTransitionRequiresRunReset(previousStatus, status)) {
       getPollingLanes().run.stop();
       clearSimulationView(["idle", "quarantined"].includes(status.slotState)
@@ -2733,7 +2833,7 @@ function renderState(payload) {
     empty: performance.realTimeFactor === null,
   });
   samplePerformanceFps(performance);
-  if (realtimeStateChannelActive() && runtime.targets.length === 0) {
+  if (realtimeStateChannelActive() && runtime.targetsGeneration !== activeRunGeneration()) {
     void ensureCapabilitiesAndTargets().catch((error) => appendEvent(`Control discovery: ${error.message}`, "error"));
   }
 }
@@ -2741,8 +2841,7 @@ function renderState(payload) {
 function renderControlState() {
   if (byId("leftPaneControl")?.hidden === false) refreshObservedStartValues();
   const clock = extractClock(runtime.controlState?.state?.world);
-  badge(byId("controlSupport"), "Supported", "online");
-  summaryValue(byId("controlTargetCount"), String(runtime.targets.length), { empty: runtime.targets.length === 0 });
+  renderControlSupport();
   summaryValue(byId("controlTick"), clock ? String(clock.tick) : "Waiting", { empty: clock === null });
   sampleSelectedJointState(clock);
 }
@@ -2930,14 +3029,14 @@ function samplePerformanceFps(performanceSample) {
   if (!performancePanelActive() || performanceSample.tickFps === null) return;
   const sampledAt = Date.now() / 1000;
   runtime.performanceSeries.fps.append({ time: performanceElapsedTime(sampledAt), value: performanceSample.tickFps });
-  byId("performanceFpsValue").textContent = `${performanceSample.tickFps.toFixed(1)} FPS`;
+  byId("performanceFpsValue").textContent = `${performanceSample.tickFps.toFixed(1)} Hz`;
   renderPerformanceCharts();
 }
 
 function renderPerformanceCharts() {
   if (!performancePanelActive()) return;
   const definitions = [
-    ["performanceFpsChart", runtime.performanceSeries.fps, "FPS"],
+    ["performanceFpsChart", runtime.performanceSeries.fps, "Tick rate (Hz)"],
     ["performanceCpuChart", runtime.performanceSeries.cpu, "CPU (%)"],
     ["performanceGpuChart", runtime.performanceSeries.gpu, "GPU memory (MiB)"],
     ["performanceRamChart", runtime.performanceSeries.ram, "Memory (MiB)"],
@@ -3009,21 +3108,59 @@ function reconcileLiveChartData() {
 }
 
 async function ensureCapabilitiesAndTargets(ticket = null) {
-  const requestOptions = ticketRequestOptions(ticket);
-  if (runtime.capabilities === null) {
-    const capabilities = await jsonGet("/api/v1/capabilities", [200], requestOptions);
-    if (!ticketCurrent(ticket)) return;
-    runtime.capabilities = capabilities;
+  const generation = activeRunGeneration();
+  if (generation <= 0) {
+    renderControlSupport();
+    updateControlAvailability();
+    return;
   }
-  if (runtime.targets.length === 0 && runtime.capabilities?.writes?.control !== false) {
-    const targetPayload = await jsonGet("/api/v1/control/targets", [200], requestOptions);
-    if (!ticketCurrent(ticket)) return;
-    runtime.targets = targetPayload.targets ?? [];
+  const connectionGeneration = runtime.connectionGeneration;
+  if (runtime.capabilitiesGeneration !== generation) {
+    if (runtime.capabilitiesRequest?.generation !== generation) {
+      const promise = jsonGet("/api/v1/capabilities", [200]);
+      runtime.capabilitiesRequest = { generation, promise };
+    }
+    const request = runtime.capabilitiesRequest;
+    try {
+      const capabilities = await request.promise;
+      if (
+        runtime.capabilitiesRequest === request && connectionCurrent(connectionGeneration) &&
+        activeRunResponseCurrent(runtime.launchStatus, generation)
+      ) {
+        runtime.capabilities = capabilities;
+        runtime.capabilitiesGeneration = generation;
+      }
+    } finally {
+      if (runtime.capabilitiesRequest === request) runtime.capabilitiesRequest = null;
+    }
+  }
+  if (!connectionCurrent(connectionGeneration) || !activeRunResponseCurrent(runtime.launchStatus, generation)) return;
+
+  if (runtime.capabilities?.writes?.control !== true) {
+    runtime.targets = [];
+    runtime.targetsGeneration = generation;
     renderTargets();
+  } else if (runtime.targetsGeneration !== generation) {
+    if (runtime.targetsRequest?.generation !== generation) {
+      const promise = jsonGet("/api/v1/control/targets", [200]);
+      runtime.targetsRequest = { generation, promise };
+    }
+    const request = runtime.targetsRequest;
+    try {
+      const targetPayload = await request.promise;
+      if (
+        runtime.targetsRequest === request && connectionCurrent(connectionGeneration) &&
+        activeRunResponseCurrent(runtime.launchStatus, generation)
+      ) {
+        runtime.targets = Array.isArray(targetPayload.targets) ? targetPayload.targets : [];
+        runtime.targetsGeneration = generation;
+        renderTargets();
+      }
+    } finally {
+      if (runtime.targetsRequest === request) runtime.targetsRequest = null;
+    }
   }
-  const supported = runtime.capabilities?.writes?.control !== false;
-  badge(byId("controlSupport"), supported ? "Supported" : "Unsupported", supported ? "online" : "warning");
-  summaryValue(byId("controlTargetCount"), String(runtime.targets.length), { empty: runtime.targets.length === 0 });
+  renderControlSupport();
   updateControlAvailability();
 }
 
@@ -3081,12 +3218,11 @@ function sceneTableRow(row) {
   const identity = document.createElement("td");
   const identityBlock = document.createElement("span");
   identityBlock.className = "scene-entity-identity";
-  const kind = document.createElement("span");
-  kind.className = "scene-entity-kind";
-  kind.textContent = row.kind;
-  const entityId = document.createElement("code");
-  entityId.textContent = row.entityId;
-  identityBlock.append(kind, entityId);
+  const entityName = document.createElement("span");
+  entityName.className = "scene-entity-name";
+  entityName.textContent = row.displayName;
+  entityName.title = `Canonical entity ID: ${row.entityId}`;
+  identityBlock.append(entityName);
   identity.append(identityBlock);
 
   const pose = document.createElement("td");
@@ -3116,12 +3252,13 @@ function sceneTableRow(row) {
   if (jointIds.length) {
     const list = document.createElement("span");
     list.className = "scene-joint-list";
-    jointIds.forEach((name, index) => {
+    jointIds.forEach((canonicalName, index) => {
       const item = document.createElement("span");
       item.className = "scene-joint";
       const jointName = document.createElement("span");
       jointName.className = "scene-joint-name";
-      jointName.textContent = name;
+      jointName.textContent = row.joints?.[index]?.displayName ?? canonicalName;
+      jointName.title = `Canonical joint ID: ${row.joints?.[index]?.jointId ?? canonicalName}`;
       const value = document.createElement("span");
       value.className = "scene-joint-value";
       const numeric = Number(row.articulation.positions?.[index]);
@@ -4230,7 +4367,7 @@ async function pollCamera(ticket = null) {
   const slotGeneration = runtime.launchStatus?.generation ?? 0;
   const connectionGeneration = runtime.connectionGeneration;
   const entities = selectedCameraRequestIds(runtime.cameras, runtime.selectedCameraIds);
-  const codec = selectCameraImageCodec(runtime.capabilities);
+  const codec = selectCameraImageCodec(runtime.transportCapabilities ?? runtime.capabilities);
   if (!entities.length) {
     updateCameraSummary();
     return;
@@ -4446,6 +4583,7 @@ async function connectBackend() {
     runtime.logsSupported = null;
     runtime.metricsSupported = null;
     clearPerformanceHistory();
+    runtime.transportCapabilities = null;
     runtime.transportDiscovery = null;
     runtime.transportPlan = null;
     runtime.lastConnectionError = null;
@@ -4497,6 +4635,7 @@ function disconnectBackend() {
   runtime.lastConnectionError = null;
   runtime.applicationOpened = false;
   runtime.client = null;
+  runtime.transportCapabilities = null;
   runtime.transportDiscovery = null;
   runtime.transportPlan = null;
   resetLaunchView();
