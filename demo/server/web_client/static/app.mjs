@@ -1065,11 +1065,12 @@ export function buildTrackRequest(target, commandSpace, startValues, finalValues
   if (!axes.length || units.some((unit) => typeof unit !== "string")) {
     throw new Error("the selected command space has no portable axes and units");
   }
-  const start = parseAxisValues(startValues, axes.length, "Start values");
   const finish = parseAxisValues(finalValues, axes.length, "Final values");
-  const seconds = Number(duration);
-  if (!Number.isFinite(seconds) || seconds < 0.02 || seconds > 60) {
-    throw new Error("duration must be between 0.02 and 60 seconds");
+  const rawDuration = typeof duration === "string" ? duration.trim() : duration;
+  const hasDuration = rawDuration !== "" && rawDuration !== null && rawDuration !== undefined;
+  const seconds = hasDuration ? Number(rawDuration) : null;
+  if (hasDuration && (!Number.isFinite(seconds) || seconds < 0.02 || seconds > 60)) {
+    throw new Error("trajectory duration must be empty or between 0.02 and 60 seconds");
   }
   const controller = commandSpace.controller_ids?.[0];
   if (typeof controller !== "string") throw new Error("the selected command space has no controller");
@@ -1084,18 +1085,24 @@ export function buildTrackRequest(target, commandSpace, startValues, finalValues
     units,
     ...(frame ? { frame } : {}),
   });
+  const frames = hasDuration
+    ? [
+        controlFrame(0, parseAxisValues(startValues, axes.length, "Start values")),
+        controlFrame(seconds, finish),
+      ]
+    : [controlFrame(0, finish)];
   return {
     tracks: [{
       entity_id: target.entity_id,
       resource_group: target.resource_group,
       controller,
       command_space: commandSpace.command_space_id,
-      interpolation: commandSpace.supports_linear ? "linear" : "zero_order_hold",
-      frames: [controlFrame(0, start), controlFrame(seconds, finish)],
+      interpolation: hasDuration && commandSpace.supports_linear ? "linear" : "zero_order_hold",
+      frames,
       semantics,
     }],
     preempt: Boolean(preempt),
-    timeout_s: Math.max(30, seconds + 5),
+    timeout_s: hasDuration ? Math.max(30, seconds + 5) : 30,
   };
 }
 

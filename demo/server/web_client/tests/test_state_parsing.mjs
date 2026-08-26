@@ -1481,6 +1481,26 @@ test("builds a generic Track only from a discovered target descriptor", () => {
   assert.throws(() => buildTrackRequest(null, space, "0", "1", 0.5, false), /select a discovered target/);
 });
 
+test("builds an immediate held setpoint when trajectory duration is omitted", () => {
+  const target = { entity_id: "robots.arm", resource_group: "arm" };
+  const space = {
+    command_space_id: "joint.position@1",
+    controller_ids: ["position@1"],
+    axes: [
+      { name: "joint_1", units: ["rad"] },
+      { name: "joint_2", units: ["rad"] },
+    ],
+    required_semantics: {},
+    supports_linear: true,
+  };
+  const request = buildTrackRequest(target, space, [], ["0.25", "-0.5"], "", false);
+  assert.equal(request.tracks[0].frames.length, 1);
+  assert.equal(request.tracks[0].frames[0].time_from_start_s, 0);
+  assert.deepEqual(request.tracks[0].frames[0].values, [0.25, -0.5]);
+  assert.equal(request.tracks[0].interpolation, "zero_order_hold");
+  assert.equal(request.timeout_s, 30);
+});
+
 test("control editor separates read-only observed state from validated per-axis targets", () => {
   const html = readFileSync(new URL("../static/index.html", import.meta.url), "utf8");
   const source = readFileSync(new URL("../static/app.mjs", import.meta.url), "utf8");

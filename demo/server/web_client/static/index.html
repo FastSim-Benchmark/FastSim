@@ -159,7 +159,7 @@
               <p id="targetValuesHelp" class="field-message" aria-live="polite">Select a target and command space.</p>
             </section>
             <div class="field-grid">
-              <label>Duration <span><input id="trackDuration" type="number" min="0.02" max="60" step="0.05" value="0.8"> s</span></label>
+              <label data-tooltip="Leave empty to send and hold the target directly. Enter a time to linearly ramp the requested joint values over that many simulation seconds.">Trajectory time <span><input id="trackDuration" type="number" min="0.02" max="60" step="0.05" placeholder="direct"> s</span></label>
               <label class="check-row"><input id="preemptControl" type="checkbox"> Preempt</label>
             </div>
             <div class="track-submit-row">

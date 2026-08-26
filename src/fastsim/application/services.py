@@ -1651,7 +1651,15 @@ class ServiceBroker:
                     # commit another tick between those awaits, so exact
                     # freshness would reject a newly built Chunk by race.
                     max_observation_age_sim_s=_APPLICATION_OBSERVATION_FRESHNESS_SECONDS,
-                    lease_timeout_wall_s=5.0,
+                    # The direct Application API already owns the operation
+                    # lifecycle and cancels a Chunk when its bounded wait is
+                    # cancelled or times out.  An additional fixed wall-clock
+                    # lease would incorrectly cap simulation-time trajectories:
+                    # a 4 s trajectory needs more than 5 wall seconds whenever
+                    # a rendered simulator runs below 0.8 RTF.  Keep session
+                    # heartbeat reclamation, but do not impose an unrelated
+                    # wall-clock duration ceiling on an accepted Chunk.
+                    lease_timeout_wall_s=None,
                     heartbeat_timeout_wall_s=1.0,
                 )
                 control_grant = _ControlGrant(

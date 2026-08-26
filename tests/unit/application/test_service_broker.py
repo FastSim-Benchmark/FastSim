@@ -446,6 +446,12 @@ def test_direct_application_policy_tolerates_the_observe_submit_tick_race(monkey
     policy = executor.open_policies[-1]
     assert policy.source_id == "application"
     assert policy.max_observation_age_sim_s == pytest.approx(0.25)
+    # Direct Application operations are already bounded and cancelled by the
+    # public API.  Their physical trajectory duration is measured in
+    # simulation time and must not be truncated by a fixed wall-clock lease
+    # when a rendered backend runs below realtime.
+    assert policy.lease_timeout_wall_s is None
+    assert policy.heartbeat_timeout_wall_s == pytest.approx(1.0)
 
 
 def test_application_applied_frame_grant_is_lazy_filtered_bounded_and_revoked(monkeypatch) -> None:

@@ -204,6 +204,13 @@ robot. Camera frames are checked against the 1280×720 dimension, Run identity, 
 generation, tick, and media-type response headers. A new frame is decoded before its
 previous object URL is replaced, so a delayed or invalid response cannot flash black.
 
+**Trajectory time** is optional. Leave it empty to apply the target immediately and
+hold it while the physical drive converges according to its gains and limits. Enter a
+time to ramp the requested values from the latest observed state to the target over
+that many simulation seconds. The time shapes the reference command; it does not by
+itself guarantee zero physical tracking error at the endpoint. The final target is
+held after either form of submission.
+
 Every Run-dependent lifecycle and control write carries
 `X-FastSim-Slot-Generation` from the latest active launch status. The Server rejects a
 write with `409 stale_slot_generation` if another client has already replaced that
