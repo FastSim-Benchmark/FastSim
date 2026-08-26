@@ -2,6 +2,14 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a7
+
+- Coupled the terminal Control admission fence and Runtime pause barrier at one
+  linearization point. A completion boundary can no longer be stamped at the
+  previous committed tick while one additional physics tick becomes terminal.
+- Kept the strict `completion receipt == Runtime committed boundary` invariant;
+  no Control, backend-adapter, or public plugin API contract changed.
+
 ## 0.1.0a6
 
 - Updated the exact built-in MuJoCo and PyBullet provider pins from `0.9.1` to

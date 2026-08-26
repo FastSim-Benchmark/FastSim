@@ -526,6 +526,28 @@ class RuntimeKernel:
         timeout = normalize_timeout(timeout, "runtime pause timeout")
         return self._wait(self.request_pause(), timeout)
 
+    def _pause_with_fence(
+        self,
+        fence: Callable[[], T],
+        timeout: float | None = None,
+    ) -> tuple[T, RuntimeSnapshot]:
+        """Close an external gate and install pause at one linearization point.
+
+        This is a trusted Core primitive for the application composition root.
+        The fence runs while ``_pause_lock`` excludes the start of another
+        physics tick.  If a tick already owns that boundary, it may finish and
+        observe the closed gate in ``after_commit``; otherwise the installed
+        pause barrier wins before physics.  External callers use
+        :meth:`RuntimeService.pause` and never receive this capability.
+
+        The fence must only publish a bounded, non-blocking gate mutation.  It
+        must never wait for a Runtime ticket while ``_pause_lock`` is held.
+        """
+
+        timeout = normalize_timeout(timeout, "runtime fenced-pause timeout")
+        value, ticket = self._request_pause_with_fence(fence)
+        return value, self._wait(ticket, timeout)
+
     def resume(self, timeout: float | None = None) -> RuntimeSnapshot:
         timeout = normalize_timeout(timeout, "runtime resume timeout")
         return self._wait(self.request_resume(), timeout)
@@ -546,6 +568,15 @@ class RuntimeKernel:
         return self._request_lifecycle("start", self._do_start, RuntimeState.READY)
 
     def request_pause(self) -> RuntimeTicket[RuntimeSnapshot]:
+        _, ticket = self._request_pause_with_fence(lambda: None)
+        return ticket
+
+    def _request_pause_with_fence(
+        self,
+        fence: Callable[[], T],
+    ) -> tuple[T, RuntimeTicket[RuntimeSnapshot]]:
+        if not callable(fence):
+            raise TypeError("runtime pause fence must be callable")
         with self._pause_lock:
             state = self.state
             if state is not RuntimeState.RUNNING:
@@ -554,9 +585,10 @@ class RuntimeKernel:
                     current_state=state.value,
                     allowed_states=(RuntimeState.RUNNING.value,),
                 )
+            value = fence()
             existing = self._pause_barrier
             if existing is not None and not existing.ticket.done:
-                return existing.ticket
+                return value, existing.ticket
             with self._submission_lock:
                 self._ticket_sequence += 1
                 self._submission_sequence += 1
@@ -577,7 +609,7 @@ class RuntimeKernel:
                 envelope.accepted.set()
                 self._pause_barrier = envelope
         self._wake.set()
-        return ticket
+        return value, ticket
 
     def request_resume(self) -> RuntimeTicket[RuntimeSnapshot]:
         return self._request_lifecycle("resume", self._do_resume, RuntimeState.PAUSED)

@@ -2,6 +2,13 @@
 
 [English](CHANGELOG.md) | 简体中文
 
+## 0.1.0a7
+
+- 将终止阶段的 Control 接收门与 Runtime 暂停屏障合并到同一个线性化点，避免
+  Completion Boundary 记录在前一个已提交 Tick、终态却又多提交一个物理 Tick。
+- 继续严格要求 `completion receipt == Runtime committed boundary`；Control、后端
+  Adapter 与公开插件 API 契约均未改变。
+
 ## 0.1.0a6
 
 - 内置 MuJoCo、PyBullet Provider 的精确版本固定由 `0.9.1` 升级为 `0.9.2`；

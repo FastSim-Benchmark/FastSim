@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "fastsim"
-version = "0.1.0a6"
+version = "0.1.0a7"
 description = "Configuration-driven robotics simulation application runtime"
 readme = "README.md"
 requires-python = ">=3.11,<3.13"

@@ -290,6 +290,23 @@ class RuntimeService:
         timeout = normalize_timeout(timeout, "runtime pause timeout")
         return _invoke_public("pause", lambda: self.__kernel.pause(timeout))
 
+    def _pause_with_fence(
+        self,
+        fence: Callable[[], _T],
+        timeout: float | None = None,
+    ) -> tuple[_T, RuntimeSnapshot]:
+        """Trusted application-only pause coupled to a non-blocking admission fence.
+
+        The fence must not wait for a Runtime ticket because the kernel invokes
+        it while holding the Runtime pause lock.
+        """
+
+        timeout = normalize_timeout(timeout, "runtime fenced-pause timeout")
+        return _invoke_public(
+            "pause",
+            lambda: self.__kernel._pause_with_fence(fence, timeout),
+        )
+
     def resume(self, timeout: float | None = None) -> RuntimeSnapshot:
         timeout = normalize_timeout(timeout, "runtime resume timeout")
         return _invoke_public("resume", lambda: self.__kernel.resume(timeout))

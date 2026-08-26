@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+from contextlib import suppress
 
 import pytest
 
@@ -152,6 +153,107 @@ def test_pause_during_physics_commits_only_that_tick_and_defers_later_mutation()
         and event.details.get("operation") in {"tests.first", "tests.second", "pause", "tests.after"}
     }
     assert accepted["tests.first"] < accepted["tests.second"] < accepted["pause"] < accepted["tests.after"]
+    runtime.close(1.0)
+
+
+def _assert_fenced_pause_at_between_tick_boundary(iteration: int) -> None:
+    backend = _Backend()
+    runtime = _kernel(backend)
+    trace: list[tuple[str, int]] = []
+    step_completed = threading.Event()
+    release_boundary = threading.Event()
+
+    def hold_after_commit(event: object) -> None:
+        if getattr(event, "tick", None) != 1:
+            return
+        step_completed.set()
+        if not release_boundary.wait(1.0):
+            raise TimeoutError("test did not install the fenced pause")
+
+    try:
+        runtime.add_callback(
+            RuntimeEventKind.STEP_COMPLETED,
+            hold_after_commit,
+            name=f"hold-after-commit-{iteration}",
+        )
+        runtime.prepare(1.0)
+        runtime.start(1.0)
+        assert step_completed.wait(1.0)
+
+        def close_gate_and_submit_boundary():
+            boundary = runtime.submit_authority(_Marker("completion-boundary", trace))
+            release_boundary.set()
+            return boundary
+
+        boundary, paused = runtime._pause_with_fence(close_gate_and_submit_boundary, 1.0)
+        boundary.result(0.0)
+        committed = runtime.committed_tick
+        assert committed is not None
+        assert paused.state is RuntimeState.PAUSED
+        assert (paused.tick, committed.sim_tick, backend.step_count) == (1, 1, 1)
+        assert trace == [("completion-boundary", 1)]
+    finally:
+        release_boundary.set()
+        with suppress(Exception):
+            runtime.close(1.0)
+
+
+def test_fenced_pause_prevents_a_between_tick_mutation_from_committing_the_next_tick_100_times() -> None:
+    for iteration in range(100):
+        _assert_fenced_pause_at_between_tick_boundary(iteration)
+
+
+def test_fenced_pause_failure_does_not_install_a_pause_barrier() -> None:
+    backend = _Backend(block_step=True)
+    runtime = _kernel(backend)
+    runtime.prepare(1.0)
+    runtime.start(1.0)
+    assert backend.step_entered.wait(1.0)
+
+    def fail_fence() -> None:
+        raise RuntimeError("injected fence failure")
+
+    with pytest.raises(RuntimeError, match="injected fence failure"):
+        runtime._request_pause_with_fence(fail_fence)
+    assert runtime.state is RuntimeState.RUNNING
+    assert not any(
+        event.kind is RuntimeEventKind.COMMAND_ACCEPTED and event.details.get("operation") == "pause"
+        for event in runtime.event_history
+    )
+
+    pause = runtime.request_pause()
+    backend.step_release.set()
+    assert pause.result(1.0).state is RuntimeState.PAUSED
+    runtime.close(1.0)
+
+
+def test_fenced_pause_reuses_an_existing_barrier_and_executes_the_fence_once() -> None:
+    backend = _Backend(block_step=True)
+    runtime = _kernel(backend)
+    runtime.prepare(1.0)
+    runtime.start(1.0)
+    assert backend.step_entered.wait(1.0)
+    first = runtime.request_pause()
+    fence_calls = 0
+
+    def fence() -> str:
+        nonlocal fence_calls
+        fence_calls += 1
+        return "gate-closed"
+
+    value, reused = runtime._request_pause_with_fence(fence)
+    assert value == "gate-closed"
+    assert reused is first
+    assert fence_calls == 1
+    accepted_pauses = [
+        event
+        for event in runtime.event_history
+        if event.kind is RuntimeEventKind.COMMAND_ACCEPTED and event.details.get("operation") == "pause"
+    ]
+    assert len(accepted_pauses) == 1
+
+    backend.step_release.set()
+    assert reused.result(1.0).state is RuntimeState.PAUSED
     runtime.close(1.0)
 
 

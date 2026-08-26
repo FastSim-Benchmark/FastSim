@@ -6,8 +6,8 @@ import numpy as np
 import pytest
 
 from fastsim.runtime import (
-    BackendTick,
     BackendObservationProvider,
+    BackendTick,
     CommittedTickEnvelope,
     EntityId,
     ObservationDescriptor,

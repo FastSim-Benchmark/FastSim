@@ -2537,24 +2537,19 @@ def test_real_control_completion_drains_priority_pause_barrier_at_one_committed_
             completion_mailbox_sequences = {
                 key: value for key, value in accepted.items() if key in {"control.completion_boundary", "pause"}
             }
-            # If the completion gate is observed before the in-flight tick
-            # commits, ControlAuthorityDriver settles it in after_commit and
-            # requests the pause directly.  Otherwise the explicit mailbox
-            # boundary and pause requests must preserve submission order.
-            assert "pause" not in completion_mailbox_sequences or (
-                "control.completion_boundary" in completion_mailbox_sequences
-            )
-            if "control.completion_boundary" in completion_mailbox_sequences:
-                assert accepted["tests.before-completion-2"] < accepted["control.completion_boundary"]
-            if "pause" in completion_mailbox_sequences:
-                assert accepted["control.completion_boundary"] < accepted["pause"]
+            # The admission gate and pause barrier linearize together under
+            # Runtime's pause lock.  Coordination may publish the Control
+            # mutation on either side of the pause ticket: an earlier mutation
+            # is drained by the barrier, while a later one executes after the
+            # Runtime is paused.  Both orders retain the same committed cut.
+            assert set(completion_mailbox_sequences) == {"control.completion_boundary", "pause"}
+            assert accepted["tests.before-completion-2"] < min(completion_mailbox_sequences.values())
             paused = [event for event in bundle.kernel.event_history if event.kind is RuntimeEventKind.PAUSED]
             assert paused and paused[0].tick == 1
-            if "pause" not in completion_mailbox_sequences:
-                assert paused[0].details == {
-                    "reason": "authority_participant",
-                    "participant_ids": ("fastsim.control",),
-                }
+            assert paused[0].details == {
+                "reason": "authority_participant",
+                "participant_ids": ("fastsim.control",),
+            }
 
             completion_snapshot = coordinator.snapshot()
             cut = completion_snapshot.terminal_cut

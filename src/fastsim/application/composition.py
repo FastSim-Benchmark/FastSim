@@ -1197,11 +1197,15 @@ class CompositionRoot:
 
     async def _settle_control_completion_boundary(self, deadline: float) -> object:
         remaining = _semantic_remaining(deadline, self._terminal_policy.cleanup_reserve_s)
-        outer = self._bundle.control.request_completion_boundary()
-        operation = outer.result(remaining)
         runtime = self._bundle.runtime
         if runtime.state is RuntimeState.RUNNING:
-            runtime.pause(timeout=_semantic_remaining(deadline, self._terminal_policy.cleanup_reserve_s))
+            outer, _ = runtime._pause_with_fence(
+                self._bundle.control.request_completion_boundary,
+                remaining,
+            )
+        else:
+            outer = self._bundle.control.request_completion_boundary()
+        operation = outer.result(_semantic_remaining(deadline, self._terminal_policy.cleanup_reserve_s))
         receipt = operation.result(_semantic_remaining(deadline, self._terminal_policy.cleanup_reserve_s))
         if runtime.state is RuntimeState.RUNNING:
             runtime.pause(timeout=_semantic_remaining(deadline, self._terminal_policy.cleanup_reserve_s))
