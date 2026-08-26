@@ -13,7 +13,7 @@ FastSim 统一 API 返回的是 1280×720、RGB24 排列的紧凑帧。
 ## 前置条件
 
 - 兼容 Python 3.12 环境中的 Isaac Lab 3.0 和 Isaac Sim 6.0。
-- 同一环境安装 FastSim `0.1.0a5`、`unirobosim==0.10.0` 和
+- 同一环境安装 FastSim `0.1.0a6`、`unirobosim==0.10.0` 和
   `unirobosim-isaaclab==0.10.1`。
 - Pillow（`python -m pip install Pillow`）只负责把 RGB 字节编码成 PNG。
 - NVIDIA GPU 和正常显示环境。请在原生 application 可见的情况下验收；`main.py`

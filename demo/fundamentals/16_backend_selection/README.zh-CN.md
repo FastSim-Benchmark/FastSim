@@ -9,7 +9,7 @@ Isaac Lab 计划。它不会启动仿真器。
 ## 环境要求
 
 - Python 3.11 或 3.12
-- FastSim `0.1.0a5`
+- FastSim `0.1.0a6`
 - UniRoboSim Core `0.10.0`
 - 这个纯编译示例不需要原生仿真器
 
@@ -77,7 +77,8 @@ fastsim run run.yaml --backend isaaclab --duration 3
 编译成功只能证明 Run 和选中的 component variant 有效。原生启动还要求 provider 与已安装
 UniRoboSim Core contract 匹配。本 FastSim 版本固定 Core `0.10.0`，所以原生运行必须使用
 兼容 Core 0.10 的 adapter。当前 Isaac adapter `0.10.1` 与之匹配；已经发布的
-PyBullet/MuJoCo `0.9.1` adapter 不能仅因为计划编译成功就被假定为兼容。
+PyBullet/MuJoCo `0.9.2` 也与 FastSim 冻结的别名矩阵精确匹配。即使 plan 能编译，
+其他 adapter 版本仍会在启动时被拒绝。
 
 ## 验证等级
 

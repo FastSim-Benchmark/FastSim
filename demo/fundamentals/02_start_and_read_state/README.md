@@ -13,7 +13,7 @@ run opens the native Isaac application and reads state through the FastSim API.
 
 ## Prerequisites
 
-- FastSim `0.1.0a5`, UniRoboSim Core `0.10.0`, and
+- FastSim `0.1.0a6`, UniRoboSim Core `0.10.0`, and
   `unirobosim-isaaclab==0.10.1` in the same environment.
 - Isaac Lab 3.0 / Isaac Sim 6.0 with compatible Python 3.12.
 - An NVIDIA GPU and a working display.

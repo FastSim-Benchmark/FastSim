@@ -8,7 +8,7 @@
 ## 环境要求
 
 - Python 3.12
-- FastSim `0.1.0a5`
+- FastSim `0.1.0a6`
 - UniRoboSim Core `0.10.0`
 - UniRoboSim Isaac Lab adapter `0.10.1`
 - Isaac Lab 3.0 / Isaac Sim 6.0，以及可用显示环境

@@ -1522,7 +1522,7 @@ def test_observation_descriptors_use_only_pinned_alias_metadata(plan_factory) ->
     assert [item.key.value for item in descriptors] == ["robot.joint_position", "robot.joint_velocity"]
     assert {item.entity_id.value for item in descriptors} == {"robots.franka"}
     assert {item.provider for item in descriptors} == {"bulletphysics.pybullet"}
-    assert {item.provider_version for item in descriptors} == {"0.9.1"}
+    assert {item.provider_version for item in descriptors} == {"0.9.2"}
     assert {item.shape for item in descriptors} == {(7,)}
     assert all(item.required and item.max_age_ticks == 0 for item in descriptors)
 
@@ -1674,7 +1674,7 @@ def test_unknown_backend_fails_without_importing_an_adapter(plan_factory) -> Non
 
 def test_alias_separates_provider_asset_formats_from_fastsim_execution_profile() -> None:
     pybullet = backend_alias("pybullet")
-    assert pybullet.provider_version == "0.9.1"
+    assert pybullet.provider_version == "0.9.2"
     assert pybullet.contract_version == "v0alpha5"
     assert pybullet.required_capabilities == ("runtime.diagnostics@1",)
     assert pybullet.provider_articulation_asset_formats == ("model/vnd.urdf+xml",)
@@ -1698,13 +1698,48 @@ def test_alias_separates_provider_asset_formats_from_fastsim_execution_profile()
         ("model/vnd.usd", (".usd", ".usda", ".usdc")),
     )
 
-    for name, provider_version in (("mujoco", "0.9.1"), ("isaaclab", "0.10.1")):
+    for name, provider_version in (("mujoco", "0.9.2"), ("isaaclab", "0.10.1")):
         alias = backend_alias(name)
         assert alias.provider_version == provider_version
         assert alias.contract_version == ("v0alpha6" if name == "isaaclab" else "v0alpha5")
         assert alias.required_capabilities == ()
         assert alias.runtime_connection_mode is None
         assert alias.native_clients_per_environment is None
+
+
+def test_builtin_backend_alias_provenance_is_frozen_to_the_release_matrix() -> None:
+    assert {
+        name: (
+            backend_alias(name).distribution,
+            backend_alias(name).entry_point_value,
+            backend_alias(name).provider_id,
+            backend_alias(name).provider_version,
+            backend_alias(name).contract_version,
+        )
+        for name in ("pybullet", "mujoco", "isaaclab")
+    } == {
+        "pybullet": (
+            "unirobosim-pybullet",
+            "unirobosim_pybullet:create_provider",
+            "bulletphysics.pybullet",
+            "0.9.2",
+            "v0alpha5",
+        ),
+        "mujoco": (
+            "unirobosim-mujoco",
+            "unirobosim_mujoco:create_provider",
+            "google-deepmind.mujoco",
+            "0.9.2",
+            "v0alpha5",
+        ),
+        "isaaclab": (
+            "unirobosim-isaaclab",
+            "unirobosim_isaaclab:create_easy_provider",
+            "nvidia.isaaclab",
+            "0.10.1",
+            "v0alpha6",
+        ),
+    }
 
 
 def test_alias_rejects_profile_formats_outside_provider_or_without_explicit_suffixes() -> None:

@@ -14,7 +14,7 @@ FastSim 理解并加载 `scene`。它会把 `behavior` 和 `evaluation` 原样�
 ## 前置条件
 
 - Python 3.11
-- FastSim `0.1.0a5`
+- FastSim `0.1.0a6`
 - UniRoboSim Core `0.10.0`
 - UniRoboSim Isaac Lab adapter `0.10.1`
 - Isaac Lab 3.0 / Isaac Sim 6.0

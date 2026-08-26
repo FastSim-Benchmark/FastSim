@@ -2,6 +2,14 @@
 
 [English](CHANGELOG.md) | 简体中文
 
+## 0.1.0a6
+
+- 内置 MuJoCo、PyBullet Provider 的精确版本固定由 `0.9.1` 升级为 `0.9.2`；
+  Distribution 名称、Entry Point、Provider 标识及 UniRoboSim Contract 版本不变。
+- Isaac Lab Provider 继续固定为 `0.10.1`，UniRoboSim Core 继续固定为 `0.10.0`。
+- Adapter 发现仍保持失败关闭：旧的 MuJoCo、PyBullet `0.9.1` Distribution 不会被新别名
+  静默加载，而是明确拒绝。
+
 ## 0.1.0a5
 
 - 当观测 Provider 的实现名称或版本不同、逻辑观测契约相同时，

@@ -10,7 +10,7 @@ simulator.
 ## Prerequisites
 
 - Python 3.11 or 3.12
-- FastSim `0.1.0a5`
+- FastSim `0.1.0a6`
 - UniRoboSim Core `0.10.0`
 - No native simulator is required for this compile-only example
 
@@ -83,8 +83,8 @@ Successful compilation proves that the Run and selected component variant are va
 Native startup additionally requires a provider built for the installed UniRoboSim
 Core contract. This FastSim release pins Core `0.10.0`; therefore a native run must
 use a Core 0.10-compatible adapter. At the time of this example, Isaac adapter
-`0.10.1` matches that contract, while published PyBullet/MuJoCo `0.9.1` adapters must
-not be assumed compatible merely because their plans compile.
+`0.10.1` and the exact PyBullet/MuJoCo `0.9.2` adapters match FastSim's frozen alias
+matrix. Other adapter versions are rejected at startup even when their plans compile.
 
 ## Verification level
 

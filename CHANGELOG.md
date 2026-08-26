@@ -2,6 +2,15 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a6
+
+- Updated the exact built-in MuJoCo and PyBullet provider pins from `0.9.1` to
+  `0.9.2`; distribution names, entry-point values, provider identities, and
+  UniRoboSim contract versions remain unchanged.
+- Kept the Isaac Lab provider pin at `0.10.1` and UniRoboSim Core at `0.10.0`.
+- Preserved fail-closed adapter discovery: the previous `0.9.1` MuJoCo and PyBullet
+  distributions are rejected rather than silently loaded under the new aliases.
+
 ## 0.1.0a5
 
 - Made `simulation_contract_digest` portable across simulator backends when only an

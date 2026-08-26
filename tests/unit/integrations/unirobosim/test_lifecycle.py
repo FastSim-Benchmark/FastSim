@@ -45,6 +45,7 @@ from fastsim.control import (
 )
 from fastsim.control.errors import ControlBackendError
 from fastsim.integrations.unirobosim.adapter import _UniRoboSimAdapter
+from fastsim.integrations.unirobosim.aliases import backend_alias
 from fastsim.integrations.unirobosim.projection import observation_providers, project_execution_plan
 from fastsim.runtime import (
     EntityId,
@@ -123,7 +124,7 @@ def descriptor(*, provider_id: str = "bulletphysics.pybullet") -> ProviderDescri
     return ProviderDescriptor(
         provider_id=provider_id,
         display_name="SDK-free unit Provider",
-        version="0.9.1",
+        version="0.9.2",
         contract_version="v0alpha5",
         capabilities=capabilities,
         supported_world_schema_versions=("unirobosim.world/v0alpha4", "unirobosim.world/v0alpha5"),
@@ -599,7 +600,7 @@ class RetryingHostileSessionProvider(Provider):
 @dataclass
 class Distribution:
     name: str = "unirobosim-pybullet"
-    version: str = "0.9.1"
+    version: str = "0.9.2"
 
 
 @dataclass
@@ -789,7 +790,7 @@ def test_runtime_lifecycle_state_cache_step_reset_and_cleanup(plan_factory) -> N
             "group": "unirobosim.backends",
             "value": "unirobosim_pybullet:create_provider",
             "distribution": "unirobosim-pybullet",
-            "version": "0.9.1",
+            "version": "0.9.2",
         }
         assert diagnostics["provider_descriptor"]["contract_version"] == "v0alpha5"
         assert diagnostics["provider_descriptor"]["capabilities"]
@@ -1098,7 +1099,7 @@ def test_provider_origin_diagnostics_are_lowered_to_exact_portable_builtins(plan
     entry.value = _NativeString("unirobosim_pybullet:create_provider", native)
     entry.dist = Distribution(
         name=_NativeString("unirobosim-pybullet", native),
-        version=_NativeString("0.9.1", native),
+        version=_NativeString("0.9.2", native),
     )
     adapter = _UniRoboSimAdapter(projection, entry_points=lambda: (entry,))
     try:
@@ -1295,8 +1296,8 @@ def test_unknown_observation_pair_is_typed_without_native_read(plan_factory, ent
 @pytest.mark.parametrize(
     ("value", "distribution", "version"),
     [
-        ("attacker:create_provider", "unirobosim-pybullet", "0.9.1"),
-        ("unirobosim_pybullet:create_provider", "other-distribution", "0.9.1"),
+        ("attacker:create_provider", "unirobosim-pybullet", "0.9.2"),
+        ("unirobosim_pybullet:create_provider", "other-distribution", "0.9.2"),
         ("unirobosim_pybullet:create_provider", "unirobosim-pybullet", "9.9.9"),
     ],
 )
@@ -1311,6 +1312,39 @@ def test_entry_point_provenance_mismatch_fails_before_load(
         adapter.prepare(plan, seed=project_execution_plan(plan).initial_generation_seed)
 
     assert entry.load_calls == 0
+
+
+@pytest.mark.parametrize("backend", ("pybullet", "mujoco"))
+def test_adapter_release_gate_rejects_091_and_accepts_092(plan_factory, backend: str) -> None:
+    plan = plan_factory(backend=backend)
+    alias = backend_alias(backend)
+    provider = Provider(provider_descriptor=descriptor(provider_id=alias.provider_id))
+    legacy = EntryPoint(
+        provider,
+        name=alias.alias,
+        value=alias.entry_point_value,
+        dist=Distribution(alias.distribution, "0.9.1"),
+    )
+    rejected = adapter_for(plan, (legacy,))
+
+    with pytest.raises(RuntimeInvariantError, match="differs from frozen alias metadata"):
+        rejected.prepare(plan, seed=project_execution_plan(plan).initial_generation_seed)
+
+    assert legacy.load_calls == 0
+
+    current = EntryPoint(
+        provider,
+        name=alias.alias,
+        value=alias.entry_point_value,
+        dist=Distribution(alias.distribution, "0.9.2"),
+    )
+    accepted = adapter_for(plan, (current,))
+    accepted.prepare(plan, seed=project_execution_plan(plan).initial_generation_seed)
+    try:
+        assert current.load_calls == 1
+        assert accepted.diagnostics["selected_entry_point"]["version"] == "0.9.2"
+    finally:
+        accepted.close()
 
 
 def test_descriptor_mismatch_fails_before_open(plan_factory) -> None:

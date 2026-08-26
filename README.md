@@ -8,7 +8,7 @@ starts one simulator through UniRoboSim, and gives independently installed plugi
 scoped access to observations, scene queries, planning geometry, and asynchronous
 control.
 
-FastSim `0.1.0a5` is an alpha release. This repository is the clean vNext
+FastSim `0.1.0a6` is an alpha release. This repository is the clean vNext
 implementation: it intentionally does not accept legacy FastSim configuration or
 provide legacy import aliases.
 
@@ -70,11 +70,11 @@ backend provider.
 
 | Package | Current compatible version | Python | Notes |
 | --- | ---: | ---: | --- |
-| `fastsim` | `0.1.0a5` | 3.11, 3.12 | Pins `unirobosim==0.10.0` |
+| `fastsim` | `0.1.0a6` | 3.11, 3.12 | Pins `unirobosim==0.10.0` |
 | `unirobosim` | `0.10.0` | 3.11, 3.12 | Portable core; no simulator is bundled |
 | `unirobosim-isaaclab` | `0.10.1` | 3.12 | Requires a compatible Isaac Lab 3.0 / Isaac Sim 6.0 installation |
-| `unirobosim-mujoco` | `0.9.1` | 3.12 | Provider currently pins MuJoCo 3.11.0 |
-| `unirobosim-pybullet` | `0.9.1` | 3.11 | Provider currently pins PyBullet 3.2.7 |
+| `unirobosim-mujoco` | `0.9.2` | 3.12 | Provider currently pins MuJoCo 3.11.0 |
+| `unirobosim-pybullet` | `0.9.2` | 3.11 | Provider currently pins PyBullet 3.2.7 |
 
 The repositories are currently installed from source; the commands below do not
 assume that packages are available from PyPI. For a PyBullet development setup:

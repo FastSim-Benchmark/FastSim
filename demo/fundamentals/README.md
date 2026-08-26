@@ -9,7 +9,7 @@ not depend on your current Python working directory.
 ## Environment
 
 Cases 01, 11, and 16 do not start a simulator. Native examples require FastSim
-`0.1.0a5`, UniRoboSim Core `0.10.0`, UniRoboSim Isaac Lab Adapter `0.10.1`,
+`0.1.0a6`, UniRoboSim Core `0.10.0`, UniRoboSim Isaac Lab Adapter `0.10.1`,
 Isaac Lab 3.0 / Isaac Sim 6.0, Python 3.12, an NVIDIA GPU, and a working display.
 
 Check the environment before starting:

@@ -7,7 +7,7 @@ FastSim 公共 API，并会自行定位同目录的 `run.yaml`，不依赖 Pytho
 
 ## 环境
 
-案例 01、11、16 不启动仿真器。原生案例需要 FastSim `0.1.0a5`、UniRoboSim Core
+案例 01、11、16 不启动仿真器。原生案例需要 FastSim `0.1.0a6`、UniRoboSim Core
 `0.10.0`、UniRoboSim Isaac Lab Adapter `0.10.1`、Isaac Lab 3.0 / Isaac Sim 6.0、
 Python 3.12、NVIDIA GPU 和可用的显示环境。
 
