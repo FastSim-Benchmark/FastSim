@@ -13,6 +13,7 @@
 最快的方式是在仓库根目录执行：
 
 ```bash
+conda activate 你的-fastsim-环境
 ./demo/server/web_client/start_all.sh
 ```
 
@@ -34,6 +35,15 @@
 
 ```bash
 FASTSIM_SERVER_PORT=8011 FASTSIM_WEB_PORT=8091 \
+  ./demo/server/web_client/start_all.sh
+```
+
+脚本不会假定任何 Conda 环境名，而是直接使用当前已激活环境中的
+`fastsim-server`。如果确实希望脚本在未提前激活的情况下进入某个 Conda 环境，必须
+显式给出自己的环境名：
+
+```bash
+FASTSIM_CONDA_ENV=你的-fastsim-环境 \
   ./demo/server/web_client/start_all.sh
 ```
 

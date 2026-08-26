@@ -14,6 +14,7 @@ UTF-8 text and upload it for a single launch.
 The shortest path from the repository root is:
 
 ```bash
+conda activate your-fastsim-environment
 ./demo/server/web_client/start_all.sh
 ```
 
@@ -37,6 +38,15 @@ them without editing the scripts, for example:
 
 ```bash
 FASTSIM_SERVER_PORT=8011 FASTSIM_WEB_PORT=8091 \
+  ./demo/server/web_client/start_all.sh
+```
+
+The scripts never assume a Conda environment name. They use `fastsim-server` from
+the currently active environment. If you deliberately want the script to enter a
+named Conda environment without activating it first, opt in explicitly:
+
+```bash
+FASTSIM_CONDA_ENV=your-fastsim-environment \
   ./demo/server/web_client/start_all.sh
 ```
 

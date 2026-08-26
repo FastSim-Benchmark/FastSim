@@ -8,17 +8,22 @@ SERVER_HOST="${FASTSIM_SERVER_HOST:-127.0.0.1}"
 SERVER_PORT="${FASTSIM_SERVER_PORT:-8010}"
 WEB_HOST="${FASTSIM_WEB_HOST:-127.0.0.1}"
 WEB_PORT="${FASTSIM_WEB_PORT:-8090}"
-CONDA_ENV="${FASTSIM_CONDA_ENV:-fastsim-next-isaaclab3}"
+CONDA_ENV="${FASTSIM_CONDA_ENV:-}"
 OUTPUT_ROOT="${FASTSIM_OUTPUT_ROOT:-${SCRIPT_DIR}/output}"
 
 mkdir -p -- "${OUTPUT_ROOT}"
 
-if command -v fastsim-server >/dev/null 2>&1; then
-  SERVER_COMMAND=(fastsim-server)
-elif command -v conda >/dev/null 2>&1; then
+if [[ -n "${CONDA_ENV}" ]]; then
+  if ! command -v conda >/dev/null 2>&1; then
+    echo "FASTSIM_CONDA_ENV is set, but conda was not found on PATH." >&2
+    exit 127
+  fi
   SERVER_COMMAND=(conda run --no-capture-output -n "${CONDA_ENV}" fastsim-server)
+elif command -v fastsim-server >/dev/null 2>&1; then
+  SERVER_COMMAND=("$(command -v fastsim-server)")
 else
-  echo "fastsim-server was not found. Activate '${CONDA_ENV}' first." >&2
+  echo "fastsim-server was not found in the current environment." >&2
+  echo "Activate the environment where FastSim Server is installed, or set FASTSIM_CONDA_ENV to your own Conda environment name." >&2
   exit 127
 fi
 
