@@ -56,18 +56,64 @@ async function waitUntil(predicate, message) {
   throw new Error(message);
 }
 
-test("standalone HTML exposes the frozen launch controls without inline script", () => {
+test("standalone HTML preserves the complete control-plane DOM contract without inline script", () => {
   const html = readFileSync(new URL("../static/index.html", import.meta.url), "utf8");
   for (const identifier of [
+    "connectionBadge",
+    "processSummary",
+    "embeddingBlocked",
+    "backendUrl",
+    "bearerToken",
+    "connectButton",
+    "disconnectButton",
+    "liveState",
+    "readyState",
+    "tokenState",
+    "launchSourceFields",
     "launchSourceServer",
     "launchSourceUpload",
+    "launchServerFields",
     "launchRoot",
     "launchConfigPath",
+    "launchUploadFields",
     "launchConfigFile",
+    "launchUploadLimit",
     "launchTargetState",
     "launchButton",
     "launchState",
     "launchDetail",
+    "stateRate",
+    "cameraRate",
+    "cameraEnabled",
+    "runName",
+    "backend",
+    "lifecycle",
+    "runId",
+    "tick",
+    "simTime",
+    "fps",
+    "rtf",
+    "pluginHostState",
+    "pluginCount",
+    "lifecycleButtons",
+    "controlSupport",
+    "targetSelect",
+    "spaceSelect",
+    "startValues",
+    "targetValues",
+    "trackDuration",
+    "preemptControl",
+    "submitTrackButton",
+    "targetDescriptor",
+    "cameraState",
+    "cameraEntity",
+    "cameraImage",
+    "cameraPlaceholder",
+    "cameraMeta",
+    "sceneState",
+    "entityRows",
+    "refreshOperationsButton",
+    "operationRows",
     "refreshPluginsButton",
     "pluginRows",
     "pluginFailureList",
@@ -78,11 +124,40 @@ test("standalone HTML exposes the frozen launch controls without inline script",
     "artifactPreviewImage",
     "artifactPreviewVideo",
     "artifactPreviewText",
+    "artifactPreviewTitle",
+    "closeArtifactPreviewButton",
+    "artifactSummary",
+    "clearEventsButton",
+    "eventLog",
+    "rawState",
   ]) {
-    assert.match(html, new RegExp(`id=["']${identifier}["']`));
+    const matches = html.match(new RegExp(`id=["']${identifier}["']`, "g")) ?? [];
+    assert.equal(matches.length, 1, `${identifier} must exist exactly once`);
   }
+  const lifecycleActions = [...html.matchAll(/data-action=["']([^"']+)["']/g)].map((match) => match[1]).sort();
+  assert.deepEqual(lifecycleActions, ["close", "pause", "prepare", "reset", "resume", "start", "step", "stop"]);
+  assert.match(html, /<main(?:\s|>)/i);
+  for (const identifier of ["entityRows", "operationRows", "pluginRows", "artifactRows"])
+    assert.match(html, new RegExp(`<tbody[^>]*id=["']${identifier}["']`, "i"));
+  assert.match(html, /<img[^>]*id=["']cameraImage["']/i);
   assert.doesNotMatch(html, /<script(?![^>]+src=)[^>]*>/i);
   assert.match(html, /media-src 'self' blob:/);
+});
+
+test("workbench keeps the live camera central with monitor rails and a bottom console", () => {
+  const html = readFileSync(new URL("../static/index.html", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../static/styles.css", import.meta.url), "utf8");
+  assert.match(html, /class=["'][^"']*app-shell[^"']*["']/);
+  assert.match(html, /id=["']controlRail["']/);
+  assert.match(html, /id=["']cameraWorkspace["'][^>]*class=["'][^"']*camera-workspace/);
+  assert.match(html, /id=["']monitorRail["']/);
+  assert.match(html, /id=["']consoleDock["'][^>]*class=["'][^"']*console-dock/);
+  assert.equal((html.match(/role=["']separator["']/g) ?? []).length, 3);
+  assert.equal((html.match(/data-workbench-tab=/g) ?? []).length, 9);
+  assert.match(css, /\.camera-frame img\s*\{[^}]*object-fit:\s*contain/s);
+  assert.match(css, /grid-template-columns:\s*var\(--left-width\) 6px minmax\(420px, 1fr\) 6px var\(--right-width\)/);
+  assert.match(css, /grid-template-rows:\s*44px minmax\(320px, 1fr\) 6px var\(--console-height\)/);
+  assert.doesNotMatch(css, /radial-gradient/);
 });
 
 test("Run artifact helpers fence generations, paths, and bounded committed descriptors", () => {

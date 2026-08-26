@@ -78,6 +78,19 @@ These commands are intentionally independent. Stopping the static server does no
 stop FastSim Server, and stopping FastSim Server does not affect how the frontend is
 hosted.
 
+## Workbench layout
+
+The client uses a fixed engineering-workbench layout rather than a scrolling dashboard.
+The real scene-camera image is the primary viewport in the center and is always scaled
+to fit without cropping. Session, launch, lifecycle, and generic target controls are
+kept in the left rail. Scene state, plugins, operations, and committed outputs share
+the right inspector. The bottom dock contains the event console and latest public
+state; it can be collapsed or resized so it does not take space from the camera when
+it is not needed.
+
+Rearranging these panels does not change the client/server boundary. Every displayed
+value and every control action still uses the public FastSim Server HTTP API.
+
 ## Connect to a Server
 
 The Connection panel contains:

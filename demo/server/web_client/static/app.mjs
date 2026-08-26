@@ -2365,7 +2365,125 @@ function disconnectBackend() {
   appendEvent(`Disconnected from ${previous ?? "FastSim Server"}. The simulation was left unchanged.`, "success");
 }
 
+function installWorkbenchTabs() {
+  const groups = new Map();
+  for (const tab of document.querySelectorAll("[data-workbench-tab]")) {
+    const group = tab.dataset.workbenchTab;
+    if (!groups.has(group)) groups.set(group, []);
+    groups.get(group).push(tab);
+  }
+
+  const activate = (tab, focus = false) => {
+    const group = tab.dataset.workbenchTab;
+    for (const candidate of groups.get(group) ?? []) {
+      const selected = candidate === tab;
+      candidate.setAttribute("aria-selected", selected ? "true" : "false");
+      candidate.tabIndex = selected ? 0 : -1;
+      const panel = byId(candidate.dataset.tabTarget);
+      panel.hidden = !selected;
+    }
+    if (focus) tab.focus();
+  };
+
+  for (const tabs of groups.values()) {
+    for (const tab of tabs) {
+      tab.addEventListener("click", () => activate(tab));
+      tab.addEventListener("keydown", (event) => {
+        if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+        event.preventDefault();
+        const current = tabs.indexOf(tab);
+        let index = current;
+        if (event.key === "Home") index = 0;
+        else if (event.key === "End") index = tabs.length - 1;
+        else index = (current + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+        activate(tabs[index], true);
+      });
+    }
+    activate(tabs.find((tab) => tab.getAttribute("aria-selected") === "true") ?? tabs[0]);
+  }
+}
+
+function installWorkbenchSplitter({ id, cssVariable, axis, min, max, initial, reverse = false }) {
+  const splitter = byId(id);
+  let value = initial;
+  let dragging = false;
+  const apply = (next) => {
+    value = Math.max(min, Math.min(max, Math.round(next)));
+    document.documentElement.style.setProperty(cssVariable, `${value}px`);
+    splitter.setAttribute("aria-valuenow", String(value));
+  };
+  const pointerValue = (event) => {
+    if (axis === "x") return reverse ? window.innerWidth - event.clientX : event.clientX;
+    return window.innerHeight - event.clientY;
+  };
+  splitter.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0) return;
+    dragging = true;
+    splitter.setPointerCapture(event.pointerId);
+    apply(pointerValue(event));
+  });
+  splitter.addEventListener("pointermove", (event) => {
+    if (dragging) apply(pointerValue(event));
+  });
+  const stop = (event) => {
+    dragging = false;
+    if (splitter.hasPointerCapture(event.pointerId)) splitter.releasePointerCapture(event.pointerId);
+  };
+  splitter.addEventListener("pointerup", stop);
+  splitter.addEventListener("pointercancel", stop);
+  splitter.addEventListener("dblclick", () => apply(initial));
+  splitter.addEventListener("keydown", (event) => {
+    const decreasing = axis === "x" ? (reverse ? "ArrowRight" : "ArrowLeft") : "ArrowDown";
+    const increasing = axis === "x" ? (reverse ? "ArrowLeft" : "ArrowRight") : "ArrowUp";
+    if (![decreasing, increasing, "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    if (event.key === "Home") apply(min);
+    else if (event.key === "End") apply(max);
+    else {
+      const direction = event.key === increasing ? 1 : -1;
+      apply(value + direction * (event.shiftKey ? 32 : 8));
+    }
+  });
+  apply(initial);
+}
+
+function installWorkbenchLayout() {
+  installWorkbenchTabs();
+  installWorkbenchSplitter({
+    id: "controlRailSplitter",
+    cssVariable: "--left-width",
+    axis: "x",
+    min: 220,
+    max: 420,
+    initial: 282,
+  });
+  installWorkbenchSplitter({
+    id: "monitorRailSplitter",
+    cssVariable: "--right-width",
+    axis: "x",
+    min: 280,
+    max: 520,
+    initial: 360,
+    reverse: true,
+  });
+  installWorkbenchSplitter({
+    id: "consoleSplitter",
+    cssVariable: "--console-height",
+    axis: "y",
+    min: 120,
+    max: 480,
+    initial: 230,
+  });
+  byId("consoleCollapse").addEventListener("click", () => {
+    const collapsed = document.body.classList.toggle("console-collapsed");
+    const button = byId("consoleCollapse");
+    button.textContent = collapsed ? "Expand" : "Collapse";
+    button.setAttribute("aria-expanded", collapsed ? "false" : "true");
+  });
+}
+
 function bootstrap() {
+  installWorkbenchLayout();
   clearSimulationView();
   resetLaunchView();
   byId("backendUrl").value = loadPersistedBackendBaseUrl(window.localStorage);

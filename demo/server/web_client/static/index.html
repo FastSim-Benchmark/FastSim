@@ -6,277 +6,241 @@
     <meta name="color-scheme" content="dark">
     <meta name="referrer" content="no-referrer">
     <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' blob:; media-src 'self' blob:; style-src 'self'; script-src 'self'; connect-src http: https:; object-src 'none'; base-uri 'none'; form-action 'none'">
-    <title>FastSim Remote Control Plane</title>
+    <title>FastSim Server Workbench</title>
     <link rel="stylesheet" href="./styles.css">
   </head>
   <body>
     <header class="topbar">
-      <div>
-        <p class="eyebrow">FASTSIM / REMOTE RUN</p>
-        <h1>Simulation control plane</h1>
+      <div class="brand">
+        <strong>FastSim Server</strong>
+        <span id="processSummary">No server selected</span>
       </div>
-      <div class="connection-block">
+      <div class="session-status">
+        <span id="liveState" class="badge neutral">Not connected</span>
+        <span id="readyState" class="badge neutral">Not connected</span>
         <span id="connectionBadge" class="badge offline">Disconnected</span>
-        <span id="processSummary" class="muted">No FastSim Server selected</span>
       </div>
     </header>
 
-    <main>
-      <section id="embeddingBlocked" class="panel" role="alert" hidden>
-        <div>
-          <p class="eyebrow">SECURITY BOUNDARY</p>
-          <h2>Embedded control plane blocked</h2>
-          <p class="hint">Open this page directly in a top-level browser tab. No FastSim Server request was sent.</p>
-        </div>
+    <main id="controlWorkbench" class="app-shell">
+      <section id="embeddingBlocked" class="blocked-panel" role="alert" hidden>
+        <h1>Embedded control plane blocked</h1>
+        <p>Open this page directly in a top-level browser tab.</p>
       </section>
 
-      <section class="connection-panel panel" aria-label="FastSim Server connection">
-        <div class="connection-fields">
-          <label>FastSim Server URL
-            <input id="backendUrl" type="url" inputmode="url" value="http://127.0.0.1:8000" placeholder="https://simulation.example.com" autocomplete="url" spellcheck="false">
-          </label>
-          <label>Bearer token <span class="optional">optional · memory only</span>
-            <input id="bearerToken" type="password" placeholder="Paste for this browser session" autocomplete="new-password" spellcheck="false">
-          </label>
-        </div>
-        <div class="connection-actions">
-          <div class="button-row">
-            <button id="connectButton" class="primary">Connect</button>
-            <button id="disconnectButton" class="secondary" disabled>Disconnect</button>
-          </div>
-          <div class="health-row">
-            <span id="liveState" class="badge neutral">Not connected</span>
-            <span id="readyState" class="badge neutral">Not connected</span>
-          </div>
-          <span id="tokenState" class="muted">No bearer token</span>
-        </div>
-      </section>
-
-      <section class="launch-panel panel" aria-label="Launch a FastSim Run">
-        <div class="launch-heading">
-          <div>
-            <p class="eyebrow">RUN SUPERVISOR</p>
-            <h2>Launch a simulation</h2>
-          </div>
-          <div class="launch-status" aria-live="polite">
-            <span id="launchState" class="badge neutral">Idle</span>
-            <span id="launchDetail" class="muted">Connect to discover launch sources.</span>
-          </div>
+      <aside id="controlRail" class="rail control-rail" aria-label="Connection and control">
+        <div class="tabs" role="tablist" aria-label="Control tools">
+          <button id="leftTabSession" data-workbench-tab="left" data-tab-target="leftPaneSession" role="tab" aria-controls="leftPaneSession" aria-selected="true" type="button">Session</button>
+          <button id="leftTabRun" data-workbench-tab="left" data-tab-target="leftPaneRun" role="tab" aria-controls="leftPaneRun" aria-selected="false" tabindex="-1" type="button">Run</button>
+          <button id="leftTabControl" data-workbench-tab="left" data-tab-target="leftPaneControl" role="tab" aria-controls="leftPaneControl" aria-selected="false" tabindex="-1" type="button">Control</button>
         </div>
 
-        <fieldset id="launchSourceFields" class="source-picker" disabled>
-          <legend>Configuration source</legend>
-          <label class="source-option">
-            <input id="launchSourceServer" type="radio" name="launchSource" value="server_path" checked>
-            <span><strong>Server path</strong><small>Choose an authorized root and enter a relative config path.</small></span>
-          </label>
-          <label class="source-option">
-            <input id="launchSourceUpload" type="radio" name="launchSource" value="upload">
-            <span><strong>Upload one config</strong><small>YAML, JSON, or TOML is read in this tab and sent once.</small></span>
-          </label>
-        </fieldset>
-
-        <div id="launchServerFields" class="launch-source-fields">
-          <label>Authorized server root
-            <select id="launchRoot"><option value="">Connect to discover roots</option></select>
-          </label>
-          <label>Relative configuration path
-            <input id="launchConfigPath" type="text" placeholder="project/demo/run.yaml" autocomplete="off" spellcheck="false">
-          </label>
-        </div>
-
-        <div id="launchUploadFields" class="launch-source-fields" hidden>
-          <label>Configuration file <span class="optional">single file · memory only</span>
-            <input id="launchConfigFile" type="file" accept=".yaml,.yml,.json,.toml">
-          </label>
-          <p id="launchUploadLimit" class="hint">The Server advertises the accepted formats and size limit after connection.</p>
-        </div>
-
-        <div class="launch-actions">
-          <label>State after launch
-            <select id="launchTargetState">
-              <option value="running" selected>Running</option>
-              <option value="prepared">Prepared</option>
-              <option value="open">Open</option>
-            </select>
-          </label>
-          <button id="launchButton" class="primary" disabled>Launch Run</button>
-        </div>
-        <p class="hint">Disconnecting this page does not stop the launched Run. Use lifecycle controls to pause, stop, or close it.</p>
-      </section>
-
-      <section class="toolbar panel">
-        <div class="rates">
-          <label>State polling
-            <span><input id="stateRate" type="number" min="0.2" max="10" step="0.2" value="2"> Hz</span>
-          </label>
-          <label>Camera polling
-            <span><input id="cameraRate" type="number" min="0.1" max="5" step="0.1" value="1"> Hz</span>
-          </label>
-          <label class="camera-toggle"><input id="cameraEnabled" type="checkbox" checked> Camera enabled</label>
-        </div>
-      </section>
-
-      <section class="metrics-grid" aria-label="Live metrics">
-        <article class="metric"><span>Run</span><strong id="runName">—</strong><small id="backend">backend —</small></article>
-        <article class="metric"><span>Lifecycle</span><strong id="lifecycle">cold</strong><small id="runId">Run ID —</small></article>
-        <article class="metric"><span>Simulation tick</span><strong id="tick">—</strong><small id="simTime">sim time —</small></article>
-        <article class="metric"><span>Observed tick FPS</span><strong id="fps">—</strong><small>Δtick / wall second</small></article>
-        <article class="metric"><span>Real-time factor</span><strong id="rtf">—</strong><small>Δsimulation / Δwall</small></article>
-        <article class="metric"><span>Plugin host</span><strong id="pluginHostState">—</strong><small id="pluginCount">0 instances</small></article>
-      </section>
-
-      <section class="workspace-grid">
-        <article class="panel lifecycle-panel">
-          <div class="section-heading">
-            <div><p class="eyebrow">CONTROL PLANE</p><h2>Run lifecycle</h2></div>
+        <section id="leftPaneSession" class="rail-pane" data-tab-panel="left" role="tabpanel" aria-labelledby="leftTabSession">
+          <div class="section-block">
+            <div class="section-title"><h2>Connection</h2><span id="tokenState">No token</span></div>
+            <label>Server URL
+              <input id="backendUrl" type="url" inputmode="url" value="http://127.0.0.1:8000" placeholder="https://simulation.example.com" autocomplete="url" spellcheck="false">
+            </label>
+            <label>Bearer token <span class="optional">memory only</span>
+              <input id="bearerToken" type="password" placeholder="Optional token" autocomplete="new-password" spellcheck="false">
+            </label>
+            <div class="button-row">
+              <button id="connectButton" class="primary" type="button">Connect</button>
+              <button id="disconnectButton" class="ghost" type="button" disabled>Disconnect</button>
+            </div>
           </div>
-          <div id="lifecycleButtons" class="button-grid">
-            <button data-action="prepare">Prepare</button>
-            <button data-action="start" class="primary">Start</button>
-            <button data-action="pause">Pause</button>
-            <button data-action="resume">Resume</button>
-            <button data-action="step">Step ×1</button>
-            <button data-action="reset">Reset</button>
-            <button data-action="stop" class="danger secondary">Stop Run</button>
-            <button data-action="close" class="danger">Terminal close</button>
-          </div>
-          <p class="hint">Writes are asynchronous. Disconnecting this page never stops or closes the simulation.</p>
-        </article>
 
-        <article class="panel control-panel">
-          <div class="section-heading">
-            <div><p class="eyebrow">PORTABLE CONTROL</p><h2>Generic target command</h2></div>
-            <span id="controlSupport" class="badge neutral">Waiting</span>
+          <div class="section-block launch-block">
+            <div class="section-title"><h2>Launch</h2><span id="launchState" class="badge neutral">Idle</span></div>
+            <p id="launchDetail" class="status-copy">Connect to discover launch sources.</p>
+            <fieldset id="launchSourceFields" class="source-picker" disabled>
+              <legend>Configuration source</legend>
+              <label><input id="launchSourceServer" type="radio" name="launchSource" value="server_path" checked> Server path</label>
+              <label><input id="launchSourceUpload" type="radio" name="launchSource" value="upload"> Upload</label>
+            </fieldset>
+            <div id="launchServerFields" class="field-stack">
+              <label>Authorized root
+                <select id="launchRoot"><option value="">Connect to discover roots</option></select>
+              </label>
+              <label>Configuration path
+                <input id="launchConfigPath" type="text" placeholder="server/demo/run.yaml" autocomplete="off" spellcheck="false">
+              </label>
+            </div>
+            <div id="launchUploadFields" class="field-stack" hidden>
+              <label>Configuration file
+                <input id="launchConfigFile" type="file" accept=".yaml,.yml,.json,.toml">
+              </label>
+              <p id="launchUploadLimit" class="status-copy">Upload limits appear after connection.</p>
+            </div>
+            <label>Initial state
+              <select id="launchTargetState">
+                <option value="running" selected>Running</option>
+                <option value="prepared">Prepared</option>
+                <option value="open">Open</option>
+              </select>
+            </label>
+            <button id="launchButton" class="primary full" type="button" disabled>Launch Run</button>
           </div>
-          <label>Target
-            <select id="targetSelect"><option value="">No discovered targets</option></select>
-          </label>
-          <label>Command space
-            <select id="spaceSelect"><option value="">Select a target first</option></select>
-          </label>
-          <div class="two-column">
-            <label>Start axis values
+        </section>
+
+        <section id="leftPaneRun" class="rail-pane" data-tab-panel="left" role="tabpanel" aria-labelledby="leftTabRun" hidden>
+          <div class="section-block">
+            <div class="section-title"><h2>Lifecycle</h2><strong id="lifecycle">cold</strong></div>
+            <div id="lifecycleButtons" class="lifecycle-grid">
+              <button data-action="prepare" type="button">Prepare</button>
+              <button data-action="start" class="primary" type="button">Start</button>
+              <button data-action="pause" type="button">Pause</button>
+              <button data-action="resume" type="button">Resume</button>
+              <button data-action="step" type="button">Step ×1</button>
+              <button data-action="reset" type="button">Reset</button>
+              <button data-action="stop" class="danger ghost" type="button">Stop</button>
+              <button data-action="close" class="danger" type="button">Close</button>
+            </div>
+          </div>
+          <div class="section-block">
+            <h2>Polling</h2>
+            <div class="field-grid">
+              <label>State <span><input id="stateRate" type="number" min="0.2" max="10" step="0.2" value="2"> Hz</span></label>
+              <label>Camera <span><input id="cameraRate" type="number" min="0.1" max="5" step="0.1" value="1"> Hz</span></label>
+            </div>
+            <label class="check-row"><input id="cameraEnabled" type="checkbox" checked> Poll scene camera</label>
+          </div>
+        </section>
+
+        <section id="leftPaneControl" class="rail-pane" data-tab-panel="left" role="tabpanel" aria-labelledby="leftTabControl" hidden>
+          <div class="section-block">
+            <div class="section-title"><h2>Target command</h2><span id="controlSupport" class="badge neutral">Waiting</span></div>
+            <label>Target
+              <select id="targetSelect"><option value="">No discovered targets</option></select>
+            </label>
+            <label>Command space
+              <select id="spaceSelect"><option value="">Select a target first</option></select>
+            </label>
+            <label>Start values
               <input id="startValues" type="text" placeholder="latest observed values">
             </label>
-            <label>Final axis values
+            <label>Target values
               <input id="targetValues" type="text" placeholder="0.0, -0.4, 0.2">
             </label>
+            <div class="field-grid">
+              <label>Duration <span><input id="trackDuration" type="number" min="0.02" max="60" step="0.05" value="0.8"> s</span></label>
+              <label class="check-row"><input id="preemptControl" type="checkbox"> Preempt</label>
+            </div>
+            <button id="submitTrackButton" class="primary full" type="button">Submit Track</button>
+            <pre id="targetDescriptor" class="codebox">A discovered physical control target appears here.</pre>
           </div>
-          <div class="two-column">
-            <label>Duration
-              <span><input id="trackDuration" type="number" min="0.02" max="60" step="0.05" value="0.8"> s</span>
-            </label>
-            <label class="camera-toggle"><input id="preemptControl" type="checkbox"> Preempt current control</label>
-          </div>
-          <button id="submitTrackButton" class="primary full">Submit generic Track</button>
-          <pre id="targetDescriptor" class="codebox">A robot, articulation, or object appears here when its backend exposes a physical control target.</pre>
-        </article>
+        </section>
+      </aside>
 
-        <article class="panel camera-panel">
-          <div class="section-heading">
-            <div><p class="eyebrow">DATA PLANE</p><h2>Scene camera</h2></div>
-            <span id="cameraState" class="badge neutral">Idle</span>
-          </div>
-          <div class="camera-input">
-            <label>Sensor entity <input id="cameraEntity" type="text" value="sensors.overview"></label>
-          </div>
-          <div class="camera-frame">
-            <img id="cameraImage" alt="Real FastSim scene-camera frame; no desktop or window capture">
-            <div id="cameraPlaceholder">Start the Run to receive real 1280×720 scene-camera PNG frames.</div>
-          </div>
-          <p id="cameraMeta" class="hint">No frame received.</p>
-        </article>
+      <button id="controlRailSplitter" class="splitter splitter-vertical" type="button" role="separator" aria-label="Resize control rail" aria-orientation="vertical" aria-controls="controlRail cameraWorkspace" aria-valuemin="220" aria-valuemax="420" aria-valuenow="282"></button>
 
-        <article class="panel entities-panel">
-          <div class="section-heading">
-            <div><p class="eyebrow">WORLD</p><h2>Entities and articulations</h2></div>
-            <span id="sceneState" class="badge neutral">Waiting</span>
-          </div>
-          <div class="table-wrap">
+      <section id="cameraWorkspace" class="camera-workspace" aria-label="Live simulation viewport">
+        <div class="status-strip">
+          <span><small>Run</small><strong id="runName">—</strong></span>
+          <span><small>Backend</small><strong id="backend">—</strong></span>
+          <span><small>Tick</small><strong id="tick">—</strong></span>
+          <span><small>Sim time</small><strong id="simTime">—</strong></span>
+          <span><small>FPS</small><strong id="fps">—</strong></span>
+          <span><small>RTF</small><strong id="rtf">—</strong></span>
+        </div>
+        <div class="viewport-toolbar">
+          <div class="viewport-title"><strong>Scene Camera</strong><span id="cameraMeta">No frame received.</span></div>
+          <label>Sensor <input id="cameraEntity" type="text" value="sensors.overview"></label>
+          <span id="cameraState" class="badge neutral">Idle</span>
+        </div>
+        <div class="camera-frame">
+          <img id="cameraImage" alt="Real FastSim scene-camera frame; no desktop or window capture">
+          <div id="cameraPlaceholder">Start a camera-enabled Run to receive scene frames.</div>
+        </div>
+      </section>
+
+      <button id="monitorRailSplitter" class="splitter splitter-vertical" type="button" role="separator" aria-label="Resize monitor rail" aria-orientation="vertical" aria-controls="cameraWorkspace monitorRail" aria-valuemin="280" aria-valuemax="520" aria-valuenow="360"></button>
+
+      <aside id="monitorRail" class="rail monitor-rail" aria-label="Simulation monitors">
+        <div class="tabs monitor-tabs" role="tablist" aria-label="Monitor panels">
+          <button id="rightTabScene" data-workbench-tab="right" data-tab-target="rightPaneScene" role="tab" aria-controls="rightPaneScene" aria-selected="true" type="button">Scene</button>
+          <button id="rightTabPlugins" data-workbench-tab="right" data-tab-target="rightPanePlugins" role="tab" aria-controls="rightPanePlugins" aria-selected="false" tabindex="-1" type="button">Plugins</button>
+          <button id="rightTabOperations" data-workbench-tab="right" data-tab-target="rightPaneOperations" role="tab" aria-controls="rightPaneOperations" aria-selected="false" tabindex="-1" type="button">Ops</button>
+          <button id="rightTabOutputs" data-workbench-tab="right" data-tab-target="rightPaneOutputs" role="tab" aria-controls="rightPaneOutputs" aria-selected="false" tabindex="-1" type="button">Outputs</button>
+        </div>
+
+        <section id="rightPaneScene" class="rail-pane monitor-pane" data-tab-panel="right" role="tabpanel" aria-labelledby="rightTabScene">
+          <div class="pane-toolbar"><strong>Entities</strong><span id="sceneState" class="badge neutral">Waiting</span></div>
+          <div class="table-wrap fill-table">
             <table>
-              <thead><tr><th>Kind / entity</th><th>Pose XYZ (m)</th><th>Joint state</th></tr></thead>
+              <thead><tr><th>Entity</th><th>Pose XYZ</th><th>Joints</th></tr></thead>
               <tbody id="entityRows"><tr><td colspan="3" class="empty">No live scene state.</td></tr></tbody>
             </table>
           </div>
-        </article>
+        </section>
 
-        <article class="panel operations-panel">
-          <div class="section-heading">
-            <div><p class="eyebrow">ASYNC WORK</p><h2>Operations</h2></div>
-            <button id="refreshOperationsButton" class="compact">Refresh</button>
-          </div>
-          <div class="table-wrap">
-            <table>
-              <thead><tr><th>Kind</th><th>State</th><th>Operation</th><th></th></tr></thead>
-              <tbody id="operationRows"><tr><td colspan="4" class="empty">No operations.</td></tr></tbody>
-            </table>
-          </div>
-        </article>
-
-        <article class="panel plugins-panel">
-          <div class="section-heading">
-            <div><p class="eyebrow">PLUGIN RUNTIME</p><h2>Instances, events, and failures</h2></div>
-            <button id="refreshPluginsButton" class="compact">Refresh</button>
-          </div>
-          <div class="table-wrap compact-table">
+        <section id="rightPanePlugins" class="rail-pane monitor-pane" data-tab-panel="right" role="tabpanel" aria-labelledby="rightTabPlugins" hidden>
+          <div class="pane-toolbar"><span><strong>Plugin host</strong> <span id="pluginHostState">—</span> · <span id="pluginCount">0 instances</span></span><button id="refreshPluginsButton" class="tiny" type="button">Refresh</button></div>
+          <div class="table-wrap plugin-table">
             <table>
               <thead><tr><th>Instance</th><th>Role</th><th>State</th><th>Tasks</th></tr></thead>
               <tbody id="pluginRows"><tr><td colspan="4" class="empty">No plugin status.</td></tr></tbody>
             </table>
           </div>
-          <div class="diagnostic-split">
-            <section>
-              <h3>Failures</h3>
-              <ol id="pluginFailureList" class="event-log compact-log"><li class="muted">No plugin failures.</li></ol>
-            </section>
-            <section>
-              <h3>Recent events</h3>
-              <ol id="pluginEventList" class="event-log compact-log"><li class="muted">No plugin events.</li></ol>
-            </section>
+          <div class="monitor-log-grid">
+            <section><h3>Failures</h3><ol id="pluginFailureList" class="event-log"><li class="muted">No plugin failures.</li></ol></section>
+            <section><h3>Recent events</h3><ol id="pluginEventList" class="event-log"><li class="muted">No plugin events.</li></ol></section>
           </div>
-        </article>
+        </section>
 
-        <article class="panel outputs-panel">
-          <div class="section-heading">
-            <div><p class="eyebrow">RUN OUTPUTS</p><h2>Committed artifacts</h2></div>
-            <button id="refreshArtifactsButton" class="compact">Refresh</button>
+        <section id="rightPaneOperations" class="rail-pane monitor-pane" data-tab-panel="right" role="tabpanel" aria-labelledby="rightTabOperations" hidden>
+          <div class="pane-toolbar"><strong>Asynchronous operations</strong><button id="refreshOperationsButton" class="tiny" type="button">Refresh</button></div>
+          <div class="table-wrap fill-table">
+            <table>
+              <thead><tr><th>Kind</th><th>State</th><th>Operation</th><th></th></tr></thead>
+              <tbody id="operationRows"><tr><td colspan="4" class="empty">No operations.</td></tr></tbody>
+            </table>
           </div>
-          <p id="artifactSummary" class="hint">No Run artifact generation selected.</p>
-          <div class="table-wrap compact-table">
+        </section>
+
+        <section id="rightPaneOutputs" class="rail-pane monitor-pane" data-tab-panel="right" role="tabpanel" aria-labelledby="rightTabOutputs" hidden>
+          <div class="pane-toolbar"><strong>Committed outputs</strong><button id="refreshArtifactsButton" class="tiny" type="button">Refresh</button></div>
+          <p id="artifactSummary" class="status-copy">No Run artifact generation selected.</p>
+          <div class="table-wrap output-table">
             <table>
               <thead><tr><th>Name</th><th>Type</th><th>Size</th><th>Status</th><th></th></tr></thead>
               <tbody id="artifactRows"><tr><td colspan="5" class="empty">No committed outputs.</td></tr></tbody>
             </table>
           </div>
           <section id="artifactPreview" class="artifact-preview" hidden>
-            <div class="preview-heading">
-              <strong id="artifactPreviewTitle">Preview</strong>
-              <button id="closeArtifactPreviewButton" class="compact secondary">Close</button>
-            </div>
+            <div class="pane-toolbar"><strong id="artifactPreviewTitle">Preview</strong><button id="closeArtifactPreviewButton" class="tiny ghost" type="button">Close</button></div>
             <img id="artifactPreviewImage" alt="Selected Run artifact preview" hidden>
             <video id="artifactPreviewVideo" controls preload="metadata" hidden></video>
             <pre id="artifactPreviewText" class="codebox" hidden></pre>
           </section>
-        </article>
-
-        <article class="panel diagnostics-panel">
-          <div class="section-heading">
-            <div><p class="eyebrow">DIAGNOSTICS</p><h2>Status and errors</h2></div>
-            <button id="clearEventsButton" class="compact">Clear</button>
-          </div>
-          <ol id="eventLog" class="event-log"><li class="muted">The control plane is ready. Launching remains explicit.</li></ol>
-          <details>
-            <summary>Latest public state</summary>
-            <pre id="rawState" class="codebox">—</pre>
-          </details>
-        </article>
-      </section>
+        </section>
+      </aside>
     </main>
 
-    <footer>
-      Independent static client · direct FastSim Server API · no simulator process ownership
-    </footer>
+    <button id="consoleSplitter" class="splitter splitter-horizontal" type="button" role="separator" aria-label="Resize console" aria-orientation="horizontal" aria-controls="controlWorkbench consoleDock" aria-valuemin="120" aria-valuemax="480" aria-valuenow="230"></button>
+
+    <section id="consoleDock" class="console-dock" aria-label="Control plane console">
+      <div class="console-header">
+        <div class="tabs console-tabs" role="tablist" aria-label="Console views">
+          <button id="consoleTabEvents" data-workbench-tab="console" data-tab-target="consolePaneEvents" role="tab" aria-controls="consolePaneEvents" aria-selected="true" type="button">Console</button>
+          <button id="consoleTabState" data-workbench-tab="console" data-tab-target="consolePaneState" role="tab" aria-controls="consolePaneState" aria-selected="false" tabindex="-1" type="button">Public State</button>
+        </div>
+        <div class="console-actions">
+          <span id="runId">Run ID —</span>
+          <button id="clearEventsButton" class="tiny ghost" type="button">Clear</button>
+          <button id="consoleCollapse" class="tiny ghost" type="button" aria-expanded="true" aria-controls="consoleContent">Collapse</button>
+        </div>
+      </div>
+      <div id="consoleContent" class="console-content">
+        <section id="consolePaneEvents" class="console-pane" data-tab-panel="console" role="tabpanel" aria-labelledby="consoleTabEvents">
+          <ol id="eventLog" class="event-log console-log" role="log" aria-live="polite"><li class="muted">The control plane is ready. Launching remains explicit.</li></ol>
+        </section>
+        <section id="consolePaneState" class="console-pane" data-tab-panel="console" role="tabpanel" aria-labelledby="consoleTabState" hidden>
+          <pre id="rawState" class="codebox raw-state">—</pre>
+        </section>
+      </div>
+    </section>
+
     <script type="module" src="./app.mjs"></script>
   </body>
 </html>
