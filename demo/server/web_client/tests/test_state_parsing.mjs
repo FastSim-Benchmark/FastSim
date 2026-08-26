@@ -194,6 +194,12 @@ test("standalone HTML preserves the complete control-plane DOM contract without 
     "performanceCpuChart",
     "performanceGpuChart",
     "performanceRamChart",
+    "workbenchDialogLayer",
+    "workbenchDialogTitle",
+    "workbenchDialogMessage",
+    "workbenchDialogClose",
+    "workbenchDialogCancel",
+    "workbenchDialogConfirm",
     "buttonTooltip",
   ]) {
     const matches = html.match(new RegExp(`id=["']${identifier}["']`, "g")) ?? [];
@@ -213,6 +219,7 @@ test("standalone HTML preserves the complete control-plane DOM contract without 
 test("workbench keeps the live camera central with monitor rails and a bottom console", () => {
   const html = readFileSync(new URL("../static/index.html", import.meta.url), "utf8");
   const css = readFileSync(new URL("../static/styles.css", import.meta.url), "utf8");
+  const source = readFileSync(new URL("../static/app.mjs", import.meta.url), "utf8");
   assert.match(html, /class=["'][^"']*app-shell[^"']*["']/);
   assert.match(html, /id=["']controlRail["']/);
   assert.match(html, /id=["']cameraWorkspace["'][^>]*class=["'][^"']*camera-workspace/);
@@ -235,6 +242,20 @@ test("workbench keeps the live camera central with monitor rails and a bottom co
   assert.match(css, /\.run-metric dd\.metric-empty\s*\{/);
   assert.match(css, /#cameraPlaceholder\s*\{[^}]*position:\s*absolute[^}]*inset:\s*0[^}]*display:\s*grid[^}]*place-items:\s*center/s);
   assert.match(css, /#cameraPlaceholder\s*\{[^}]*background:\s*var\(--canvas\)/s);
+  assert.match(css, /--left-width:\s*460px/);
+  assert.match(html, /id=["']controlRailSplitter["'][^>]*aria-valuenow=["']460["']/);
+  assert.match(source, /id:\s*["']controlRailSplitter["'][\s\S]*?initial:\s*460/);
+});
+
+test("lifecycle actions retain WebRTC tracks and use the workbench confirmation UI", () => {
+  const html = readFileSync(new URL("../static/index.html", import.meta.url), "utf8");
+  const source = readFileSync(new URL("../static/app.mjs", import.meta.url), "utf8");
+  const gate = source.slice(source.indexOf("runtime.lifecycleDataGate ="), source.indexOf("runtime.lifecycleDataGate.reset"));
+  const mediaSync = source.slice(source.indexOf("function syncMediaSelection"), source.indexOf("function installMediaStream"));
+  assert.doesNotMatch(gate.match(/pauseData:[\s\S]*?resumeData:/)?.[0] ?? "", /syncMediaSelection/);
+  assert.match(mediaSync, /if \(runtime\.lifecycleDataGate\.blocked\) return;/);
+  assert.doesNotMatch(source, /window\.(?:alert|confirm|prompt)\s*\(/);
+  assert.match(html, /class=["']workbench-dialog["'][^>]*role=["']dialog["'][^>]*aria-modal=["']true["']/);
 });
 
 test("camera metadata is sampled without repainting the footer at camera cadence", () => {
@@ -1525,7 +1546,7 @@ test("control editor separates read-only observed state from validated per-axis 
     validCount: 2,
     expectedCount: 2,
     values: [0.1, -0.2],
-    message: "All 2 target values are valid.",
+    message: "Ready.",
   });
   assert.deepEqual(axisEditorValidation(["0.1", ""], 2), {
     valid: false,

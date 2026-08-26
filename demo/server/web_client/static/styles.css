@@ -14,7 +14,7 @@
   --success: #65bd98;
   --warning: #d4ad67;
   --error: #df7d85;
-  --left-width: 316px;
+  --left-width: 460px;
   --right-width: 398px;
   --console-height: 360px;
   font-family: "Noto Sans CJK SC", "Segoe UI", Arial, sans-serif;
@@ -41,6 +41,7 @@ body {
 body.console-collapsed { grid-template-rows: 52px minmax(340px, 1fr) 0 42px; }
 body.console-collapsed #consoleSplitter,
 body.console-collapsed #consoleContent { display: none; }
+body.modal-open { overflow: hidden; }
 
 h1, h2, h3, p { margin: 0; }
 h1 { font-size: 20px; font-weight: 650; letter-spacing: -.01em; }
@@ -247,6 +248,57 @@ label > span { display: flex; align-items: center; gap: 5px; }
 .field-message { min-height: 17px; color: var(--muted); font-size: 12px; line-height: 1.4; }
 .field-message.error { color: var(--error); }
 .field-message.success { color: var(--success); }
+.command-options {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr) minmax(130px, .72fr);
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: #171c20;
+}
+.command-option {
+  display: flex;
+  min-width: 0;
+  min-height: 46px;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 9px;
+  color: #cbd1d6;
+  cursor: pointer;
+}
+.command-option + .command-option { border-left: 1px solid var(--border); }
+.command-option-label { overflow: hidden; color: #aeb7bf; font-size: 12px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.duration-control { display: grid; flex: none; grid-template-columns: 82px 12px; gap: 5px; align-items: center; }
+.duration-control input { width: 82px; min-height: 30px; padding-block: 3px; font-variant-numeric: tabular-nums; text-align: right; }
+.duration-unit { color: #8c969e; font: 11px "DejaVu Sans Mono", Consolas, monospace; }
+.toggle-control { position: relative; display: inline-flex; flex: none; align-items: center; }
+.toggle-control input { position: absolute; width: 1px; height: 1px; min-height: 0; margin: 0; opacity: 0; }
+.toggle-track {
+  position: relative;
+  width: 36px;
+  height: 20px;
+  border: 1px solid #4b555d;
+  border-radius: 10px;
+  background: #111519;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+.toggle-track::after {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #aeb6bd;
+  content: "";
+  transition: transform 120ms ease, background 120ms ease;
+}
+.toggle-control input:checked + .toggle-track { border-color: #3f86bd; background: #185a8e; }
+.toggle-control input:checked + .toggle-track::after { background: #fff; transform: translateX(16px); }
+.toggle-control input:focus-visible + .toggle-track { outline: 2px solid var(--accent); outline-offset: 2px; }
 .track-submit-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; }
 .track-submit-row .badge { justify-content: center; }
 .source-picker { display: flex; gap: 14px; margin: 0; padding: 0; border: 0; }
@@ -599,6 +651,42 @@ td code { color: #c8d9ea; font-size: 12px; }
   pointer-events: none;
 }
 .button-tooltip:not([hidden]) { will-change: transform; }
+
+.workbench-dialog-layer {
+  position: fixed;
+  z-index: 90;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: #080b0dc7;
+  backdrop-filter: blur(3px);
+}
+.workbench-dialog {
+  display: grid;
+  width: min(460px, calc(100vw - 32px));
+  overflow: hidden;
+  border: 1px solid #4b555d;
+  border-radius: 7px;
+  color: var(--text);
+  background: #1b2025;
+  box-shadow: 0 24px 70px #000c;
+}
+.workbench-dialog header {
+  display: flex;
+  min-height: 48px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 0 10px 0 16px;
+  border-bottom: 1px solid var(--border);
+  background: #20262b;
+}
+.workbench-dialog header h2 { font-size: 15px; }
+.workbench-dialog .dialog-close { width: 30px; min-height: 30px; padding: 0; border-color: transparent; color: #aab2b9; background: transparent; font-size: 20px; font-weight: 400; }
+.workbench-dialog > p { padding: 20px 16px; color: #c4cbd1; font-size: 13px; line-height: 1.6; }
+.workbench-dialog footer { display: flex; justify-content: flex-end; gap: 8px; padding: 11px 16px; border-top: 1px solid var(--border); background: #171b1f; }
+.workbench-dialog footer button { min-width: 96px; }
 
 @media (max-width: 1120px) {
   :root { --left-width: 286px; --right-width: 340px; }

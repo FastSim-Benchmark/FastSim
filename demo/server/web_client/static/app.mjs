@@ -1040,7 +1040,7 @@ export function axisEditorValidation(rawValues, expectedCount) {
     expectedCount,
     values: Object.freeze(values),
     message: valid
-      ? `All ${expectedCount} target values are valid.`
+      ? "Ready."
       : `Enter ${expectedCount} finite target values (${validCount}/${expectedCount} valid).`,
   });
 }
@@ -1598,7 +1598,6 @@ let pollingLanes = null;
 runtime.lifecycleDataGate = new LifecycleDataGate({
   pauseData: () => {
     stopLifecycleSensitivePolling();
-    syncMediaSelection();
     updateControlAvailability();
     updateLaunchAvailability();
   },
@@ -1718,6 +1717,11 @@ function mediaCameraRequests({ includeHidden = false } = {}) {
 }
 
 function syncMediaSelection() {
+  // Lifecycle operations temporarily close the ordinary data-plane read gate,
+  // but they do not change the selected cameras.  Keep the existing peer and
+  // its last rendered frame instead of negotiating an empty camera set and
+  // immediately adding the same tracks again after pause/step/reset.
+  if (runtime.lifecycleDataGate.blocked) return;
   if (
     !realtimeActive() || runtime.transportPlan?.media !== "webrtc" ||
     !Number.isSafeInteger(runtime.realtimeGeneration) || runtime.realtimeGeneration <= 0
@@ -3399,6 +3403,7 @@ function renderTargetValidation(validation) {
   if (!space?.axes?.length) {
     badge(byId("targetValuesState"), "Waiting", "neutral");
     help.className = "field-message";
+    help.hidden = false;
     help.textContent = "Select a target and command space.";
     return;
   }
@@ -3413,7 +3418,8 @@ function renderTargetValidation(validation) {
     validation.valid ? "online" : "warning",
   );
   help.className = `field-message ${validation.valid ? "success" : "error"}`;
-  help.textContent = validation.message;
+  help.hidden = validation.valid;
+  help.textContent = validation.valid ? "" : validation.message;
 }
 
 function renderObservedControlValues(space, values) {
@@ -3660,7 +3666,12 @@ async function lifecycleAction(action) {
     updateControlAvailability();
     return;
   }
-  if (action === "close" && !window.confirm("Terminally close this Run and release its slot? This Run cannot be reopened, but another Run may be launched.")) return;
+  if (action === "close" && !(await confirmWorkbenchAction({
+    title: "Close this Run?",
+    message: "Plugin post-processing will run, simulation resources will be released, and this Run cannot be reopened.",
+    confirmLabel: "Terminal Close",
+    dangerous: true,
+  }))) return;
   const connectionGeneration = runtime.connectionGeneration;
   const gateLease = runtime.lifecycleDataGate.begin(connectionGeneration);
   if (gateLease === null) return;
@@ -4755,7 +4766,7 @@ function installWorkbenchLayout() {
     axis: "x",
     min: 260,
     max: 460,
-    initial: Math.max(260, Math.min(316, Math.round(window.innerWidth * .23))),
+    initial: 460,
   });
   installWorkbenchSplitter({
     id: "monitorRailSplitter",
@@ -4780,6 +4791,68 @@ function installWorkbenchLayout() {
     button.textContent = collapsed ? "Expand" : "Collapse";
     button.setAttribute("aria-expanded", collapsed ? "false" : "true");
     reconcileLiveChartData();
+  });
+}
+
+let workbenchDialogResolver = null;
+let workbenchDialogPreviousFocus = null;
+
+function settleWorkbenchDialog(accepted) {
+  const layer = byId("workbenchDialogLayer");
+  if (layer.hidden) return;
+  layer.hidden = true;
+  document.body.classList.remove("modal-open");
+  const resolver = workbenchDialogResolver;
+  workbenchDialogResolver = null;
+  const previous = workbenchDialogPreviousFocus;
+  workbenchDialogPreviousFocus = null;
+  previous?.focus?.();
+  resolver?.(Boolean(accepted));
+}
+
+function confirmWorkbenchAction({ title, message, confirmLabel = "Confirm", dangerous = false }) {
+  if (workbenchDialogResolver !== null) settleWorkbenchDialog(false);
+  workbenchDialogPreviousFocus = document.activeElement;
+  byId("workbenchDialogTitle").textContent = title;
+  byId("workbenchDialogMessage").textContent = message;
+  const confirmButton = byId("workbenchDialogConfirm");
+  confirmButton.textContent = confirmLabel;
+  confirmButton.className = dangerous ? "danger" : "primary";
+  const layer = byId("workbenchDialogLayer");
+  layer.hidden = false;
+  document.body.classList.add("modal-open");
+  return new Promise((resolve) => {
+    workbenchDialogResolver = resolve;
+    requestAnimationFrame(() => byId("workbenchDialogCancel").focus());
+  });
+}
+
+function installWorkbenchDialog() {
+  const layer = byId("workbenchDialogLayer");
+  byId("workbenchDialogClose").addEventListener("click", () => settleWorkbenchDialog(false));
+  byId("workbenchDialogCancel").addEventListener("click", () => settleWorkbenchDialog(false));
+  byId("workbenchDialogConfirm").addEventListener("click", () => settleWorkbenchDialog(true));
+  layer.addEventListener("pointerdown", (event) => {
+    if (event.target === layer) settleWorkbenchDialog(false);
+  });
+  document.addEventListener("keydown", (event) => {
+    if (layer.hidden) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      settleWorkbenchDialog(false);
+      return;
+    }
+    if (event.key !== "Tab") return;
+    const controls = [
+      byId("workbenchDialogClose"),
+      byId("workbenchDialogCancel"),
+      byId("workbenchDialogConfirm"),
+    ];
+    const current = controls.indexOf(document.activeElement);
+    if (current < 0) return;
+    const next = (current + (event.shiftKey ? -1 : 1) + controls.length) % controls.length;
+    event.preventDefault();
+    controls[next].focus();
   });
 }
 
@@ -4880,6 +4953,7 @@ function installButtonTooltips() {
 
 function bootstrap() {
   installWorkbenchLayout();
+  installWorkbenchDialog();
   clearSimulationView();
   resetLaunchView();
   byId("backendUrl").value = loadPersistedBackendBaseUrl(window.localStorage);

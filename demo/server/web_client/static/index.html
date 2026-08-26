@@ -158,9 +158,15 @@
               <div id="targetValues" class="axis-target-list" role="group" aria-labelledby="targetValuesHeading" aria-describedby="targetValuesHelp"></div>
               <p id="targetValuesHelp" class="field-message" aria-live="polite">Select a target and command space.</p>
             </section>
-            <div class="field-grid">
-              <label data-tooltip="Leave empty to send and hold the target directly. Enter a time to linearly ramp the requested joint values over that many simulation seconds.">Trajectory time <span><input id="trackDuration" type="number" min="0.02" max="60" step="0.05" placeholder="direct"> s</span></label>
-              <label class="check-row"><input id="preemptControl" type="checkbox"> Preempt</label>
+            <div class="command-options" aria-label="Command execution">
+              <label class="command-option" data-tooltip="Leave empty to send and hold the target directly. Enter a time to ramp the requested values over that many simulation seconds.">
+                <span class="command-option-label">Ramp time</span>
+                <span class="duration-control"><input id="trackDuration" type="number" min="0.02" max="60" step="0.05" placeholder="direct"><span class="duration-unit">s</span></span>
+              </label>
+              <label class="command-option" data-tooltip="Allow this command to replace an active command that owns the same joint group.">
+                <span class="command-option-label">Preempt</span>
+                <span class="toggle-control"><input id="preemptControl" type="checkbox" role="switch"><span class="toggle-track" aria-hidden="true"></span></span>
+              </label>
             </div>
             <div class="track-submit-row">
               <button id="submitTrackButton" data-tooltip="Submit one generic Track for the selected target and command space while the Run can accept control." class="primary" type="button">Submit Track</button>
@@ -171,7 +177,7 @@
         </section>
       </aside>
 
-      <button id="controlRailSplitter" data-tooltip="Resize the left control rail; drag, use arrow keys, or double-click to restore its default width" class="splitter splitter-vertical" type="button" role="separator" aria-label="Resize control rail" aria-orientation="vertical" aria-controls="controlRail cameraWorkspace" aria-valuemin="260" aria-valuemax="460" aria-valuenow="316"></button>
+      <button id="controlRailSplitter" data-tooltip="Resize the left control rail; drag, use arrow keys, or double-click to restore its full default width" class="splitter splitter-vertical" type="button" role="separator" aria-label="Resize control rail" aria-orientation="vertical" aria-controls="controlRail cameraWorkspace" aria-valuemin="260" aria-valuemax="460" aria-valuenow="460"></button>
 
       <section id="cameraWorkspace" class="camera-workspace" aria-label="Live simulation viewport">
         <dl class="status-strip" aria-label="Run metrics">
@@ -323,6 +329,20 @@
         </section>
       </div>
     </section>
+
+    <div id="workbenchDialogLayer" class="workbench-dialog-layer" hidden>
+      <section class="workbench-dialog" role="dialog" aria-modal="true" aria-labelledby="workbenchDialogTitle" aria-describedby="workbenchDialogMessage">
+        <header>
+          <h2 id="workbenchDialogTitle">Confirm action</h2>
+          <button id="workbenchDialogClose" data-tooltip="Close this dialog without applying the action" class="dialog-close" type="button" aria-label="Close dialog">×</button>
+        </header>
+        <p id="workbenchDialogMessage"></p>
+        <footer>
+          <button id="workbenchDialogCancel" data-tooltip="Close this dialog without applying the action" type="button">Cancel</button>
+          <button id="workbenchDialogConfirm" data-tooltip="Apply the action shown in this dialog" class="primary" type="button">Confirm</button>
+        </footer>
+      </section>
+    </div>
 
     <div id="buttonTooltip" class="button-tooltip" role="tooltip" hidden></div>
 
