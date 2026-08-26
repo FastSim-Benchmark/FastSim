@@ -15,6 +15,7 @@ from ._validation import bounded_exception_text, bounded_type_name, canonical_st
 from .contracts import ObservationKey, RuntimeEvent, RuntimeEventKind, RuntimeSnapshot, RuntimeState
 from .kernel import RuntimeEventSubscription, RuntimeKernel
 from .observations import (
+    ObservationChannelSubscription,
     ObservationDescriptor,
     ObservationHub,
     ObservationSample,
@@ -126,6 +127,21 @@ class ObservationService:
             from_record_sequence=from_record_sequence,
         )
 
+    def subscribe_channels(
+        self,
+        capacity: int = 16,
+        overflow: SubscriptionOverflowPolicy = SubscriptionOverflowPolicy.DROP_OLDEST,
+        *,
+        replay_history: bool = False,
+        from_record_sequence: int | None = None,
+    ) -> ObservationChannelSubscription:
+        return self.__hub.subscribe_channels(
+            capacity,
+            overflow,
+            replay_history=replay_history,
+            from_record_sequence=from_record_sequence,
+        )
+
 
 @final
 class WorldStateService:
@@ -223,6 +239,12 @@ class RuntimeService:
     @property
     def committed_tick(self) -> CommittedTickEnvelope | None:
         return self.__kernel.committed_tick
+
+    @property
+    def _last_observation_recording_sequence(self) -> int:
+        """Composition-only terminal fence for the active observation capture lane."""
+
+        return self.__kernel.observations.recording_sequence
 
     @property
     def authority_thread_id(self) -> int | None:

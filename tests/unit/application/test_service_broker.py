@@ -29,6 +29,7 @@ from fastsim.api import (
     ScopedArtifactReadService,
     ScopedControlService,
     ScopedControlSession,
+    ScopedObservationChannelSubscription,
     ScopedObservationService,
     ScopedObservationSubscription,
 )
@@ -71,6 +72,8 @@ from fastsim.plugins import (
 from fastsim.runtime import (
     BackendTick,
     EntityId,
+    ObservationChannelEnvelope,
+    ObservationChannelGenerationBarrier,
     ObservationDescriptor,
     ObservationGenerationBarrier,
     ObservationKey,
@@ -839,6 +842,42 @@ def test_observation_get_async_does_not_block_application_loop() -> None:
         assert tuple(result.values) == ("sensor.allowed",)
 
     asyncio.run(exercise())
+
+
+def test_scoped_channel_subscription_filters_before_delivery_and_preserves_reset_barrier() -> None:
+    plan = _plan({"reader": _plugin("plugin://example/reader", observe=["sensor.allowed"])})
+    broker, kernel, _ = _broker(plan)
+    kernel.observations.register(_Provider("sensor.allowed", 1.0))
+    kernel.observations.register(_Provider("sensor.secret", 2.0))
+    service = broker.grant(PluginBinding.from_plan(plan, "reader")).require("observations")
+    subscription = service.subscribe_channels(capacity=8)
+
+    assert isinstance(subscription, ScopedObservationChannelSubscription)
+    kernel.observations.begin_generation(1)
+    kernel.observations.collect(tick=0, sim_time_seconds=0.0, generation=1, read=lambda *_: None)
+    first = subscription.get(0.1)
+    assert isinstance(first, ObservationChannelEnvelope)
+    assert first.sample.key.value == "sensor.allowed"
+
+    kernel.observations.begin_generation(2)
+    kernel.observations.collect(tick=0, sim_time_seconds=0.0, generation=2, read=lambda *_: None)
+    barrier = subscription.get(0.1)
+    second = subscription.get(0.1)
+    assert isinstance(barrier, ObservationChannelGenerationBarrier)
+    assert (barrier.previous_generation, barrier.generation) == (1, 2)
+    assert isinstance(second, ObservationChannelEnvelope)
+    assert second.sample.key.value == "sensor.allowed"
+    subscription.close()
+
+
+def test_scoped_channel_subscription_rejects_string_overflow_fail_closed() -> None:
+    plan = _plan({"reader": _plugin("plugin://example/reader", observe=["sensor.allowed"])})
+    broker, kernel, _ = _broker(plan)
+    kernel.observations.register(_Provider("sensor.allowed", 1.0))
+    service = broker.grant(PluginBinding.from_plan(plan, "reader")).require("observations")
+
+    with pytest.raises(TypeError, match="must be SubscriptionOverflowPolicy"):
+        service.subscribe_channels(overflow="drop_oldest")  # type: ignore[arg-type]
 
 
 def test_run_info_is_minimal_and_event_publish_is_bounded_namespaced_and_frozen() -> None:

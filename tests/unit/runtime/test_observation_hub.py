@@ -8,6 +8,8 @@ import pytest
 from fastsim.runtime import (
     EntityId,
     Freshness,
+    ObservationChannelEnvelope,
+    ObservationChannelGenerationBarrier,
     ObservationDescriptor,
     ObservationGenerationBarrier,
     ObservationHistoryUnavailableError,
@@ -522,3 +524,149 @@ def test_provider_registry_is_ordered_unique_and_sealed_after_prepare() -> None:
             FunctionProvider(descriptor("late.value", dtype="float64"), lambda context: np.asarray([1.0]))
         )
     runtime.close()
+
+
+def test_exact_channel_cadence_keeps_sparse_snapshots_and_latest_cache_separate() -> None:
+    sampled: list[int] = []
+    hub = ObservationHub(
+        run_id="exact-cadence",
+        physics_hz=60.0,
+        sensor_hz={"sensor.rgb": 30.0},
+        rate_policy="exact",
+    )
+    hub.register(
+        FunctionProvider(
+            descriptor("sensor.rgb", dtype="int64", max_age_ticks=10),
+            lambda context: sampled.append(context.sim_tick) or np.asarray([context.sim_tick], dtype=np.int64),
+        )
+    )
+    hub.begin_generation(1)
+
+    snapshots = [
+        hub.collect(
+            tick=tick,
+            sim_time_seconds=tick / 60.0,
+            generation=1,
+            read=lambda *_: None,
+        ).snapshot
+        for tick in range(6)
+    ]
+
+    assert sampled == [0, 2, 4]
+    assert [tuple(snapshot.values) for snapshot in snapshots] == [
+        ("sensor.rgb",),
+        (),
+        ("sensor.rgb",),
+        (),
+        ("sensor.rgb",),
+        (),
+    ]
+    latest = hub.latest("sensor.rgb", current_tick=5, allow_stale=True)
+    assert latest.sim_tick == 4
+    assert latest.age_ticks == 1
+    hub.close()
+
+
+def test_accumulate_cadence_is_drift_free_and_restarts_at_tick_zero() -> None:
+    sampled: list[tuple[int, int]] = []
+    hub = ObservationHub(
+        run_id="fractional-cadence",
+        physics_hz=60.0,
+        sensor_hz={"sensor.value": 24.0},
+        rate_policy="accumulate",
+    )
+    hub.register(
+        FunctionProvider(
+            descriptor("sensor.value", dtype="int64"),
+            lambda context: (
+                sampled.append((context.generation, context.sim_tick)) or np.asarray([context.sim_tick], dtype=np.int64)
+            ),
+        )
+    )
+    hub.begin_generation(1)
+    for tick in range(11):
+        hub.collect(tick=tick, sim_time_seconds=tick / 60.0, generation=1, read=lambda *_: None)
+    hub.begin_generation(2)
+    hub.reset(generation=2, seed=7)
+    for tick in range(4):
+        hub.collect(tick=tick, sim_time_seconds=tick / 60.0, generation=2, read=lambda *_: None)
+
+    assert [tick for generation, tick in sampled if generation == 1] == [0, 3, 5, 8, 10]
+    assert [tick for generation, tick in sampled if generation == 2] == [0, 3]
+    hub.close()
+
+
+def test_channel_capture_orders_each_due_channel_and_reset_barrier_without_global_holes() -> None:
+    last = 0
+
+    def allocate() -> int:
+        nonlocal last
+        last += 1
+        return last
+
+    hub = ObservationHub(
+        run_id="channel-capture",
+        channel_record_sequence_allocator=allocate,
+        channel_capture_keys=("sensor.a", "sensor.b"),
+        physics_hz=60.0,
+        sensor_hz={"sensor.a": 30.0, "sensor.b": 60.0},
+    )
+    for key in ("sensor.a", "sensor.b"):
+        hub.register(
+            FunctionProvider(
+                descriptor(key, dtype="int64"),
+                lambda context: np.asarray([context.sim_tick], dtype=np.int64),
+            )
+        )
+    subscription = hub.subscribe_channels(capacity=16)
+    hub.begin_generation(1)
+    first = hub.collect(tick=0, sim_time_seconds=0.0, generation=1, read=lambda *_: None)
+    second = hub.collect(tick=1, sim_time_seconds=1 / 60.0, generation=1, read=lambda *_: None)
+    hub.begin_generation(2)
+    hub.reset(generation=2, seed=1)
+    reset = hub.collect(tick=0, sim_time_seconds=0.0, generation=2, read=lambda *_: None)
+
+    assert first.snapshot.record_sequence is None
+    assert [item.sample.key.value for item in first.channels] == ["sensor.a", "sensor.b"]
+    assert [item.sample.key.value for item in second.channels] == ["sensor.b"]
+    assert [item.sample.key.value for item in reset.channels] == ["sensor.a", "sensor.b"]
+    items = [subscription.get(1) for _ in range(6)]
+    assert [item.channel_sequence for item in items] == [1, 2, 3, 4, 5, 6]
+    assert [item.record_sequence for item in items] == [1, 2, 3, 4, 5, 6]
+    assert isinstance(items[3], ObservationChannelGenerationBarrier)
+    assert all(isinstance(item, (ObservationChannelEnvelope, ObservationChannelGenerationBarrier)) for item in items)
+    assert hub.recording_sequence == 6
+    subscription.close()
+    hub.close()
+
+
+def test_channel_subscription_rejects_string_overflow_instead_of_silently_changing_policy() -> None:
+    hub = ObservationHub(run_id="strict-channel-overflow")
+
+    with pytest.raises(TypeError, match="must be SubscriptionOverflowPolicy"):
+        hub.subscribe_channels(overflow="drop_oldest")  # type: ignore[arg-type]
+
+    hub.close()
+
+
+def test_once_channel_is_sampled_again_only_after_generation_reset() -> None:
+    sampled: list[tuple[int, int]] = []
+    hub = ObservationHub(run_id="once", physics_hz=60.0, once_channels=("camera.intrinsics",))
+    hub.register(
+        FunctionProvider(
+            descriptor("camera.intrinsics", dtype="float64"),
+            lambda context: (
+                sampled.append((context.generation, context.sim_tick)) or np.asarray([1.0], dtype=np.float64)
+            ),
+        )
+    )
+    hub.begin_generation(1)
+    for tick in range(3):
+        hub.collect(tick=tick, sim_time_seconds=tick / 60.0, generation=1, read=lambda *_: None)
+    hub.begin_generation(2)
+    hub.reset(generation=2, seed=1)
+    for tick in range(2):
+        hub.collect(tick=tick, sim_time_seconds=tick / 60.0, generation=2, read=lambda *_: None)
+
+    assert sampled == [(1, 0), (2, 0)]
+    hub.close()

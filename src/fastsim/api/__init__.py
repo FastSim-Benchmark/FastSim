@@ -217,6 +217,7 @@ from .services import (
     ScopedControlService,
     ScopedControlSession,
     ScopedControlTargetService,
+    ScopedObservationChannelSubscription,
     ScopedObservationService,
     ScopedObservationSubscription,
 )
@@ -431,6 +432,7 @@ __all__ = (
     "ScopedControlSession",
     "ScopedControlTargetService",
     "ScopedFinalizerHandle",
+    "ScopedObservationChannelSubscription",
     "ScopedObservationService",
     "ScopedObservationSubscription",
     "ScopedResourceLocator",

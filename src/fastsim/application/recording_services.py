@@ -709,6 +709,7 @@ def build_run_manifest(plan: ExecutionPlan, runtime: RuntimeService, control: Co
                 "max_age_ticks": descriptor.max_age_ticks,
                 "provider": descriptor.provider,
                 "provider_version": descriptor.provider_version,
+                "provenance": dict(descriptor.provenance),
                 "required": descriptor.required,
                 "schema": descriptor.schema,
                 "shape": list(descriptor.shape),

@@ -2,6 +2,18 @@
 
 [English](CHANGELOG.md) | 简体中文
 
+## 0.1.0a9
+
+- 新增按需启用、逐通道独立时间戳与序号的观测流，同时保留原有快照查询和订阅 API。
+- 支持锁定的 `runtime.sensor_hz`：可选择整除或累积节拍；Reset 后 Tick 0 必采，快照只含
+  当前到期通道，Latest 查询使用独立缓存。
+- 仅按锁定的观测 Demand 注册相机 RGB 与标定 Provider。RGB 为不可变 CPU
+  `uint8 [H,W,3]`；同一相机同一 Tick 最多执行一次原生 RGB 读取。
+- 通过通用观测来源信息和 Run Manifest 发布针孔内参、OpenCV 光学坐标系外参与统一
+  Calibration Digest。
+- 快照和逐通道有序录制互斥；终止观测 Fence 指向当前启用的录制通道，避免出现无人
+  消费的全局录制序号空洞。
+
 ## 0.1.0a8
 
 - 增加由组件维护、按后端区分的 `articulation_drive`：MuJoCo 支持位置刚度与阻尼，

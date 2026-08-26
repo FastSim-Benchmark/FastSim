@@ -2,6 +2,21 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a9
+
+- Added an opt-in, independently stamped observation-channel stream while
+  preserving the existing snapshot query and subscription API.
+- Lower locked `runtime.sensor_hz` with exact or accumulating cadence, reset
+  tick-zero capture, sparse due-channel snapshots, and a separate latest cache.
+- Register camera RGB and calibration providers only from locked observation
+  demand. RGB is immutable CPU `uint8 [H,W,3]`; one camera/tick performs at most
+  one native RGB read.
+- Publish pinhole intrinsics, OpenCV optical-frame extrinsics, and one shared
+  calibration digest through generic observation provenance and the Run Manifest.
+- Keep snapshot and channel ordered-capture lanes mutually exclusive. The terminal
+  observation fence names whichever lane is active, avoiding unconsumed global
+  recording sequence gaps.
+
 ## 0.1.0a8
 
 - Added a component-owned, backend-specific `articulation_drive` profile for

@@ -192,6 +192,9 @@ class RuntimeKernel:
         authority_participants: Iterable[AuthorityParticipantSpec] = (),
         record_sequence_allocator: Callable[[], int] | None = None,
         observation_record_sequence_allocator: Callable[[], int] | object | None = (_INHERIT_RECORD_SEQUENCE_ALLOCATOR),
+        observation_channel_record_sequence_allocator: Callable[[], int] | None = None,
+        observation_channel_capture_keys: Iterable[str] = (),
+        observation_once_channels: Iterable[str] = (),
     ):
         if not isinstance(backend, RuntimeBackend):
             raise TypeError("backend does not implement RuntimeBackend")
@@ -211,6 +214,10 @@ class RuntimeKernel:
             observation_allocator = observation_record_sequence_allocator
         else:
             raise TypeError("observation_record_sequence_allocator must be callable or None")
+        if observation_channel_record_sequence_allocator is not None and not callable(
+            observation_channel_record_sequence_allocator
+        ):
+            raise TypeError("observation_channel_record_sequence_allocator must be callable or None")
         self._seed_hook = seed_hook
         self._physics_dt = self._plan_physics_dt(plan)
         self._thread_name = thread_name or f"fastsim-authority-{id(self):x}"
@@ -270,10 +277,17 @@ class RuntimeKernel:
         self._callback_sequence = 0
         self._committed_ticks = _CommittedTickSource(self._run_id)
 
+        runtime_mapping = self._runtime_mapping(plan)
         self.observations = ObservationHub(
             self._options.observation_history_capacity,
             run_id=self._run_id,
             record_sequence_allocator=observation_allocator,
+            channel_record_sequence_allocator=observation_channel_record_sequence_allocator,
+            channel_capture_keys=observation_channel_capture_keys,
+            physics_hz=runtime_mapping.get("physics_hz"),
+            sensor_hz=runtime_mapping.get("sensor_hz"),
+            rate_policy=runtime_mapping.get("rate_policy", "exact"),
+            once_channels=observation_once_channels,
         )
         self.world_state = WorldStateHub(
             self._options.observation_history_capacity,

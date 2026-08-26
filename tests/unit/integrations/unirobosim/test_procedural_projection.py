@@ -6,7 +6,7 @@ from dataclasses import replace
 import pytest
 
 import fastsim.integrations.unirobosim.projection as projection_module
-from fastsim.integrations.unirobosim.projection import project_execution_plan
+from fastsim.integrations.unirobosim.projection import observation_providers, project_execution_plan
 from fastsim.plan import ExecutionPlan, ResolvedComponent, content_digest, freeze, thaw
 from fastsim.plan.immutable import PortableValueError
 from fastsim.runtime import RuntimeInvariantError
@@ -47,19 +47,19 @@ def _camera_semantics(modalities: tuple[str, ...] = ("rgb",)) -> dict[str, objec
     contracts: dict[str, dict[str, object]] = {
         "rgb": {
             "dtype": "uint8",
-            "shape": [1, 720, 1280, 3],
+            "shape": [720, 1280, 3],
             "unit": "pixel",
             "frame": "sensor",
         },
         "depth": {
             "dtype": "float32",
-            "shape": [1, 720, 1280],
+            "shape": [720, 1280],
             "unit": "m",
             "frame": "sensor",
         },
         "normals": {
             "dtype": "float32",
-            "shape": [1, 720, 1280, 3],
+            "shape": [720, 1280, 3],
             "unit": "1",
             "frame": "sensor",
         },
@@ -68,6 +68,71 @@ def _camera_semantics(modalities: tuple[str, ...] = ("rgb",)) -> dict[str, objec
         "sensor_type": "camera",
         "channels": {modality: contracts[modality] for modality in modalities},
     }
+
+
+def _record_camera_semantics() -> dict[str, object]:
+    return {
+        "sensor_type": "camera",
+        "channels": {
+            "camera.extrinsics.quaternion_xyzw": {
+                "dtype": "float64",
+                "frame": "world",
+                "schema": "sensor.camera.extrinsics-quaternion-xyzw@1",
+                "shape": [4],
+                "unit": "1",
+            },
+            "camera.extrinsics.translation": {
+                "dtype": "float64",
+                "frame": "world",
+                "schema": "sensor.camera.extrinsics-translation@1",
+                "shape": [3],
+                "unit": "m",
+            },
+            "camera.intrinsics": {
+                "dtype": "float64",
+                "frame": "sensor",
+                "schema": "sensor.camera.intrinsics@1",
+                "shape": [3, 3],
+                "unit": "pixel",
+            },
+            "camera.rgb": {
+                "dtype": "uint8",
+                "frame": "sensor",
+                "schema": "sensor.camera.rgb@1",
+                "shape": [720, 1280, 3],
+                "unit": "pixel",
+            },
+        },
+    }
+
+
+def _with_camera_observation_demand(
+    plan: ExecutionPlan,
+    channels: tuple[str, ...],
+    *,
+    sensor_hz: dict[str, float] | None = None,
+    role: str = "extension",
+    horizontal_fov_degrees: float = 60.0,
+) -> ExecutionPlan:
+    params = _camera_params()
+    params["horizontal_fov_degrees"] = horizontal_fov_degrees
+    candidate = _replace_entity_data(
+        _with_procedural_entities(plan),
+        "sensors.scene_camera",
+        params=params,
+        semantics=_record_camera_semantics(),
+    )
+    plugin = {
+        "access": {"observe": list(channels), "services": ["observations"]},
+        "requirements": {
+            "observation_demand": list(channels),
+            "services": ["observations"],
+        },
+        "role": role,
+    }
+    runtime = thaw(candidate.runtime)
+    runtime["sensor_hz"] = {} if sensor_hz is None else sensor_hz
+    return _seal(replace(candidate, plugins=freeze({"observer": plugin}), runtime=freeze(runtime)))
 
 
 def _component(
@@ -376,6 +441,50 @@ def test_camera_projection_is_exact_720p_rgb_world_pose(plan_factory) -> None:
     }
 
 
+def test_camera_observation_providers_are_locked_demand_only_hwc_and_share_calibration_digest(
+    plan_factory,
+) -> None:
+    keys = (
+        "sensors.scene_camera.camera.extrinsics.quaternion_xyzw",
+        "sensors.scene_camera.camera.extrinsics.translation",
+        "sensors.scene_camera.camera.intrinsics",
+        "sensors.scene_camera.camera.rgb",
+    )
+    no_demand = project_execution_plan(_with_procedural_entities(plan_factory()))
+    assert not any(
+        descriptor.key.value.startswith("sensors.scene_camera.")
+        for descriptor in (provider.descriptor for provider in observation_providers(no_demand))
+    )
+
+    projection = project_execution_plan(
+        _with_camera_observation_demand(
+            plan_factory(),
+            keys,
+            sensor_hz={"sensors.scene_camera.camera.rgb": 120.0},
+        )
+    )
+    descriptors = {
+        provider.descriptor.key.value: provider.descriptor
+        for provider in observation_providers(projection)
+        if provider.descriptor.key.value.startswith("sensors.scene_camera.")
+    }
+
+    assert tuple(descriptors) == keys
+    assert descriptors["sensors.scene_camera.camera.rgb"].shape == (720, 1280, 3)
+    assert descriptors["sensors.scene_camera.camera.rgb"].dtype == "uint8"
+    assert descriptors["sensors.scene_camera.camera.intrinsics"].shape == (3, 3)
+    assert descriptors["sensors.scene_camera.camera.extrinsics.quaternion_xyzw"].unit == "dimensionless"
+    digests = {descriptor.provenance["calibration_digest"] for descriptor in descriptors.values()}
+    assert len(digests) == 1
+    provenance = descriptors["sensors.scene_camera.camera.rgb"].provenance
+    assert provenance["width_px"] == 1280
+    assert provenance["height_px"] == 720
+    assert provenance["projection_model"] == "pinhole"
+    assert provenance["distortion_model"] == "none"
+    assert provenance["optical_frame_convention"] == "opencv"
+    assert projection.observation_once_channels == ("sensors.scene_camera.camera.intrinsics",)
+
+
 def test_camera_projection_preserves_ordered_rgb_depth_normals_contract(plan_factory) -> None:
     plan = _with_procedural_entities(plan_factory())
     modalities = ("normals", "rgb", "depth")
@@ -583,7 +692,7 @@ def test_camera_params_fail_closed(plan_factory, mutate, message: str) -> None:
     ("semantics", "message"),
     [
         ({"sensor_type": "lidar", "channels": _camera_semantics()["channels"]}, "sensor_type"),
-        ({"sensor_type": "camera", "channels": {}}, "channels keys must exactly match"),
+        ({"sensor_type": "camera", "channels": {}}, "must declare each params.modalities channel exactly once"),
         (
             {
                 "sensor_type": "camera",
@@ -596,7 +705,7 @@ def test_camera_params_fail_closed(plan_factory, mutate, message: str) -> None:
         (
             {
                 "sensor_type": "camera",
-                "channels": {"rgb": {"dtype": "uint8", "shape": [720, 1280, 3], "unit": "pixel", "frame": "sensor"}},
+                "channels": {"rgb": {"dtype": "uint8", "shape": [1, 720, 1280, 3], "unit": "pixel", "frame": "sensor"}},
             },
             "channels.rgb must use",
         ),

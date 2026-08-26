@@ -74,6 +74,9 @@ from fastsim.plugins.errors import PluginServiceAccessError, PluginServiceRevoke
 from fastsim.plugins.spi import PLUGIN_PUBLIC_SERVICE_KEYS, PluginBinding, PluginServices
 from fastsim.runtime import (
     EntityId,
+    ObservationChannelGenerationBarrier,
+    ObservationChannelStreamItem,
+    ObservationChannelSubscription,
     ObservationDescriptor,
     ObservationGenerationBarrier,
     ObservationKey,
@@ -595,6 +598,82 @@ class _ScopedObservationSubscription:
         self._grant._forget_subscription(self)
 
 
+class _ScopedObservationChannelSubscription:
+    __slots__ = ("_allowed", "_dropped", "_grant", "_lock", "_root", "_token")
+
+    def __init__(
+        self,
+        root: ObservationChannelSubscription,
+        token: _RevocationToken,
+        grant: _ObservationGrant,
+        allowed: frozenset[str],
+    ) -> None:
+        self._root: ObservationChannelSubscription | None = root
+        self._token = token
+        self._grant = grant
+        self._allowed = allowed
+        self._lock = threading.Lock()
+        self._dropped = 0
+
+    @property
+    def closed(self) -> bool:
+        with self._lock:
+            root = self._root
+        return root is None or root.closed
+
+    @property
+    def dropped(self) -> int:
+        with self._lock:
+            root = self._root
+            cached = self._dropped
+        return cached if root is None else root.dropped
+
+    def get(self, timeout: float | None = None) -> ObservationChannelStreamItem:
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            root = self._active_root()
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            try:
+                item = root.get(remaining)
+            except Exception:
+                self._token.require_active(OBSERVATION_SERVICE_ID)
+                raise
+            if isinstance(item, ObservationChannelGenerationBarrier) or item.sample.key.value in self._allowed:
+                return item
+
+    async def get_async(self, timeout: float | None = None) -> ObservationChannelStreamItem:
+        return await asyncio.to_thread(self.get, timeout)
+
+    def close(self) -> None:
+        with self._lock:
+            root = self._root
+        if root is not None:
+            self._release(root)
+
+    def _active_root(self) -> ObservationChannelSubscription:
+        self._token.require_active(OBSERVATION_SERVICE_ID)
+        with self._lock:
+            root = self._root
+        if root is None:
+            raise RuntimeError("scoped observation channel subscription is closed")
+        return root
+
+    def _force_close(self) -> None:
+        with self._lock:
+            root = self._root
+        if root is not None:
+            self._release(root)
+
+    def _release(self, root: ObservationChannelSubscription) -> None:
+        with self._lock:
+            if self._root is not root:
+                return
+            self._dropped = root.dropped
+            self._root = None
+        root.close()
+        self._grant._forget_subscription(self)
+
+
 class _ObservationGrant:
     __slots__ = ("_allowed", "_channels", "_instance", "_lock", "_revoked", "_root", "_subscriptions", "_token")
 
@@ -610,7 +689,7 @@ class _ObservationGrant:
         self._instance = instance
         self._channels = channels
         self._allowed = frozenset(channels)
-        self._subscriptions: list[_ScopedObservationSubscription] = []
+        self._subscriptions: list[_ScopedObservationSubscription | _ScopedObservationChannelSubscription] = []
         self._lock = threading.Lock()
         self._revoked = False
 
@@ -688,6 +767,33 @@ class _ObservationGrant:
             self._subscriptions.append(subscription)
             return subscription
 
+    def subscribe_channels(
+        self,
+        capacity: int = 16,
+        overflow: SubscriptionOverflowPolicy = SubscriptionOverflowPolicy.DROP_OLDEST,
+        *,
+        replay_history: bool = False,
+        from_record_sequence: int | None = None,
+    ) -> _ScopedObservationChannelSubscription:
+        with self._lock:
+            self._token.require_active(self.service_id)
+            root = self._root
+            if root is None:
+                raise self._token.revoked_error(self.service_id) from None
+            subscription = _ScopedObservationChannelSubscription(
+                root.subscribe_channels(
+                    capacity,
+                    overflow,
+                    replay_history=replay_history,
+                    from_record_sequence=from_record_sequence,
+                ),
+                self._token,
+                self,
+                self._allowed,
+            )
+            self._subscriptions.append(subscription)
+            return subscription
+
     def _active_root(self) -> ObservationService:
         self._token.require_active(self.service_id)
         with self._lock:
@@ -696,7 +802,10 @@ class _ObservationGrant:
             raise self._token.revoked_error(self.service_id) from None
         return root
 
-    def _forget_subscription(self, subscription: _ScopedObservationSubscription) -> None:
+    def _forget_subscription(
+        self,
+        subscription: _ScopedObservationSubscription | _ScopedObservationChannelSubscription,
+    ) -> None:
         with self._lock, suppress(ValueError):
             self._subscriptions.remove(subscription)
 

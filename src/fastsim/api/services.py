@@ -24,6 +24,7 @@ from fastsim.control import (
     TerminalPolicy,
 )
 from fastsim.runtime import (
+    ObservationChannelStreamItem,
     ObservationDescriptor,
     ObservationKey,
     ObservationSample,
@@ -499,6 +500,23 @@ class ScopedObservationSubscription(Protocol):
 
 
 @runtime_checkable
+class ScopedObservationChannelSubscription(Protocol):
+    """Bounded independently stamped observation-channel stream."""
+
+    @property
+    def closed(self) -> bool: ...
+
+    @property
+    def dropped(self) -> int: ...
+
+    def get(self, timeout: float | None = None) -> ObservationChannelStreamItem: ...
+
+    async def get_async(self, timeout: float | None = None) -> ObservationChannelStreamItem: ...
+
+    def close(self) -> None: ...
+
+
+@runtime_checkable
 class ScopedObservationService(Protocol):
     """Read-only exact-channel view of the runtime observation service."""
 
@@ -533,6 +551,15 @@ class ScopedObservationService(Protocol):
         replay_history: bool = False,
         from_record_sequence: int | None = None,
     ) -> ScopedObservationSubscription: ...
+
+    def subscribe_channels(
+        self,
+        capacity: int = 16,
+        overflow: SubscriptionOverflowPolicy = SubscriptionOverflowPolicy.DROP_OLDEST,
+        *,
+        replay_history: bool = False,
+        from_record_sequence: int | None = None,
+    ) -> ScopedObservationChannelSubscription: ...
 
 
 @runtime_checkable
@@ -580,6 +607,7 @@ __all__ = (
     "ScopedControlService",
     "ScopedControlSession",
     "ScopedControlTargetService",
+    "ScopedObservationChannelSubscription",
     "ScopedObservationService",
     "ScopedObservationSubscription",
 )

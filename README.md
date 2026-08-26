@@ -8,7 +8,7 @@ starts one simulator through UniRoboSim, and gives independently installed plugi
 scoped access to observations, scene queries, planning geometry, and asynchronous
 control.
 
-FastSim `0.1.0a8` is an alpha release. This repository is the clean vNext
+FastSim `0.1.0a9` is an alpha release. This repository is the clean vNext
 implementation: it intentionally does not accept legacy FastSim configuration or
 provide legacy import aliases.
 
@@ -70,11 +70,18 @@ backend provider.
 
 | Package | Current compatible version | Python | Notes |
 | --- | ---: | ---: | --- |
-| `fastsim` | `0.1.0a8` | 3.11, 3.12 | Pins `unirobosim==0.10.0` |
+| `fastsim` | `0.1.0a9` | 3.11, 3.12 | Pins `unirobosim==0.10.0` |
 | `unirobosim` | `0.10.0` | 3.11, 3.12 | Portable core; no simulator is bundled |
 | `unirobosim-isaaclab` | `0.10.1` | 3.12 | Requires a compatible Isaac Lab 3.0 / Isaac Sim 6.0 installation |
 | `unirobosim-mujoco` | `0.9.3` | 3.12 | Provider currently pins MuJoCo 3.11.0 |
 | `unirobosim-pybullet` | `0.9.3` | 3.11 | Provider currently pins PyBullet 3.2.7 |
+
+FastSim `0.1.0a9` adds the opt-in, independently stamped observation-channel
+stream used by Record `0.3.0`. The existing snapshot query and subscription API
+is preserved. Record `0.2.3` targets FastSim `0.1.0a8`; do not install that Record
+release with `0.1.0a9`. In ordered capture, a Run uses exactly one observation
+lane: snapshots for legacy no-demand consumers, or demanded channels for the new
+channel consumer.
 
 The repositories are currently installed from source; the commands below do not
 assume that packages are available from PyPI. For a PyBullet development setup:

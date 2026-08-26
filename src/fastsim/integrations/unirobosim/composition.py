@@ -227,9 +227,7 @@ def _compose_unirobosim_runtime(
     capabilities = PlanControlCapabilities(projection)
     dependencies = PlanWorldDependencies(projection, generation=lambda: adapter.generation)
     control_audit_allocator = (
-        None
-        if recording_capture is None
-        else recording_capture.allocator_for(RecordingSource.CONTROL_AUDIT)
+        None if recording_capture is None else recording_capture.allocator_for(RecordingSource.CONTROL_AUDIT)
     )
     audit_hub = (
         ControlAuditHub(record_sequence_allocator=control_audit_allocator)
@@ -261,6 +259,15 @@ def _compose_unirobosim_runtime(
             world_id=projection.world_spec.world_id,
         )
         participants.append(planning_bridge.participant_spec())
+    recording_observation_demand = (
+        _recording_observation_demand(plan)
+        if recording_capture is not None and recording_capture.is_selected(RecordingSource.OBSERVATION)
+        else ()
+    )
+    observation_allocator = (
+        None if recording_capture is None else recording_capture.allocator_for(RecordingSource.OBSERVATION)
+    )
+    channel_capture = bool(recording_observation_demand)
     runtime = RuntimeKernel(
         plan,
         adapter,
@@ -269,15 +276,12 @@ def _compose_unirobosim_runtime(
         options=runtime_options,
         authority_participants=tuple(participants),
         record_sequence_allocator=(
-            None
-            if recording_capture is None
-            else recording_capture.allocator_for(RecordingSource.LIFECYCLE)
+            None if recording_capture is None else recording_capture.allocator_for(RecordingSource.LIFECYCLE)
         ),
-        observation_record_sequence_allocator=(
-            None
-            if recording_capture is None
-            else recording_capture.allocator_for(RecordingSource.OBSERVATION)
-        ),
+        observation_record_sequence_allocator=(None if channel_capture else observation_allocator),
+        observation_channel_record_sequence_allocator=(observation_allocator if channel_capture else None),
+        observation_channel_capture_keys=recording_observation_demand,
+        observation_once_channels=projection.observation_once_channels,
     )
     if planning_raw is not None:
         cast(Any, planning_raw)._bind_authority_reads(runtime.submit_authority_read, lambda: runtime.snapshot)
@@ -295,6 +299,39 @@ def _compose_unirobosim_runtime(
         simulation_root=simulation_root,
         recording_capture=recording_capture,
     )
+
+
+def _recording_observation_demand(plan: ExecutionPlan) -> tuple[str, ...]:
+    """Return one exact data-consumer demand or fail closed on ambiguous capture."""
+
+    consumers: list[tuple[str, tuple[str, ...]]] = []
+    for instance, record in plan.plugins.items():
+        if not isinstance(record, Mapping) or record.get("role") != "data_consumer":
+            continue
+        access = record.get("access")
+        requirements = record.get("requirements")
+        if not isinstance(access, Mapping) or not isinstance(requirements, Mapping):
+            raise ValueError(f"compiled plugin {instance!r} has malformed recording requirements")
+        services = access.get("services")
+        if not isinstance(services, tuple) or "observations" not in services:
+            continue
+        demand = requirements.get("observation_demand")
+        if demand is None:
+            consumers.append((instance, ()))
+            continue
+        if not isinstance(demand, tuple) or any(type(channel) is not str for channel in demand):
+            raise ValueError(f"compiled plugin {instance!r} has malformed observation demand")
+        allowed = access.get("observe")
+        if not isinstance(allowed, tuple) or any(type(channel) is not str for channel in allowed):
+            raise ValueError(f"compiled plugin {instance!r} has malformed observation access")
+        consumers.append((instance, tuple(sorted(set(demand) & set(allowed)))))
+    if any(demand for _, demand in consumers) and len(consumers) != 1:
+        names = ", ".join(instance for instance, _ in consumers)
+        raise ValueError(
+            "ordered per-channel observation capture requires exactly one observations data_consumer; "
+            f"configured: {names}"
+        )
+    return consumers[0][1] if len(consumers) == 1 else ()
 
 
 def _plan_requests_control_audit(plan: ExecutionPlan) -> bool:

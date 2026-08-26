@@ -259,16 +259,25 @@ def test_manifest_is_post_prepare_immutable_sanitized_and_revocable() -> None:
 
 
 def test_manifest_retains_observation_provider_provenance_without_digesting_it() -> None:
+    calibration = {
+        "calibration_digest": "a" * 64,
+        "height_px": 720,
+        "optical_frame_convention": "opencv",
+        "projection_model": "pinhole",
+        "width_px": 1280,
+    }
     isaac = _manifest_for(
         _logical_joint_observation(
             provider="unirobosim.isaaclab.joints",
             provider_version="0.10.1",
+            provenance=calibration,
         )
     )
     mujoco = _manifest_for(
         _logical_joint_observation(
             provider="unirobosim.mujoco.joints",
             provider_version="0.9.3",
+            provenance={**calibration, "calibration_digest": "b" * 64},
         )
     )
 
@@ -276,6 +285,8 @@ def test_manifest_retains_observation_provider_provenance_without_digesting_it()
     assert isaac.observations[0]["provider_version"] == "0.10.1"
     assert mujoco.observations[0]["provider"] == "unirobosim.mujoco.joints"
     assert mujoco.observations[0]["provider_version"] == "0.9.3"
+    assert isaac.observations[0]["provenance"]["calibration_digest"] == "a" * 64
+    assert isaac.observations[0]["provenance"]["width_px"] == 1280
     assert isaac.simulation_contract_digest == mujoco.simulation_contract_digest
 
 

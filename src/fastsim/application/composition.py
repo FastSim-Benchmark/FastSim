@@ -1237,10 +1237,9 @@ class CompositionRoot:
             if capture.is_selected(RecordingSource.LIFECYCLE):
                 record_sequence += 1
         lifecycle_sequence = runtime._last_event_sequence + 1
-        committed = runtime.committed_tick
         observation_sequence = (
-            committed.observation_sequence
-            if committed is not None and capture is not None and capture.is_selected(RecordingSource.OBSERVATION)
+            runtime._last_observation_recording_sequence
+            if capture is not None and capture.is_selected(RecordingSource.OBSERVATION)
             else 0
         )
         control_audit_sequence = self._bundle.control.audit_sequence

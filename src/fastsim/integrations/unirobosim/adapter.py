@@ -239,6 +239,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._native_origin_time = 0.0
         self._state_cache_key: tuple[int, int] | None = None
         self._state_cache: dict[str, _CapturedArticulationState] = {}
+        self._camera_rgb_cache: dict[tuple[int, int, str], np.ndarray[Any, Any]] = {}
         self._persistent_targets: dict[ActuatorResource, _PersistentPositionTarget] = {}
         self._position_convergence_samples: dict[ActuatorResource, _PositionConvergenceSample] = {}
         self._provider_id: str | None = None
@@ -1078,6 +1079,9 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
 
     def read_observation(self, entity_id: str, provider_key: str) -> object:
         self._require_prepared("read_observation")
+        live_camera = self._live_cameras.get(entity_id)
+        if live_camera is not None:
+            return self._read_camera_observation(live_camera, provider_key)
         if entity_id != self._projection.default_entity_id:
             raise ObservationMissingError(f"no UniRoboSim observation for {entity_id}:{provider_key}")
         projected = self._projection.articulation(entity_id)
@@ -1105,6 +1109,99 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             return values.copy()
         return values[axis_index : axis_index + 1].copy()
 
+    def _read_camera_observation(self, live: _LiveCamera, provider_key: str) -> np.ndarray[Any, Any]:
+        prefix = f"{live.projected.entity_id}."
+        if not provider_key.startswith(prefix):
+            raise ObservationMissingError(f"no UniRoboSim observation for {live.projected.entity_id}:{provider_key}")
+        local_key = provider_key.removeprefix(prefix)
+        if local_key not in {channel.key for channel in live.projected.channels}:
+            raise ObservationMissingError(f"no UniRoboSim observation for {live.projected.entity_id}:{provider_key}")
+        if local_key in {"rgb", "camera.rgb"}:
+            return self._camera_rgb_array(live)
+        if local_key == "camera.intrinsics":
+            focal = live.projected.width_px / (
+                2.0 * math.tan(math.radians(live.projected.horizontal_fov_degrees) / 2.0)
+            )
+            return np.asarray(
+                (
+                    (focal, 0.0, live.projected.width_px / 2.0),
+                    (0.0, focal, live.projected.height_px / 2.0),
+                    (0.0, 0.0, 1.0),
+                ),
+                dtype=np.float64,
+            )
+        if live.projected.parent_entity_id is not None:
+            raise RuntimeInvariantError("mounted-camera world extrinsics require a backend-neutral dynamic frame query")
+        if local_key == "camera.extrinsics.translation":
+            return np.asarray(live.projected.pose.position, dtype=np.float64)
+        if local_key == "camera.extrinsics.quaternion_xyzw":
+            x, y, z, w = live.projected.pose.orientation_xyzw
+            optical = np.asarray((w, z, -y, -x), dtype=np.float64)
+            norm = float(np.linalg.norm(optical))
+            if not math.isfinite(norm) or norm <= 0.0:
+                raise RuntimeInvariantError("camera pose quaternion is invalid")
+            optical /= norm
+            if optical[3] < 0.0:
+                optical *= -1.0
+            return optical
+        raise ObservationMissingError(f"no UniRoboSim observation for {live.projected.entity_id}:{provider_key}")
+
+    def _camera_rgb_array(self, live: _LiveCamera) -> np.ndarray[Any, Any]:
+        key = (self._generation, self._local_tick, live.projected.entity_id)
+        cached = self._camera_rgb_cache.get(key)
+        if cached is not None:
+            return cached
+        api = _api()
+        world = cast(Any, self._required_world())
+        before = self._native_tick("camera.observation")
+        try:
+            sample = world.read_sensor(live.handle)
+        except BaseException as error:
+            raise _runtime_error(
+                "camera.observation",
+                self._projection.backend.alias,
+                "camera read failed",
+            ) from error
+        self._native_camera_reads += 1
+        after = self._native_tick("camera.observation")
+        expected_modalities = tuple(api.CameraModality(value) for value in live.projected.modalities)
+        if (
+            not isinstance(sample, api.SensorSample)
+            or sample.handle != live.handle
+            or sample.tick != before
+            or after != before
+            or tuple(channel.modality for channel in sample.channels) != expected_modalities
+        ):
+            raise RuntimeInvariantError("camera sample envelope is invalid")
+        channel = next(
+            (item for item in sample.channels if item.modality is api.CameraModality.RGB),
+            None,
+        )
+        if channel is None:
+            raise ObservationMissingError("camera sample has no RGB channel")
+        data = channel.data
+        expected_shape = (1, live.projected.height_px, live.projected.width_px, 3)
+        if (
+            not isinstance(data, api.ArrayValue)
+            or data.shape != expected_shape
+            or data.dtype != "uint8"
+            or data.device != "cpu"
+            or data.is_packed is not True
+        ):
+            raise RuntimeInvariantError("camera RGB channel is invalid or unpacked")
+        expected_bytes = live.projected.width_px * live.projected.height_px * 3
+        payload = data.to_bytes()
+        if type(payload) is not bytes or len(payload) != expected_bytes:
+            raise RuntimeInvariantError("camera RGB byte payload is invalid")
+        array = np.frombuffer(payload, dtype=np.uint8).reshape(
+            live.projected.height_px,
+            live.projected.width_px,
+            3,
+        )
+        array.setflags(write=False)
+        self._camera_rgb_cache[key] = array
+        return array
+
     def _simulation_camera_rgb(self, entity_id: str, context: RuntimeSnapshot) -> CameraRgbFrame:
         """Read one packed RGB frame on authority without advancing physics."""
 
@@ -1112,6 +1209,18 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         live = self._live_cameras.get(entity_id)
         if live is None or "rgb" not in live.projected.modalities:
             raise _SimulationQueryFault("lookup", "RGB camera entity is not represented by the active Plan") from None
+        cached = self._camera_rgb_cache.get((self._generation, self._local_tick, entity_id))
+        if cached is not None:
+            return CameraRgbFrame(
+                run_id=context.run_id,
+                generation=context.generation,
+                sim_tick=context.tick,
+                sim_time_s=context.sim_time_seconds,
+                entity_id=entity_id,
+                width_px=live.projected.width_px,
+                height_px=live.projected.height_px,
+                data=cached.tobytes(),
+            )
         api = _api()
         world = cast(Any, self._required_world())
         before = self._simulation_query_native_tick("simulation.camera_rgb")
@@ -1150,6 +1259,13 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             payload = data.to_bytes()
             if type(payload) is not bytes or len(payload) != expected_bytes:
                 raise _SimulationQueryFault("integrity", "camera RGB byte payload is invalid")
+            cached_array = np.frombuffer(payload, dtype=np.uint8).reshape(
+                live.projected.height_px,
+                live.projected.width_px,
+                3,
+            )
+            cached_array.setflags(write=False)
+            self._camera_rgb_cache[(self._generation, self._local_tick, entity_id)] = cached_array
             return CameraRgbFrame(
                 run_id=context.run_id,
                 generation=context.generation,
@@ -1960,6 +2076,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
     def _invalidate_caches(self) -> None:
         self._state_cache_key = None
         self._state_cache.clear()
+        self._camera_rgb_cache.clear()
 
     def _cleanup(self) -> tuple[BaseException, ...]:
         """Release owned resources in reverse order without losing retry handles."""

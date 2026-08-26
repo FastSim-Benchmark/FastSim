@@ -11,7 +11,15 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
 
-from fastsim.plan import ExecutionPlan, FrozenDict, ResolvedComponent, ResourceRecord, content_digest, thaw
+from fastsim.plan import (
+    CompiledObservationDemand,
+    ExecutionPlan,
+    FrozenDict,
+    ResolvedComponent,
+    ResourceRecord,
+    content_digest,
+    thaw,
+)
 from fastsim.runtime import (
     BackendObservationProvider,
     EntityId,
@@ -196,6 +204,21 @@ class ProjectedCamera:
     horizontal_fov_degrees: float
     near_plane_m: float
     far_plane_m: float
+    channels: tuple[ProjectedCameraChannel, ...]
+    parent_entity_id: str | None
+    parent_link_name: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectedCameraChannel:
+    """One declared FastSim observation channel for a projected camera."""
+
+    key: str
+    schema: str
+    shape: tuple[int, ...]
+    dtype: str
+    frame: str
+    unit: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -269,6 +292,8 @@ class UniRoboSimProjection:
     rate_policy: str
     initial_generation_seed: int
     planning_reads_demanded: bool
+    observation_demand: tuple[str, ...]
+    observation_once_channels: tuple[str, ...]
 
     def articulation(self, entity_id: str) -> ProjectedArticulation:
         for articulation in self.articulations:
@@ -329,13 +354,22 @@ def project_execution_plan(
     physics_hz = _positive_float(plan.runtime["physics_hz"], "runtime.physics_hz")
     control_hz = _positive_float(plan.runtime["control_hz"], "runtime.control_hz")
     rate_policy = plan.runtime["rate_policy"]
-    if rate_policy not in {"exact", "accumulate"}:
+    if not isinstance(rate_policy, str) or rate_policy not in {"exact", "accumulate"}:
         raise _lowering_error("runtime.rate_policy is unsupported")
     if rate_policy == "exact" and not _integer_ratio(physics_hz, control_hz):
         raise _lowering_error("runtime.physics_hz/control_hz must be an integer for rate_policy=exact")
     sensor_hz = plan.runtime["sensor_hz"]
-    if not isinstance(sensor_hz, FrozenDict) or sensor_hz:
-        raise _lowering_error("runtime.sensor_hz must be empty until sensor lowering is frozen")
+    if not isinstance(sensor_hz, FrozenDict):
+        raise _lowering_error("runtime.sensor_hz must be an immutable mapping")
+    for channel, raw_rate in sensor_hz.items():
+        rate = _positive_float(raw_rate, f"runtime.sensor_hz.{channel}")
+        if rate > physics_hz:
+            raise _lowering_error(f"runtime.sensor_hz.{channel} cannot exceed runtime.physics_hz")
+        if rate_policy == "exact" and not _integer_ratio(physics_hz, rate):
+            raise _lowering_error(
+                f"runtime.physics_hz/runtime.sensor_hz.{channel} must be an integer for rate_policy=exact"
+            )
+    observation_demand = CompiledObservationDemand.from_plan(plan)
     launch_profile = plan.runtime["launch_profile"]
     if not isinstance(launch_profile, str) or launch_profile not in _LAUNCH_PROFILES:
         raise _lowering_error("runtime.launch_profile is unsupported")
@@ -411,6 +445,7 @@ def project_execution_plan(
                 raw_entity,
                 component,
                 mount=mount,
+                mount_target=mount_target,
             )
             cameras.append(camera)
             entity_specs.append(entity_spec)
@@ -533,6 +568,14 @@ def project_execution_plan(
         )
     except Exception as error:
         raise _lowering_error("UniRoboSim WorldSpec construction rejected the validated Plan") from error
+    observation_once_channels = tuple(
+        sorted(
+            f"{camera.entity_id}.{channel.key}"
+            for camera in cameras
+            for channel in camera.channels
+            if channel.key == "camera.intrinsics"
+        )
+    )
     return UniRoboSimProjection(
         plan_digest=plan.digest,
         plan_content_digest=content,
@@ -550,6 +593,8 @@ def project_execution_plan(
         rate_policy=rate_policy,
         initial_generation_seed=initial_generation_seed,
         planning_reads_demanded=planning_reads_demanded,
+        observation_demand=observation_demand.channels,
+        observation_once_channels=observation_once_channels,
     )
 
 
@@ -726,10 +771,54 @@ def observation_providers(projection: UniRoboSimProjection) -> tuple[BackendObse
 
     if not isinstance(projection, UniRoboSimProjection):
         raise TypeError("projection must be UniRoboSimProjection")
-    if projection.default_entity_id is None:
-        return ()
+    providers: list[BackendObservationProvider] = []
+    if projection.default_entity_id is not None:
+        providers.extend(_articulation_observation_providers(projection))
+    demanded = frozenset(projection.observation_demand)
+    for camera in projection.cameras:
+        calibration_provenance = _camera_calibration_provenance(camera)
+        for channel in camera.channels:
+            key = f"{camera.entity_id}.{channel.key}"
+            if key not in demanded:
+                continue
+            if camera.parent_entity_id is not None and channel.key.startswith("camera.extrinsics."):
+                raise _lowering_error(
+                    f"demanded mounted-camera extrinsics {key!r} require a backend-neutral dynamic frame query"
+                )
+            providers.append(
+                BackendObservationProvider(
+                    ObservationDescriptor(
+                        key=ObservationKey(key),
+                        entity_id=EntityId(camera.entity_id),
+                        schema=channel.schema,
+                        shape=channel.shape,
+                        dtype=channel.dtype,
+                        frame=channel.frame,
+                        unit=channel.unit,
+                        provider=projection.backend.provider_id,
+                        provider_version=projection.backend.provider_version,
+                        required=True,
+                        failure_policy=ProviderFailurePolicy.FAIL_RUNTIME,
+                        max_age_ticks=(2**63 - 1 if channel.key == "camera.intrinsics" else 0),
+                        provenance={
+                            "backend_alias": projection.backend.alias,
+                            "channel_key": channel.key,
+                            "contract_version": projection.backend.contract_version,
+                            "plan_digest": projection.plan_digest,
+                            **calibration_provenance,
+                        },
+                    )
+                )
+            )
+    return tuple(providers)
+
+
+def _articulation_observation_providers(
+    projection: UniRoboSimProjection,
+) -> tuple[BackendObservationProvider, ...]:
+    assert projection.default_entity_id is not None
     articulation = projection.articulation(projection.default_entity_id)
-    common = {
+    common: dict[str, Any] = {
         "entity_id": EntityId(articulation.entity_id),
         "dtype": "float64",
         "frame": "none",
@@ -801,6 +890,27 @@ def observation_providers(projection: UniRoboSimProjection) -> tuple[BackendObse
             )
         )
     return tuple(providers)
+
+
+def _camera_calibration_provenance(camera: ProjectedCamera) -> dict[str, object]:
+    calibration = {
+        "distortion_model": "none",
+        "distortion_parameters": (),
+        "far_plane_m": camera.far_plane_m,
+        "height_px": camera.height_px,
+        "horizontal_fov_degrees": camera.horizontal_fov_degrees,
+        "near_plane_m": camera.near_plane_m,
+        "optical_frame_convention": "opencv",
+        "parent_entity_id": camera.parent_entity_id,
+        "parent_link_name": camera.parent_link_name,
+        "pixel_convention": "center",
+        "projection_model": "pinhole",
+        "pose_orientation_xyzw": camera.pose.orientation_xyzw,
+        "pose_position_m": camera.pose.position,
+        "width_px": camera.width_px,
+    }
+    calibration["calibration_digest"] = content_digest(calibration)
+    return calibration
 
 
 def _join_component(plan: ExecutionPlan, entity: FrozenDict[str, Any], entity_id: str) -> ResolvedComponent:
@@ -1039,6 +1149,7 @@ def _preflight_camera(
     float,
     float,
     float,
+    tuple[ProjectedCameraChannel, ...],
 ]:
     position, orientation = _preflight_procedural_entity(
         entity_id,
@@ -1095,29 +1206,90 @@ def _preflight_camera(
     if semantics["sensor_type"] != "camera":
         raise _lowering_error(f"entity {entity_id!r} semantics.sensor_type must be 'camera'")
     channels = semantics["channels"]
-    if not isinstance(channels, FrozenDict) or set(channels) != set(modalities):
-        raise _lowering_error(f"entity {entity_id!r} semantics.channels keys must exactly match params.modalities")
+    if not isinstance(channels, FrozenDict):
+        raise _lowering_error(f"entity {entity_id!r} semantics.channels must be an immutable mapping")
     channel_contracts = {
-        "rgb": ("uint8", (1, height, width, 3), "pixel"),
-        "depth": ("float32", (1, height, width), "m"),
-        "normals": ("float32", (1, height, width, 3), "1"),
+        "rgb": ("uint8", (height, width, 3), "pixel", "sensor.camera.rgb@1"),
+        "depth": ("float32", (height, width), "m", "sensor.camera.depth@1"),
+        "normals": ("float32", (height, width, 3), "1", "sensor.camera.normals@1"),
+        "camera.intrinsics": (
+            "float64",
+            (3, 3),
+            "pixel",
+            "sensor.camera.intrinsics@1",
+        ),
+        "camera.extrinsics.translation": (
+            "float64",
+            (3,),
+            "m",
+            "sensor.camera.extrinsics-translation@1",
+        ),
+        "camera.extrinsics.quaternion_xyzw": (
+            "float64",
+            (4,),
+            "1",
+            "sensor.camera.extrinsics-quaternion-xyzw@1",
+        ),
     }
-    for modality in modalities:
-        channel = channels[modality]
-        if not isinstance(channel, FrozenDict) or set(channel) != {"dtype", "frame", "shape", "unit"}:
-            raise _lowering_error(f"entity {entity_id!r} semantics.channels.{modality} has an unsupported shape")
-        expected_dtype, expected_shape, expected_unit = channel_contracts[modality]
+    modality_channels: dict[str, str] = {}
+    projected_channels: list[ProjectedCameraChannel] = []
+    for local_key, channel in channels.items():
+        if type(local_key) is not str:
+            raise _lowering_error(f"entity {entity_id!r} semantics.channels keys must be strings")
+        modality = local_key.removeprefix("camera.")
+        contract_key = modality if modality in modalities else local_key
+        contract = channel_contracts.get(contract_key)
+        if contract is None or (contract_key in {"rgb", "depth", "normals"} and contract_key not in modalities):
+            raise _lowering_error(f"entity {entity_id!r} semantics.channels.{local_key} is unsupported")
+        if contract_key in {"rgb", "depth", "normals"}:
+            if contract_key in modality_channels:
+                raise _lowering_error(f"entity {entity_id!r} declares duplicate {contract_key!r} camera channels")
+            modality_channels[contract_key] = local_key
+        if not isinstance(channel, FrozenDict) or set(channel) not in (
+            {"dtype", "frame", "shape", "unit"},
+            {"dtype", "frame", "schema", "shape", "unit"},
+        ):
+            raise _lowering_error(f"entity {entity_id!r} semantics.channels.{local_key} has an unsupported shape")
+        expected_dtype, expected_shape, expected_unit, default_schema = contract
+        expected_frame = "world" if local_key.startswith("camera.extrinsics.") else "sensor"
         if (
             channel["dtype"] != expected_dtype
             or channel["shape"] != expected_shape
             or channel["unit"] != expected_unit
-            or channel["frame"] != "sensor"
+            or channel["frame"] != expected_frame
         ):
             raise _lowering_error(
-                f"entity {entity_id!r} semantics.channels.{modality} must use dtype {expected_dtype}, "
-                f"shape {expected_shape}, unit {expected_unit}, and frame sensor"
+                f"entity {entity_id!r} semantics.channels.{local_key} must use dtype {expected_dtype}, "
+                f"shape {expected_shape}, unit {expected_unit}, and frame {expected_frame}"
             )
-    return position, orientation, width, height, cast(tuple[str, ...], modalities), fov, near, far
+        schema = channel.get("schema", default_schema)
+        if type(schema) is not str or not schema:
+            raise _lowering_error(f"entity {entity_id!r} semantics.channels.{local_key}.schema is invalid")
+        projected_channels.append(
+            ProjectedCameraChannel(
+                key=local_key,
+                schema=schema,
+                shape=expected_shape,
+                dtype=expected_dtype,
+                frame=expected_frame,
+                unit=("dimensionless" if expected_unit == "1" else expected_unit),
+            )
+        )
+    if set(modality_channels) != set(modalities):
+        raise _lowering_error(
+            f"entity {entity_id!r} semantics.channels must declare each params.modalities channel exactly once"
+        )
+    return (
+        position,
+        orientation,
+        width,
+        height,
+        cast(tuple[str, ...], modalities),
+        fov,
+        near,
+        far,
+        tuple(projected_channels),
+    )
 
 
 def _project_particle_fluid(
@@ -1213,8 +1385,9 @@ def _project_camera(
     component: ResolvedComponent,
     *,
     mount: object | None,
+    mount_target: tuple[str, str | None] | None,
 ) -> tuple[ProjectedCamera, object]:
-    position, orientation, width, height, modalities, fov, near, far = _preflight_camera(
+    position, orientation, width, height, modalities, fov, near, far, channels = _preflight_camera(
         entity_id,
         entity,
         component,
@@ -1255,6 +1428,9 @@ def _project_camera(
         horizontal_fov_degrees=fov,
         near_plane_m=near,
         far_plane_m=far,
+        channels=channels,
+        parent_entity_id=None if mount_target is None else mount_target[0],
+        parent_link_name=None if mount_target is None else mount_target[1],
     )
     return projected, spec
 

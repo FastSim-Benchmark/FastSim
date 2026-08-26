@@ -1675,7 +1675,10 @@ def test_control_precedence_remains_fail_closed_for_duplicates(plan_factory, dup
             lambda plan: _with_entity_field(plan, "unsupported", True),
             "has an unsupported compiled shape",
         ),
-        (lambda plan: _with_runtime(plan, sensor_hz={"camera.rgb": 30.0}), "sensor_hz must be empty"),
+        (
+            lambda plan: _with_runtime(plan, sensor_hz={"camera.rgb": 50.0}),
+            "must be an integer for rate_policy=exact",
+        ),
     ],
 )
 def test_plugins_do_not_mask_unsupported_world_fields(plan_factory, mutator, message: str) -> None:
