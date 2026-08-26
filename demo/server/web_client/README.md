@@ -21,6 +21,16 @@ Then open <http://127.0.0.1:8090>. The script starts FastSim Server and the inde
 static frontend together; `Ctrl+C` stops both. To keep their logs separate or restart
 one side independently, run `start_server.sh` and `start_web.sh` in two terminals.
 
+After connecting, launch the bundled camera Run from the **Server path** tab:
+
+- **Root:** `demos`
+- **Configuration path:** `server/web_client/run.yaml`
+- **Target state:** `running`
+
+The Run contains a controllable two-joint arm, a red cube, and a 1280 x 720 RGB
+scene camera named `sensors.overview`. It is intended to exercise the central camera,
+Scene inspector, runtime telemetry, and portable joint-control panels together.
+
 The defaults are port `8010` for the backend and `8090` for the frontend. Override
 them without editing the scripts, for example:
 
@@ -41,6 +51,7 @@ public; the absolute directory remains Server-side:
 fastsim-server \
   --launch-root demos=/absolute/path/to/FastSim/demo \
   --output-root /absolute/path/to/FastSim/outputs \
+  --planning-reads \
   --host 127.0.0.1 \
   --port 8000 \
   --browser-origin http://127.0.0.1:8080
@@ -58,6 +69,15 @@ slot until that Run is terminally closed.
 its own private output directory and enables the **Committed artifacts** panel. Create
 the directory before starting the Server. It is an output destination, not a launch
 or asset root.
+
+`--planning-reads` publishes FastSim's read-only scene, frame, and planning-geometry
+HTTP services. The Web Client uses the lightweight scene catalog and state services
+to populate its Scene inspector. The flag does not start a planner, grant scene
+mutation, or change control authority. It is opt-in on the general Server because
+geometry resources can be large and may reveal asset structure that a deployment
+does not intend to expose. The bundled loopback demo enables it deliberately; omit it
+for a deployment that does not need those reads. Camera image access is a separate
+capability and still requires a camera entity in the Run configuration.
 
 ### Terminal 2: serve the static frontend
 

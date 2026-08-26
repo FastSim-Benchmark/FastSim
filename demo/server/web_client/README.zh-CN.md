@@ -20,6 +20,16 @@
 前端；按 `Ctrl+C` 会停止二者。如果希望分别查看日志或单独重启其中一端，则在两个终端
 分别执行 `start_server.sh` 和 `start_web.sh`。
 
+连接成功后，在 **Server path** 启动页填写随 Demo 提供的相机 Run：
+
+- **Root：** `demos`
+- **Configuration path：** `server/web_client/run.yaml`
+- **Target state：** `running`
+
+这个 Run 包含一个可控双关节机械臂、一个红色方块，以及名为
+`sensors.overview` 的 1280 x 720 RGB 场景相机，可同时验收中央相机画面、Scene
+检查器、运行遥测和通用关节控制面板。
+
 默认后端端口为 `8010`，前端端口为 `8090`。无需编辑脚本即可覆盖，例如：
 
 ```bash
@@ -39,6 +49,7 @@ JavaScript。
 fastsim-server \
   --launch-root demos=/absolute/path/to/FastSim/demo \
   --output-root /absolute/path/to/FastSim/outputs \
+  --planning-reads \
   --host 127.0.0.1 \
   --port 8000 \
   --browser-origin http://127.0.0.1:8080
@@ -53,6 +64,13 @@ fastsim-server \
 `--output-root` 是可选项。启用后，Server 会为每个 Run 槽位代次创建独立的私有输出
 目录，并开放 **Committed artifacts** 面板。启动前需自行创建该目录。它只是输出目标，
 不是配置启动根目录，也不是资产根目录。
+
+`--planning-reads` 用于发布 FastSim 的只读场景、坐标系和规划几何 HTTP 服务。Web
+Client 通过其中较轻量的场景目录与场景状态接口填充右侧 Scene 检查器。这个参数不会
+启动规划器，不会允许修改场景，也不会改变控制权限。通用 Server 默认不开放它，是因为
+几何资源可能很大，而且可能暴露部署方不希望公开的资产结构；当前仅绑定 loopback 的
+Web Demo 会明确开启它。不需要读取这些信息的部署可以不传。相机图像属于另一项独立
+能力，Run 配置里仍然必须存在相机实体。
 
 ### 终端 2：独立托管静态前端
 
