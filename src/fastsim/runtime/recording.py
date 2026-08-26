@@ -163,11 +163,12 @@ class CommittedTickEnvelope:
 class _CommittedTickSource:
     """Thread-safe monotonic source owned exclusively by ``RuntimeKernel``."""
 
-    __slots__ = ("_latest", "_lock", "_run_id")
+    __slots__ = ("_latest", "_latest_snapshots", "_lock", "_run_id")
 
     def __init__(self, run_id: str) -> None:
         self._run_id = canonical_string(run_id, "committed tick source run_id")
         self._latest: CommittedTickEnvelope | None = None
+        self._latest_snapshots: tuple[object, object] | None = None
         self._lock = threading.Lock()
 
     @property
@@ -175,7 +176,23 @@ class _CommittedTickSource:
         with self._lock:
             return self._latest
 
-    def publish(self, envelope: CommittedTickEnvelope) -> None:
+    @property
+    def latest_snapshots(self) -> tuple[object, object] | None:
+        """Return the immutable snapshots published with ``latest`` under one lock."""
+
+        with self._lock:
+            return self._latest_snapshots
+
+    @property
+    def latest_state(self) -> tuple[CommittedTickEnvelope, tuple[object, object]] | None:
+        """Return the committed stamp and its snapshot pair from one lock boundary."""
+
+        with self._lock:
+            if self._latest is None or self._latest_snapshots is None:
+                return None
+            return self._latest, self._latest_snapshots
+
+    def publish(self, envelope: CommittedTickEnvelope, snapshots: tuple[object, object]) -> None:
         if type(envelope) is not CommittedTickEnvelope:
             raise TypeError("committed tick source accepts exact CommittedTickEnvelope values")
         with self._lock:
@@ -198,6 +215,7 @@ class _CommittedTickSource:
             else:
                 raise RuntimeInvariantError("committed generations must advance exactly once")
             self._latest = envelope
+            self._latest_snapshots = snapshots
 
 
 __all__ = (

@@ -243,6 +243,12 @@ class RuntimeService:
         return self.__kernel.committed_tick
 
     @property
+    def committed_state(self) -> tuple[WorldStateSnapshot, ObservationSnapshot] | None:
+        """Return one atomically published pair from the latest committed tick."""
+
+        return self.__kernel.committed_state
+
+    @property
     def _last_observation_recording_sequence(self) -> int:
         """Composition-only terminal fence for the active observation capture lane."""
 

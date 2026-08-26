@@ -70,9 +70,10 @@ Python 版本。
 | `unirobosim-pybullet` | `0.9.3` | 3.11 | Provider 当前固定 PyBullet 3.2.7 |
 
 FastSim `0.1.0a11` 提供按需启用、逐通道独立时间戳与序号的观测流，供 Record
-`0.3.1` 使用；原有快照查询与订阅 API 保持不变。实时分发和有序录制使用两套序号：
+`0.3.1` 使用；原有快照查询与订阅 API 保持不变，直接应用读取状态时则会从同一个已
+提交 Tick 原子取得 WorldState 与 Observation。实时分发和有序录制使用两套序号：
 `channel_sequence` 对所有到期的实时观测项排序，可选的 `capture_sequence` 只对实际
-录制项排序。Record `0.2.3` 对应 FastSim `0.1.0a8`，Record `0.3.0` 对应 FastSim
+录制项排序。Record `0.2.3` 对应 FastSim `0.1.0a8`，Record `0.3.1` 对应 FastSim
 `0.1.0a11`，均不得与其他观测契约版本混装。启用有序录制时，一次 Run 只会选择一条
 观测录制通道。`data_consumer` 仅仅读取观测并不会自动成为 Recorder；安装包 Manifest
 必须显式声明 `semantics.plugin.recording_sources`，并且 Core 最多接受一个启用的捕获

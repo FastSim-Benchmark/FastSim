@@ -10,6 +10,12 @@ English | [简体中文](CHANGELOG.zh-CN.md)
 - Keep the provider identity and UniRoboSim `v0alpha6` contract unchanged. The
   previous `0.10.1` distribution is rejected by the exact release matrix rather
   than being silently substituted.
+- Publish each immutable WorldState/Observation pair atomically with its committed
+  Runtime tick. Concurrent `FastSimApplication.state()` reads can no longer combine
+  the next world snapshot with the preceding sparse observation snapshot.
+- Preserve the last fully committed pair during reset, terminal cleanup, and a
+  failed partial collection. State reads perform one bounded lock acquisition and
+  do not depend on bounded snapshot history or retry loops.
 
 ## 0.1.0a10
 

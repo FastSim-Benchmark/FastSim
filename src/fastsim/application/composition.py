@@ -546,29 +546,20 @@ class CompositionRoot:
         """Return one latest committed portable state envelope."""
 
         self._require_owner_loop()
-        failure: Exception | None = None
-        for _ in range(4):
-            runtime = self._bundle.runtime.snapshot
-            if runtime.generation <= 0:
-                raise CompositionStateError("committed state requires a prepared Run")
-            try:
-                world = self._bundle.runtime.world_state.latest_snapshot(generation=runtime.generation)
-                observation = self._bundle.runtime.observations.latest_snapshot(generation=runtime.generation)
-            except Exception as error:
-                failure = error
-                continue
-            world_envelope = (world.run_id, world.generation, world.sim_tick, world.sim_time_s)
-            observation_envelope = (
-                observation.run_id,
-                observation.generation,
-                observation.sim_tick,
-                observation.sim_time_s,
-            )
-            if world_envelope == observation_envelope and world.generation == runtime.generation:
-                return world, observation
-        if failure is not None:
-            raise CompositionStateError("committed state changed while it was being read") from failure
-        raise CompositionStateError("latest world and observation snapshots do not share one committed tick")
+        snapshots = self._bundle.runtime.committed_state
+        if snapshots is None:
+            raise CompositionStateError("committed state requires a prepared Run")
+        world, observation = snapshots
+        world_envelope = (world.run_id, world.generation, world.sim_tick, world.sim_time_s)
+        observation_envelope = (
+            observation.run_id,
+            observation.generation,
+            observation.sim_tick,
+            observation.sim_time_s,
+        )
+        if world_envelope != observation_envelope:
+            raise CompositionStateError("runtime returned snapshots outside one committed tick")
+        return world, observation
 
     async def application_services_async(self) -> ApplicationServiceGrant:
         """Return the one private direct-application grant after prepare."""

@@ -7,6 +7,7 @@ import time
 from dataclasses import replace
 from types import MappingProxyType, SimpleNamespace
 
+import numpy as np
 import pytest
 
 import fastsim.application.composition as composition_implementation
@@ -64,6 +65,9 @@ from fastsim.plugins import (
 from fastsim.runtime import (
     BackendTick,
     EntityId,
+    ObservationContext,
+    ObservationDescriptor,
+    ObservationKey,
     RecordingCaptureContext,
     RecordingSource,
     RuntimeEvent,
@@ -383,6 +387,30 @@ class _TickBackend:
 
     def close(self) -> None:
         self.closed = True
+
+
+class _BlockingSparseObservationProvider:
+    descriptor = ObservationDescriptor(
+        key=ObservationKey("sensor.sparse"),
+        entity_id=EntityId("sensors.test"),
+        schema="fastsim.test.sparse@1",
+        shape=(1,),
+        dtype="int64",
+        frame="sensor:test",
+    )
+
+    def __init__(self, *, block_tick: int = 2) -> None:
+        self._block_tick = block_tick
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def sample(self, context: ObservationContext) -> object:
+        tick = context.sim_tick
+        if tick == self._block_tick:
+            self.entered.set()
+            if not self.release.wait(2.0):
+                raise TimeoutError("test did not release sparse observation collection")
+        return np.asarray([tick], dtype=np.int64)
 
 
 class _PauseParticipant:
@@ -1357,6 +1385,62 @@ def test_real_authority_participant_pause_is_visible_and_resumable_at_compositio
         finally:
             await root.close()
         assert bundle.backend.closed
+
+    asyncio.run(scenario())
+
+
+def test_committed_state_is_atomic_while_a_sparse_observation_is_being_collected() -> None:
+    async def scenario() -> None:
+        trace: list[str] = []
+        base = _plan({})
+        provisional = replace(
+            base,
+            runtime=freeze(
+                {
+                    "physics_hz": 60.0,
+                    "rate_policy": "exact",
+                    "seed": 7,
+                    "sensor_hz": {"sensor.sparse": 30.0},
+                }
+            ),
+            digest="0" * 64,
+        )
+        plan = replace(
+            provisional,
+            digest=content_digest(provisional.to_dict(include_digest=False, portable=True)),
+        )
+        participant = _PauseParticipant(pause_at_tick=None)
+        bundle = _ParticipantBundle("composition-test-run", trace, plan, participant)
+        provider = _BlockingSparseObservationProvider()
+        bundle.kernel.observations.register(provider)
+        root, _, _, _ = await _compose(plan, trace, bundle=bundle)  # type: ignore[arg-type]
+        try:
+            await root.start()
+            entered = await asyncio.to_thread(provider.entered.wait, 1.0)
+            assert entered, "60 Hz authority never entered the scheduled 30 Hz tick-2 collection window"
+
+            states = await asyncio.gather(*(root.committed_state_async() for _ in range(32)))
+            assert {(world.generation, world.sim_tick) for world, _ in states} == {(1, 1)}
+            assert all(
+                (world.run_id, world.generation, world.sim_tick, world.sim_time_s)
+                == (observation.run_id, observation.generation, observation.sim_tick, observation.sim_time_s)
+                for world, observation in states
+            )
+
+            provider.release.set()
+            await asyncio.to_thread(bundle.kernel.wait_for_tick, 4, 1.0)
+            await root.pause()
+            await root.reset()
+            world, observation = await root.committed_state_async()
+            assert (world.generation, world.sim_tick, world.sim_time_s) == (2, 0, 0.0)
+            assert (observation.generation, observation.sim_tick, observation.sim_time_s) == (2, 0, 0.0)
+        finally:
+            provider.release.set()
+            await root.close()
+
+        world, observation = bundle.runtime.committed_state  # type: ignore[attr-defined]
+        assert (world.generation, world.sim_tick) == (2, 0)
+        assert (observation.generation, observation.sim_tick) == (2, 0)
 
     asyncio.run(scenario())
 

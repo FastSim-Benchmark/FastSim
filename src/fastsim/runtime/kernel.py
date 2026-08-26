@@ -10,7 +10,7 @@ from collections import deque
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic, TypeVar, cast
 
 from ._authority_reads import (
     _AuthorityReadOutcome,
@@ -77,6 +77,31 @@ from .world_state import WorldStateFieldSchema, WorldStateHub, WorldStateSnapsho
 
 T = TypeVar("T")
 _INHERIT_RECORD_SEQUENCE_ALLOCATOR = object()
+
+
+def _validate_committed_snapshot_pair(
+    envelope: CommittedTickEnvelope,
+    world_state: WorldStateSnapshot,
+    observation: ObservationSnapshot,
+) -> None:
+    """Fail closed when a public state read observes an invalid committed pair."""
+
+    if type(world_state) is not WorldStateSnapshot or type(observation) is not ObservationSnapshot:
+        raise RuntimeInvariantError("committed state requires exact portable snapshot types")
+    if (
+        world_state.run_id != envelope.run_id
+        or observation.run_id != envelope.run_id
+        or world_state.generation != envelope.generation
+        or observation.generation != envelope.generation
+        or world_state.sim_tick != envelope.sim_tick
+        or observation.sim_tick != envelope.sim_tick
+        or world_state.sim_time_s != envelope.sim_time_s
+        or observation.sim_time_s != envelope.sim_time_s
+        or observation.sequence != envelope.observation_sequence
+        or world_state.captured_monotonic_ns != envelope.captured_monotonic_ns
+        or observation.captured_monotonic_ns != envelope.captured_monotonic_ns
+    ):
+        raise RuntimeInvariantError("committed state snapshots do not match their committed tick envelope")
 
 
 def _bounded_exception_text(error: BaseException) -> str:
@@ -434,6 +459,18 @@ class RuntimeKernel:
         """Return the latest fully committed WorldState + Observation boundary."""
 
         return self._committed_ticks.latest
+
+    @property
+    def committed_state(self) -> tuple[WorldStateSnapshot, ObservationSnapshot] | None:
+        """Return the immutable WorldState + Observation pair published at one boundary."""
+
+        state = self._committed_ticks.latest_state
+        if state is None:
+            return None
+        envelope, snapshots = state
+        world_state, observation = snapshots
+        _validate_committed_snapshot_pair(envelope, world_state, observation)
+        return cast(tuple[WorldStateSnapshot, ObservationSnapshot], snapshots)
 
     def subscribe_events(
         self,
@@ -1478,7 +1515,13 @@ class RuntimeKernel:
         return tuple(pause_requests)
 
     def _latest_committed_snapshots(self) -> tuple[WorldStateSnapshot, ObservationSnapshot]:
-        return self.world_state.latest_snapshot(), self.observations.latest_snapshot()
+        snapshots = self._committed_ticks.latest_snapshots
+        if snapshots is None:
+            raise RuntimeInvariantError("runtime has no fully committed snapshot pair")
+        world_state, observation = snapshots
+        if type(world_state) is not WorldStateSnapshot or type(observation) is not ObservationSnapshot:
+            raise RuntimeInvariantError("committed snapshot source contains invalid snapshot types")
+        return cast(tuple[WorldStateSnapshot, ObservationSnapshot], snapshots)
 
     def _do_prepare(self) -> RuntimeSnapshot:
         self._require_state("prepare", RuntimeState.NEW)
@@ -1667,21 +1710,21 @@ class RuntimeKernel:
         if required_failures:
             names = ", ".join(failure.key.value for failure in required_failures)
             raise RequiredObservationError(f"required observation provider failed: {names}")
-        self._committed_ticks.publish(
-            CommittedTickEnvelope(
-                run_id=self._run_id,
-                generation=self._generation,
-                sim_tick=self._tick,
-                sim_time_s=self._sim_time,
-                observation_sequence=collected.snapshot.sequence,
-                captured_monotonic_ns=captured_ns,
-            )
+        committed = CommittedTickEnvelope(
+            run_id=self._run_id,
+            generation=self._generation,
+            sim_tick=self._tick,
+            sim_time_s=self._sim_time,
+            observation_sequence=collected.snapshot.sequence,
+            captured_monotonic_ns=captured_ns,
         )
+        snapshots = world_snapshot, collected.snapshot
+        self._committed_ticks.publish(committed, snapshots)
         self._record_event(
             RuntimeEventKind.OBSERVATION_COMMITTED,
             {"sequence": collected.snapshot.sequence, "field_count": len(collected.snapshot.values)},
         )
-        return world_snapshot, collected.snapshot
+        return snapshots
 
     def _read_world_state_values(self) -> Mapping[str, WorldStateValue]:
         values: dict[str, WorldStateValue] = {

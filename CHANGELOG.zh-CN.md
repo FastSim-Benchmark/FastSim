@@ -9,6 +9,11 @@
   启动错误仍立即失败。
 - Provider 标识与 UniRoboSim `v0alpha6` 契约保持不变。旧的 `0.10.1` Distribution
   会被精确发布矩阵拒绝，不会被静默替换。
+- 将不可变的 WorldState/Observation 快照对与 Runtime 已提交 Tick 原子发布。并发调用
+  `FastSimApplication.state()` 时，不再可能把下一 Tick 的 WorldState 与上一 Tick 的稀疏
+  Observation 拼在一起。
+- Reset、终止清理或一次不完整采集失败期间保留最后一对完整提交快照。状态读取只获取一次
+  有界锁，不依赖有限快照历史，也不使用重试循环。
 
 ## 0.1.0a10
 

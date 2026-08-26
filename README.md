@@ -78,7 +78,9 @@ backend provider.
 
 FastSim `0.1.0a11` provides the opt-in, independently stamped observation-channel
 stream used by Record `0.3.1`. The existing snapshot query and subscription API
-is preserved. Live channel delivery and ordered capture use separate sequences:
+is preserved, while direct application state reads now return the WorldState and
+Observation pair atomically from one committed tick. Live channel delivery and
+ordered capture use separate sequences:
 `channel_sequence` orders every due live item, while optional `capture_sequence`
 orders only recorded items. Record `0.2.3` targets FastSim `0.1.0a8`; Record
 `0.3.1` targets FastSim `0.1.0a11`. Do not combine either plugin release with a
