@@ -237,6 +237,17 @@ test("workbench keeps the live camera central with monitor rails and a bottom co
   assert.match(css, /#cameraPlaceholder\s*\{[^}]*background:\s*var\(--canvas\)/s);
 });
 
+test("camera metadata is sampled without repainting the footer at camera cadence", () => {
+  const source = readFileSync(new URL("../static/app.mjs", import.meta.url), "utf8");
+  const metadataHandler = source.slice(
+    source.indexOf("function applyCameraMetadata"),
+    source.indexOf("function handleMediaState"),
+  );
+  assert.match(metadataHandler, /runtime\.mediaMetadata\.set\(entityId, metadata\)/);
+  assert.doesNotMatch(metadataHandler, /frame\.meta\s*=|updateCameraTile\(/);
+  assert.match(source, /now - startedAt >= 1000/);
+});
+
 test("button help follows the pointer, flips inside the viewport, and remains focus-accessible", () => {
   const html = readFileSync(new URL("../static/index.html", import.meta.url), "utf8");
   const source = readFileSync(new URL("../static/app.mjs", import.meta.url), "utf8");

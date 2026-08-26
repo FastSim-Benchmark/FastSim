@@ -1762,11 +1762,10 @@ function applyCameraMetadata(metadata) {
     !runtime.selectedCameraIds.has(entityId)
   ) return;
   runtime.mediaMetadata.set(entityId, metadata);
-  const frame = runtime.cameraFrames.get(entityId);
-  if (frame?.transport === "webrtc") {
-    frame.meta = `${metadata.width}×${metadata.height} WebRTC · generation ${metadata.generation} · tick ${metadata.tick}`;
-    updateCameraTile(entityId);
-  }
+  // Metadata can arrive at camera cadence. Keep it as the latest sample and
+  // let the one-second presentation-FPS sampler update the visible footer.
+  // Two writers previously alternated between a tick-only and FPS label,
+  // causing continuous text reflow and visible flashing.
 }
 
 function handleMediaState(update) {
