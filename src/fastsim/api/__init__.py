@@ -11,6 +11,7 @@ from .application import (
     ApplicationScenarioView,
     ApplicationSceneClient,
     ApplicationStateSnapshot,
+    CameraRgbSubscription,
     FastSimApplication,
     application_plan,
 )
@@ -302,6 +303,7 @@ __all__ = (
     "AttachmentState",
     "AxisAlignedBoundingBox",
     "CameraRgbFrame",
+    "CameraRgbSubscription",
     "CollisionFilterMetadata",
     "ControlAuditService",
     "ControlAxisDescriptor",

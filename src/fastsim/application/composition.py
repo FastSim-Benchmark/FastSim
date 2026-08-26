@@ -63,6 +63,11 @@ from ._planning_services import (
     planning_read_demand,
     validate_planning_read_provider,
 )
+from .camera_stream import (
+    _CameraRgbBroker,
+    _CameraRgbBrokerMetrics,
+    _CameraRgbRegistration,
+)
 from .output import RunOutputManager
 from .ownership import (
     ApplicationLifecycleError,
@@ -242,6 +247,7 @@ class CompositionRoot:
         "_broker",
         "_broker_factory",
         "_bundle",
+        "_camera_rgb_broker",
         "_completion_task",
         "_failures",
         "_host",
@@ -309,10 +315,25 @@ class CompositionRoot:
         self._runtime_monitor_stopping = False
         self._runtime_monitor_task: asyncio.Task[None] | None = None
         self._bundle = bundle
+        self._ledger = ledger
+        self._camera_rgb_broker = (
+            _CameraRgbBroker(
+                run_id=run_id,
+                runtime=bundle.runtime,
+                service_port=lambda: bundle.simulation,
+            )
+            if application_enabled
+            else None
+        )
+        if self._camera_rgb_broker is not None:
+            self._ledger.register(
+                "camera_rgb_broker.close",
+                CleanupOrder.RUNTIME_MONITOR_STOP,
+                self._camera_rgb_broker.close,
+            )
         self._broker: _ServiceBroker | None = None
         self._broker_factory = broker_factory
         self._selected = selected
-        self._ledger = ledger
         self._host_factory = host_factory
         self._host_options = host_options
         self._host: PluginHost | None = None
@@ -585,6 +606,45 @@ class CompositionRoot:
         if not isinstance(service, SimulationQueryService):
             raise RuntimeError("simulation query capability is unavailable")
         return service
+
+    async def subscribe_camera_rgb_async(
+        self,
+        *,
+        token: str,
+        entity_id: str,
+        max_rate_hz: float,
+        timeout: float | None,
+        publish: Callable[[object], None],
+    ) -> _CameraRgbRegistration:
+        """Admit one owner-loop camera subscription after Runtime prepare."""
+
+        self._require_owner_loop()
+        broker = self._camera_rgb_broker
+        if broker is None:
+            raise CompositionStateError("camera RGB subscriptions require a direct application Run")
+        return broker.subscribe(
+            token=token,
+            entity_id=entity_id,
+            max_rate_hz=max_rate_hz,
+            timeout=timeout,
+            publish=publish,
+        )
+
+    async def unsubscribe_camera_rgb_async(self, token: str) -> bool:
+        """Remove one camera capture demand; repeated removal is harmless."""
+
+        self._require_owner_loop()
+        broker = self._camera_rgb_broker
+        return False if broker is None else broker.unsubscribe(token)
+
+    async def camera_rgb_broker_metrics_async(self) -> _CameraRgbBrokerMetrics:
+        """Return immutable counters for deterministic pay-for-play gates."""
+
+        self._require_owner_loop()
+        broker = self._camera_rgb_broker
+        if broker is None:
+            return _CameraRgbBrokerMetrics(0, 0, 0, 0, 0, 0, 0, 0)
+        return broker.metrics
 
     async def prepare(self, timeout: float | None = None) -> ApplicationSnapshot:
         self._require_owner_loop()
@@ -899,6 +959,8 @@ class CompositionRoot:
             lifecycle_error: BaseException | None = None
             try:
                 getattr(self._bundle.runtime, operation)(timeout=normalized_timeout)
+                if operation == "reset" and self._camera_rgb_broker is not None:
+                    self._camera_rgb_broker.fence_generation(self._bundle.runtime.snapshot.generation)
                 if operation == "reset" and (self._application_enabled or planning_read_demand(self._plan)):
                     broker = self._broker
                     if broker is None:
@@ -1324,6 +1386,11 @@ class CompositionRoot:
                 self._schedule_runtime_failure(failure)
                 return
             assert event is not None
+            if event.kind is RuntimeEventKind.OBSERVATION_COMMITTED:
+                broker = self._camera_rgb_broker
+                if broker is not None:
+                    broker.publish_latest_committed()
+                continue
             if event.kind is RuntimeEventKind.FAILED:
                 self._schedule_runtime_failure(_runtime_failure_record(self._bundle.runtime.failure))
                 return

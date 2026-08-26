@@ -8,6 +8,7 @@ import math
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
@@ -33,6 +34,10 @@ from fastsim.api.simulation import (
     SimulationQueryErrorCode,
 )
 from fastsim.api.snapshots import ApplicationSnapshot
+from fastsim.application.camera_stream import (
+    _CameraRgbRegistration,
+    _CameraRgbStreamEnd,
+)
 from fastsim.application.composition import CompositionRoot, RuntimeBundleFactory
 from fastsim.application.event_loop import ApplicationEventLoop
 from fastsim.application.services import ApplicationServiceGrant
@@ -56,6 +61,7 @@ from fastsim.control import (
 from fastsim.plan import ExecutionPlan, FrozenDict, ScenarioPlan
 from fastsim.plugins.events import PluginHostSnapshot
 from fastsim.runtime import ObservationSnapshot, WorldStateSnapshot
+from fastsim.runtime._validation import normalize_timeout
 
 from ._path_compilation import reject_locked_launch_profile_override
 
@@ -756,6 +762,218 @@ class ApplicationScenarioView:
     digest: str
 
 
+class CameraRgbSubscription:
+    """One generation-fenced, capacity-one asynchronous camera RGB stream."""
+
+    __slots__ = (
+        "_application",
+        "_caller_loop",
+        "_close_lock",
+        "_dropped_frames",
+        "_end",
+        "_entity_id",
+        "_event",
+        "_frames",
+        "_generation",
+        "_last_published_tick",
+        "_last_received_tick",
+        "_owner_closed",
+        "_run_id",
+        "_token",
+    )
+
+    def __init__(
+        self,
+        application: FastSimApplication,
+        *,
+        caller_loop: asyncio.AbstractEventLoop,
+        token: str,
+        entity_id: str,
+    ) -> None:
+        self._application = application
+        self._caller_loop = caller_loop
+        self._token = token
+        self._entity_id = entity_id
+        self._run_id: str | None = None
+        self._generation: int | None = None
+        self._frames: deque[CameraRgbFrame] = deque(maxlen=1)
+        self._event = asyncio.Event()
+        self._end: _CameraRgbStreamEnd | None = None
+        self._last_published_tick = -1
+        self._last_received_tick = -1
+        self._dropped_frames = 0
+        self._owner_closed = False
+        self._close_lock = asyncio.Lock()
+
+    @property
+    def entity_id(self) -> str:
+        return self._entity_id
+
+    @property
+    def run_id(self) -> str:
+        value = self._run_id
+        if value is None:
+            raise RuntimeError("camera RGB subscription admission is incomplete")
+        return value
+
+    @property
+    def generation(self) -> int:
+        value = self._generation
+        if value is None:
+            raise RuntimeError("camera RGB subscription admission is incomplete")
+        return value
+
+    @property
+    def capacity(self) -> int:
+        return 1
+
+    @property
+    def dropped_frames(self) -> int:
+        return self._dropped_frames
+
+    @property
+    def closed(self) -> bool:
+        return self._end is not None
+
+    async def receive(self, timeout: float | None = None) -> CameraRgbFrame:
+        """Return the latest selected frame, always newer than the prior result."""
+
+        self._require_caller_loop()
+        wait_timeout = normalize_timeout(
+            timeout,
+            "camera RGB subscription receive timeout",
+            positive=True,
+        )
+        while True:
+            if self._end is not None:
+                self._raise_end(self._end)
+            if self._frames:
+                frame = self._frames.popleft()
+                if frame.sim_tick <= self._last_received_tick:
+                    continue
+                self._last_received_tick = frame.sim_tick
+                if not self._frames:
+                    self._event.clear()
+                return frame
+            self._event.clear()
+            try:
+                if wait_timeout is None:
+                    await self._event.wait()
+                else:
+                    await asyncio.wait_for(self._event.wait(), timeout=wait_timeout)
+            except TimeoutError:
+                raise TimeoutError("camera RGB subscription receive timed out") from None
+
+    async def close(self) -> None:
+        """Remove capture demand promptly; repeated calls are harmless."""
+
+        self._require_caller_loop()
+        self._finish_local(
+            _CameraRgbStreamEnd(
+                code=SimulationQueryErrorCode.CLOSED,
+                message="camera RGB subscription is closed",
+                run_id=self._run_id or "unavailable",
+                generation=self._generation or 1,
+                entity_id=self._entity_id,
+            )
+        )
+        async with self._close_lock:
+            if self._owner_closed:
+                return
+            try:
+                await self._application._close_camera_rgb_subscription(self._token)
+            except RuntimeError:
+                if not self._application._closed:
+                    raise
+            finally:
+                self._owner_closed = True
+
+    async def __aenter__(self) -> CameraRgbSubscription:
+        if self.closed:
+            raise RuntimeError("camera RGB subscription is closed")
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.close()
+
+    def _bind(self, registration: _CameraRgbRegistration) -> None:
+        if registration.token != self._token or registration.entity_id != self._entity_id:
+            raise RuntimeError("camera RGB subscription admission identity changed")
+        self._run_id = registration.run_id
+        self._generation = registration.generation
+
+    def _publish_from_owner(self, item: object) -> None:
+        try:
+            self._caller_loop.call_soon_threadsafe(self._publish_local, item)
+        except RuntimeError:
+            # A caller that destroys its event loop without closing the
+            # subscription cannot accept more values.  Application teardown
+            # still removes the broker-owned demand deterministically.
+            return
+
+    def _publish_local(self, item: object) -> None:
+        if self._end is not None:
+            return
+        if type(item) is _CameraRgbStreamEnd:
+            self._finish_local(item)
+            return
+        if type(item) is not CameraRgbFrame:
+            self._finish_local(
+                _CameraRgbStreamEnd(
+                    SimulationQueryErrorCode.INTEGRITY,
+                    "camera RGB subscription received an invalid payload",
+                    self._run_id or "unavailable",
+                    self._generation or 1,
+                    self._entity_id,
+                )
+            )
+            return
+        if self._run_id is not None and (
+            item.run_id != self._run_id
+            or item.generation != self._generation
+            or item.entity_id != self._entity_id
+        ):
+            self._finish_local(
+                _CameraRgbStreamEnd(
+                    SimulationQueryErrorCode.INTEGRITY,
+                    "camera RGB frame metadata differs from its subscription fence",
+                    self._run_id,
+                    cast(int, self._generation),
+                    self._entity_id,
+                )
+            )
+            return
+        if item.sim_tick <= self._last_published_tick:
+            return
+        self._last_published_tick = item.sim_tick
+        if self._frames:
+            self._frames.clear()
+            self._dropped_frames += 1
+        self._frames.append(item)
+        self._event.set()
+
+    def _finish_local(self, end: _CameraRgbStreamEnd) -> None:
+        if self._end is not None:
+            return
+        self._frames.clear()
+        self._end = end
+        self._event.set()
+
+    def _require_caller_loop(self) -> None:
+        if asyncio.get_running_loop() is not self._caller_loop:
+            raise RuntimeError("camera RGB subscription must be used on its creating event loop")
+
+    @staticmethod
+    def _raise_end(end: _CameraRgbStreamEnd) -> None:
+        raise SimulationQueryError(
+            end.code,
+            end.message,
+            run_id=end.run_id,
+            generation=end.generation,
+            entity_id=end.entity_id,
+        ) from None
+
+
 class FastSimApplication:
     """Asynchronous facade for one immutable direct-development Run."""
 
@@ -984,6 +1202,90 @@ class FastSimApplication:
             return service.camera_rgb(entity_id, effective_timeout)
 
         return cast(CameraRgbFrame, await self._invoke_query(query()))
+
+    async def subscribe_camera_rgb(
+        self,
+        entity_id: str,
+        max_rate_hz: float = 30.0,
+        capacity: int = 1,
+        timeout: float | None = None,
+    ) -> CameraRgbSubscription:
+        """Open a latest-frame RGB subscription pinned to the active generation."""
+
+        if type(max_rate_hz) not in {int, float}:
+            raise TypeError("camera RGB subscription max_rate_hz must be a number")
+        rate = float(max_rate_hz)
+        if not math.isfinite(rate) or rate <= 0.0:
+            raise ValueError("camera RGB subscription max_rate_hz must be finite and positive")
+        if type(capacity) is not int:
+            raise TypeError("camera RGB subscription capacity must be an exact integer")
+        if capacity != 1:
+            raise ValueError("camera RGB subscription capacity must be exactly one")
+        if type(entity_id) is not str:
+            raise SimulationQueryError(
+                SimulationQueryErrorCode.INVALID_REQUEST,
+                "entity_id must be a canonical sensors.* identifier",
+            ) from None
+        effective_timeout = (
+            self._default_timeout
+            if timeout is None
+            else normalize_timeout(timeout, "camera RGB subscription timeout", positive=True)
+        )
+        if self._closed:
+            raise SimulationQueryError(
+                SimulationQueryErrorCode.CLOSED,
+                "camera RGB subscription source is closed",
+                entity_id=entity_id if type(entity_id) is str else None,
+            ) from None
+        await self._ensure_prepared()
+        token = uuid.uuid4().hex
+        subscription = CameraRgbSubscription(
+            self,
+            caller_loop=asyncio.get_running_loop(),
+            token=token,
+            entity_id=entity_id,
+        )
+
+        async def subscribe_owned() -> _CameraRgbRegistration:
+            return await self._root_required().subscribe_camera_rgb_async(
+                token=token,
+                entity_id=entity_id,
+                max_rate_hz=rate,
+                timeout=effective_timeout,
+                publish=subscription._publish_from_owner,
+            )
+
+        try:
+            registration = cast(
+                _CameraRgbRegistration,
+                await self._invoke_query(subscribe_owned()),
+            )
+            subscription._bind(registration)
+            return subscription
+        except asyncio.CancelledError:
+            subscription._finish_local(
+                _CameraRgbStreamEnd(
+                    SimulationQueryErrorCode.CLOSED,
+                    "camera RGB subscription admission was cancelled",
+                    "unavailable",
+                    1,
+                    entity_id,
+                )
+            )
+            with suppress(asyncio.CancelledError, Exception):
+                await asyncio.shield(self._close_camera_rgb_subscription(token))
+            raise
+
+    async def _close_camera_rgb_subscription(self, token: str) -> None:
+        loop = self._loop
+        root = self._root
+        if loop is None or root is None:
+            return
+
+        async def close_owned() -> None:
+            await root.unsubscribe_camera_rgb_async(token)
+
+        await self._invoke(close_owned())
 
     async def particle_fluid(
         self,
@@ -1632,6 +1934,7 @@ __all__ = (
     "ApplicationScenarioView",
     "ApplicationSceneClient",
     "ApplicationStateSnapshot",
+    "CameraRgbSubscription",
     "FastSimApplication",
     "application",
     "application_plan",
