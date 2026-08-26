@@ -303,6 +303,26 @@ def test_component_fluid_demo_lowers_the_real_catalog_before_native_startup() ->
     assert "state.fluid.particles@1" in requirements
 
 
+def test_web_client_camera_demo_lowers_the_real_catalog_before_native_startup() -> None:
+    run = WEB_CLIENT / "run.yaml"
+    plan = load_project(run).compiler().compile_file(run).execution_plan
+
+    projection = project_execution_plan(plan)
+    camera = projection.camera("sensors.overview")
+    side = projection.camera("sensors.side")
+
+    assert camera.width_px == 1280
+    assert camera.height_px == 720
+    assert camera.modalities == ("rgb",)
+    assert side.width_px == 1280
+    assert side.height_px == 720
+    assert side.modalities == ("rgb",)
+    assert side.pose != camera.pose
+    assert tuple(item.entity_id for item in projection.cameras) == ("sensors.overview", "sensors.side")
+    requirements = {item.capability.value for item in projection.world_spec.requirements}
+    assert {"sensor.camera@1", "sensor.camera.rgb@1"} <= requirements
+
+
 def test_all_demo_readme_local_links_resolve() -> None:
     readmes = tuple(sorted(DEMO.rglob("README*.md")))
     assert readmes

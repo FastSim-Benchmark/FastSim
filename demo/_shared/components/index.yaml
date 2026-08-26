@@ -29,7 +29,7 @@ components:
     releases:
       1.0.0:
         manifest: camera.yaml
-        sha256: da1013e58b8e05c6db20c1ca330db5159e5d1e0e65af04e97f3e759ad43dcf75
+        sha256: b1aa8c17ebf0e7b7e77343168453372291cdd39d0c7972e0b91c1e400703f0d8
   fluid://fastsim/demo-water:
     stable: 1.0.0
     releases:

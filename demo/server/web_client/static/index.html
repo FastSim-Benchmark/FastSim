@@ -30,9 +30,9 @@
 
       <aside id="controlRail" class="rail control-rail" aria-label="Connection and control">
         <div class="tabs" role="tablist" aria-label="Control tools">
-          <button id="leftTabSession" data-workbench-tab="left" data-tab-target="leftPaneSession" role="tab" aria-controls="leftPaneSession" aria-selected="true" type="button">Session</button>
-          <button id="leftTabRun" data-workbench-tab="left" data-tab-target="leftPaneRun" role="tab" aria-controls="leftPaneRun" aria-selected="false" tabindex="-1" type="button">Run</button>
-          <button id="leftTabControl" data-workbench-tab="left" data-tab-target="leftPaneControl" role="tab" aria-controls="leftPaneControl" aria-selected="false" tabindex="-1" type="button">Control</button>
+          <button id="leftTabSession" data-tooltip="Show Server connection and Run launch controls; does not change Server or Run state" data-workbench-tab="left" data-tab-target="leftPaneSession" role="tab" aria-controls="leftPaneSession" aria-selected="true" type="button">Session</button>
+          <button id="leftTabRun" data-tooltip="Show lifecycle and polling controls for the active Run; does not submit an action" data-workbench-tab="left" data-tab-target="leftPaneRun" role="tab" aria-controls="leftPaneRun" aria-selected="false" tabindex="-1" type="button">Run</button>
+          <button id="leftTabControl" data-tooltip="Show descriptor-driven target controls; requires a prepared, running, or paused Run" data-workbench-tab="left" data-tab-target="leftPaneControl" role="tab" aria-controls="leftPaneControl" aria-selected="false" tabindex="-1" type="button">Control</button>
         </div>
 
         <section id="leftPaneSession" class="rail-pane" data-tab-panel="left" role="tabpanel" aria-labelledby="leftTabSession">
@@ -45,8 +45,8 @@
               <input id="bearerToken" type="password" placeholder="Optional token" autocomplete="new-password" spellcheck="false">
             </label>
             <div class="button-row">
-              <button id="connectButton" class="primary" type="button">Connect</button>
-              <button id="disconnectButton" class="ghost" type="button" disabled>Disconnect</button>
+              <button id="connectButton" data-tooltip="Connect this tab to the validated Server URL; checks Live, Ready, and Run-slot state" class="primary" type="button">Connect</button>
+              <button id="disconnectButton" data-tooltip="Disconnect only this tab and clear its memory token; the remote Run continues unchanged" class="ghost" type="button" disabled>Disconnect</button>
             </div>
           </div>
 
@@ -79,7 +79,7 @@
                 <option value="open">Open</option>
               </select>
             </label>
-            <button id="launchButton" class="primary full" type="button" disabled>Launch Run</button>
+            <button id="launchButton" data-tooltip="Idle slot only · launch the selected trusted configuration to the chosen initial state" class="primary full" type="button" disabled>Launch Run</button>
           </div>
         </section>
 
@@ -87,21 +87,31 @@
           <div class="section-block">
             <div class="section-title"><h2>Lifecycle</h2><strong id="lifecycle">cold</strong></div>
             <div id="lifecycleButtons" class="lifecycle-grid">
-              <button data-action="prepare" type="button">Prepare</button>
-              <button data-action="start" class="primary" type="button">Start</button>
-              <button data-action="pause" type="button">Pause</button>
-              <button data-action="resume" type="button">Resume</button>
-              <button data-action="step" type="button">Step ×1</button>
-              <button data-action="reset" type="button">Reset</button>
-              <button data-action="stop" class="danger ghost" type="button">Stop</button>
-              <button data-action="close" class="danger" type="button">Close</button>
+              <button data-action="prepare" data-tooltip="Open only · initializes resources, scene, and plugins without continuously advancing physics · becomes Prepared" aria-describedby="prepareHelp" type="button">Prepare Run</button>
+              <button data-action="start" data-tooltip="Prepared only · starts continuous physics advancement · becomes Running" aria-describedby="startHelp" class="primary" type="button">Start Run</button>
+              <button data-action="pause" data-tooltip="Running only · pauses continuous physics after the current boundary · becomes Paused" aria-describedby="pauseHelp" type="button">Pause Run</button>
+              <button data-action="resume" data-tooltip="Paused only · resumes continuous physics advancement · becomes Running" aria-describedby="resumeHelp" type="button">Resume Run</button>
+              <button data-action="step" data-tooltip="Paused only · advances exactly one physics tick and remains Paused" aria-describedby="stepHelp" type="button">Step 1 Tick</button>
+              <button data-action="reset" data-tooltip="Prepared, Running, or Paused · resets the Run to its configured initial state" aria-describedby="resetHelp" type="button">Reset Run</button>
+              <button data-action="stop" data-tooltip="Running or Paused · stops execution and drains active control · only Terminal Close remains" aria-describedby="stopHelp" class="danger ghost" type="button">Stop Run</button>
+              <button data-action="close" data-tooltip="Any open Run state · terminal and irreversible · runs plugin post-processing, releases resources, and frees the Run slot" aria-describedby="closeHelp" class="danger" type="button">Terminal Close</button>
+            </div>
+            <div class="sr-only">
+              <span id="prepareHelp">Allowed in Open. Initializes resources, scene, and plugins without continuously advancing physics, then becomes Prepared.</span>
+              <span id="startHelp">Allowed in Prepared. Starts continuous physics advancement and becomes Running.</span>
+              <span id="pauseHelp">Allowed in Running. Pauses continuous physics and becomes Paused.</span>
+              <span id="resumeHelp">Allowed in Paused. Resumes continuous physics and becomes Running.</span>
+              <span id="stepHelp">Allowed only in Paused. Advances exactly one physics tick and remains Paused.</span>
+              <span id="resetHelp">Allowed in Prepared, Running, or Paused. Resets the Run to its configured initial state.</span>
+              <span id="stopHelp">Allowed in Running or Paused. Stops and drains control; only Terminal Close remains available.</span>
+              <span id="closeHelp">Terminal and irreversible. Runs plugin post-processing, releases Run resources, and frees the persistent Server slot.</span>
             </div>
           </div>
           <div class="section-block">
             <h2>Polling</h2>
             <div class="field-grid">
               <label>State <span><input id="stateRate" type="number" min="0.2" max="10" step="0.2" value="2"> Hz</span></label>
-              <label>Camera <span><input id="cameraRate" type="number" min="0.1" max="5" step="0.1" value="1"> Hz</span></label>
+              <label>Camera <span><input id="cameraRate" type="number" min="0.1" max="15" step="0.1" value="15"> Hz</span></label>
             </div>
             <label class="check-row"><input id="cameraEnabled" type="checkbox" checked> Poll scene camera</label>
           </div>
@@ -126,13 +136,13 @@
               <label>Duration <span><input id="trackDuration" type="number" min="0.02" max="60" step="0.05" value="0.8"> s</span></label>
               <label class="check-row"><input id="preemptControl" type="checkbox"> Preempt</label>
             </div>
-            <button id="submitTrackButton" class="primary full" type="button">Submit Track</button>
+            <button id="submitTrackButton" data-tooltip="Prepared, Running, or Paused · submit one generic Track for the selected target and command space" class="primary full" type="button">Submit Track</button>
             <pre id="targetDescriptor" class="codebox">A discovered physical control target appears here.</pre>
           </div>
         </section>
       </aside>
 
-      <button id="controlRailSplitter" class="splitter splitter-vertical" type="button" role="separator" aria-label="Resize control rail" aria-orientation="vertical" aria-controls="controlRail cameraWorkspace" aria-valuemin="220" aria-valuemax="420" aria-valuenow="282"></button>
+      <button id="controlRailSplitter" data-tooltip="Resize the left control rail; drag, use arrow keys, or double-click to restore its default width" class="splitter splitter-vertical" type="button" role="separator" aria-label="Resize control rail" aria-orientation="vertical" aria-controls="controlRail cameraWorkspace" aria-valuemin="220" aria-valuemax="420" aria-valuenow="282"></button>
 
       <section id="cameraWorkspace" class="camera-workspace" aria-label="Live simulation viewport">
         <div class="status-strip">
@@ -144,24 +154,30 @@
           <span><small>RTF</small><strong id="rtf">—</strong></span>
         </div>
         <div class="viewport-toolbar">
-          <div class="viewport-title"><strong>Scene Camera</strong><span id="cameraMeta">No frame received.</span></div>
-          <label>Sensor <input id="cameraEntity" type="text" value="sensors.overview"></label>
+          <div class="viewport-title"><strong>Scene Cameras</strong><span id="cameraMeta">Discovering cameras…</span></div>
+          <details id="cameraEntity" class="camera-picker">
+            <summary id="cameraPickerLabel">Cameras · discovering</summary>
+            <div class="camera-picker-menu">
+              <label class="camera-option camera-option-all"><input id="cameraSelectAll" type="checkbox" disabled> <span>All cameras</span></label>
+              <div id="cameraOptions" class="camera-options"><span class="camera-menu-empty">No cameras discovered.</span></div>
+            </div>
+          </details>
           <span id="cameraState" class="badge neutral">Idle</span>
         </div>
         <div class="camera-frame">
-          <img id="cameraImage" alt="Real FastSim scene-camera frame; no desktop or window capture">
+          <div id="cameraImage" class="camera-grid" aria-label="Selected FastSim scene-camera frames"></div>
           <div id="cameraPlaceholder">Start a camera-enabled Run to receive scene frames.</div>
         </div>
       </section>
 
-      <button id="monitorRailSplitter" class="splitter splitter-vertical" type="button" role="separator" aria-label="Resize monitor rail" aria-orientation="vertical" aria-controls="cameraWorkspace monitorRail" aria-valuemin="280" aria-valuemax="520" aria-valuenow="360"></button>
+      <button id="monitorRailSplitter" data-tooltip="Resize the right monitor rail; drag, use arrow keys, or double-click to restore its default width" class="splitter splitter-vertical" type="button" role="separator" aria-label="Resize monitor rail" aria-orientation="vertical" aria-controls="cameraWorkspace monitorRail" aria-valuemin="280" aria-valuemax="520" aria-valuenow="360"></button>
 
       <aside id="monitorRail" class="rail monitor-rail" aria-label="Simulation monitors">
         <div class="tabs monitor-tabs" role="tablist" aria-label="Monitor panels">
-          <button id="rightTabScene" data-workbench-tab="right" data-tab-target="rightPaneScene" role="tab" aria-controls="rightPaneScene" aria-selected="true" type="button">Scene</button>
-          <button id="rightTabPlugins" data-workbench-tab="right" data-tab-target="rightPanePlugins" role="tab" aria-controls="rightPanePlugins" aria-selected="false" tabindex="-1" type="button">Plugins</button>
-          <button id="rightTabOperations" data-workbench-tab="right" data-tab-target="rightPaneOperations" role="tab" aria-controls="rightPaneOperations" aria-selected="false" tabindex="-1" type="button">Ops</button>
-          <button id="rightTabOutputs" data-workbench-tab="right" data-tab-target="rightPaneOutputs" role="tab" aria-controls="rightPaneOutputs" aria-selected="false" tabindex="-1" type="button">Outputs</button>
+          <button id="rightTabScene" data-tooltip="Show discovered entities, poses, and articulation state; read-only" data-workbench-tab="right" data-tab-target="rightPaneScene" role="tab" aria-controls="rightPaneScene" aria-selected="true" type="button">Scene</button>
+          <button id="rightTabPlugins" data-tooltip="Show Plugin Host instances, events, and failures for the active Run; read-only" data-workbench-tab="right" data-tab-target="rightPanePlugins" role="tab" aria-controls="rightPanePlugins" aria-selected="false" tabindex="-1" type="button">Plugins</button>
+          <button id="rightTabOperations" data-tooltip="Show asynchronous operation state and available cancellation controls; read-only until Cancel is used" data-workbench-tab="right" data-tab-target="rightPaneOperations" role="tab" aria-controls="rightPaneOperations" aria-selected="false" tabindex="-1" type="button">Ops</button>
+          <button id="rightTabOutputs" data-tooltip="Show committed artifacts for the current Run generation; previews and downloads are read-only" data-workbench-tab="right" data-tab-target="rightPaneOutputs" role="tab" aria-controls="rightPaneOutputs" aria-selected="false" tabindex="-1" type="button">Outputs</button>
         </div>
 
         <section id="rightPaneScene" class="rail-pane monitor-pane" data-tab-panel="right" role="tabpanel" aria-labelledby="rightTabScene">
@@ -175,7 +191,7 @@
         </section>
 
         <section id="rightPanePlugins" class="rail-pane monitor-pane" data-tab-panel="right" role="tabpanel" aria-labelledby="rightTabPlugins" hidden>
-          <div class="pane-toolbar"><span><strong>Plugin host</strong> <span id="pluginHostState">—</span> · <span id="pluginCount">0 instances</span></span><button id="refreshPluginsButton" class="tiny" type="button">Refresh</button></div>
+          <div class="pane-toolbar"><span><strong>Plugin host</strong> <span id="pluginHostState">—</span> · <span id="pluginCount">0 instances</span></span><button id="refreshPluginsButton" data-tooltip="Prepared, Running, or Paused · refresh Plugin Host status, exact instance state, failures, and recent events" class="tiny" type="button">Refresh</button></div>
           <div class="table-wrap plugin-table">
             <table>
               <thead><tr><th>Instance</th><th>Role</th><th>State</th><th>Tasks</th></tr></thead>
@@ -189,7 +205,7 @@
         </section>
 
         <section id="rightPaneOperations" class="rail-pane monitor-pane" data-tab-panel="right" role="tabpanel" aria-labelledby="rightTabOperations" hidden>
-          <div class="pane-toolbar"><strong>Asynchronous operations</strong><button id="refreshOperationsButton" class="tiny" type="button">Refresh</button></div>
+          <div class="pane-toolbar"><strong>Asynchronous operations</strong><button id="refreshOperationsButton" data-tooltip="Connected Server only · refresh bounded operation history without changing any operation" class="tiny" type="button">Refresh</button></div>
           <div class="table-wrap fill-table">
             <table>
               <thead><tr><th>Kind</th><th>State</th><th>Operation</th><th></th></tr></thead>
@@ -199,7 +215,7 @@
         </section>
 
         <section id="rightPaneOutputs" class="rail-pane monitor-pane" data-tab-panel="right" role="tabpanel" aria-labelledby="rightTabOutputs" hidden>
-          <div class="pane-toolbar"><strong>Committed outputs</strong><button id="refreshArtifactsButton" class="tiny" type="button">Refresh</button></div>
+          <div class="pane-toolbar"><strong>Committed outputs</strong><button id="refreshArtifactsButton" data-tooltip="Active Run generation only · refresh the committed artifact catalog without scanning continuously" class="tiny" type="button">Refresh</button></div>
           <p id="artifactSummary" class="status-copy">No Run artifact generation selected.</p>
           <div class="table-wrap output-table">
             <table>
@@ -208,7 +224,7 @@
             </table>
           </div>
           <section id="artifactPreview" class="artifact-preview" hidden>
-            <div class="pane-toolbar"><strong id="artifactPreviewTitle">Preview</strong><button id="closeArtifactPreviewButton" class="tiny ghost" type="button">Close</button></div>
+            <div class="pane-toolbar"><strong id="artifactPreviewTitle">Preview</strong><button id="closeArtifactPreviewButton" data-tooltip="Close the local artifact preview and release its temporary object URL; the artifact is unchanged" class="tiny ghost" type="button">Close</button></div>
             <img id="artifactPreviewImage" alt="Selected Run artifact preview" hidden>
             <video id="artifactPreviewVideo" controls preload="metadata" hidden></video>
             <pre id="artifactPreviewText" class="codebox" hidden></pre>
@@ -217,29 +233,31 @@
       </aside>
     </main>
 
-    <button id="consoleSplitter" class="splitter splitter-horizontal" type="button" role="separator" aria-label="Resize console" aria-orientation="horizontal" aria-controls="controlWorkbench consoleDock" aria-valuemin="120" aria-valuemax="480" aria-valuenow="230"></button>
+    <button id="consoleSplitter" data-tooltip="Resize the bottom console; drag, use arrow keys, or double-click to restore its default height" class="splitter splitter-horizontal" type="button" role="separator" aria-label="Resize console" aria-orientation="horizontal" aria-controls="controlWorkbench consoleDock" aria-valuemin="120" aria-valuemax="480" aria-valuenow="230"></button>
 
     <section id="consoleDock" class="console-dock" aria-label="Control plane console">
       <div class="console-header">
         <div class="tabs console-tabs" role="tablist" aria-label="Console views">
-          <button id="consoleTabEvents" data-workbench-tab="console" data-tab-target="consolePaneEvents" role="tab" aria-controls="consolePaneEvents" aria-selected="true" type="button">Console</button>
-          <button id="consoleTabState" data-workbench-tab="console" data-tab-target="consolePaneState" role="tab" aria-controls="consolePaneState" aria-selected="false" tabindex="-1" type="button">Public State</button>
+          <button id="consoleTabEvents" data-tooltip="Show the Server's bounded structured log stream and local transport diagnostics" data-workbench-tab="console" data-tab-target="consolePaneEvents" role="tab" aria-controls="consolePaneEvents" aria-selected="true" type="button">Console</button>
+          <button id="consoleTabState" data-tooltip="Show the latest bounded public state payload for the active Run; read-only" data-workbench-tab="console" data-tab-target="consolePaneState" role="tab" aria-controls="consolePaneState" aria-selected="false" tabindex="-1" type="button">Public State</button>
         </div>
         <div class="console-actions">
           <span id="runId">Run ID —</span>
-          <button id="clearEventsButton" class="tiny ghost" type="button">Clear</button>
-          <button id="consoleCollapse" class="tiny ghost" type="button" aria-expanded="true" aria-controls="consoleContent">Collapse</button>
+          <button id="clearEventsButton" data-tooltip="Clear only the log rows currently rendered in this tab; Server history and cursor state are unchanged" class="tiny ghost" type="button">Clear</button>
+          <button id="consoleCollapse" data-tooltip="Collapse or expand the bottom console; logging and the remote Run continue unchanged" class="tiny ghost" type="button" aria-expanded="true" aria-controls="consoleContent">Collapse</button>
         </div>
       </div>
       <div id="consoleContent" class="console-content">
         <section id="consolePaneEvents" class="console-pane" data-tab-panel="console" role="tabpanel" aria-labelledby="consoleTabEvents">
-          <ol id="eventLog" class="event-log console-log" role="log" aria-live="polite"><li class="muted">The control plane is ready. Launching remains explicit.</li></ol>
+          <ol id="eventLog" class="event-log console-log" role="log" aria-live="polite"><li class="muted"><span class="log-time">—</span><span class="log-level">INFO</span><span class="log-source">web</span><span class="log-message">Control plane ready.</span></li></ol>
         </section>
         <section id="consolePaneState" class="console-pane" data-tab-panel="console" role="tabpanel" aria-labelledby="consoleTabState" hidden>
           <pre id="rawState" class="codebox raw-state">—</pre>
         </section>
       </div>
     </section>
+
+    <div id="buttonTooltip" class="button-tooltip" role="tooltip" hidden></div>
 
     <script type="module" src="./app.mjs"></script>
   </body>

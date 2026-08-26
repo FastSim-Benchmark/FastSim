@@ -39,7 +39,7 @@ semantics:
   channels:
     rgb:
       dtype: uint8                         # Channel element type.
-      shape: [1, 720, 1280, 3]            # Declared default batch/image shape.
+      shape: [720, 1280, 3]               # One RGB image: height, width, channels.
       unit: pixel                          # Value interpretation.
       frame: sensor                        # Coordinate frame label.
 variants:

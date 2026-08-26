@@ -29,7 +29,7 @@ components:
     releases:
       1.0.0:
         manifest: sensor_camera.yaml
-        sha256: cd6b19816f7e0e0707ff5835658045c2fcd90af5e2f885be37790f3a25c32ea9
+        sha256: 12c7450b0eb29a754cb42b1a7fff811258b861b6df0ed66d8251ed95ddb4e7b9
   light://fastsim/component-demo-sun:
     stable: 1.0.0
     releases:

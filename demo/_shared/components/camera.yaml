@@ -15,7 +15,7 @@ semantics:
   channels:
     rgb:
       dtype: uint8
-      shape: [1, 720, 1280, 3]
+      shape: [720, 1280, 3]
       unit: pixel
       frame: sensor
 variants:

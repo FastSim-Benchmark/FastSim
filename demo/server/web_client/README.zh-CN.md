@@ -26,9 +26,9 @@
 - **Configuration path：** `server/web_client/run.yaml`
 - **Target state：** `running`
 
-这个 Run 包含一个可控双关节机械臂、一个红色方块，以及名为
-`sensors.overview` 的 1280 x 720 RGB 场景相机，可同时验收中央相机画面、Scene
-检查器、运行遥测和通用关节控制面板。
+这个 Run 包含一个可控双关节机械臂、一个红色方块，以及 `sensors.overview`、
+`sensors.side` 两台 1280 x 720 RGB 场景相机。两个不同视角都能看到机械臂和红色
+方块。页面会从不可变 Run Scenario 自动发现相机，默认全选，也可以只看其中一路。
 
 默认后端端口为 `8010`，前端端口为 `8090`。无需编辑脚本即可覆盖，例如：
 
@@ -93,7 +93,8 @@ python -m http.server 8080 --bind 127.0.0.1 --directory demo/server/web_client/s
 ## 工作台布局
 
 客户端采用固定的工程工作台布局，而不是需要不断向下滚动的卡片仪表盘。中央区域以真实
-场景相机画面为主，画面始终按比例完整缩放，不会裁剪。左侧集中放置连接、启动、生命周期
+所选场景相机画面为主，画面始终按比例完整缩放，不会裁剪。相机下拉菜单提供
+**All cameras** 和逐相机复选框；页面只请求选中的相机，多路画面自动排成网格。左侧集中放置连接、启动、生命周期
 和通用目标控制；右侧检查器容纳场景状态、插件、异步操作和已提交输出；底部 Dock 放置
 事件控制台与最新公开状态，并可折叠或调整高度，不需要时不会挤占相机区域。
 
@@ -153,19 +154,22 @@ Disconnect 还会中止浏览器中所有尚未完成的 HTTP 请求，因此即
 - 已提交的 Run 输出，可安全预览或下载 FSR、视频、结构化数据、图片、日志和报告；
 - 异步 operation 历史与取消；
 - 可移植 control target 和通用 `ControlTrack` 提交；
-- 来自 `sensors.overview` 或其他传感器实体的场景相机 PNG。
+- 自动发现 RGB 相机，并按后端能力读取所选相机的 JPEG（优先）或 PNG；Demo 包含
+  `sensors.overview` 和 `sensors.side`；
+- 底部控制台通过有界 cursor 读取 Server 结构化日志，Run 处于 cold 或 failed 时仍可用。
 
 控制编辑器以 descriptor 为准。target、轴、单位、command space、controller 和当前轴值
 来自 `/api/v1/control/targets` 与 `/api/v1/control/state`；页面不会假设所有铰接物体
-都是机器人。相机帧显示前会验证它是 1280×720 PNG，并检查 FastSim 身份响应头。
+都是机器人。相机帧显示前会检查 1280×720 尺寸、Run、实体、generation、tick 和媒体
+类型响应头；新帧完全解码后才替换旧 object URL，延迟或无效响应不会造成黑屏闪烁。
 
 所有依赖当前 Run 的生命周期写入与控制写入都会携带最新 active launch status 中的
 `X-FastSim-Slot-Generation`。如果另一个客户端已经替换了 Run，Server 会返回
 `409 stale_slot_generation`，从而避免本应发给第 N 代 Run 的延迟命令落到第 N+1 代。
 Launch 请求、operation 查询与 operation 取消属于 supervisor 层调用，不携带该请求头。
 
-健康状态、Run 槽位状态、轻量 Run 状态、operation 状态、仿真数据和相机分别使用独立
-的 single-flight 轮询通道。空槽位只轮询健康接口、`/api/v1/launch` 和
+健康状态、Run 槽位状态、轻量 Run 状态、operation 状态、Server 日志、仿真数据和所选
+相机分别使用独立的 single-flight 轮询通道；日志在 cold/failed Run 也持续可读。空槽位只轮询健康接口、`/api/v1/launch` 和
 `/api/v1/operations`，绝不会访问 Run 数据接口。槽位 active、但 Run 仍为 `cold`、
 `open` 或其他尚未 prepare 的状态时，才增加低频 `/api/v1/run`；此时仍不会请求插件
 状态、capabilities、control targets、仿真状态、control state、scene state、scene
@@ -301,8 +305,8 @@ clickjacking。HTML `<meta>` 形式的 CSP 无法实现 `frame-ancestors`。作�
 不需要导入 FastSim，也不需要安装任何仿真器。
 
 Web Client 是按需付出性能成本的。没有浏览器连接时，FastSim Core 不承担 Web 轮询
-开销；连接页面后，可以降低状态和相机频率，或者关闭相机，以减少 HTTP 序列化和
-PNG 渲染工作。
+开销；连接页面后，可以降低状态或相机频率、减少所选相机，或者关闭相机，以减少 HTTP
+序列化和图像编码工作。只选择一路相机时，每个 single-flight 周期仍只有一个画面请求。
 
 ## 测试前端
 

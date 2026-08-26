@@ -37,7 +37,7 @@ semantics:
   channels:
     rgb:
       dtype: uint8                         # channel 元素类型。
-      shape: [1, 720, 1280, 3]            # 声明的默认批次/图像 shape。
+      shape: [720, 1280, 3]               # 单张 RGB 图像：高度、宽度、通道。
       unit: pixel                          # 数值含义。
       frame: sensor                        # 坐标 frame 标签。
 variants:

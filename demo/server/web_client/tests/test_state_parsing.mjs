@@ -15,11 +15,13 @@ import {
   buildTrackRequest,
   buildUploadLaunchRequest,
   captureBearerToken,
+  cameraResponseMetadata,
   clearBearerToken,
   connectionHealthPresentation,
   computePerformance,
   directRequestOptions,
   disconnectDirectTransport,
+  discoverCameraEntities,
   dataPlanePollingAllowed,
   extractClock,
   hasActiveLifecycleOperation,
@@ -32,6 +34,7 @@ import {
   mutationRequestHeaders,
   normalizeArtifactCatalog,
   normalizePluginDiagnostics,
+  normalizeServerLogPage,
   normalizeScene,
   normalizeBackendBaseUrl,
   normalizeLaunchStatus,
@@ -43,9 +46,12 @@ import {
   pngDimensions,
   pollingLanePolicy,
   readConfigUploadFile,
+  reconcileCameraSelection,
   requestDeadlineMs,
   requireActiveSlotGeneration,
   runMutationHeaders,
+  selectCameraImageCodec,
+  selectedCameraRequestIds,
 } from "../static/app.mjs";
 
 async function waitUntil(predicate, message) {
@@ -108,6 +114,9 @@ test("standalone HTML preserves the complete control-plane DOM contract without 
     "cameraState",
     "cameraEntity",
     "cameraImage",
+    "cameraPickerLabel",
+    "cameraSelectAll",
+    "cameraOptions",
     "cameraPlaceholder",
     "cameraMeta",
     "sceneState",
@@ -130,6 +139,7 @@ test("standalone HTML preserves the complete control-plane DOM contract without 
     "clearEventsButton",
     "eventLog",
     "rawState",
+    "buttonTooltip",
   ]) {
     const matches = html.match(new RegExp(`id=["']${identifier}["']`, "g")) ?? [];
     assert.equal(matches.length, 1, `${identifier} must exist exactly once`);
@@ -139,7 +149,7 @@ test("standalone HTML preserves the complete control-plane DOM contract without 
   assert.match(html, /<main(?:\s|>)/i);
   for (const identifier of ["entityRows", "operationRows", "pluginRows", "artifactRows"])
     assert.match(html, new RegExp(`<tbody[^>]*id=["']${identifier}["']`, "i"));
-  assert.match(html, /<img[^>]*id=["']cameraImage["']/i);
+  assert.match(html, /<div[^>]*id=["']cameraImage["'][^>]*class=["'][^"']*camera-grid/i);
   assert.doesNotMatch(html, /<script(?![^>]+src=)[^>]*>/i);
   assert.match(html, /media-src 'self' blob:/);
 });
@@ -154,10 +164,25 @@ test("workbench keeps the live camera central with monitor rails and a bottom co
   assert.match(html, /id=["']consoleDock["'][^>]*class=["'][^"']*console-dock/);
   assert.equal((html.match(/role=["']separator["']/g) ?? []).length, 3);
   assert.equal((html.match(/data-workbench-tab=/g) ?? []).length, 9);
-  assert.match(css, /\.camera-frame img\s*\{[^}]*object-fit:\s*contain/s);
+  assert.match(css, /\.camera-tile-frame img\s*\{[^}]*object-fit:\s*contain/s);
   assert.match(css, /grid-template-columns:\s*var\(--left-width\) 6px minmax\(420px, 1fr\) 6px var\(--right-width\)/);
   assert.match(css, /grid-template-rows:\s*44px minmax\(320px, 1fr\) 6px var\(--console-height\)/);
   assert.doesNotMatch(css, /radial-gradient/);
+});
+
+test("every static and dynamic button exposes an unclipped delegated tooltip contract", () => {
+  const html = readFileSync(new URL("../static/index.html", import.meta.url), "utf8");
+  const source = readFileSync(new URL("../static/app.mjs", import.meta.url), "utf8");
+  const buttons = html.match(/<button\b[^>]*>/g) ?? [];
+  assert.ok(buttons.length > 20);
+  for (const button of buttons) assert.match(button, /data-tooltip=["'][^"']{12,}["']/);
+  assert.match(html, /id=["']buttonTooltip["'][^>]*role=["']tooltip["']/);
+  assert.match(source, /document\.addEventListener\("pointerover"/);
+  assert.match(source, /document\.addEventListener\("focusin"/);
+  assert.equal((source.match(/\.dataset\.tooltip\s*=/g) ?? []).length, 3);
+  assert.match(html, />Prepare Run<\/button>/);
+  assert.match(html, />Step 1 Tick<\/button>/);
+  assert.match(html, />Terminal Close<\/button>/);
 });
 
 test("Run artifact helpers fence generations, paths, and bounded committed descriptors", () => {
@@ -292,6 +317,7 @@ test("cold and unprepared Runs keep every heavy data-plane poll disabled", () =>
     assert.equal(policy.health, true);
     assert.equal(policy.run, true);
     assert.equal(policy.operations, true);
+    assert.equal(policy.logs, true);
     assert.equal(policy.simulation, false);
     assert.equal(policy.plugins, false);
     assert.equal(policy.control, false);
@@ -318,6 +344,7 @@ test("an active lifecycle operation leaves only health, launch, and operation po
     launch: true,
     run: false,
     operations: true,
+    logs: true,
     simulation: false,
     plugins: false,
     control: false,
@@ -351,6 +378,7 @@ test("idle launch slots poll discovery but never Run or heavy data", () => {
     launch: true,
     run: false,
     operations: true,
+    logs: true,
     simulation: false,
     plugins: false,
     control: false,
@@ -359,30 +387,48 @@ test("idle launch slots poll discovery but never Run or heavy data", () => {
   });
 });
 
-test("an active cold Run keeps prepare available without opening heavy data", () => {
+test("lifecycle actions use the exhaustive state matrix and prefer the Server allow-list", () => {
+  const actions = ["prepare", "start", "pause", "resume", "step", "reset", "stop", "close"];
+  const matrix = {
+    cold: [],
+    open: ["prepare", "close"],
+    prepared: ["start", "reset", "close"],
+    running: ["pause", "reset", "stop", "close"],
+    paused: ["resume", "step", "reset", "stop", "close"],
+    stopped: ["close"],
+    failed: ["close"],
+    closed: [],
+  };
+  for (const [lifecycle, allowed] of Object.entries(matrix)) {
+    for (const action of actions) {
+      const base = {
+        connected: true,
+        serverLive: true,
+        launchSlotState: "active",
+        launchGeneration: 1,
+        lifecycle,
+        lifecycleBlocked: false,
+        action,
+      };
+      assert.equal(lifecycleActionAllowed(base), allowed.includes(action), `${lifecycle}/${action} fallback`);
+      assert.equal(
+        lifecycleActionAllowed({ ...base, allowedLifecycleActions: allowed }),
+        allowed.includes(action),
+        `${lifecycle}/${action} Server list`,
+      );
+    }
+  }
   assert.equal(lifecycleActionAllowed({
-    connected: true,
-    serverLive: true,
-    launchSlotState: "active",
-    launchGeneration: 1,
-    lifecycle: "cold",
-    lifecycleBlocked: false,
-    action: "prepare",
+    connected: true, serverLive: true, launchSlotState: "active", launchGeneration: 1,
+    lifecycle: "prepared", action: "pause", allowedLifecycleActions: ["pause"],
   }), true);
-  assert.equal(dataPlanePollingAllowed({
-    connected: true,
-    serverLive: true,
-    launchSlotState: "active",
-    applicationOpened: false,
-    lifecycle: "cold",
+  assert.equal(lifecycleActionAllowed({
+    connected: true, serverLive: true, launchSlotState: "active", launchGeneration: 1,
+    lifecycle: "running", action: "explode", allowedLifecycleActions: ["explode"],
   }), false);
   assert.equal(lifecycleActionAllowed({
-    connected: true,
-    serverLive: true,
-    launchSlotState: "idle",
-    launchGeneration: 1,
-    lifecycle: "cold",
-    action: "prepare",
+    connected: true, serverLive: true, launchSlotState: "active", launchGeneration: 1,
+    lifecycle: "paused", lifecycleBlocked: true, action: "step", allowedLifecycleActions: ["step"],
   }), false);
 });
 
@@ -763,6 +809,13 @@ test("launch operations use stable failure details and never offer invalid cance
     error_code: "launch_configuration_invalid",
     result: { diagnostics: [{ message: "Unknown component\ncheck schema" }] },
   }), "launch_configuration_invalid: Unknown component check schema");
+  assert.equal(operationFailureDetail({
+    error_code: "launch_open_failed",
+    result: {
+      message: "unirobosim.plan_lowering:\ninvalid camera shape",
+      diagnostics: [{ message: "less useful fallback" }],
+    },
+  }), "launch_open_failed: unirobosim.plan_lowering: invalid camera shape");
   assert.equal(operationFailureDetail({ state: "failed" }), "operation_failed");
 });
 
@@ -1036,6 +1089,81 @@ test("normalizes real object poses and robot or articulation joints", () => {
   assert.equal(rows[0].entityId, "objects.cube");
   assert.deepEqual(rows[0].pose.xyz_m, [1, 2, 3]);
   assert.equal(rows[1].articulation.positions[0], 0.25);
+});
+
+test("discovers RGB cameras from catalog and immutable Scenario, then requests only selections", () => {
+  const cameras = discoverCameraEntities({
+    entities: [
+      { entity_id: "sensors.ceiling", kind: "camera_sensor", enabled: true, authored_name: "Ceiling" },
+      { entity_id: "objects.block", kind: "rigid_object", enabled: true },
+    ],
+  }, {
+    scene: {
+      sensors: {
+        overview: {
+          id: "sensors.overview",
+          enabled: true,
+          kind: "sensor",
+          params: { modalities: ["rgb"], width_px: 1280, height_px: 720 },
+          semantics: { sensor_type: "camera", channels: { rgb: {} } },
+        },
+        lidar: { id: "sensors.lidar", enabled: true, semantics: { sensor_type: "lidar" } },
+        disabled: { id: "sensors.disabled", enabled: false, params: { modalities: ["rgb"] } },
+      },
+    },
+  });
+  assert.deepEqual(cameras.map((camera) => camera.entityId), ["sensors.ceiling", "sensors.overview"]);
+  assert.deepEqual(cameras[1], { entityId: "sensors.overview", label: "overview", width: 1280, height: 720 });
+  assert.deepEqual(reconcileCameraSelection(cameras), ["sensors.ceiling", "sensors.overview"]);
+  assert.deepEqual(
+    reconcileCameraSelection(cameras, ["sensors.overview"], ["sensors.ceiling", "sensors.overview"]),
+    ["sensors.overview"],
+  );
+  assert.deepEqual(selectedCameraRequestIds(cameras, ["sensors.overview"]), ["sensors.overview"]);
+  assert.deepEqual(selectedCameraRequestIds(cameras, ["sensors.overview"], false), []);
+});
+
+test("camera codec selection prefers JPEG and validates exact response metadata", () => {
+  assert.deepEqual(selectCameraImageCodec({ reads: { camera_jpeg: true } }), {
+    format: "jpeg", mediaType: "image/jpeg", query: "quality=85&timeout_s=3",
+  });
+  assert.equal(selectCameraImageCodec({ reads: {} }).format, "png");
+  const metadata = cameraResponseMetadata(new Headers({
+    "X-FastSim-Entity-Id": "sensors.overview",
+    "X-FastSim-Run-Id": "run-1",
+    "X-FastSim-Width": "1280",
+    "X-FastSim-Height": "720",
+    "X-FastSim-Generation": "2",
+    "X-FastSim-Tick": "18",
+  }), "sensors.overview");
+  assert.equal(metadata.width, 1280);
+  assert.equal(metadata.height, 720);
+  assert.throws(() => cameraResponseMetadata(new Headers(), "sensors.overview"), /identity headers/);
+});
+
+test("normalizes bounded Server log pages with ordered cursor and generation metadata", () => {
+  const page = normalizeServerLogPage({
+    schema: "fastsim-log-page/1",
+    entries: [{
+      sequence: 8,
+      timestamp: 1_700_000_000.25,
+      level: "warning",
+      source: "fastsim.application",
+      event: "run.reset",
+      message: "reset completed",
+      run_id: "run-1",
+      generation: 3,
+    }],
+    after_sequence: 7,
+    next_after_sequence: 8,
+    oldest_sequence: 4,
+    latest_sequence: 8,
+    dropped_before: false,
+    has_more: false,
+  }, 7);
+  assert.equal(page.entries[0].generation, 3);
+  assert.equal(page.nextAfterSequence, 8);
+  assert.throws(() => normalizeServerLogPage({ ...page, schema: "wrong" }, 7), /schema/);
 });
 
 test("builds a generic Track only from a discovered target descriptor", () => {

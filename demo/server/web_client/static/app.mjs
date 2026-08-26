@@ -19,6 +19,17 @@ const TEXT_PREVIEW_BYTES = 1024 * 1024;
 const BLOB_DOWNLOAD_BYTES = 64 * 1024 * 1024;
 const ARTIFACT_DOWNLOAD_CHUNK_BYTES = 16 * 1024 * 1024;
 const LAUNCH_ROOT_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+const CAMERA_ENTITY_PATTERN = /^sensors\.[A-Za-z][A-Za-z0-9_-]{0,127}$/;
+const SERVER_LOG_LEVELS = new Set(["debug", "info", "warning", "error"]);
+const LIFECYCLE_ACTIONS_BY_STATE = Object.freeze({
+  open: new Set(["prepare", "close"]),
+  prepared: new Set(["start", "reset", "close"]),
+  running: new Set(["pause", "reset", "stop", "close"]),
+  paused: new Set(["resume", "step", "reset", "stop", "close"]),
+  stopped: new Set(["close"]),
+  failed: new Set(["close"]),
+});
+const KNOWN_LIFECYCLE_ACTIONS = new Set(["prepare", "start", "pause", "resume", "step", "reset", "stop", "close"]);
 const SLOT_GUARDED_POST_PATHS = new Set([
   "/api/v1/run/prepare",
   "/api/v1/run/start",
@@ -64,6 +75,7 @@ export function pollingLanePolicy(snapshot = {}) {
     launch: controlPlane,
     run: controlPlane && slotState === "active" && !snapshot.lifecycleBlocked,
     operations: controlPlane,
+    logs: controlPlane,
     simulation: dataPlane,
     plugins: dataPlane,
     control: dataPlane,
@@ -80,6 +92,7 @@ export function lifecycleActionAllowed({
   lifecycle = "cold",
   lifecycleBlocked = false,
   action = "",
+  allowedLifecycleActions = null,
 } = {}) {
   if (
     !connected || !serverLive || launchSlotState !== "active" ||
@@ -88,8 +101,11 @@ export function lifecycleActionAllowed({
   ) {
     return false;
   }
-  if (lifecycle === "stopped" || lifecycle === "failed") return action === "close";
-  return true;
+  if (!KNOWN_LIFECYCLE_ACTIONS.has(action)) return false;
+  if (Array.isArray(allowedLifecycleActions)) {
+    return allowedLifecycleActions.includes(action);
+  }
+  return LIFECYCLE_ACTIONS_BY_STATE[lifecycle]?.has(action) === true;
 }
 
 export function isLoopbackBackendHostname(hostname) {
@@ -306,7 +322,7 @@ export function buildApiUrl(baseUrl, path) {
 export function requestDeadlineMs(path, method = "GET") {
   const pathname = path.split("?", 1)[0];
   if (pathname.startsWith("/health/")) return HEALTH_REQUEST_DEADLINE_MS;
-  if (/^\/api\/v1\/cameras\/[^/]+\/(?:rgb|png)$/.test(pathname)) return CAMERA_REQUEST_DEADLINE_MS;
+  if (/^\/api\/v1\/cameras\/[^/]+\/(?:rgb|png|jpeg)$/.test(pathname)) return CAMERA_REQUEST_DEADLINE_MS;
   if (method.toUpperCase() === "POST") return MUTATION_REQUEST_DEADLINE_MS;
   return QUERY_REQUEST_DEADLINE_MS;
 }
@@ -623,6 +639,160 @@ export function normalizeScene(catalogPayload, statePayload) {
   }));
 }
 
+function boundedCameraLabel(value, fallback) {
+  return typeof value === "string" && value.trim()
+    ? value.replace(/[\0-\x1f\x7f]+/g, " ").trim().slice(0, 128)
+    : fallback;
+}
+
+function cameraSignals(value) {
+  if (!value || typeof value !== "object") return false;
+  const kind = String(value.kind ?? value.entity_kind ?? "").toLowerCase();
+  const identity = String(value.component_identity ?? value.component?.identity ?? "").toLowerCase();
+  const sensorType = String(value.semantics?.sensor_type ?? "").toLowerCase();
+  const capabilities = Array.isArray(value.capabilities) ? value.capabilities : [];
+  const modalities = Array.isArray(value.params?.modalities) ? value.params.modalities : [];
+  return kind.includes("camera") || identity.includes("camera") || sensorType === "camera" ||
+    capabilities.some((item) => typeof item === "string" && item.toLowerCase().includes("camera")) ||
+    modalities.includes("rgb") || value.semantics?.channels?.rgb !== undefined;
+}
+
+export function discoverCameraEntities(catalogPayload, scenarioPayload) {
+  const discovered = new Map();
+  const catalogEntities = Array.isArray(catalogPayload?.entities)
+    ? catalogPayload.entities.slice(0, 4096)
+    : [];
+  for (const entity of catalogEntities) {
+    const entityId = entity?.entity_id ?? entity?.id;
+    if (
+      typeof entityId !== "string" || !CAMERA_ENTITY_PATTERN.test(entityId) ||
+      entity?.enabled === false || !cameraSignals(entity)
+    ) continue;
+    discovered.set(entityId, Object.freeze({
+      entityId,
+      label: boundedCameraLabel(entity.authored_name, entityId),
+      width: null,
+      height: null,
+    }));
+  }
+
+  const scene = scenarioPayload?.scene ?? scenarioPayload;
+  const sensors = scene?.sensors;
+  if (sensors && typeof sensors === "object" && !Array.isArray(sensors)) {
+    for (const [name, sensor] of Object.entries(sensors).slice(0, 512)) {
+      const entityId = sensor?.id ?? `sensors.${name}`;
+      if (
+        typeof entityId !== "string" || !CAMERA_ENTITY_PATTERN.test(entityId) ||
+        sensor?.enabled === false || !cameraSignals(sensor)
+      ) continue;
+      const width = Number.isSafeInteger(sensor?.params?.width_px) && sensor.params.width_px > 0
+        ? sensor.params.width_px
+        : null;
+      const height = Number.isSafeInteger(sensor?.params?.height_px) && sensor.params.height_px > 0
+        ? sensor.params.height_px
+        : null;
+      discovered.set(entityId, Object.freeze({
+        entityId,
+        label: boundedCameraLabel(sensor.authored_name ?? name, entityId),
+        width,
+        height,
+      }));
+    }
+  }
+  return Object.freeze([...discovered.values()].sort((left, right) => left.entityId.localeCompare(right.entityId)));
+}
+
+export function reconcileCameraSelection(cameras, selectedIds = [], previousCameraIds = []) {
+  const available = cameras.map((camera) => camera.entityId);
+  const selected = new Set(selectedIds);
+  const previous = previousCameraIds.filter((entityId) => CAMERA_ENTITY_PATTERN.test(entityId));
+  if (!previous.length || previous.every((entityId) => selected.has(entityId))) {
+    return Object.freeze([...available]);
+  }
+  return Object.freeze(available.filter((entityId) => selected.has(entityId)));
+}
+
+export function selectedCameraRequestIds(cameras, selectedIds, enabled = true) {
+  if (!enabled) return Object.freeze([]);
+  const selected = new Set(selectedIds);
+  return Object.freeze(cameras
+    .map((camera) => camera.entityId)
+    .filter((entityId) => CAMERA_ENTITY_PATTERN.test(entityId) && selected.has(entityId)));
+}
+
+export function selectCameraImageCodec(capabilities) {
+  return capabilities?.reads?.camera_jpeg === true
+    ? Object.freeze({ format: "jpeg", mediaType: "image/jpeg", query: "quality=85&timeout_s=3" })
+    : Object.freeze({ format: "png", mediaType: "image/png", query: "timeout_s=3" });
+}
+
+export function cameraResponseMetadata(headers, expectedEntityId) {
+  const entityId = headers?.get?.("x-fastsim-entity-id");
+  const runId = headers?.get?.("x-fastsim-run-id");
+  const width = Number(headers?.get?.("x-fastsim-width"));
+  const height = Number(headers?.get?.("x-fastsim-height"));
+  if (!runId || entityId !== expectedEntityId) {
+    throw new Error("camera identity headers are missing or inconsistent");
+  }
+  if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0) {
+    throw new Error("camera dimension headers are missing or invalid");
+  }
+  return Object.freeze({
+    entityId,
+    runId,
+    width,
+    height,
+    generation: headers.get("x-fastsim-generation"),
+    tick: headers.get("x-fastsim-tick"),
+  });
+}
+
+export function normalizeServerLogPage(payload, expectedAfterSequence) {
+  if (payload?.schema !== "fastsim-log-page/1") throw new Error("Server log page schema is invalid");
+  if (!Number.isSafeInteger(expectedAfterSequence) || expectedAfterSequence < 0) {
+    throw new Error("Server log cursor is invalid");
+  }
+  if (payload.after_sequence !== expectedAfterSequence || !Array.isArray(payload.entries) || payload.entries.length > 500) {
+    throw new Error("Server log page does not match its bounded cursor request");
+  }
+  let previous = expectedAfterSequence;
+  const entries = payload.entries.map((entry) => {
+    if (
+      !Number.isSafeInteger(entry?.sequence) || entry.sequence <= previous ||
+      !Number.isFinite(entry?.timestamp) || !SERVER_LOG_LEVELS.has(entry?.level) ||
+      typeof entry?.source !== "string" || !entry.source || entry.source.length > 128 ||
+      typeof entry?.event !== "string" || !entry.event || entry.event.length > 128 ||
+      typeof entry?.message !== "string" || entry.message.length > 1024 ||
+      (entry.generation !== undefined && (!Number.isSafeInteger(entry.generation) || entry.generation <= 0))
+    ) throw new Error("Server log entry is invalid or out of order");
+    previous = entry.sequence;
+    return Object.freeze({
+      sequence: entry.sequence,
+      timestamp: entry.timestamp,
+      level: entry.level,
+      source: entry.source,
+      event: entry.event,
+      message: entry.message,
+      runId: typeof entry.run_id === "string" ? entry.run_id.slice(0, 256) : null,
+      generation: entry.generation ?? null,
+    });
+  });
+  if (
+    !Number.isSafeInteger(payload.next_after_sequence) || payload.next_after_sequence < previous ||
+    typeof payload.dropped_before !== "boolean" || typeof payload.has_more !== "boolean" ||
+    !Number.isSafeInteger(payload.oldest_sequence) || payload.oldest_sequence < 0 ||
+    !Number.isSafeInteger(payload.latest_sequence) || payload.latest_sequence < 0
+  ) throw new Error("Server log page cursor metadata is invalid");
+  return Object.freeze({
+    entries: Object.freeze(entries),
+    nextAfterSequence: payload.next_after_sequence,
+    oldestSequence: payload.oldest_sequence,
+    latestSequence: payload.latest_sequence,
+    droppedBefore: payload.dropped_before,
+    hasMore: payload.has_more,
+  });
+}
+
 export function parseAxisValues(raw, expectedCount, label) {
   const values = raw.split(",").map((item) => Number(item.trim()));
   if (values.length !== expectedCount || values.some((value) => !Number.isFinite(value))) {
@@ -808,14 +978,18 @@ export function operationCanCancel(operation) {
 export function operationFailureDetail(operation) {
   const rawCode = typeof operation?.error_code === "string" ? operation.error_code : "operation_failed";
   const code = /^[A-Za-z0-9_.-]{1,128}$/.test(rawCode) ? rawCode : "operation_failed";
+  const resultMessage = typeof operation?.result?.message === "string"
+    ? operation.result.message
+    : "";
   const diagnostics = operation?.result?.diagnostics;
   const first = Array.isArray(diagnostics) ? diagnostics[0] : null;
-  const rawMessage = typeof first === "string"
+  const diagnosticMessage = typeof first === "string"
     ? first
     : first && typeof first === "object" && typeof first.message === "string"
       ? first.message
       : "";
-  const message = rawMessage.replace(/[\0-\x1f\x7f]+/g, " ").trim().slice(0, 240);
+  const rawMessage = resultMessage || diagnosticMessage;
+  const message = rawMessage.replace(/[\0-\x1f\x7f]+/g, " ").trim().slice(0, 1024);
   return message ? `${code}: ${message}` : code;
 }
 
@@ -1037,13 +1211,22 @@ const runtime = {
   connectionGeneration: 0,
   applicationOpened: false,
   lifecycle: "cold",
+  allowedLifecycleActions: null,
   capabilities: null,
   targets: [],
   sceneCatalog: null,
   sceneState: null,
+  scenarioScene: null,
   controlState: null,
   previousClock: null,
-  cameraUrl: null,
+  cameras: [],
+  selectedCameraIds: new Set(),
+  cameraFrames: new Map(),
+  cameraTiles: new Map(),
+  cameraDiscoveryGeneration: 0,
+  logCursor: 0,
+  logDisplayGeneration: 0,
+  logsSupported: null,
   pollCounter: 0,
   lastPluginInstances: [],
   lastPluginHost: null,
@@ -1108,6 +1291,7 @@ function getPollingLanes() {
       launch: new SingleFlightPollLane(pollLaunchStatus),
       run: new SingleFlightPollLane(pollRunStatus),
       operations: new SingleFlightPollLane(pollOperations),
+      logs: new SingleFlightPollLane(pollLogs),
       simulation: new SingleFlightPollLane(pollSimulation),
       camera: new SingleFlightPollLane(pollCamera),
     };
@@ -1116,12 +1300,126 @@ function getPollingLanes() {
 }
 
 function appendEvent(message, kind = "") {
+  const level = kind === "error" ? "ERROR" : kind === "success" ? "OK" : "INFO";
   const item = document.createElement("li");
-  item.textContent = `${new Date().toLocaleTimeString()}  ${message}`;
+  const time = document.createElement("time");
+  time.className = "log-time";
+  time.dateTime = new Date().toISOString();
+  time.textContent = new Date().toLocaleTimeString();
+  const levelElement = document.createElement("span");
+  levelElement.className = "log-level";
+  levelElement.textContent = level;
+  const source = document.createElement("span");
+  source.className = "log-source";
+  source.textContent = "web";
+  const content = document.createElement("span");
+  content.className = "log-message";
+  content.textContent = message;
+  item.append(time, levelElement, source, content);
   if (kind) item.className = kind;
   const log = byId("eventLog");
-  log.prepend(item);
-  while (log.children.length > 80) log.lastElementChild.remove();
+  const pinnedToBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 24;
+  log.append(item);
+  while (log.children.length > 500) log.firstElementChild.remove();
+  if (pinnedToBottom) log.scrollTop = log.scrollHeight;
+}
+
+function appendServerLogEntry(entry) {
+  const item = document.createElement("li");
+  item.className = `server-log ${entry.level === "error" ? "error" : entry.level === "warning" ? "warning" : ""}`.trim();
+  item.dataset.sequence = String(entry.sequence);
+  if (entry.generation !== null) item.dataset.generation = String(entry.generation);
+  const time = document.createElement("time");
+  time.className = "log-time";
+  const timestamp = new Date(entry.timestamp * 1000);
+  time.dateTime = Number.isNaN(timestamp.getTime()) ? "" : timestamp.toISOString();
+  time.textContent = Number.isNaN(timestamp.getTime()) ? "—" : timestamp.toLocaleTimeString();
+  const level = document.createElement("span");
+  level.className = "log-level";
+  level.textContent = entry.level.toUpperCase();
+  const source = document.createElement("span");
+  source.className = "log-source";
+  source.textContent = entry.source;
+  source.title = entry.event;
+  const message = document.createElement("span");
+  message.className = "log-message";
+  message.textContent = entry.message;
+  item.append(time, level, source, message);
+  const log = byId("eventLog");
+  const pinnedToBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 24;
+  log.append(item);
+  while (log.children.length > 500) log.firstElementChild.remove();
+  if (pinnedToBottom) log.scrollTop = log.scrollHeight;
+}
+
+function appendLogDropNotice(oldestSequence) {
+  appendServerLogEntry({
+    sequence: Math.max(0, oldestSequence - 1),
+    timestamp: Date.now() / 1000,
+    level: "warning",
+    source: "server.logs",
+    event: "history.dropped",
+    message: `Earlier log entries were overwritten before sequence ${oldestSequence}.`,
+    generation: runtime.logDisplayGeneration || null,
+  });
+}
+
+function switchDisplayedLogGeneration(generation) {
+  if (runtime.logDisplayGeneration === generation) return;
+  runtime.logDisplayGeneration = generation;
+  for (const item of byId("eventLog").querySelectorAll(".server-log")) item.remove();
+}
+
+async function pollLogs(ticket = null) {
+  if (!runtime.connected || !runtime.serverLive || runtime.logsSupported === false) return;
+  const connectionGeneration = runtime.connectionGeneration;
+  const displayGeneration = runtime.logDisplayGeneration;
+  const afterSequence = runtime.logCursor;
+  try {
+    const payload = await jsonGet(
+      `/api/v1/logs?after_sequence=${afterSequence}&limit=500&wait_s=20`,
+      [200],
+      ticketRequestOptions(ticket),
+    );
+    if (
+      !ticketCurrent(ticket) || !connectionCurrent(connectionGeneration) ||
+      runtime.logDisplayGeneration !== displayGeneration
+    ) return;
+    const page = normalizeServerLogPage(payload, afterSequence);
+    runtime.logsSupported = true;
+    if (page.droppedBefore) appendLogDropNotice(page.oldestSequence);
+    for (const entry of page.entries) {
+      if (entry.generation !== null && displayGeneration > 0 && entry.generation !== displayGeneration) continue;
+      appendServerLogEntry(entry);
+    }
+    runtime.logCursor = page.nextAfterSequence;
+    if (page.hasMore) getPollingLanes().logs.trigger();
+  } catch (error) {
+    if (!ticketCurrent(ticket) || !connectionCurrent(connectionGeneration)) return;
+    if (error?.status === 404 || error?.status === 501) {
+      runtime.logsSupported = false;
+      getPollingLanes().logs.stop();
+      appendEvent("Server log stream is unavailable on this Server.");
+      return;
+    }
+    appendEvent(`Server logs: ${error.message}`, "error");
+  }
+}
+
+function operationDisplayName(kind) {
+  const names = {
+    "lifecycle.launch": "Run launch",
+    "lifecycle.prepare": "Run prepare",
+    "lifecycle.start": "Run start",
+    "lifecycle.pause": "Run pause",
+    "lifecycle.resume": "Run resume",
+    "lifecycle.step": "Simulation step",
+    "lifecycle.reset": "Run reset",
+    "lifecycle.stop": "Run stop",
+    "lifecycle.close": "Run close",
+  };
+  if (typeof kind !== "string") return "Operation";
+  return names[kind] ?? kind.replace(/[._-]+/g, " ").replace(/^./, (value) => value.toUpperCase());
 }
 
 function badge(element, text, kind) {
@@ -1139,6 +1437,7 @@ function updateControlAvailability() {
       lifecycle: runtime.lifecycle,
       lifecycleBlocked: runtime.lifecycleDataGate.blocked,
       action: button.dataset.action,
+      allowedLifecycleActions: runtime.allowedLifecycleActions,
     });
   }
   byId("submitTrackButton").disabled = !(
@@ -1252,10 +1551,12 @@ function clearSimulationView(message = "Connect to a FastSim Server to receive s
   stopDataPolling();
   runtime.applicationOpened = false;
   runtime.lifecycle = "cold";
+  runtime.allowedLifecycleActions = null;
   runtime.capabilities = null;
   runtime.targets = [];
   runtime.sceneCatalog = null;
   runtime.sceneState = null;
+  runtime.scenarioScene = null;
   runtime.controlState = null;
   runtime.previousClock = null;
   runtime.pollCounter = 0;
@@ -1264,6 +1565,9 @@ function clearSimulationView(message = "Connect to a FastSim Server to receive s
   runtime.pluginEvents = [];
   runtime.pluginEventCursor = 0;
   runtime.pluginGeneration = 0;
+  runtime.cameras = [];
+  runtime.selectedCameraIds = new Set();
+  runtime.cameraDiscoveryGeneration = 0;
   runtime.artifacts = [];
   runtime.artifactGeneration = 0;
   byId("runName").textContent = "—";
@@ -1365,6 +1669,11 @@ async function pollLaunchStatus(ticket = null, connectionGeneration = runtime.co
         : `The remote Run changed to generation ${status.generation}; stale Run data was cleared.`);
     }
     if (generationChanged) {
+      switchDisplayedLogGeneration(status.generation);
+      if (pollingLanes?.logs.active) {
+        pollingLanes.logs.stop();
+        if (runtime.connected && runtime.serverLive && !document.hidden) pollingLanes.logs.start(50);
+      }
       runtime.pluginEventCursor = 0;
       runtime.pluginEvents = [];
       runtime.pluginGeneration = status.generation;
@@ -1427,6 +1736,8 @@ async function pollSimulation(ticket = null) {
       badge(byId("sceneState"), sceneResult.reason?.status === 501 ? "Unsupported" : "Unavailable", "warning");
     }
     await ensureCapabilitiesAndTargets(ticket);
+    if (!ticketCurrent(ticket)) return;
+    await ensureCameraDiscovery(ticket);
   } catch (error) {
     if (!ticketCurrent(ticket)) return;
     appendEvent(`Data polling: ${error.message}`, "error");
@@ -1454,6 +1765,9 @@ async function pollRunStatus(ticket = null, connectionGeneration = runtime.conne
 
 function renderRun(run) {
   runtime.lifecycle = run.lifecycle_state ?? "unknown";
+  runtime.allowedLifecycleActions = Array.isArray(run.allowed_lifecycle_actions)
+    ? run.allowed_lifecycle_actions.filter((action) => KNOWN_LIFECYCLE_ACTIONS.has(action))
+    : null;
   byId("lifecycle").textContent = runtime.lifecycle;
   byId("runName").textContent = run.name ?? "Run";
   byId("backend").textContent = `backend ${run.backend ?? "—"}`;
@@ -1513,6 +1827,36 @@ async function ensureSceneCatalog(ticket = null) {
   );
   if (!ticketCurrent(ticket)) return;
   runtime.sceneCatalog = catalog;
+}
+
+async function ensureCameraDiscovery(ticket = null) {
+  const slotGeneration = runtime.launchStatus?.generation ?? 0;
+  if (!Number.isSafeInteger(slotGeneration) || slotGeneration <= 0) return;
+  if (runtime.cameraDiscoveryGeneration === slotGeneration) return;
+  let scenarioScene = null;
+  if (runtime.capabilities?.reads?.scenario !== false) {
+    try {
+      scenarioScene = await jsonGet(
+        "/api/v1/scenario/scene",
+        [200],
+        ticketRequestOptions(ticket),
+      );
+    } catch (error) {
+      if (error?.status !== 501 && error?.status !== 404) throw error;
+    }
+  }
+  if (!ticketCurrent(ticket) || runtime.launchStatus?.generation !== slotGeneration) return;
+  const previousCameraIds = runtime.cameras.map((camera) => camera.entityId);
+  runtime.scenarioScene = scenarioScene;
+  runtime.cameras = discoverCameraEntities(runtime.sceneCatalog, scenarioScene);
+  runtime.selectedCameraIds = new Set(reconcileCameraSelection(
+    runtime.cameras,
+    runtime.selectedCameraIds,
+    previousCameraIds,
+  ));
+  runtime.cameraDiscoveryGeneration = slotGeneration;
+  renderCameraPicker();
+  renderCameraTiles();
 }
 
 function renderScene() {
@@ -1628,7 +1972,6 @@ async function submitTrack() {
       expectedSlotGeneration,
     );
     if (!connectionCurrent(connectionGeneration)) return;
-    appendEvent(`Track accepted as ${submitted.operation_id}`, "success");
     void watchOperation(submitted.operation_id, connectionGeneration);
   } catch (error) {
     if (!connectionCurrent(connectionGeneration)) return;
@@ -1683,7 +2026,6 @@ async function launchRun() {
     requestPayload = null;
     if (!connectionCurrent(connectionGeneration)) return;
     acceptedKind = "lifecycle.launch";
-    appendEvent(`Run launch accepted as ${submitted.operation_id}`, "success");
     const operation = await watchOperation(submitted.operation_id, connectionGeneration);
     if (operation !== null && connectionCurrent(connectionGeneration)) {
       reachedTerminal = true;
@@ -1720,6 +2062,19 @@ async function launchRun() {
 }
 
 async function lifecycleAction(action) {
+  if (!lifecycleActionAllowed({
+    connected: runtime.connected,
+    serverLive: runtime.serverLive,
+    launchSlotState: runtime.launchSlotState,
+    launchGeneration: runtime.launchStatus?.generation ?? 0,
+    lifecycle: runtime.lifecycle,
+    lifecycleBlocked: runtime.lifecycleDataGate.blocked,
+    action,
+    allowedLifecycleActions: runtime.allowedLifecycleActions,
+  })) {
+    updateControlAvailability();
+    return;
+  }
   if (action === "close" && !window.confirm("Terminally close this Run and release its slot? This Run cannot be reopened, but another Run may be launched.")) return;
   const connectionGeneration = runtime.connectionGeneration;
   const gateLease = runtime.lifecycleDataGate.begin(connectionGeneration);
@@ -1734,7 +2089,6 @@ async function lifecycleAction(action) {
     if (!connectionCurrent(connectionGeneration)) return;
     runtime.applicationOpened = true;
     acceptedKind = `lifecycle.${action}`;
-    appendEvent(`${action} accepted as ${submitted.operation_id}`, "success");
     const operation = await watchOperation(submitted.operation_id, connectionGeneration);
     if (operation !== null && connectionCurrent(connectionGeneration)) {
       await pollLaunchStatus(null, connectionGeneration);
@@ -1767,7 +2121,6 @@ async function watchOperation(operationId, connectionGeneration = runtime.connec
       await pollOperations(null, connectionGeneration);
       if (!connectionCurrent(connectionGeneration)) return null;
       if (TERMINAL_OPERATION_STATES.has(operation.state)) {
-        appendEvent(`${operation.kind} ${operation.state}`, operation.state === "succeeded" ? "success" : "error");
         return operation;
       }
     } catch (error) {
@@ -1829,6 +2182,9 @@ function renderOperations(operations) {
       const cancel = document.createElement("button");
       cancel.className = "compact danger secondary";
       cancel.textContent = "Cancel";
+      cancel.dataset.tooltip = "Cancellable queued or running operation only · request cancellation; terminal state is reported asynchronously";
+      cancel.title = cancel.dataset.tooltip;
+      cancel.setAttribute("aria-label", `Cancel operation ${operation.operation_id}`);
       cancel.addEventListener("click", () => void cancelOperation(operation.operation_id));
       action.append(cancel);
     }
@@ -1842,7 +2198,6 @@ async function cancelOperation(operationId) {
   try {
     const operation = (await request(`/api/v1/operations/${encodeURIComponent(operationId)}`, { method: "DELETE" })).body;
     if (!connectionCurrent(connectionGeneration)) return;
-    appendEvent(`Cancellation requested: ${operation.operation_id}`, "success");
     void watchOperation(operation.operation_id, connectionGeneration);
   } catch (error) {
     if (!connectionCurrent(connectionGeneration)) return;
@@ -2020,12 +2375,18 @@ function renderArtifacts(truncated = false) {
       const preview = document.createElement("button");
       preview.className = "compact secondary";
       preview.textContent = "Preview";
+      preview.dataset.tooltip = "Committed artifact in the current Run generation · load a bounded local preview without changing the artifact";
+      preview.title = preview.dataset.tooltip;
+      preview.setAttribute("aria-label", `Preview artifact ${artifact.name}`);
       preview.addEventListener("click", () => void previewArtifact(artifact));
       actions.append(preview);
     }
     const download = document.createElement("button");
     download.className = "compact";
     download.textContent = "Download";
+    download.dataset.tooltip = "Committed artifact in the current Run generation · download exact bytes with generation and Range fencing";
+    download.title = download.dataset.tooltip;
+    download.setAttribute("aria-label", `Download artifact ${artifact.name}`);
     download.addEventListener("click", () => void downloadArtifact(artifact));
     actions.append(download);
     row.append(name, type, size, status, actions);
@@ -2165,49 +2526,215 @@ function resetArtifactPreview() {
   byId("artifactPreviewText").textContent = "";
 }
 
-async function pollCamera(ticket = null) {
-  if (!dataPlanePollingAllowed(dataPlaneRuntimeSnapshot()) || !byId("cameraEnabled").checked) return;
-  const entity = byId("cameraEntity").value.trim();
-  if (!/^sensors\.[A-Za-z][A-Za-z0-9_-]{0,127}$/.test(entity)) {
-    resetCamera("Sensor ID must look like sensors.overview.");
-    badge(byId("cameraState"), "Invalid entity", "offline");
+function cameraCountToken(count) {
+  return count >= 5 ? "many" : String(Math.max(0, count));
+}
+
+function revokeCameraFrame(entityId) {
+  const frame = runtime.cameraFrames.get(entityId);
+  if (frame?.url) URL.revokeObjectURL(frame.url);
+  runtime.cameraFrames.delete(entityId);
+}
+
+function revokeAllCameraFrames() {
+  for (const entityId of runtime.cameraFrames.keys()) revokeCameraFrame(entityId);
+}
+
+function renderCameraPicker() {
+  const options = byId("cameraOptions");
+  const all = byId("cameraSelectAll");
+  options.replaceChildren();
+  const selectedCount = runtime.cameras.filter((camera) => runtime.selectedCameraIds.has(camera.entityId)).length;
+  all.disabled = runtime.cameras.length === 0;
+  all.checked = runtime.cameras.length > 0 && selectedCount === runtime.cameras.length;
+  all.indeterminate = selectedCount > 0 && selectedCount < runtime.cameras.length;
+  byId("cameraPickerLabel").textContent = runtime.cameras.length
+    ? `Cameras · ${selectedCount}/${runtime.cameras.length}`
+    : "Cameras · none";
+  if (!runtime.cameras.length) {
+    const empty = document.createElement("span");
+    empty.className = "camera-menu-empty";
+    empty.textContent = "No RGB cameras discovered.";
+    options.append(empty);
     return;
   }
-  try {
-    const { response, body } = await request(
-      `/api/v1/cameras/${entity}/png?timeout_s=3`,
-      ticketRequestOptions(ticket),
-    );
-    if (!ticketCurrent(ticket)) return;
-    const size = pngDimensions(body);
-    if (size.width !== 1280 || size.height !== 720) {
-      throw new Error(`expected 1280×720, received ${size.width}×${size.height}`);
-    }
-    const runId = response.headers.get("x-fastsim-run-id");
-    const responseEntity = response.headers.get("x-fastsim-entity-id");
-    if (!runId || responseEntity !== entity) throw new Error("camera identity headers are missing or inconsistent");
-    if (runtime.cameraUrl) URL.revokeObjectURL(runtime.cameraUrl);
-    runtime.cameraUrl = URL.createObjectURL(new Blob([body], { type: "image/png" }));
-    byId("cameraImage").src = runtime.cameraUrl;
-    byId("cameraImage").classList.add("visible");
-    byId("cameraPlaceholder").hidden = true;
-    badge(byId("cameraState"), "Live 1280×720", "online");
-    byId("cameraMeta").textContent = `${runId} · ${entity} · generation ${response.headers.get("x-fastsim-generation")} · tick ${response.headers.get("x-fastsim-tick")}`;
-  } catch (error) {
-    if (!ticketCurrent(ticket)) return;
-    resetCamera(error.status === 501 ? "Scene-camera PNG is unsupported by this Run." : error.message);
-    badge(byId("cameraState"), error.status === 501 ? "Unsupported" : "Unavailable", "warning");
+  for (const camera of runtime.cameras) {
+    const label = document.createElement("label");
+    label.className = "camera-option";
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.value = camera.entityId;
+    checkbox.checked = runtime.selectedCameraIds.has(camera.entityId);
+    checkbox.setAttribute("aria-label", `Show ${camera.entityId}`);
+    checkbox.addEventListener("change", () => {
+      if (checkbox.checked) runtime.selectedCameraIds.add(camera.entityId);
+      else runtime.selectedCameraIds.delete(camera.entityId);
+      renderCameraPicker();
+      renderCameraTiles();
+      if (checkbox.checked && byId("cameraEnabled").checked) getPollingLanes().camera.trigger();
+    });
+    const copy = document.createElement("span");
+    copy.textContent = camera.entityId;
+    copy.title = camera.label;
+    label.append(checkbox, copy);
+    options.append(label);
   }
 }
 
+function renderCameraTiles(message = null) {
+  const grid = byId("cameraImage");
+  const selected = selectedCameraRequestIds(runtime.cameras, runtime.selectedCameraIds);
+  const selectedSet = new Set(selected);
+  for (const entityId of runtime.cameraFrames.keys()) {
+    if (!selectedSet.has(entityId)) revokeCameraFrame(entityId);
+  }
+  runtime.cameraTiles.clear();
+  grid.replaceChildren();
+  grid.dataset.count = cameraCountToken(selected.length);
+  for (const entityId of selected) {
+    const camera = runtime.cameras.find((candidate) => candidate.entityId === entityId);
+    const tile = document.createElement("article");
+    tile.className = "camera-tile";
+    tile.dataset.cameraEntity = entityId;
+    const header = document.createElement("div");
+    header.className = "camera-tile-header";
+    const name = document.createElement("span");
+    name.className = "camera-tile-name";
+    name.textContent = entityId;
+    name.title = camera?.label ?? entityId;
+    const status = document.createElement("span");
+    status.className = "camera-tile-status";
+    status.textContent = "Waiting";
+    header.append(name, status);
+    const frameBox = document.createElement("div");
+    frameBox.className = "camera-tile-frame";
+    const image = document.createElement("img");
+    image.alt = `Real FastSim scene-camera frame from ${entityId}`;
+    const tileMessage = document.createElement("span");
+    tileMessage.className = "camera-tile-message";
+    tileMessage.textContent = message ?? (byId("cameraEnabled").checked ? "Waiting for frame…" : "Camera polling is disabled.");
+    frameBox.append(image, tileMessage);
+    const meta = document.createElement("div");
+    meta.className = "camera-tile-meta";
+    meta.textContent = camera?.width && camera?.height ? `${camera.width}×${camera.height} · no frame` : "No frame received";
+    tile.append(header, frameBox, meta);
+    grid.append(tile);
+    runtime.cameraTiles.set(entityId, { image, message: tileMessage, meta, status });
+    updateCameraTile(entityId);
+  }
+  const placeholder = byId("cameraPlaceholder");
+  placeholder.hidden = selected.length > 0;
+  placeholder.textContent = runtime.cameras.length === 0
+    ? (message ?? "This Run advertises no RGB scene cameras.")
+    : "No camera selected. Open Cameras and choose one or select All cameras.";
+  updateCameraSummary();
+}
+
+function updateCameraTile(entityId) {
+  const tile = runtime.cameraTiles.get(entityId);
+  if (!tile) return;
+  const frame = runtime.cameraFrames.get(entityId);
+  tile.status.className = `camera-tile-status ${frame?.kind ?? ""}`.trim();
+  tile.status.textContent = frame?.status ?? "Waiting";
+  if (frame?.url) {
+    tile.image.src = frame.url;
+    tile.image.classList.add("visible");
+    tile.message.hidden = true;
+  } else {
+    tile.image.removeAttribute("src");
+    tile.image.classList.remove("visible");
+    tile.message.hidden = false;
+    tile.message.textContent = frame?.error ?? (byId("cameraEnabled").checked ? "Waiting for frame…" : "Camera polling is disabled.");
+  }
+  tile.meta.textContent = frame?.error ?? frame?.meta ?? "No frame received";
+}
+
+function updateCameraSummary() {
+  const selected = selectedCameraRequestIds(runtime.cameras, runtime.selectedCameraIds);
+  const live = selected.filter((entityId) => runtime.cameraFrames.get(entityId)?.url).length;
+  const failed = selected.filter((entityId) => runtime.cameraFrames.get(entityId)?.error).length;
+  if (!runtime.cameras.length) badge(byId("cameraState"), "No cameras", "warning");
+  else if (!selected.length) badge(byId("cameraState"), "0 selected", "neutral");
+  else if (!byId("cameraEnabled").checked) badge(byId("cameraState"), "Polling off", "neutral");
+  else if (failed) badge(byId("cameraState"), `${live}/${selected.length} live`, "warning");
+  else badge(byId("cameraState"), live ? `${live}/${selected.length} live` : `${selected.length} waiting`, live ? "online" : "neutral");
+  byId("cameraMeta").textContent = runtime.cameras.length
+    ? `${selected.length} selected · ${live} live · ${runtime.cameras.length} discovered`
+    : "No RGB cameras discovered from this Run.";
+}
+
+async function pollCamera(ticket = null) {
+  if (!dataPlanePollingAllowed(dataPlaneRuntimeSnapshot()) || !byId("cameraEnabled").checked) return;
+  const slotGeneration = runtime.launchStatus?.generation ?? 0;
+  const connectionGeneration = runtime.connectionGeneration;
+  const entities = selectedCameraRequestIds(runtime.cameras, runtime.selectedCameraIds);
+  const codec = selectCameraImageCodec(runtime.capabilities);
+  if (!entities.length) {
+    updateCameraSummary();
+    return;
+  }
+  await Promise.allSettled(entities.map(async (entityId) => {
+    try {
+      const { response, body } = await request(
+        `/api/v1/cameras/${encodeURIComponent(entityId)}/${codec.format}?${codec.query}`,
+        ticketRequestOptions(ticket),
+      );
+      if (
+        !ticketCurrent(ticket) || !connectionCurrent(connectionGeneration) ||
+        runtime.launchStatus?.generation !== slotGeneration || !runtime.selectedCameraIds.has(entityId)
+      ) return;
+      const metadata = cameraResponseMetadata(response.headers, entityId);
+      if (metadata.width !== 1280 || metadata.height !== 720) {
+        throw new Error(`expected 1280×720, received ${metadata.width}×${metadata.height}`);
+      }
+      const contentType = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
+      if (contentType !== codec.mediaType) throw new Error(`camera returned unexpected media type ${contentType ?? "unknown"}`);
+      const url = URL.createObjectURL(new Blob([body], { type: codec.mediaType }));
+      const probe = new Image();
+      probe.src = url;
+      try {
+        await probe.decode();
+      } catch {
+        URL.revokeObjectURL(url);
+        throw new Error(`camera returned an undecodable ${codec.format.toUpperCase()} frame`);
+      }
+      if (
+        !ticketCurrent(ticket) || !connectionCurrent(connectionGeneration) ||
+        runtime.launchStatus?.generation !== slotGeneration || !runtime.selectedCameraIds.has(entityId)
+      ) {
+        URL.revokeObjectURL(url);
+        return;
+      }
+      revokeCameraFrame(entityId);
+      runtime.cameraFrames.set(entityId, {
+        url,
+        status: "Live",
+        kind: "online",
+        meta: `${metadata.width}×${metadata.height} ${codec.format.toUpperCase()} · ${metadata.runId} · generation ${metadata.generation} · tick ${metadata.tick}`,
+        error: "",
+      });
+    } catch (error) {
+      if (
+        !ticketCurrent(ticket) || !connectionCurrent(connectionGeneration) ||
+        runtime.launchStatus?.generation !== slotGeneration || !runtime.selectedCameraIds.has(entityId)
+      ) return;
+      const previous = runtime.cameraFrames.get(entityId);
+      runtime.cameraFrames.set(entityId, {
+        ...(previous ?? {}),
+        status: error?.status === 501 ? "Unsupported" : "Unavailable",
+        kind: "warning",
+        error: error?.status === 501 ? "Camera PNG is unsupported by this Run." : String(error?.message ?? error).slice(0, 512),
+      });
+    }
+    updateCameraTile(entityId);
+    updateCameraSummary();
+  }));
+}
+
 function resetCamera(message) {
-  if (runtime.cameraUrl) URL.revokeObjectURL(runtime.cameraUrl);
-  runtime.cameraUrl = null;
-  byId("cameraImage").removeAttribute("src");
-  byId("cameraImage").classList.remove("visible");
-  byId("cameraPlaceholder").hidden = false;
-  byId("cameraPlaceholder").textContent = message;
-  byId("cameraMeta").textContent = "No frame received.";
+  revokeAllCameraFrames();
+  renderCameraPicker();
+  renderCameraTiles(message);
 }
 
 function reportUnsupported(label, error) {
@@ -2219,7 +2746,7 @@ function delay(milliseconds) { return new Promise((resolve) => setTimeout(resolv
 
 function pollingIntervals() {
   const stateHz = clampRate(byId("stateRate").value, 0.2, 10, 2);
-  const cameraHz = clampRate(byId("cameraRate").value, 0.1, 5, 1);
+  const cameraHz = clampRate(byId("cameraRate").value, 0.1, 15, 15);
   byId("stateRate").value = String(stateHz);
   byId("cameraRate").value = String(cameraHz);
   return { stateMs: 1000 / stateHz, cameraMs: 1000 / cameraHz };
@@ -2242,6 +2769,7 @@ function stopAllPolling() {
   pollingLanes.launch.stop();
   pollingLanes.run.stop();
   pollingLanes.operations.stop();
+  pollingLanes.logs.stop();
   stopDataPolling();
 }
 
@@ -2251,6 +2779,7 @@ function ensureControlPlanePolling() {
   if (!lanes.launch.active) lanes.launch.start(1000);
   ensureRunPolling();
   if (!lanes.operations.active) lanes.operations.start(250);
+  if (!lanes.logs.active && runtime.logsSupported !== false) lanes.logs.start(50);
 }
 
 function ensureRunPolling() {
@@ -2282,6 +2811,7 @@ function restartPolling() {
     lanes.launch.start(1000);
     if (runtime.launchSlotState === "active" && !runtime.lifecycleDataGate.blocked) lanes.run.start(1000);
     lanes.operations.start(250);
+    if (runtime.logsSupported !== false) lanes.logs.start(50);
   }
   if (dataPlanePollingAllowed(dataPlaneRuntimeSnapshot())) {
     lanes.simulation.start(intervals.stateMs);
@@ -2317,6 +2847,10 @@ async function connectBackend() {
     runtime.serverLive = false;
     runtime.applicationOpened = false;
     runtime.lifecycle = "cold";
+    runtime.logCursor = 0;
+    runtime.logDisplayGeneration = 0;
+    runtime.logsSupported = null;
+    for (const item of byId("eventLog").querySelectorAll(".server-log")) item.remove();
     runtime.connectionGeneration += 1;
     const connectionGeneration = runtime.connectionGeneration;
     runtime.lifecycleDataGate.reset(connectionGeneration);
@@ -2448,6 +2982,7 @@ function installWorkbenchSplitter({ id, cssVariable, axis, min, max, initial, re
 }
 
 function installWorkbenchLayout() {
+  installButtonTooltips();
   installWorkbenchTabs();
   installWorkbenchSplitter({
     id: "controlRailSplitter",
@@ -2480,6 +3015,33 @@ function installWorkbenchLayout() {
     button.textContent = collapsed ? "Expand" : "Collapse";
     button.setAttribute("aria-expanded", collapsed ? "false" : "true");
   });
+}
+
+function installButtonTooltips() {
+  const tooltip = byId("buttonTooltip");
+  let activeButton = null;
+  const show = (button) => {
+    const copy = button?.dataset?.tooltip;
+    if (!copy) return;
+    activeButton = button;
+    button.title = copy;
+    tooltip.textContent = copy;
+    tooltip.hidden = false;
+  };
+  const hide = (button) => {
+    if (activeButton !== button) return;
+    activeButton = null;
+    tooltip.hidden = true;
+    tooltip.textContent = "";
+  };
+  for (const button of document.querySelectorAll("button[data-tooltip]")) button.title = button.dataset.tooltip;
+  document.addEventListener("pointerover", (event) => show(event.target.closest?.("button[data-tooltip]")));
+  document.addEventListener("pointerout", (event) => {
+    const button = event.target.closest?.("button[data-tooltip]");
+    if (button && !button.contains(event.relatedTarget)) hide(button);
+  });
+  document.addEventListener("focusin", (event) => show(event.target.closest?.("button[data-tooltip]")));
+  document.addEventListener("focusout", (event) => hide(event.target.closest?.("button[data-tooltip]")));
 }
 
 function bootstrap() {
@@ -2527,6 +3089,14 @@ function bootstrap() {
   byId("clearEventsButton").addEventListener("click", () => { byId("eventLog").replaceChildren(); });
   byId("stateRate").addEventListener("change", restartPolling);
   byId("cameraRate").addEventListener("change", restartPolling);
+  byId("cameraSelectAll").addEventListener("change", () => {
+    runtime.selectedCameraIds = byId("cameraSelectAll").checked
+      ? new Set(runtime.cameras.map((camera) => camera.entityId))
+      : new Set();
+    renderCameraPicker();
+    renderCameraTiles();
+    if (runtime.selectedCameraIds.size && byId("cameraEnabled").checked) getPollingLanes().camera.trigger();
+  });
   byId("cameraEnabled").addEventListener("change", () => {
     if (!byId("cameraEnabled").checked) {
       getPollingLanes().camera.stop();
@@ -2542,7 +3112,7 @@ function bootstrap() {
     runtime.client?.close();
     runtime.tokenVault.clear();
     clearLaunchInputs();
-    if (runtime.cameraUrl) URL.revokeObjectURL(runtime.cameraUrl);
+    revokeAllCameraFrames();
     resetArtifactPreview();
   });
 }

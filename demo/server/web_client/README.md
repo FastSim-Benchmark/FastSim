@@ -27,9 +27,10 @@ After connecting, launch the bundled camera Run from the **Server path** tab:
 - **Configuration path:** `server/web_client/run.yaml`
 - **Target state:** `running`
 
-The Run contains a controllable two-joint arm, a red cube, and a 1280 x 720 RGB
-scene camera named `sensors.overview`. It is intended to exercise the central camera,
-Scene inspector, runtime telemetry, and portable joint-control panels together.
+The Run contains a controllable two-joint arm, a red cube, and two 1280 x 720 RGB
+scene cameras named `sensors.overview` and `sensors.side`. Their opposing viewpoints
+both include the robot and cube. The camera menu discovers them from the immutable
+Run Scenario, selects all by default, and can show either one or both.
 
 The defaults are port `8010` for the backend and `8090` for the frontend. Override
 them without editing the scripts, for example:
@@ -101,8 +102,10 @@ hosted.
 ## Workbench layout
 
 The client uses a fixed engineering-workbench layout rather than a scrolling dashboard.
-The real scene-camera image is the primary viewport in the center and is always scaled
-to fit without cropping. Session, launch, lifecycle, and generic target controls are
+The selected real scene-camera images are the primary viewport in the center and are
+always scaled to fit without cropping. A dropdown provides **All cameras** and one
+checkbox per discovered RGB camera; only checked cameras are requested, and multiple
+frames use an adaptive grid. Session, launch, lifecycle, and generic target controls are
 kept in the left rail. Scene state, plugins, operations, and committed outputs share
 the right inspector. The bottom dock contains the event console and latest public
 state; it can be collapsed or resized so it does not take space from the camera when
@@ -173,13 +176,17 @@ After connection, the client uses FastSim Server routes directly:
   data, images, logs, and reports;
 - asynchronous operation history and cancellation;
 - portable control targets and generic `ControlTrack` submission;
-- scene-camera PNG from `sensors.overview` or another sensor entity.
+- automatic RGB-camera discovery plus selected-camera JPEG (when advertised) or PNG
+  frames from `sensors.overview`, `sensors.side`, or another Scenario camera entity;
+- a bounded cursor-based Server log stream in the bottom console, including cold and
+  failed Run states.
 
 Control is descriptor-driven. Targets, axes, units, command spaces, controllers, and
 current axis values come from `/api/v1/control/targets` and
 `/api/v1/control/state`; the frontend does not assume that every articulation is a
-robot. Camera frames are validated as 1280×720 PNG images and checked against the
-FastSim identity headers before display.
+robot. Camera frames are checked against the 1280×720 dimension, Run identity, entity,
+generation, tick, and media-type response headers. A new frame is decoded before its
+previous object URL is replaced, so a delayed or invalid response cannot flash black.
 
 Every Run-dependent lifecycle and control write carries
 `X-FastSim-Slot-Generation` from the latest active launch status. The Server rejects a
@@ -188,8 +195,9 @@ Run, preventing a delayed command for generation N from reaching generation N+1.
 Launch requests and operation queries or cancellation are supervisor-level calls and
 do not carry this header.
 
-Health, launch-slot status, lightweight Run status, operation status, simulation data,
-and camera frames use independent single-flight lanes. An idle slot polls only health,
+Health, launch-slot status, lightweight Run status, operation status, Server logs,
+simulation data, and selected camera frames use independent single-flight lanes. The
+log lane remains available for cold and failed Runs. An idle slot polls only health,
 `/api/v1/launch`, and `/api/v1/operations`; it never calls Run data endpoints. An
 active but `cold`, `open`, or otherwise unprepared Run adds low-rate `/api/v1/run`, but
 does not request plugin status, capabilities, targets, state, control state, scene
@@ -347,8 +355,9 @@ assets: serving or modifying them does not require importing FastSim or installi
 simulator in the frontend host.
 
 The Web Client is pay-for-play. When no browser is connected, FastSim Core has no Web
-polling cost. With a page connected, lower state and camera rates or disable the
-camera to reduce HTTP serialization and PNG rendering work.
+polling cost. With a page connected, lower state and camera rates, select fewer
+cameras, or disable camera polling to reduce HTTP serialization and image encoding.
+A single selected camera still issues exactly one frame request per single-flight cycle.
 
 ## Test the frontend
 

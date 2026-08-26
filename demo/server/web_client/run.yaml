@@ -38,3 +38,12 @@ scenario:
           width_px: 1280
           height_px: 720
           modalities: [rgb]
+      side:
+        use: sensor://fastsim/demo-rgb-camera
+        pose:
+          xyz_m: [-1.4, -1.4, 1.0]
+          quat_xyzw: [0.5334021, -0.22094239, -0.31245972, 0.75434448]
+        params:
+          width_px: 1280
+          height_px: 720
+          modalities: [rgb]
