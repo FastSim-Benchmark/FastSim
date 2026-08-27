@@ -38,24 +38,7 @@ plugins share.
 
 ## Architecture
 
-```mermaid
-flowchart TB
-    AUTHOR["Run configuration\nYAML · JSON · TOML"] --> COMPILER["Configuration compiler\nand Registry"]
-    COMPILER --> PLAN["Immutable ExecutionPlan\nand content lock"]
-    PLAN --> SCENARIO["Scenario\nscene · behavior · evaluation"]
-    PLAN --> APP["Application Runtime\nand PluginHost"]
-    SCENARIO --> APP
-
-    SOURCES["Installable control-source plugins\nRule-based · Model · Teleop · Agent"] --> APP
-    FEATURES["Installable feature plugins\nRecord · Replay · Debug · TUI · Web · Server"] --> APP
-
-    APP --> SERVICES["Scoped services\nquery · observe · capture · control"]
-    SERVICES --> EXECUTOR["ControlChunkExecutor"]
-    EXECUTOR --> URS["UniRoboSim Runtime API"]
-    URS --> ISAAC["Isaac Lab"]
-    URS --> MUJOCO["MuJoCo"]
-    URS --> PYBULLET["PyBullet"]
-```
+![FastSim platform architecture](docs/images/fastsim-platform-architecture.png)
 
 The CLI is part of FastSim Core, not a plugin. Feature interfaces such as a TUI,
 browser console, interactive debugger, or HTTP server are plugins so their code and

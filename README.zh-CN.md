@@ -32,24 +32,7 @@ FastSim 不拥有任务语义。`pick`、`place`、抓取位姿、Action 列表�
 
 ## 架构
 
-```mermaid
-flowchart TB
-    AUTHOR["Run 配置\nYAML · JSON · TOML"] --> COMPILER["配置编译器\n与 Registry"]
-    COMPILER --> PLAN["不可变 ExecutionPlan\n与内容锁"]
-    PLAN --> SCENARIO["Scenario\nscene · behavior · evaluation"]
-    PLAN --> APP["Application Runtime\n与 PluginHost"]
-    SCENARIO --> APP
-
-    SOURCES["可安装控制源插件\nRule-based · Model · Teleop · Agent"] --> APP
-    FEATURES["可安装功能插件\nRecord · Replay · Debug · TUI · Web · Server"] --> APP
-
-    APP --> SERVICES["范围化服务\nquery · observe · capture · control"]
-    SERVICES --> EXECUTOR["ControlChunkExecutor"]
-    EXECUTOR --> URS["UniRoboSim Runtime API"]
-    URS --> ISAAC["Isaac Lab"]
-    URS --> MUJOCO["MuJoCo"]
-    URS --> PYBULLET["PyBullet"]
-```
+![FastSim 平台架构](docs/images/fastsim-platform-architecture.png)
 
 CLI 属于 FastSim Core，不是插件。TUI、浏览器控制台、交互调试器、HTTP Server 等
 功能接口采用插件形式，因此未安装、未启用时不会引入对应代码和运行开销。
