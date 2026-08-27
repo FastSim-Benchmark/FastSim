@@ -194,7 +194,40 @@ export function serverSelectionPresentation({ connected = false, serverLive = fa
   return Object.freeze({ value: "Not selected", state: "idle" });
 }
 
-export function connectionProblemPresentation(error = {}, backendBaseUrl = "") {
+const PUBLIC_PROBLEM_MESSAGE_LIMIT = 1024;
+const PROBLEM_CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/g;
+const PROBLEM_BIDI_CONTROLS = /[\u202a-\u202e\u2066-\u2069]/g;
+
+export function sanitizeServerProblemMessage(value) {
+  if (typeof value !== "string") return "The Server did not provide a diagnostic message.";
+  const sanitized = value
+    .replace(PROBLEM_BIDI_CONTROLS, "")
+    .replace(PROBLEM_CONTROL_CHARACTERS, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!sanitized) return "The Server did not provide a diagnostic message.";
+  if (sanitized.length <= PUBLIC_PROBLEM_MESSAGE_LIMIT) return sanitized;
+  return `${sanitized.slice(0, PUBLIC_PROBLEM_MESSAGE_LIMIT)} [truncated]`;
+}
+
+export function safeBrowserOrigin(value) {
+  if (typeof value !== "string" || !value || value.length > 2048) return null;
+  try {
+    const parsed = new URL(value);
+    if (!["http:", "https:"].includes(parsed.protocol)) return null;
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
+    if (parsed.pathname !== "/" || parsed.origin !== value) return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+export function connectionProblemPresentation(
+  error = {},
+  backendBaseUrl = "",
+  browserOrigin = globalThis.location?.origin,
+) {
   const address = typeof backendBaseUrl === "string" && backendBaseUrl ? backendBaseUrl : "the selected address";
   if (error?.status === 401) {
     return Object.freeze({
@@ -203,9 +236,13 @@ export function connectionProblemPresentation(error = {}, backendBaseUrl = "") {
     });
   }
   if (error?.code === "browser_origin_forbidden") {
+    const serverMessage = sanitizeServerProblemMessage(error?.serverMessage ?? error?.message);
+    const origin = safeBrowserOrigin(browserOrigin);
     return Object.freeze({
-      title: "Browser origin rejected",
-      detail: `FastSim Server at ${address} does not allow this Web Client origin. Update the Server origin policy.`,
+      title: "Browser request rejected",
+      detail: `FastSim Server at ${address} rejected this browser request. ` +
+        `Server detail: ${serverMessage}.` +
+        (origin ? ` Current Web Client origin: ${origin}.` : ""),
     });
   }
   if (error?.status === 426) {
@@ -1357,9 +1394,11 @@ export class LifecycleDataGate {
 
 export class ApiProblem extends Error {
   constructor(status, code, message, retryable = false) {
-    super(`${code}: ${message}`);
+    const serverMessage = typeof message === "string" ? message : String(message);
+    super(`${code}: ${serverMessage}`);
     this.status = status;
     this.code = code;
+    this.serverMessage = serverMessage;
     this.retryable = retryable;
   }
 }

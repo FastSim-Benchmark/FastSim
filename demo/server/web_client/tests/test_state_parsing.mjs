@@ -70,6 +70,8 @@ import {
   requestDeadlineMs,
   requireActiveSlotGeneration,
   runMutationHeaders,
+  safeBrowserOrigin,
+  sanitizeServerProblemMessage,
   selectCameraImageCodec,
   selectedCameraRequestIds,
   serverSelectionPresentation,
@@ -627,6 +629,34 @@ test("a configured URL is presented as connected only after the Server health ch
   });
 });
 
+test("browser request rejection surfaces the sanitized Server reason and current safe origin", () => {
+  assert.deepEqual(connectionProblemPresentation({
+    code: "browser_origin_forbidden",
+    serverMessage: "the browser request Host does not match\n the configured listener",
+    message: "browser_origin_forbidden: generic wrapper",
+  }, "https://127.0.0.1:8443", "http://127.0.0.1:8090"), {
+    title: "Browser request rejected",
+    detail: "FastSim Server at https://127.0.0.1:8443 rejected this browser request. " +
+      "Server detail: the browser request Host does not match the configured listener. " +
+      "Current Web Client origin: http://127.0.0.1:8090.",
+  });
+
+  assert.equal(
+    sanitizeServerProblemMessage("host rejected\u0000\n\u202ereason"),
+    "host rejected reason",
+  );
+  assert.equal(safeBrowserOrigin("https://console.example.test"), "https://console.example.test");
+  assert.equal(safeBrowserOrigin("file://console/index.html"), null);
+  assert.equal(safeBrowserOrigin("https://user:secret@console.example.test"), null);
+
+  const unsafeOrigin = connectionProblemPresentation({
+    code: "browser_origin_forbidden",
+    message: "origin metadata is missing",
+  }, "https://sim.example.test", "null");
+  assert.equal(unsafeOrigin.detail.includes("Current Web Client origin"), false);
+  assert.match(unsafeOrigin.detail, /Server detail: origin metadata is missing\./);
+});
+
 test("generation changes read the new Run generation from the realtime payload", () => {
   assert.equal(realtimeGenerationChange({
     type: "generation.changed",
@@ -1174,7 +1204,8 @@ test("direct client preserves typed FastSim HTTP failures", async () => {
   });
   await assert.rejects(
     client.request("/health/ready"),
-    (error) => error.status === 503 && error.code === "run_not_ready" && error.retryable === true,
+    (error) => error.status === 503 && error.code === "run_not_ready" &&
+      error.serverMessage === "prepare first" && error.retryable === true,
   );
 });
 
