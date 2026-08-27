@@ -2,6 +2,26 @@
 
 [English](CHANGELOG.md) | 简体中文
 
+## 0.1.0a15
+
+- 新增公开的规划几何批量捕获与场景增量更新契约，同时加入 UniRoboSim 批量桥接和
+  有界 canonical catalog 缓存。在包含 4,247 个资源的验收场景中，重复读取从
+  442.752 ms 降至 0.0993 ms，并保持返回结果逐字节一致。
+- 将资源标识、SHA-256 与 span 校验移到冷接纳边界；热读取直接复用已经验证的
+  不可变表示，不再重复调用 authority。
+- 内置 Isaac Lab Provider 精确固定到 `0.10.6`。Adapter 会先在 Kit 启动阶段
+  启用 Isaac Sim 6 的 RTX Real-Time 实现，再选择 `RaytracedLighting`，避免
+  Renderer 选择因模式未启用而失败关闭。
+- 现有规划与配置契约保持兼容；批量和场景增量 API 为新增能力。
+
+## 0.1.0a14
+
+- 内置 Isaac Lab Provider 精确固定到 `0.10.5`。该 Adapter 现在为普通相机场景选择
+  `RaytracedLighting`，为流体 Isosurface 渲染保留显式
+  `RealTimePathTracing`，并在 Isaac Lab Preset 加载后校验实际选中的 Renderer。
+- Provider 标识、Entry Point、UniRoboSim `v0alpha6` 契约、FastSim 公开 API 与
+  配置契约均保持不变；发现机制继续拒绝其他所有 Distribution 版本。
+
 ## 0.1.0a13
 
 - 内置 Isaac Lab Provider 精确固定到 `0.10.4`。Provider 标识、Entry Point 和

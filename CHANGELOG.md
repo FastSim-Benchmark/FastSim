@@ -2,6 +2,32 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a15
+
+- Add the public planning-geometry batch capture and changed-scene update
+  contracts, together with a UniRoboSim batch bridge and bounded canonical
+  catalog cache. Repeated reads of the validated 4,247-resource acceptance
+  scene improved from 442.752 ms to 0.0993 ms while returning byte-identical
+  results.
+- Move resource identity, SHA-256 and span validation to cold admission
+  boundaries; warm reads reuse the validated immutable representation without
+  repeating authority calls.
+- Pin the built-in Isaac Lab provider to `0.10.6`. The adapter now enables
+  Isaac Sim 6's RTX Real-Time implementation at Kit startup before selecting
+  `RaytracedLighting`, preventing the renderer selection from failing closed.
+- Existing planning and configuration contracts remain compatible; the batch
+  and changed-scene APIs are additive.
+
+## 0.1.0a14
+
+- Pin the built-in Isaac Lab provider to `0.10.5`. The adapter now selects
+  `RaytracedLighting` for ordinary camera worlds, retains explicit
+  `RealTimePathTracing` for fluid-isosurface rendering, and verifies the selected
+  renderer after Isaac Lab presets load.
+- Provider identity, entry point, the UniRoboSim `v0alpha6` contract, and FastSim
+  public APIs and configuration contracts remain unchanged. Discovery continues to
+  reject every other distribution version.
+
 ## 0.1.0a13
 
 - Pin the built-in Isaac Lab provider to `0.10.4`. Provider identity, entry point,
