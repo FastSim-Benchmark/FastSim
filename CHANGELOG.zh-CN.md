@@ -2,6 +2,13 @@
 
 [English](CHANGELOG.md) | 简体中文
 
+## 0.1.0a13
+
+- 内置 Isaac Lab Provider 精确固定到 `0.10.4`。Provider 标识、Entry Point 和
+  UniRoboSim `v0alpha6` 契约保持不变；发现机制继续拒绝其他所有
+  Distribution 版本。
+- FastSim 公开 API 与配置契约均未变更。
+
 ## 0.1.0a12
 
 - 为 Isaac adapter 的启动阶段协议，将内置 Isaac Lab Provider 精确固定到 `0.10.3`。

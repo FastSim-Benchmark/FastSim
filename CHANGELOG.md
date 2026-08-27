@@ -2,6 +2,13 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a13
+
+- Pin the built-in Isaac Lab provider to `0.10.4`. Provider identity, entry point,
+  and the UniRoboSim `v0alpha6` contract remain unchanged; discovery continues to
+  reject every other distribution version.
+- No FastSim public API or configuration contract changed.
+
 ## 0.1.0a12
 
 - Pin the built-in Isaac Lab provider to `0.10.3` for its startup-stage protocol.
