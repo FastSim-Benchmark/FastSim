@@ -11,7 +11,7 @@ from types import TracebackType
 from typing import Literal, Protocol, Self, runtime_checkable
 
 from fastsim.api import ControlTargetDescriptor, TransformStamped
-from fastsim.api.geometry import ResolvedGeometryResource
+from fastsim.api.geometry import ResolvedGeometryResource, ResolvedGeometryResourceBatch
 from fastsim.api.planning import PlanningCaptureView, PlanningGeometryResourceRef
 from fastsim.control import ChunkAdmission, ChunkResult, ProjectionCapabilityProvider
 
@@ -287,6 +287,18 @@ class PluginCapture(Protocol):
     ) -> None: ...
 
 
+@runtime_checkable
+class PluginGeometryBatchCapture(PluginCapture, Protocol):
+    """Optional additive batch-resource extension for beginner captures."""
+
+    async def resolve_many(
+        self,
+        refs: tuple[PlanningGeometryResourceRef, ...] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> ResolvedGeometryResourceBatch: ...
+
+
 class PluginControlStatus(StrEnum):
     SUCCEEDED = "SUCCEEDED"
     CAPTURE_STALE = "CAPTURE_STALE"
@@ -372,6 +384,7 @@ __all__ = (
     "PluginCaptureView",
     "PluginClientError",
     "PluginControlStatus",
+    "PluginGeometryBatchCapture",
     "PluginTargetView",
     "RawControlResult",
     "TrackResult",

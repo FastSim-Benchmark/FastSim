@@ -10,7 +10,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib import import_module
 from types import MappingProxyType
 from typing import Any, Generic, Protocol, TypeVar, cast
@@ -27,8 +27,8 @@ from fastsim.api.frames import (
     TransformStamped,
 )
 from fastsim.api.geometry import (
+    GEOMETRY_RESOURCE_BATCH_READ_LIMIT_BYTES,
     GEOMETRY_RESOURCE_DECODED_LIMIT_BYTES,
-    GEOMETRY_RESOURCE_READ_LIMIT_BYTES,
     AxisAlignedBoundingBox,
     CollisionFilterMetadata,
     GeometryAttachmentRecord,
@@ -48,6 +48,8 @@ from fastsim.api.geometry import (
     GeometryQuery,
     GeometryRepresentation,
     GeometryResourceLeaseDescriptor,
+    GeometryResourceReadRequest,
+    GeometryResourceReadResult,
     GeometryStorageKind,
     GeometryTransform,
     GeometryTransformSnapshot,
@@ -94,8 +96,12 @@ from fastsim.api.scene import (
     validate_scene_state_against,
 )
 from fastsim.integrations.unirobosim._planning_raw import (
+    _RawPlanningChangedUpdate,
     _RawPlanningResource,
+    _RawPlanningResourceBatch,
     _RawPlanningResourceError,
+    _RawPlanningResourceRequest,
+    _RawPlanningResourceSpan,
     _RawPlanningSnapshot,
     _RawPlanningSubscriptionClosedError,
     _RawPlanningUnavailableError,
@@ -103,6 +109,7 @@ from fastsim.integrations.unirobosim._planning_raw import (
 )
 from fastsim.plan import ExecutionPlan, FrozenDict, content_digest
 
+from ._planning_physical import _PhysicalPatch, _PhysicalRevisionToken
 from ._planning_services import (
     _contain_public_planning_errors,
     _contain_public_planning_errors_async,
@@ -134,12 +141,21 @@ _MAX_PLANNING_FRAME_TEXT_BYTES = 4_096
 _SCOPED_DIGEST_MAX_GROUPS = 8
 _SCOPED_DIGEST_MAX_IDENTIFIERS = 1_000_000
 _SCOPED_DIGEST_MAX_IDENTIFIER_BYTES = 4_096
+_COMPILED_GEOMETRY_QUERY_CAPACITY = 4_096
+_RESOURCE_BINDING_PROOF_CAPACITY = 100_000
+_GEOMETRY_BATCH_CACHE_CAPACITY = 128
+_GEOMETRY_BATCH_CACHE_HANDLE_CAPACITY = 20_000
+_GEOMETRY_BATCH_READ_REQUEST_LIMIT = 100_000
+_GEOMETRY_BATCH_RESULT_CACHE_LIMIT_BYTES = 1024 * 1024
+_CANONICAL_GEOMETRY_BATCH_RESULT_CACHE_LIMIT_BYTES = (
+    GEOMETRY_RESOURCE_BATCH_READ_LIMIT_BYTES
+)
 
 _DeltaT = TypeVar("_DeltaT", SceneDelta, FrameDelta, GeometryDelta)
 
 
 class _RawSubscription(Protocol):
-    def next(self, timeout: float | None = None) -> _RawPlanningUpdate: ...
+    def next(self, timeout: float | None = None) -> object: ...
 
     def close(self) -> None: ...
 
@@ -179,6 +195,15 @@ class _RawRoot(Protocol):
         timeout: float | None = None,
     ) -> _RawPlanningResource: ...
 
+    def open_resources(
+        self,
+        requests: tuple[_RawPlanningResourceRequest, ...],
+        *,
+        generation: int,
+        catalog_revision: int,
+        timeout: float | None = None,
+    ) -> _RawPlanningResourceBatch: ...
+
     def read_resource(
         self,
         resource: _RawPlanningResource | str,
@@ -189,9 +214,25 @@ class _RawRoot(Protocol):
         timeout: float | None = None,
     ) -> bytes: ...
 
+    def read_resources(
+        self,
+        spans: tuple[_RawPlanningResourceSpan, ...],
+        *,
+        generation: int,
+        timeout: float | None = None,
+    ) -> tuple[bytes, ...]: ...
+
     def close_resource(
         self,
         resource: _RawPlanningResource | str,
+        *,
+        generation: int,
+        timeout: float | None = None,
+    ) -> None: ...
+
+    def close_resources(
+        self,
+        resources: tuple[_RawPlanningResource | str, ...],
         *,
         generation: int,
         timeout: float | None = None,
@@ -211,12 +252,947 @@ class _MappedPlanningComposite:
     geometry_transforms: GeometryTransformSnapshot
     world_frame_id: str
     frame_world_poses: MappingProxyType[str, Pose]
+    raw_catalog_content_sha256: str
+    raw_entity_ids: MappingProxyType[str, str]
+    scene_entity_ids: frozenset[str]
+    geometry_by_id: MappingProxyType[str, GeometryCatalogEntry]
+    geometry_transform_by_id: MappingProxyType[str, GeometryTransform]
+    resource_geometry_ids: tuple[str, ...]
+    physical_revision_token: object = field(default_factory=_PhysicalRevisionToken, compare=False, repr=False)
+
+
+_PERSISTENT_VECTOR_BRANCH_BITS = 6
+_PERSISTENT_VECTOR_BRANCH = 1 << _PERSISTENT_VECTOR_BRANCH_BITS
+
+
+@dataclass(frozen=True, slots=True)
+class _PersistentRecordVector:
+    """A small immutable radix vector used by changed-only publications.
+
+    Updating one record copies at most one 64-way node per tree level.  It
+    deliberately avoids both ``dict.copy()`` and an ever-growing overlay
+    chain, so accepting K dirty records is independent of the total scene
+    size apart from the shallow radix depth.  Flattening remains explicit and
+    is reserved for public APIs that request an exact full snapshot.
+    """
+
+    size: int
+    height: int
+    root: tuple[object, ...]
+
+    @classmethod
+    def from_tuple(cls, values: tuple[object, ...]) -> _PersistentRecordVector:
+        if type(values) is not tuple:
+            raise TypeError("persistent planning records require an exact tuple")
+        if not values:
+            return cls(0, 0, ())
+        nodes: tuple[tuple[object, ...], ...] = tuple(
+            values[offset : offset + _PERSISTENT_VECTOR_BRANCH]
+            for offset in range(0, len(values), _PERSISTENT_VECTOR_BRANCH)
+        )
+        height = 0
+        while len(nodes) > 1:
+            nodes = tuple(
+                nodes[offset : offset + _PERSISTENT_VECTOR_BRANCH]
+                for offset in range(0, len(nodes), _PERSISTENT_VECTOR_BRANCH)
+            )
+            height += 1
+        return cls(len(values), height, nodes[0])
+
+    def get(self, index: int) -> object:
+        if type(index) is not int or not 0 <= index < self.size:
+            raise IndexError("persistent planning record index is out of range")
+        node = self.root
+        for level in range(self.height, 0, -1):
+            node = cast(
+                tuple[object, ...],
+                node[(index >> (_PERSISTENT_VECTOR_BRANCH_BITS * level)) & (_PERSISTENT_VECTOR_BRANCH - 1)],
+            )
+        return node[index & (_PERSISTENT_VECTOR_BRANCH - 1)]
+
+    def replace_many(self, replacements: tuple[tuple[int, object], ...]) -> _PersistentRecordVector:
+        if not replacements:
+            return self
+        previous_index = -1
+        for index, _value in replacements:
+            if type(index) is not int or not 0 <= index < self.size:
+                raise IndexError("persistent planning replacement index is out of range")
+            if index <= previous_index:
+                raise ValueError("persistent planning replacements must use unique sorted indexes")
+            previous_index = index
+        root = self._replace_batch(self.root, self.height, replacements)
+        return _PersistentRecordVector(self.size, self.height, root)
+
+    def materialize(self) -> tuple[object, ...]:
+        if self.size == 0:
+            return ()
+        flattened: list[object] = []
+
+        def visit(node: tuple[object, ...], level: int) -> None:
+            if level == 0:
+                flattened.extend(node)
+                return
+            for child in node:
+                visit(cast(tuple[object, ...], child), level - 1)
+
+        visit(self.root, self.height)
+        return tuple(flattened[: self.size])
+
+    def _replace_batch(
+        self,
+        node: tuple[object, ...],
+        level: int,
+        replacements: tuple[tuple[int, object], ...],
+    ) -> tuple[object, ...]:
+        mutable = list(node)
+        if level == 0:
+            for index, value in replacements:
+                mutable[index & (_PERSISTENT_VECTOR_BRANCH - 1)] = value
+        else:
+            groups: dict[int, list[tuple[int, object]]] = {}
+            shift = _PERSISTENT_VECTOR_BRANCH_BITS * level
+            for replacement in replacements:
+                slot = (replacement[0] >> shift) & (_PERSISTENT_VECTOR_BRANCH - 1)
+                groups.setdefault(slot, []).append(replacement)
+            for slot, grouped in groups.items():
+                mutable[slot] = self._replace_batch(
+                    cast(tuple[object, ...], node[slot]),
+                    level - 1,
+                    tuple(grouped),
+                )
+        return tuple(mutable)
+
+
+@dataclass(frozen=True, slots=True)
+class _PersistentRecordTable:
+    identity_field: str
+    identifiers: tuple[str, ...]
+    index_by_id: MappingProxyType[str, int]
+    records: _PersistentRecordVector
+
+    @classmethod
+    def from_records(
+        cls,
+        values: tuple[object, ...],
+        identity_field: str,
+    ) -> _PersistentRecordTable:
+        identifiers = tuple(cast(str, getattr(value, identity_field)) for value in values)
+        return cls(
+            identity_field,
+            identifiers,
+            MappingProxyType({identifier: index for index, identifier in enumerate(identifiers)}),
+            _PersistentRecordVector.from_tuple(values),
+        )
+
+    def replace_many(self, values: tuple[object, ...]) -> _PersistentRecordTable:
+        if not values:
+            return self
+        replacements: list[tuple[int, object]] = []
+        seen: set[str] = set()
+        for value in values:
+            identifier = getattr(value, self.identity_field, None)
+            if type(identifier) is not str or not identifier:
+                raise RuntimeError("changed planning record has no exact identity")
+            if identifier in seen:
+                raise RuntimeError("changed planning records contain duplicate identities")
+            seen.add(identifier)
+            index = self.index_by_id.get(identifier)
+            if index is None:
+                raise RuntimeError("changed planning record references an unknown static identity")
+            replacements.append((index, value))
+        replacements.sort(key=lambda item: item[0])
+        return _PersistentRecordTable(
+            self.identity_field,
+            self.identifiers,
+            self.index_by_id,
+            self.records.replace_many(tuple(replacements)),
+        )
+
+    def materialize(self) -> tuple[object, ...]:
+        return self.records.materialize()
+
+    def get(self, identifier: str) -> object | None:
+        index = self.index_by_id.get(identifier)
+        return None if index is None else self.records.get(index)
+
+
+@dataclass(frozen=True, slots=True)
+class _PersistentMapNode:
+    key: str
+    value: object
+    left: _PersistentMapNode | None
+    right: _PersistentMapNode | None
+    height: int
+
+
+def _persistent_map_height(node: _PersistentMapNode | None) -> int:
+    return 0 if node is None else node.height
+
+
+def _persistent_map_node(
+    key: str,
+    value: object,
+    left: _PersistentMapNode | None,
+    right: _PersistentMapNode | None,
+) -> _PersistentMapNode:
+    return _PersistentMapNode(
+        key,
+        value,
+        left,
+        right,
+        1 + max(_persistent_map_height(left), _persistent_map_height(right)),
+    )
+
+
+def _persistent_map_balance(node: _PersistentMapNode) -> _PersistentMapNode:
+    balance = _persistent_map_height(node.left) - _persistent_map_height(node.right)
+    if balance > 1:
+        left = cast(_PersistentMapNode, node.left)
+        if _persistent_map_height(left.left) < _persistent_map_height(left.right):
+            pivot = cast(_PersistentMapNode, left.right)
+            left = _persistent_map_node(left.key, left.value, left.left, pivot.left)
+            node = _persistent_map_node(node.key, node.value, pivot.right, node.right)
+            return _persistent_map_node(pivot.key, pivot.value, left, node)
+        return _persistent_map_node(
+            left.key,
+            left.value,
+            left.left,
+            _persistent_map_node(node.key, node.value, left.right, node.right),
+        )
+    if balance < -1:
+        right = cast(_PersistentMapNode, node.right)
+        if _persistent_map_height(right.right) < _persistent_map_height(right.left):
+            pivot = cast(_PersistentMapNode, right.left)
+            right = _persistent_map_node(right.key, right.value, pivot.right, right.right)
+            node = _persistent_map_node(node.key, node.value, node.left, pivot.left)
+            return _persistent_map_node(pivot.key, pivot.value, node, right)
+        return _persistent_map_node(
+            right.key,
+            right.value,
+            _persistent_map_node(node.key, node.value, node.left, right.left),
+            right.right,
+        )
+    return node
+
+
+def _persistent_map_insert(
+    node: _PersistentMapNode | None,
+    key: str,
+    value: object,
+) -> tuple[_PersistentMapNode, bool]:
+    if node is None:
+        return _persistent_map_node(key, value, None, None), True
+    if key == node.key:
+        return _persistent_map_node(key, value, node.left, node.right), False
+    if key < node.key:
+        left, added = _persistent_map_insert(node.left, key, value)
+        return _persistent_map_balance(_persistent_map_node(node.key, node.value, left, node.right)), added
+    right, added = _persistent_map_insert(node.right, key, value)
+    return _persistent_map_balance(_persistent_map_node(node.key, node.value, node.left, right)), added
+
+
+def _persistent_map_remove(node: _PersistentMapNode | None, key: str) -> _PersistentMapNode | None:
+    if node is None:
+        raise RuntimeError("changed planning patch removes an unknown record")
+    if key < node.key:
+        left = _persistent_map_remove(node.left, key)
+        return _persistent_map_balance(_persistent_map_node(node.key, node.value, left, node.right))
+    if key > node.key:
+        right = _persistent_map_remove(node.right, key)
+        return _persistent_map_balance(_persistent_map_node(node.key, node.value, node.left, right))
+    if node.left is None:
+        return node.right
+    if node.right is None:
+        return node.left
+    successor = node.right
+    while successor.left is not None:
+        successor = successor.left
+    right = _persistent_map_remove(node.right, successor.key)
+    return _persistent_map_balance(
+        _persistent_map_node(successor.key, successor.value, node.left, right)
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _PersistentRecordMap:
+    identity_field: str
+    root: _PersistentMapNode | None
+    size: int
+
+    @classmethod
+    def from_records(cls, values: tuple[object, ...], identity_field: str) -> _PersistentRecordMap:
+        def build(start: int, stop: int) -> _PersistentMapNode | None:
+            if start >= stop:
+                return None
+            middle = (start + stop) // 2
+            value = values[middle]
+            key = cast(str, getattr(value, identity_field))
+            return _persistent_map_node(key, value, build(start, middle), build(middle + 1, stop))
+
+        return cls(identity_field, build(0, len(values)), len(values))
+
+    def patch(
+        self,
+        upserts: tuple[object, ...],
+        removed_ids: tuple[str, ...],
+    ) -> _PersistentRecordMap:
+        if not upserts and not removed_ids:
+            return self
+        root = self.root
+        size = self.size
+        for identifier in removed_ids:
+            root = _persistent_map_remove(root, identifier)
+            size -= 1
+        seen: set[str] = set()
+        for value in upserts:
+            identifier = getattr(value, self.identity_field, None)
+            if type(identifier) is not str or not identifier:
+                raise RuntimeError("changed planning upsert has no exact identity")
+            if identifier in seen:
+                raise RuntimeError("changed planning upserts contain duplicate identities")
+            seen.add(identifier)
+            root, added = _persistent_map_insert(root, identifier, value)
+            size += int(added)
+        return _PersistentRecordMap(self.identity_field, root, size)
+
+    def materialize(self) -> tuple[object, ...]:
+        values: list[object] = []
+
+        def visit(node: _PersistentMapNode | None) -> None:
+            if node is None:
+                return
+            visit(node.left)
+            values.append(node.value)
+            visit(node.right)
+
+        visit(self.root)
+        return tuple(values)
+
+    def get(self, identifier: str) -> object | None:
+        node = self.root
+        while node is not None:
+            if identifier == node.key:
+                return node.value
+            node = node.left if identifier < node.key else node.right
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class _MappedDynamicStore:
+    entity_states: _PersistentRecordTable
+    link_states: _PersistentRecordTable
+    articulation_states: _PersistentRecordTable
+    frame_world_poses: _PersistentRecordTable
+    geometry_transforms: _PersistentRecordTable
+    scene_attachments: _PersistentRecordMap
+    geometry_attachments: _PersistentRecordMap
+
+
+@dataclass(frozen=True, slots=True)
+class _MappedChangeSet:
+    scene_delta: SceneDelta | None
+    frame_delta: FrameDelta | None
+    geometry_delta: GeometryDelta | None
+    resync_services: frozenset[str] = frozenset()
+
+
+class _PatchedPlanningComposite:
+    """One changed-only revision with pay-on-demand exact public snapshots."""
+
+    __slots__ = (
+        "_captured_monotonic_ns",
+        "_change_set",
+        "_dynamic",
+        "_frame_transforms_cache",
+        "_frame_world_poses_cache",
+        "_geometry_transform_by_id_cache",
+        "_geometry_transforms_cache",
+        "_lock",
+        "_scene_state_cache",
+        "attachment_revision",
+        "catalog_revision",
+        "environment_index",
+        "frame_catalog",
+        "generation",
+        "geometry_by_id",
+        "geometry_catalog",
+        "geometry_revision",
+        "physical_revision_token",
+        "plan_digest",
+        "previous_physical_revision_token",
+        "provider_id",
+        "raw_catalog_content_sha256",
+        "raw_entity_ids",
+        "resource_geometry_ids",
+        "scene_catalog",
+        "scene_entity_ids",
+        "sequence",
+        "sim_tick",
+        "sim_time_s",
+        "transform_revision",
+        "world_frame_id",
+        "world_id",
+        "world_revision",
+    )
+
+    def __init__(
+        self,
+        previous: _MappedPlanningComposite | _PatchedPlanningComposite,
+        dynamic: _MappedDynamicStore,
+        *,
+        generation: int,
+        sim_tick: int,
+        sim_time_s: float,
+        sequence: int,
+        world_revision: int,
+        catalog_revision: int,
+        geometry_revision: int,
+        transform_revision: int,
+        attachment_revision: int,
+        change_set: _MappedChangeSet,
+        physical_patch: _PhysicalPatch | None,
+    ) -> None:
+        self.provider_id = previous.provider_id
+        self.world_id = previous.world_id
+        self.environment_index = previous.environment_index
+        self.plan_digest = previous.scene_catalog.plan_digest
+        self.scene_catalog = previous.scene_catalog
+        self.frame_catalog = previous.frame_catalog
+        self.geometry_catalog = previous.geometry_catalog
+        self.world_frame_id = previous.world_frame_id
+        self.raw_catalog_content_sha256 = previous.raw_catalog_content_sha256
+        self.raw_entity_ids = previous.raw_entity_ids
+        self.scene_entity_ids = previous.scene_entity_ids
+        self.geometry_by_id = previous.geometry_by_id
+        self.resource_geometry_ids = previous.resource_geometry_ids
+        previous_physical_revision_token = previous.physical_revision_token
+        self.previous_physical_revision_token = previous_physical_revision_token
+        self.physical_revision_token = (
+            previous_physical_revision_token
+            if physical_patch is None
+            else _PhysicalRevisionToken(
+                cast(_PhysicalRevisionToken, previous_physical_revision_token),
+                physical_patch,
+            )
+        )
+        self.generation = generation
+        self.sim_tick = sim_tick
+        self.sim_time_s = sim_time_s
+        self.sequence = sequence
+        self.world_revision = world_revision
+        self.catalog_revision = catalog_revision
+        self.geometry_revision = geometry_revision
+        self.transform_revision = transform_revision
+        self.attachment_revision = attachment_revision
+        self._captured_monotonic_ns = time.monotonic_ns()
+        self._dynamic = dynamic
+        self._change_set = change_set
+        self._lock = threading.Lock()
+        self._scene_state_cache: SceneStateSnapshot | None = None
+        self._frame_world_poses_cache: MappingProxyType[str, Pose] | None = None
+        self._frame_transforms_cache: tuple[TransformStamped, ...] | None = None
+        self._geometry_transforms_cache: GeometryTransformSnapshot | None = None
+        self._geometry_transform_by_id_cache: MappingProxyType[str, GeometryTransform] | None = None
+
+    @property
+    def change_set(self) -> _MappedChangeSet:
+        return self._change_set
+
+    def frame_world_pose(self, frame_id: str) -> Pose | None:
+        record = self._dynamic.frame_world_poses.get(frame_id)
+        return None if record is None else cast(_FramePoseRecord, record).world_pose
+
+    def geometry_transform(self, geometry_id: str) -> GeometryTransform | None:
+        return cast(GeometryTransform | None, self._dynamic.geometry_transforms.get(geometry_id))
+
+    @property
+    def scene_state(self) -> SceneStateSnapshot:
+        cached = self._scene_state_cache
+        if cached is not None:
+            return cached
+        value = SceneStateSnapshot(
+            self.scene_catalog.run_id,
+            self.generation,
+            self.sim_tick,
+            self.sim_time_s,
+            self.sequence,
+            self._captured_monotonic_ns,
+            self.world_revision,
+            self.catalog_revision,
+            self.scene_catalog.content_sha256,
+            self.attachment_revision,
+            cast(tuple[EntityState, ...], self._dynamic.entity_states.materialize()),
+            cast(tuple[LinkState, ...], self._dynamic.link_states.materialize()),
+            cast(tuple[ArticulationState, ...], self._dynamic.articulation_states.materialize()),
+            cast(tuple[AttachmentState, ...], self._dynamic.scene_attachments.materialize()),
+        )
+        with self._lock:
+            if self._scene_state_cache is None:
+                self._scene_state_cache = value
+            return cast(SceneStateSnapshot, self._scene_state_cache)
+
+    @property
+    def frame_world_poses(self) -> MappingProxyType[str, Pose]:
+        cached = self._frame_world_poses_cache
+        if cached is not None:
+            return cached
+        values = cast(tuple[_FramePoseRecord, ...], self._dynamic.frame_world_poses.materialize())
+        value = MappingProxyType({item.frame_id: item.world_pose for item in values})
+        with self._lock:
+            if self._frame_world_poses_cache is None:
+                self._frame_world_poses_cache = value
+            return cast(MappingProxyType[str, Pose], self._frame_world_poses_cache)
+
+    @property
+    def frame_transforms(self) -> tuple[TransformStamped, ...]:
+        cached = self._frame_transforms_cache
+        if cached is not None:
+            return cached
+        poses = self.frame_world_poses
+        value = tuple(
+            TransformStamped(
+                self.scene_catalog.run_id,
+                self.generation,
+                self.sim_tick,
+                self.sim_time_s,
+                self.sequence,
+                self._captured_monotonic_ns,
+                self.world_revision,
+                self.catalog_revision,
+                self.scene_catalog.content_sha256,
+                self.transform_revision,
+                self.world_frame_id,
+                frame.frame_id,
+                poses[frame.frame_id],
+            )
+            for frame in self.frame_catalog.frames
+        )
+        with self._lock:
+            if self._frame_transforms_cache is None:
+                self._frame_transforms_cache = value
+            return cast(tuple[TransformStamped, ...], self._frame_transforms_cache)
+
+    @property
+    def geometry_transforms(self) -> GeometryTransformSnapshot:
+        cached = self._geometry_transforms_cache
+        if cached is not None:
+            return cached
+        value = GeometryTransformSnapshot(
+            self.scene_catalog.run_id,
+            self.generation,
+            self.sim_tick,
+            self.sim_time_s,
+            self.sequence,
+            self._captured_monotonic_ns,
+            self.world_revision,
+            self.catalog_revision,
+            self.geometry_revision,
+            self.geometry_catalog.content_sha256,
+            self.transform_revision,
+            self.attachment_revision,
+            self.world_frame_id,
+            cast(tuple[GeometryTransform, ...], self._dynamic.geometry_transforms.materialize()),
+            cast(
+                tuple[GeometryAttachmentRecord, ...],
+                self._dynamic.geometry_attachments.materialize(),
+            ),
+        )
+        with self._lock:
+            if self._geometry_transforms_cache is None:
+                self._geometry_transforms_cache = value
+            return cast(GeometryTransformSnapshot, self._geometry_transforms_cache)
+
+    @property
+    def geometry_transform_by_id(self) -> MappingProxyType[str, GeometryTransform]:
+        cached = self._geometry_transform_by_id_cache
+        if cached is not None:
+            return cached
+        transforms = self.geometry_transforms.transforms
+        value = MappingProxyType({item.geometry_id: item for item in transforms})
+        with self._lock:
+            if self._geometry_transform_by_id_cache is None:
+                self._geometry_transform_by_id_cache = value
+            return cast(MappingProxyType[str, GeometryTransform], self._geometry_transform_by_id_cache)
+
+
+@dataclass(frozen=True, slots=True)
+class _FramePoseRecord:
+    frame_id: str
+    world_pose: Pose
+
+
+def _composite_generation(current: _MappedPlanningComposite | _PatchedPlanningComposite) -> int:
+    if type(current) is _PatchedPlanningComposite:
+        return current.generation
+    return current.scene_state.generation
+
+
+def _composite_sequence(current: _MappedPlanningComposite | _PatchedPlanningComposite) -> int:
+    if type(current) is _PatchedPlanningComposite:
+        return current.sequence
+    return current.scene_state.sequence
+
+
+def _composite_sim_tick(current: _MappedPlanningComposite | _PatchedPlanningComposite) -> int:
+    if type(current) is _PatchedPlanningComposite:
+        return current.sim_tick
+    return current.scene_state.sim_tick
+
+
+def _composite_sim_time_s(current: _MappedPlanningComposite | _PatchedPlanningComposite) -> float:
+    if type(current) is _PatchedPlanningComposite:
+        return current.sim_time_s
+    return current.scene_state.sim_time_s
+
+
+def _composite_captured_monotonic_ns(
+    current: _MappedPlanningComposite | _PatchedPlanningComposite,
+) -> int:
+    if type(current) is _PatchedPlanningComposite:
+        return current._captured_monotonic_ns
+    return current.scene_state.captured_monotonic_ns
+
+
+def _composite_world_revision(current: _MappedPlanningComposite | _PatchedPlanningComposite) -> int:
+    if type(current) is _PatchedPlanningComposite:
+        return current.world_revision
+    return current.scene_state.world_revision
+
+
+def _composite_transform_revision(current: _MappedPlanningComposite | _PatchedPlanningComposite) -> int:
+    if type(current) is _PatchedPlanningComposite:
+        return current.transform_revision
+    return current.geometry_transforms.transform_revision
+
+
+def _composite_attachment_revision(current: _MappedPlanningComposite | _PatchedPlanningComposite) -> int:
+    if type(current) is _PatchedPlanningComposite:
+        return current.attachment_revision
+    return current.scene_state.attachment_revision
+
+
+def _composite_frame_world_pose(
+    current: _MappedPlanningComposite | _PatchedPlanningComposite,
+    frame_id: str,
+) -> Pose | None:
+    if type(current) is _PatchedPlanningComposite:
+        return current.frame_world_pose(frame_id)
+    return current.frame_world_poses.get(frame_id)
+
+
+def _composite_geometry_transform(
+    current: _MappedPlanningComposite | _PatchedPlanningComposite,
+    geometry_id: str,
+) -> GeometryTransform | None:
+    if type(current) is _PatchedPlanningComposite:
+        return current.geometry_transform(geometry_id)
+    return current.geometry_transform_by_id.get(geometry_id)
+
+
+def _dynamic_store_from_mapped(current: _MappedPlanningComposite) -> _MappedDynamicStore:
+    frame_poses = tuple(
+        _FramePoseRecord(frame_id, current.frame_world_poses[frame_id])
+        for frame_id in sorted(current.frame_world_poses)
+    )
+    return _MappedDynamicStore(
+        _PersistentRecordTable.from_records(current.scene_state.entity_states, "entity_id"),
+        _PersistentRecordTable.from_records(current.scene_state.link_states, "link_id"),
+        _PersistentRecordTable.from_records(current.scene_state.articulation_states, "entity_id"),
+        _PersistentRecordTable.from_records(frame_poses, "frame_id"),
+        _PersistentRecordTable.from_records(current.geometry_transforms.transforms, "geometry_id"),
+        _PersistentRecordMap.from_records(current.scene_state.attachments, "attachment_id"),
+        _PersistentRecordMap.from_records(current.geometry_transforms.attachments, "attachment_id"),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _ChangedEnvelope:
+    generation: int
+    sim_tick: int
+    sim_time_s: float
+    base_sequence: int
+    sequence: int
+    previous_world_revision: int
+    world_revision: int
+    previous_catalog_revision: int
+    catalog_revision: int
+    previous_geometry_revision: int
+    geometry_revision: int
+    previous_transform_revision: int
+    transform_revision: int
+    previous_attachment_revision: int
+    attachment_revision: int
+
+
+def _changed_update_kind(update: object) -> str | None:
+    kind = getattr(update, "kind", None)
+    value = getattr(kind, "value", kind)
+    if type(value) is not str:
+        return None
+    normalized = value.lower()
+    aliases = {
+        "attachment": "attachment_patch",
+        "state": "state_patch",
+    }
+    normalized = aliases.get(normalized, normalized)
+    return normalized if normalized in {
+        "unchanged",
+        "state_patch",
+        "attachment_patch",
+        "structural",
+        "resync",
+    } else None
+
+
+def _changed_attr(value: object, *names: str) -> object:
+    for name in names:
+        if hasattr(value, name):
+            return getattr(value, name)
+    raise RuntimeError(f"changed planning update is missing {names[0]}")
+
+
+def _exact_changed_int(value: object, label: str, *, minimum: int = 0) -> int:
+    if type(value) is not int or value < minimum:
+        raise RuntimeError(f"changed planning {label} is invalid")
+    return value
+
+
+def _changed_update_envelope(
+    update: object,
+    previous: _MappedPlanningComposite | _PatchedPlanningComposite,
+    plan: ExecutionPlan,
+) -> _ChangedEnvelope:
+    envelope = getattr(update, "envelope", update)
+    run_id = _changed_attr(envelope, "run_id")
+    plan_digest = _changed_attr(envelope, "plan_digest")
+    provider_id = _changed_attr(envelope, "provider_id")
+    world_id = _changed_attr(envelope, "world_id")
+    environment_index = _changed_attr(envelope, "environment_index")
+    generation = _exact_changed_int(_changed_attr(envelope, "generation"), "generation", minimum=1)
+    base_sequence = _exact_changed_int(
+        _changed_attr(envelope, "base_sequence"), "base_sequence", minimum=1
+    )
+    sequence = _exact_changed_int(_changed_attr(envelope, "sequence"), "sequence", minimum=1)
+    sim_tick = _exact_changed_int(_changed_attr(envelope, "sim_tick", "step_index"), "sim_tick")
+    sim_time_value = _changed_attr(envelope, "sim_time_s", "sim_time_seconds")
+    if type(sim_time_value) not in (int, float) or not math.isfinite(float(sim_time_value)):
+        raise RuntimeError("changed planning sim_time_s is invalid")
+    sim_time_s = float(sim_time_value)
+    if (
+        run_id != previous.scene_catalog.run_id
+        or plan_digest != plan.digest
+        or provider_id != previous.provider_id
+        or world_id != previous.world_id
+        or environment_index != previous.environment_index
+        or generation != _composite_generation(previous)
+        or base_sequence != _composite_sequence(previous)
+        or sequence < base_sequence
+    ):
+        raise RuntimeError("changed planning identity or sequence continuity is invalid")
+
+    previous_world_revision = _exact_changed_int(
+        _changed_attr(envelope, "previous_world_revision"), "previous_world_revision", minimum=1
+    )
+    world_revision = _exact_changed_int(
+        _changed_attr(envelope, "world_revision", "current_world_revision"),
+        "world_revision",
+        minimum=1,
+    )
+    previous_catalog_revision = _exact_changed_int(
+        _changed_attr(envelope, "previous_catalog_revision"), "previous_catalog_revision", minimum=1
+    )
+    catalog_revision = _exact_changed_int(
+        _changed_attr(envelope, "catalog_revision", "current_catalog_revision"),
+        "catalog_revision",
+        minimum=1,
+    )
+    previous_geometry_revision = _exact_changed_int(
+        _changed_attr(envelope, "previous_geometry_revision"), "previous_geometry_revision", minimum=1
+    )
+    geometry_revision = _exact_changed_int(
+        _changed_attr(envelope, "geometry_revision", "current_geometry_revision"),
+        "geometry_revision",
+        minimum=1,
+    )
+    previous_transform_revision = _exact_changed_int(
+        _changed_attr(envelope, "previous_transform_revision"), "previous_transform_revision", minimum=1
+    )
+    transform_revision = _exact_changed_int(
+        _changed_attr(envelope, "transform_revision", "current_transform_revision"),
+        "transform_revision",
+        minimum=1,
+    )
+    previous_attachment_revision = _exact_changed_int(
+        _changed_attr(envelope, "previous_attachment_revision"),
+        "previous_attachment_revision",
+        minimum=1,
+    )
+    attachment_revision = _exact_changed_int(
+        _changed_attr(envelope, "attachment_revision", "current_attachment_revision"),
+        "attachment_revision",
+        minimum=1,
+    )
+    if (
+        previous_world_revision != _composite_world_revision(previous)
+        or previous_catalog_revision != previous.scene_catalog.catalog_revision
+        or previous_geometry_revision != previous.geometry_catalog.geometry_revision
+        or previous_transform_revision != _composite_transform_revision(previous)
+        or previous_attachment_revision != _composite_attachment_revision(previous)
+        or catalog_revision != previous.scene_catalog.catalog_revision
+        or geometry_revision != previous.geometry_catalog.geometry_revision
+        or min(
+            world_revision - previous_world_revision,
+            transform_revision - previous_transform_revision,
+            attachment_revision - previous_attachment_revision,
+        )
+        < 0
+    ):
+        raise RuntimeError("changed planning revision continuity is invalid")
+    raw_catalog_digest = getattr(envelope, "catalog_content_sha256", previous.raw_catalog_content_sha256)
+    previous_raw_catalog_digest = getattr(
+        envelope,
+        "previous_catalog_content_sha256",
+        previous.raw_catalog_content_sha256,
+    )
+    if (
+        previous_raw_catalog_digest != previous.raw_catalog_content_sha256
+        or raw_catalog_digest != previous.raw_catalog_content_sha256
+    ):
+        raise RuntimeError("changed planning update changed static catalog content")
+    return _ChangedEnvelope(
+        generation,
+        sim_tick,
+        sim_time_s,
+        base_sequence,
+        sequence,
+        previous_world_revision,
+        world_revision,
+        previous_catalog_revision,
+        catalog_revision,
+        previous_geometry_revision,
+        geometry_revision,
+        previous_transform_revision,
+        transform_revision,
+        previous_attachment_revision,
+        attachment_revision,
+    )
+
+
+def _patch_records(patch: object | None, *names: str) -> tuple[object, ...]:
+    if patch is None:
+        return ()
+    value = _changed_attr(patch, *names)
+    if type(value) is not tuple:
+        raise RuntimeError("changed planning patch records must be an exact tuple")
+    return value
+
+
+def _map_changed_entity_states(
+    patch: object | None,
+    entity_ids: MappingProxyType[str, str],
+    world_frame_id: str,
+) -> tuple[EntityState, ...]:
+    values = tuple(
+        EntityState(
+            entity_ids[item.entity_id],
+            _map_pose(item.pose, world_frame_id),
+            _map_twist(item.twist, world_frame_id),
+        )
+        for item in _patch_records(patch, "entities", "entity_states")
+    )
+    return tuple(sorted(values, key=lambda item: item.entity_id))
+
+
+def _map_changed_link_states(patch: object | None, world_frame_id: str) -> tuple[LinkState, ...]:
+    values = tuple(
+        LinkState(item.link_id, _map_pose(item.pose, world_frame_id), _map_twist(item.twist, world_frame_id))
+        for item in _patch_records(patch, "links", "link_states")
+    )
+    return tuple(sorted(values, key=lambda item: item.link_id))
+
+
+def _map_changed_articulation_states(
+    patch: object | None,
+    entity_ids: MappingProxyType[str, str],
+) -> tuple[ArticulationState, ...]:
+    values = tuple(
+        ArticulationState(
+            entity_ids[item.entity_id],
+            item.joint_ids,
+            item.positions,
+            item.velocities,
+            item.position_units,
+            tuple("m/s" if unit == "m" else "rad/s" for unit in item.position_units),
+        )
+        for item in _patch_records(patch, "articulations", "articulation_states")
+    )
+    return tuple(sorted(values, key=lambda item: item.entity_id))
+
+
+def _map_changed_frame_poses(patch: object | None, world_frame_id: str) -> tuple[_FramePoseRecord, ...]:
+    values = tuple(
+        _FramePoseRecord(item.frame_id, _map_pose(item.world_pose, world_frame_id))
+        for item in _patch_records(patch, "frames", "frame_transforms")
+    )
+    return tuple(sorted(values, key=lambda item: item.frame_id))
+
+
+def _map_changed_geometry_transforms(
+    patch: object | None,
+    world_frame_id: str,
+) -> tuple[GeometryTransform, ...]:
+    values = tuple(
+        GeometryTransform(item.geometry_id, _map_pose(item.world_pose, world_frame_id))
+        for item in _patch_records(patch, "geometry_transforms", "transforms")
+    )
+    return tuple(sorted(values, key=lambda item: item.geometry_id))
+
+
+def _map_changed_attachments(
+    patch: object | None,
+    entity_ids: MappingProxyType[str, str],
+) -> tuple[tuple[AttachmentState, ...], tuple[GeometryAttachmentRecord, ...], tuple[str, ...]]:
+    if patch is None:
+        return (), (), ()
+    raw_upserts = _patch_records(patch, "upserted", "attachments", "upserted_attachments")
+    removed = _changed_attr(patch, "removed_attachment_ids", "removed_ids")
+    if type(removed) is not tuple or any(type(item) is not str or not item for item in removed):
+        raise RuntimeError("changed planning removed attachment IDs are invalid")
+    if tuple(sorted(set(removed))) != removed:
+        raise RuntimeError("changed planning removed attachment IDs must be canonical")
+    scene = tuple(
+        sorted(
+            (_map_scene_attachment(item, entity_ids) for item in raw_upserts),
+            key=lambda item: item.attachment_id,
+        )
+    )
+    geometry = tuple(
+        sorted(
+            (_map_geometry_attachment(item, entity_ids) for item in raw_upserts),
+            key=lambda item: item.attachment_id,
+        )
+    )
+    return scene, geometry, removed
 
 
 @dataclass(frozen=True, slots=True)
 class _LockedPlanningFrameIntent:
     kind: FrameKind
     owner_link_name: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _CompiledGeometryBatchSelection:
+    geometry_ids: tuple[str, ...]
+    cache_key: tuple[object, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _CompiledGeometryBatchRead:
+    requests: tuple[GeometryResourceReadRequest, ...]
+    prepared: tuple[tuple[GeometryResourceReadRequest, tuple[int, int]], ...]
+    raw_spans: tuple[_RawPlanningResourceSpan, ...]
+    logical_bytes: int
 
 
 class _MappedSubscription(Generic[_DeltaT]):
@@ -231,6 +1207,7 @@ class _MappedSubscription(Generic[_DeltaT]):
         "_last",
         "_make_delta",
         "_service",
+        "_use_direct_change",
     )
 
     def __init__(
@@ -241,6 +1218,7 @@ class _MappedSubscription(Generic[_DeltaT]):
         initial: _MappedPlanningComposite,
         make_delta: Any,
         discard: Any,
+        use_direct_change: bool = False,
     ) -> None:
         _subscription_capacity(capacity)
         self._service = service
@@ -249,6 +1227,7 @@ class _MappedSubscription(Generic[_DeltaT]):
         self._last = initial
         self._make_delta = make_delta
         self._discard = discard
+        self._use_direct_change = use_direct_change
         self._dropped = 0
         self._closed = False
 
@@ -304,7 +1283,15 @@ class _MappedSubscription(Generic[_DeltaT]):
                 return
             previous = self._last
         try:
-            delta = cast(_DeltaT | None, self._make_delta(previous, current))
+            if (
+                type(current) is _PatchedPlanningComposite
+                and self._service in current.change_set.resync_services
+            ):
+                delta = cast(_DeltaT, _resync_delta_fast(self._service, previous))
+            elif self._use_direct_change and type(current) is _PatchedPlanningComposite:
+                delta = cast(_DeltaT | None, getattr(current.change_set, f"{self._service}_delta"))
+            else:
+                delta = cast(_DeltaT | None, self._make_delta(previous, current))
         except BaseException as error:
             _scrub(error)
             self._terminate_resync(current)
@@ -318,7 +1305,7 @@ class _MappedSubscription(Generic[_DeltaT]):
             if len(self._items) >= cast(int, self._items.maxlen):
                 self._dropped += len(self._items) + 1
                 self._items.clear()
-                self._items.append(cast(_DeltaT, _resync_delta(self._service, previous)))
+                self._items.append(cast(_DeltaT, _resync_delta_fast(self._service, previous)))
                 self._closed = True
                 self._condition.notify_all()
                 terminal = True
@@ -331,7 +1318,10 @@ class _MappedSubscription(Generic[_DeltaT]):
         if terminal:
             self._discard(self)
 
-    def _terminate_resync(self, current: _MappedPlanningComposite | None = None) -> None:
+    def _terminate_resync(
+        self,
+        current: _MappedPlanningComposite | _PatchedPlanningComposite | None = None,
+    ) -> None:
         with self._condition:
             if self._closed:
                 return
@@ -339,7 +1329,7 @@ class _MappedSubscription(Generic[_DeltaT]):
             if current is not None:
                 self._last = current
             self._items.clear()
-            self._items.append(cast(_DeltaT, _resync_delta(self._service, previous)))
+            self._items.append(cast(_DeltaT, _resync_delta_fast(self._service, previous)))
             self._closed = True
             self._condition.notify_all()
         self._discard(self)
@@ -459,22 +1449,331 @@ class _ProviderStreamGeometryResource:
         ) from None
 
 
+class _SharedGeometryResourceBatch:
+    """One retained native-handle batch shared by lightweight public aliases."""
+
+    __slots__ = (
+        "_closed",
+        "_descriptor_by_id",
+        "_descriptors",
+        "_generation",
+        "_last_read",
+        "_last_results",
+        "_lock",
+        "_raw",
+        "_resources",
+        "_result_cache_limit_bytes",
+        "_static_stamp",
+    )
+
+    def __init__(
+        self,
+        *,
+        descriptors: tuple[GeometryResourceLeaseDescriptor, ...],
+        raw: _RawRoot,
+        resources: MappingProxyType[str, _RawPlanningResource],
+        static_stamp: tuple[object, ...],
+        result_cache_limit_bytes: int,
+    ) -> None:
+        self._descriptors = descriptors
+        self._descriptor_by_id = MappingProxyType({item.geometry_id: item for item in descriptors})
+        self._raw = raw
+        self._result_cache_limit_bytes = result_cache_limit_bytes
+        self._resources: MappingProxyType[str, _RawPlanningResource] | None = resources
+        self._static_stamp = static_stamp
+        self._generation = descriptors[0].generation if descriptors else raw.generation
+        self._lock = threading.Lock()
+        self._closed = False
+        self._last_read: _CompiledGeometryBatchRead | None = None
+        self._last_results: tuple[GeometryResourceReadResult, ...] | None = None
+
+    @property
+    def closed(self) -> bool:
+        with self._lock:
+            return self._closed
+
+    @property
+    def static_stamp(self) -> tuple[object, ...]:
+        return self._static_stamp
+
+    @property
+    def descriptors(self) -> tuple[GeometryResourceLeaseDescriptor, ...]:
+        with self._lock:
+            if self._closed:
+                self._raise_revoked()
+            return self._descriptors
+
+    def read(self, geometry_id: str, offset: int = 0, length: int | None = None) -> bytes:
+        if type(geometry_id) is not str or not geometry_id:
+            raise TypeError("geometry_id must be an exact non-empty string")
+        descriptor = self._descriptor_by_id.get(geometry_id)
+        if descriptor is None:
+            raise SceneGeometryError(
+                SceneGeometryErrorCode.GEOMETRY_NOT_FOUND,
+                "geometry resource is absent from this batch",
+                run_id=self._descriptors[0].run_id if self._descriptors else None,
+                generation=self._generation or None,
+            ) from None
+        span = descriptor.read_span(offset, length)
+        with self._lock:
+            resources = self._resources
+            if self._closed or resources is None:
+                self._raise_revoked()
+            resource = resources[geometry_id]
+        try:
+            payload = self._raw.read_resource(
+                resource,
+                span[0],
+                span[1],
+                generation=self._generation,
+            )
+        except _RawPlanningResourceError as error:
+            public = _resource_error(error, descriptor.run_id, self._generation)
+            _scrub(error)
+            raise public from None
+        if type(payload) is not bytes or len(payload) != span[1]:
+            raise SceneGeometryError(
+                SceneGeometryErrorCode.GEOMETRY_HASH_MISMATCH,
+                "geometry resource read returned an invalid span",
+                run_id=descriptor.run_id,
+                generation=self._generation,
+            ) from None
+        with self._lock:
+            if self._closed:
+                self._raise_revoked()
+        return payload
+
+    def read_many(
+        self,
+        requests: tuple[GeometryResourceReadRequest, ...],
+        *,
+        max_total_bytes: int = GEOMETRY_RESOURCE_BATCH_READ_LIMIT_BYTES,
+    ) -> tuple[GeometryResourceReadResult, ...]:
+        if type(requests) is not tuple or not requests or len(requests) > _GEOMETRY_BATCH_READ_REQUEST_LIMIT:
+            raise TypeError("geometry resource reads must be a non-empty bounded exact tuple")
+        if type(max_total_bytes) is not int:
+            raise TypeError("max_total_bytes must be an exact integer")
+        if not 1 <= max_total_bytes <= GEOMETRY_RESOURCE_BATCH_READ_LIMIT_BYTES:
+            raise ValueError("max_total_bytes must be within the 64 MiB batch limit")
+
+        with self._lock:
+            resources = self._resources
+            if self._closed or resources is None:
+                self._raise_revoked()
+            compiled = self._last_read
+            if compiled is not None and compiled.requests is requests:
+                if compiled.logical_bytes > max_total_bytes:
+                    raise ValueError("geometry resource batch read exceeds max_total_bytes")
+                cached_results = self._last_results
+                if cached_results is not None:
+                    return cached_results
+            else:
+                prepared: list[tuple[GeometryResourceReadRequest, tuple[int, int]]] = []
+                raw_spans: list[_RawPlanningResourceSpan] = []
+                logical_bytes = 0
+                for request in requests:
+                    if type(request) is not GeometryResourceReadRequest:
+                        raise TypeError("geometry resource reads must contain exact request values")
+                    descriptor = self._descriptor_by_id.get(request.geometry_id)
+                    if descriptor is None:
+                        raise SceneGeometryError(
+                            SceneGeometryErrorCode.GEOMETRY_NOT_FOUND,
+                            "geometry resource is absent from this batch",
+                            run_id=self._descriptors[0].run_id if self._descriptors else None,
+                            generation=self._generation or None,
+                        ) from None
+                    span = descriptor.read_span(request.offset, request.length)
+                    logical_bytes += span[1]
+                    if logical_bytes > max_total_bytes:
+                        raise ValueError("geometry resource batch read exceeds max_total_bytes")
+                    prepared.append((request, span))
+                    raw_spans.append(
+                        _RawPlanningResourceSpan(resources[request.geometry_id], span[0], span[1])
+                    )
+                compiled = _CompiledGeometryBatchRead(
+                    requests,
+                    tuple(prepared),
+                    tuple(raw_spans),
+                    logical_bytes,
+                )
+                # One identity-keyed plan is deliberately enough: it makes
+                # the common repeated planner read O(1), retains the exact raw
+                # spans tuple, and bounds metadata/payload retention to one
+                # public request (at most the public 64 MiB limit).
+                self._last_read = compiled
+                self._last_results = None
+        try:
+            payloads = self._raw.read_resources(
+                compiled.raw_spans,
+                generation=self._generation,
+            )
+        except _RawPlanningResourceError as error:
+            descriptor = self._descriptors[0] if self._descriptors else None
+            public = _resource_error(
+                error,
+                descriptor.run_id if descriptor is not None else self._raw.run_id,
+                self._generation,
+            )
+            _scrub(error)
+            raise public from None
+        if (
+            type(payloads) is not tuple
+            or len(payloads) != len(compiled.prepared)
+            or any(
+                type(payload) is not bytes or len(payload) != span[1]
+                for (_, span), payload in zip(compiled.prepared, payloads, strict=True)
+            )
+        ):
+            raise SceneGeometryError(
+                SceneGeometryErrorCode.GEOMETRY_HASH_MISMATCH,
+                "geometry resource batch read returned invalid spans",
+                run_id=self._descriptors[0].run_id if self._descriptors else None,
+                generation=self._generation or None,
+            ) from None
+        results = tuple(
+            GeometryResourceReadResult(request, payload)
+            for (request, _), payload in zip(compiled.prepared, payloads, strict=True)
+        )
+        with self._lock:
+            if self._closed:
+                self._raise_revoked()
+            if (
+                self._last_read is compiled
+                and compiled.logical_bytes <= self._result_cache_limit_bytes
+            ):
+                self._last_results = results
+        return results
+
+    def revoke(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            resources = self._resources
+            self._resources = None
+            self._last_read = None
+            self._last_results = None
+        if resources is None:
+            return
+        close_many = getattr(self._raw, "close_resources", None)
+        if callable(close_many):
+            try:
+                close_many(tuple(resources.values()), generation=self._generation)
+            except BaseException as error:
+                _scrub(error)
+            return
+        for resource in resources.values():
+            try:
+                self._raw.close_resource(resource, generation=self._generation)
+            except BaseException as error:
+                _scrub(error)
+
+    def _raise_revoked(self) -> None:
+        run_id = self._descriptors[0].run_id if self._descriptors else None
+        raise SceneGeometryError(
+            SceneGeometryErrorCode.RESOURCE_LEASE_REVOKED,
+            "geometry resource batch is closed or revoked",
+            run_id=run_id,
+            generation=self._generation or None,
+        ) from None
+
+
+class _ProviderGeometryResourceBatch:
+    """One closeable alias over provider-owned shared batch content."""
+
+    __slots__ = ("_closed", "_discard", "_lock", "_owns_shared", "_shared")
+
+    def __init__(
+        self,
+        shared: _SharedGeometryResourceBatch,
+        *,
+        owns_shared: bool,
+        discard: Any,
+    ) -> None:
+        self._shared = shared
+        self._owns_shared = owns_shared
+        self._discard = discard
+        self._lock = threading.Lock()
+        self._closed = False
+
+    @property
+    @_contain_public_planning_errors
+    def descriptors(self) -> tuple[GeometryResourceLeaseDescriptor, ...]:
+        with self._lock:
+            if self._closed:
+                self._raise_revoked()
+        return self._shared.descriptors
+
+    @property
+    def closed(self) -> bool:
+        with self._lock:
+            return self._closed or self._shared.closed
+
+    @_contain_public_planning_errors
+    def read(self, geometry_id: str, offset: int = 0, length: int | None = None) -> bytes:
+        with self._lock:
+            if self._closed:
+                self._raise_revoked()
+        return self._shared.read(geometry_id, offset, length)
+
+    @_contain_public_planning_errors
+    def read_many(
+        self,
+        requests: tuple[GeometryResourceReadRequest, ...],
+        *,
+        max_total_bytes: int = GEOMETRY_RESOURCE_BATCH_READ_LIMIT_BYTES,
+    ) -> tuple[GeometryResourceReadResult, ...]:
+        with self._lock:
+            if self._closed:
+                self._raise_revoked()
+        return self._shared.read_many(requests, max_total_bytes=max_total_bytes)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            owns_shared = self._owns_shared
+        if owns_shared:
+            self._discard(self._shared)
+
+    def _raise_revoked(self) -> None:
+        descriptors = self._shared.descriptors
+        raise SceneGeometryError(
+            SceneGeometryErrorCode.RESOURCE_LEASE_REVOKED,
+            "geometry resource batch alias is closed",
+            run_id=descriptors[0].run_id if descriptors else None,
+            generation=descriptors[0].generation if descriptors else None,
+        ) from None
+
+
 class ApplicationPlanningReadProvider:
     """Map one demanded raw root on a dedicated non-authority worker."""
 
     __slots__ = (
+        "_batch_lock",
+        "_capture_update",
         "_closed",
         "_condition",
         "_current",
+        "_dynamic",
         "_failure",
+        "_geometry_batch_cache",
+        "_geometry_batch_cache_handle_count",
+        "_geometry_batch_contents",
+        "_geometry_batch_selections",
+        "_geometry_capabilities",
+        "_geometry_query_entities",
         "_history",
         "_plan",
         "_planning_frame_intents",
         "_raw",
         "_resources",
+        "_subscribe_updates",
         "_subscription",
         "_subscriptions",
         "_thread",
+        "_validated_resource_bindings",
     )
 
     def __init__(self, plan: ExecutionPlan, raw_root: _RawRoot) -> None:
@@ -484,10 +1783,44 @@ class ApplicationPlanningReadProvider:
         self._plan = plan
         self._planning_frame_intents = _locked_planning_frame_intents(plan)
         self._raw = raw_root
+        capture_update = getattr(raw_root, "capture_update", None)
+        self._capture_update = capture_update if callable(capture_update) else None
+        subscribe_updates = getattr(raw_root, "subscribe_updates", None)
+        self._subscribe_updates = subscribe_updates if callable(subscribe_updates) else None
+        self._batch_lock = threading.Lock()
         self._condition = threading.Condition()
-        self._current: _MappedPlanningComposite | None = None
-        self._history: deque[_MappedPlanningComposite] = deque(maxlen=_MAPPER_HISTORY_CAPACITY)
+        self._current: _MappedPlanningComposite | _PatchedPlanningComposite | None = None
+        self._dynamic: _MappedDynamicStore | None = None
+        self._history: deque[_MappedPlanningComposite | _PatchedPlanningComposite] = deque(
+            maxlen=_MAPPER_HISTORY_CAPACITY
+        )
         self._failure: RuntimeError | None = None
+        supported = tuple(
+            item for item in sorted(GeometryRepresentation, key=str) if item is not GeometryRepresentation.HEIGHTFIELD
+        )
+        self._geometry_capabilities = GeometryCapabilities(
+            representations=supported,
+            storage_kinds=(GeometryStorageKind.INLINE, GeometryStorageKind.PROVIDER_STREAM),
+            content_profiles=tuple(
+                item
+                for item in sorted(GeometryContentProfile, key=str)
+                if item is not GeometryContentProfile.HEIGHTFIELD_DENSE_RAW_LE_V1
+            ),
+            max_catalog_entries=100_000,
+            max_subscription_capacity=_PUBLIC_SUBSCRIPTION_CAPACITY_MAX,
+            max_resource_bytes=GEOMETRY_RESOURCE_DECODED_LIMIT_BYTES,
+            max_decoded_resource_bytes=GEOMETRY_RESOURCE_DECODED_LIMIT_BYTES,
+            supports_structural_deltas=True,
+            supports_transform_deltas=True,
+        )
+        self._geometry_batch_cache: dict[tuple[object, ...], _SharedGeometryResourceBatch] = {}
+        self._geometry_batch_cache_handle_count = 0
+        self._geometry_batch_contents: set[_SharedGeometryResourceBatch] = set()
+        self._geometry_batch_selections: dict[
+            tuple[object, ...], _CompiledGeometryBatchSelection
+        ] = {}
+        self._geometry_query_entities: dict[GeometryQuery, frozenset[str]] = {}
+        self._validated_resource_bindings: set[tuple[object, ...]] = set()
         self._subscription: _RawSubscription | None = None
         self._subscriptions: set[_MappedSubscription[Any]] = set()
         self._resources: set[_ProviderStreamGeometryResource] = set()
@@ -519,26 +1852,9 @@ class ApplicationPlanningReadProvider:
 
     @property
     def geometry_capabilities(self) -> GeometryCapabilities:
-        supported = tuple(
-            item for item in sorted(GeometryRepresentation, key=str) if item is not GeometryRepresentation.HEIGHTFIELD
-        )
-        return GeometryCapabilities(
-            representations=supported,
-            storage_kinds=(GeometryStorageKind.INLINE, GeometryStorageKind.PROVIDER_STREAM),
-            content_profiles=tuple(
-                item
-                for item in sorted(GeometryContentProfile, key=str)
-                if item is not GeometryContentProfile.HEIGHTFIELD_DENSE_RAW_LE_V1
-            ),
-            max_catalog_entries=100_000,
-            max_subscription_capacity=_PUBLIC_SUBSCRIPTION_CAPACITY_MAX,
-            max_resource_bytes=GEOMETRY_RESOURCE_DECODED_LIMIT_BYTES,
-            max_decoded_resource_bytes=GEOMETRY_RESOURCE_DECODED_LIMIT_BYTES,
-            supports_structural_deltas=True,
-            supports_transform_deltas=True,
-        )
+        return self._geometry_capabilities
 
-    def capture_composite(self) -> _MappedPlanningComposite:
+    def capture_composite(self) -> _MappedPlanningComposite | _PatchedPlanningComposite:
         """Refresh and return one immutable publication for coherent capture.
 
         Refresh is demand-only and executes through the raw authority mailbox.
@@ -551,6 +1867,8 @@ class ApplicationPlanningReadProvider:
     @_contain_public_planning_errors
     def scene_catalog(self, query: SceneQuery | None = None) -> SceneCatalogSnapshot:
         current = self._refresh_current("scene")
+        if query is None:
+            return current.scene_catalog
         return _filter_scene(current.scene_catalog, current.scene_state, query)[0]
 
     @_contain_public_planning_errors
@@ -572,7 +1890,7 @@ class ApplicationPlanningReadProvider:
         generation: int | None = None,
     ) -> TransformStamped:
         current = self._refresh_current("frame")
-        current_generation = current.scene_state.generation
+        current_generation = _composite_generation(current)
         if generation is not None and generation != current_generation:
             raise FrameQueryError(
                 FrameQueryErrorCode.STALE_GENERATION,
@@ -580,39 +1898,43 @@ class ApplicationPlanningReadProvider:
                 run_id=self.run_id,
                 generation=current_generation,
             ) from None
-        poses = current.frame_world_poses
-        if target_frame not in poses or source_frame not in poses:
+        target_pose = _composite_frame_world_pose(current, target_frame)
+        source_pose = _composite_frame_world_pose(current, source_frame)
+        if target_pose is None or source_pose is None:
             raise FrameQueryError(
                 FrameQueryErrorCode.FRAME_NOT_FOUND,
                 "requested frame is absent from the current catalog",
                 run_id=self.run_id,
                 generation=current_generation,
             ) from None
-        envelope = current.frame_transforms[0]
         return TransformStamped(
-            run_id=envelope.run_id,
-            generation=envelope.generation,
-            sim_tick=envelope.sim_tick,
-            sim_time_s=envelope.sim_time_s,
-            sequence=envelope.sequence,
-            captured_monotonic_ns=envelope.captured_monotonic_ns,
-            world_revision=envelope.world_revision,
-            catalog_revision=envelope.catalog_revision,
-            catalog_content_sha256=envelope.catalog_content_sha256,
-            transform_revision=envelope.transform_revision,
+            run_id=current.scene_catalog.run_id,
+            generation=current_generation,
+            sim_tick=_composite_sim_tick(current),
+            sim_time_s=_composite_sim_time_s(current),
+            sequence=_composite_sequence(current),
+            captured_monotonic_ns=_composite_captured_monotonic_ns(current),
+            world_revision=_composite_world_revision(current),
+            catalog_revision=current.frame_catalog.catalog_revision,
+            catalog_content_sha256=current.frame_catalog.content_sha256,
+            transform_revision=_composite_transform_revision(current),
             target_frame=target_frame,
             source_frame=source_frame,
-            target_T_source=_relative_pose(poses[target_frame], poses[source_frame], target_frame),
+            target_T_source=_relative_pose(target_pose, source_pose, target_frame),
         )
 
     @_contain_public_planning_errors
     def geometry_catalog(self, query: GeometryQuery | None = None) -> GeometryCatalogSnapshot:
         current = self._refresh_current("geometry")
+        if query is None:
+            return current.geometry_catalog
         return _filter_geometry(current, query)[0]
 
     @_contain_public_planning_errors
     def geometry_transforms(self, query: GeometryQuery | None = None) -> GeometryTransformSnapshot:
         current = self._refresh_current("geometry")
+        if query is None:
+            return current.geometry_transforms
         return _filter_geometry(current, query)[1]
 
     @_contain_public_planning_errors
@@ -627,6 +1949,7 @@ class ApplicationPlanningReadProvider:
             "scene",
             capacity,
             lambda previous, current: _scene_delta(previous, current, query),
+            use_direct_change=query is None,
         )
 
     @_contain_public_planning_errors
@@ -641,6 +1964,7 @@ class ApplicationPlanningReadProvider:
             "frame",
             capacity,
             lambda previous, current: _frame_delta(previous, current, query),
+            use_direct_change=query is None,
         )
 
     @_contain_public_planning_errors
@@ -655,6 +1979,7 @@ class ApplicationPlanningReadProvider:
             "geometry",
             capacity,
             lambda previous, current: _geometry_delta(previous, current, query),
+            use_direct_change=query is None,
         )
 
     @_contain_public_planning_errors_async
@@ -673,6 +1998,22 @@ class ApplicationPlanningReadProvider:
             query,
         )
 
+    @_contain_public_planning_errors_async
+    async def resolve_geometry_many(
+        self,
+        geometry_ids: tuple[str, ...] | None = None,
+        query: GeometryQuery | None = None,
+    ) -> _ProviderGeometryResourceBatch:
+        if query is not None and type(query) is not GeometryQuery:
+            raise TypeError("geometry query must be an exact GeometryQuery or None")
+        if geometry_ids is not None and type(geometry_ids) is not tuple:
+            raise TypeError("geometry_ids must be an exact tuple or None")
+        return await asyncio.to_thread(
+            self._resolve_geometry_many_sync,
+            geometry_ids,
+            query,
+        )
+
     def synchronize_generation(self, generation: int, timeout: float | None = None) -> None:
         if type(generation) is not int or generation <= 0:
             raise TypeError("planning generation must be a positive exact integer")
@@ -682,13 +2023,16 @@ class ApplicationPlanningReadProvider:
         except BaseException as error:
             _scrub(error)
             raise RuntimeError("planning mapper generation synchronization failed") from None
+        with self._condition:
+            previous = self._current
         mapped = _map_planning_snapshot(
             publication,
             self._plan,
             self._planning_frame_intents,
+            previous=previous,
         )
-        current = self._install_mapped(mapped)
-        if current.scene_state.generation != generation:
+        current = self._install_mapped(mapped, dynamic=_dynamic_store_from_mapped(mapped))
+        if _composite_generation(current) != generation:
             raise RuntimeError("planning mapper advanced beyond the requested generation") from None
 
     def close(self) -> None:
@@ -706,6 +2050,7 @@ class ApplicationPlanningReadProvider:
             scoped.close()
         for resource in resources:
             resource.close()
+        self._revoke_geometry_batches_except(None)
         if subscription is not None:
             try:
                 subscription.close()
@@ -715,6 +2060,9 @@ class ApplicationPlanningReadProvider:
             self._thread.join(timeout=5.0)
         with self._condition:
             self._current = None
+            self._dynamic = None
+            self._geometry_query_entities.clear()
+            self._validated_resource_bindings.clear()
             self._history.clear()
 
     def _new_subscription(
@@ -722,6 +2070,8 @@ class ApplicationPlanningReadProvider:
         service: str,
         capacity: int,
         make_delta: Any,
+        *,
+        use_direct_change: bool = False,
     ) -> _MappedSubscription[Any]:
         _subscription_capacity(capacity)
         current = self._refresh_current(service)
@@ -731,6 +2081,7 @@ class ApplicationPlanningReadProvider:
             initial=current,
             make_delta=make_delta,
             discard=self._discard_subscription,
+            use_direct_change=use_direct_change,
         )
         with self._condition:
             unavailable = self._closed or self._failure is not None or self._current is None
@@ -743,6 +2094,7 @@ class ApplicationPlanningReadProvider:
                     initial=current,
                     make_delta=make_delta,
                     discard=self._discard_subscription,
+                    use_direct_change=use_direct_change,
                 )
             if not unavailable:
                 self._subscriptions.add(subscription)
@@ -783,6 +2135,294 @@ class ApplicationPlanningReadProvider:
         with self._condition:
             self._resources.discard(resource)
 
+    def _discard_batch_content(self, shared: _SharedGeometryResourceBatch) -> None:
+        with self._batch_lock:
+            self._geometry_batch_contents.discard(shared)
+        shared.revoke()
+
+    def _revoke_geometry_batches_except(
+        self,
+        current: _MappedPlanningComposite | None,
+    ) -> None:
+        retained_stamp = (
+            None
+            if current is None
+            else (
+                current.geometry_catalog.generation,
+                current.geometry_catalog.catalog_revision,
+                current.geometry_catalog.geometry_revision,
+                current.geometry_catalog.content_sha256,
+            )
+        )
+        with self._batch_lock:
+            stale = tuple(
+                shared
+                for shared in self._geometry_batch_contents
+                if retained_stamp is None or shared.static_stamp != retained_stamp
+            )
+            for shared in stale:
+                self._geometry_batch_contents.discard(shared)
+            self._geometry_batch_cache = {
+                key: shared
+                for key, shared in self._geometry_batch_cache.items()
+                if retained_stamp is not None and shared.static_stamp == retained_stamp
+            }
+            self._geometry_batch_cache_handle_count = sum(
+                len(shared.descriptors) for shared in self._geometry_batch_cache.values()
+            )
+            self._geometry_batch_selections = {
+                key: selection
+                for key, selection in self._geometry_batch_selections.items()
+                if retained_stamp is not None and key[:4] == retained_stamp
+            }
+        for shared in stale:
+            shared.revoke()
+
+    def _resolve_geometry_many_sync(
+        self,
+        geometry_ids: tuple[str, ...] | None,
+        query: GeometryQuery | None,
+    ) -> _ProviderGeometryResourceBatch:
+        current = self._refresh_current("geometry")
+        with self._batch_lock:
+            selection = self._compile_geometry_batch_selection(current, geometry_ids, query)
+            batch_key = (
+                current.geometry_catalog.generation,
+                current.geometry_catalog.catalog_revision,
+                current.geometry_catalog.geometry_revision,
+                current.geometry_catalog.content_sha256,
+                *selection.cache_key,
+            )
+            shared = self._geometry_batch_cache.get(batch_key)
+            if shared is not None and not shared.closed:
+                return _ProviderGeometryResourceBatch(
+                    shared,
+                    owns_shared=False,
+                    discard=self._discard_batch_content,
+                )
+
+            canonical_all = selection.cache_key == ("all",)
+            shared = self._open_geometry_batch(
+                current,
+                selection.geometry_ids,
+                result_cache_limit_bytes=(
+                    _CANONICAL_GEOMETRY_BATCH_RESULT_CACHE_LIMIT_BYTES
+                    if canonical_all
+                    else _GEOMETRY_BATCH_RESULT_CACHE_LIMIT_BYTES
+                ),
+            )
+            with self._condition:
+                latest = self._current
+                valid = (
+                    not self._closed
+                    and self._failure is None
+                    and latest is not None
+                    and latest.geometry_catalog is current.geometry_catalog
+                )
+            if not valid:
+                shared.revoke()
+                raise SceneGeometryError(
+                    SceneGeometryErrorCode.PLANNING_INPUT_STALE,
+                    "geometry catalog changed while the resource batch was resolved",
+                    run_id=self.run_id,
+                    generation=_composite_generation(current),
+                ) from None
+
+            explicit_subset = bool(selection.cache_key and selection.cache_key[0] == "explicit")
+            cacheable = bool(
+                not explicit_subset
+                and (
+                    canonical_all
+                    or (
+                        len(self._geometry_batch_cache) < _GEOMETRY_BATCH_CACHE_CAPACITY
+                        and self._geometry_batch_cache_handle_count + len(selection.geometry_ids)
+                        <= _GEOMETRY_BATCH_CACHE_HANDLE_CAPACITY
+                    )
+                )
+            )
+            self._geometry_batch_contents.add(shared)
+            if cacheable:
+                self._geometry_batch_cache[batch_key] = shared
+                self._geometry_batch_cache_handle_count += len(selection.geometry_ids)
+            return _ProviderGeometryResourceBatch(
+                shared,
+                owns_shared=not cacheable,
+                discard=self._discard_batch_content,
+            )
+
+    def _compile_geometry_batch_selection(
+        self,
+        current: _MappedPlanningComposite,
+        geometry_ids: tuple[str, ...] | None,
+        query: GeometryQuery | None,
+    ) -> _CompiledGeometryBatchSelection:
+        static_stamp: tuple[object, ...] = (
+            current.geometry_catalog.generation,
+            current.geometry_catalog.catalog_revision,
+            current.geometry_catalog.geometry_revision,
+            current.geometry_catalog.content_sha256,
+        )
+        if geometry_ids is None and query is None:
+            return _CompiledGeometryBatchSelection(
+                current.resource_geometry_ids,
+                ("all",),
+            )
+        if geometry_ids is None:
+            assert query is not None
+            selection_key = (*static_stamp, "query", query)
+            cached = self._geometry_batch_selections.get(selection_key)
+            if cached is not None:
+                return cached
+            query_entities = self._compiled_geometry_query_entities(query)
+            selected = tuple(
+                entry.geometry_id
+                for entry in current.geometry_catalog.entries
+                if entry.resource_id is not None
+                and _geometry_entry_matches_query(current, entry, query, query_entities)
+            )
+            compiled = _CompiledGeometryBatchSelection(selected, ("query", query))
+            if len(self._geometry_batch_selections) >= _COMPILED_GEOMETRY_QUERY_CAPACITY:
+                self._geometry_batch_selections.clear()
+            self._geometry_batch_selections[selection_key] = compiled
+            return compiled
+
+        if any(type(item) is not str or not item for item in geometry_ids):
+            raise TypeError("geometry_ids must contain exact non-empty strings")
+        if len(set(geometry_ids)) != len(geometry_ids):
+            raise ValueError("geometry_ids must be unique")
+        query_entities = self._compiled_geometry_query_entities(query)
+        for geometry_id in geometry_ids:
+            entry = current.geometry_by_id.get(geometry_id)
+            if (
+                entry is None
+                or entry.resource_id is None
+                or not _geometry_entry_matches_query(current, entry, query, query_entities)
+            ):
+                raise SceneGeometryError(
+                    SceneGeometryErrorCode.GEOMETRY_NOT_FOUND,
+                    "requested geometry is absent from the scoped resource catalog",
+                    run_id=self.run_id,
+                    generation=_composite_generation(current),
+                ) from None
+        return _CompiledGeometryBatchSelection(geometry_ids, ("explicit", geometry_ids))
+
+    def _open_geometry_batch(
+        self,
+        current: _MappedPlanningComposite,
+        geometry_ids: tuple[str, ...],
+        *,
+        result_cache_limit_bytes: int,
+    ) -> _SharedGeometryResourceBatch:
+        api: Any = import_module("unirobosim.api")
+        opened: dict[str, _RawPlanningResource] = {}
+        descriptors: list[GeometryResourceLeaseDescriptor] = []
+        completed = False
+        opened_with_batch_port = False
+        batch_resources: tuple[_RawPlanningResource, ...] = ()
+        generation = _composite_generation(current)
+        try:
+            requests = tuple(
+                _RawPlanningResourceRequest(
+                    geometry_id,
+                    api.PlanningGeometryRepresentation(
+                        current.geometry_by_id[geometry_id].representation.value
+                    ),
+                    cast(str, current.geometry_by_id[geometry_id].sha256),
+                )
+                for geometry_id in geometry_ids
+            )
+            open_many = getattr(self._raw, "open_resources", None)
+            if callable(open_many):
+                raw_batch = open_many(
+                    requests,
+                    generation=generation,
+                    catalog_revision=current.geometry_catalog.catalog_revision,
+                )
+                if type(raw_batch) is not _RawPlanningResourceBatch:
+                    raise RuntimeError("raw planning resource batch has an invalid type")
+                opened_with_batch_port = True
+                batch_resources = raw_batch.resources
+                if (
+                    raw_batch.generation != generation
+                    or raw_batch.catalog_revision != current.geometry_catalog.catalog_revision
+                    or raw_batch.catalog_content_sha256 != current.raw_catalog_content_sha256
+                    or raw_batch.geometry_revision != current.geometry_catalog.geometry_revision
+                    or len(batch_resources) != len(geometry_ids)
+                ):
+                    raise RuntimeError("raw planning resource batch closure failed")
+                for geometry_id, raw_resource in zip(
+                    geometry_ids,
+                    batch_resources,
+                    strict=True,
+                ):
+                    opened[geometry_id] = raw_resource
+            else:
+                # Compatibility only for pre-batch private test doubles.  The
+                # production UniRoboSim raw root always exposes open_resources.
+                for request in requests:
+                    opened[request.geometry_id] = self._raw.open_resource(
+                        request.geometry_id,
+                        request.representation,
+                        generation=generation,
+                        catalog_revision=current.geometry_catalog.catalog_revision,
+                        sha256=request.sha256,
+                    )
+
+            for geometry_id in geometry_ids:
+                raw_resource = opened[geometry_id]
+                descriptor = _map_resource_descriptor(raw_resource, current.geometry_catalog)
+                self._validate_resource_binding_once(current.geometry_catalog, descriptor)
+                descriptors.append(descriptor)
+            shared = _SharedGeometryResourceBatch(
+                descriptors=tuple(descriptors),
+                raw=self._raw,
+                resources=MappingProxyType(dict(opened)),
+                static_stamp=(
+                    current.geometry_catalog.generation,
+                    current.geometry_catalog.catalog_revision,
+                    current.geometry_catalog.geometry_revision,
+                    current.geometry_catalog.content_sha256,
+                ),
+                result_cache_limit_bytes=result_cache_limit_bytes,
+            )
+            completed = True
+            return shared
+        except SceneGeometryError:
+            raise
+        except _RawPlanningResourceError as error:
+            public = _resource_error(error, self.run_id, generation)
+            _scrub(error)
+            raise public from None
+        except BaseException as error:
+            _scrub(error)
+            raise SceneGeometryError(
+                SceneGeometryErrorCode.REPRESENTATION_UNAVAILABLE,
+                "geometry resource batch metadata cannot be represented by the public contract",
+                run_id=self.run_id,
+                generation=generation,
+            ) from None
+        finally:
+            if not completed:
+                resources = batch_resources if opened_with_batch_port else tuple(opened.values())
+                close_many = getattr(self._raw, "close_resources", None)
+                if opened_with_batch_port and callable(close_many):
+                    try:
+                        close_many(
+                            resources,
+                            generation=generation,
+                        )
+                    except BaseException as error:
+                        _scrub(error)
+                else:
+                    for resource in resources:
+                        try:
+                            self._raw.close_resource(
+                                resource,
+                                generation=generation,
+                            )
+                        except BaseException as error:
+                            _scrub(error)
+
     def _resolve_geometry_sync(
         self,
         geometry_id: str,
@@ -810,21 +2450,22 @@ class ApplicationPlanningReadProvider:
             raise TypeError("geometry representation must be an exact enum, string, or None")
 
         current = self._refresh_current("geometry")
-        scoped_catalog, _ = _filter_geometry(current, query)
-        entry = next((item for item in scoped_catalog.entries if item.geometry_id == geometry_id), None)
-        if entry is None:
+        generation = _composite_generation(current)
+        entry = current.geometry_by_id.get(geometry_id)
+        query_entities = self._compiled_geometry_query_entities(query)
+        if entry is None or not _geometry_entry_matches_query(current, entry, query, query_entities):
             raise SceneGeometryError(
                 SceneGeometryErrorCode.GEOMETRY_NOT_FOUND,
                 "requested geometry is absent from the scoped catalog",
                 run_id=self.run_id,
-                generation=current.scene_state.generation,
+                generation=generation,
             ) from None
         if requested is not None and requested is not entry.representation:
             raise SceneGeometryError(
                 SceneGeometryErrorCode.REPRESENTATION_UNAVAILABLE,
                 "requested geometry representation differs from the catalog",
                 run_id=self.run_id,
-                generation=current.scene_state.generation,
+                generation=generation,
             ) from None
         if (
             entry.resource_id is None
@@ -837,7 +2478,7 @@ class ApplicationPlanningReadProvider:
                 SceneGeometryErrorCode.REPRESENTATION_UNAVAILABLE,
                 "requested geometry has no supported provider-stream resource",
                 run_id=self.run_id,
-                generation=current.scene_state.generation,
+                generation=generation,
             ) from None
 
         api: Any = import_module("unirobosim.api")
@@ -847,39 +2488,12 @@ class ApplicationPlanningReadProvider:
             raw_resource = self._raw.open_resource(
                 geometry_id,
                 raw_representation,
-                generation=current.scene_state.generation,
+                generation=generation,
                 catalog_revision=current.geometry_catalog.catalog_revision,
                 sha256=entry.sha256,
             )
-            descriptor = _map_resource_descriptor(raw_resource, scoped_catalog)
-            validate_geometry_resource_binding(scoped_catalog, descriptor, self.geometry_capabilities)
-
-            digest = hashlib.sha256()
-            offset = 0
-            while offset < descriptor.byte_size:
-                length = min(GEOMETRY_RESOURCE_READ_LIMIT_BYTES, descriptor.byte_size - offset)
-                block = self._raw.read_resource(
-                    raw_resource,
-                    offset,
-                    length,
-                    generation=descriptor.generation,
-                )
-                if type(block) is not bytes or len(block) != length:
-                    raise SceneGeometryError(
-                        SceneGeometryErrorCode.GEOMETRY_HASH_MISMATCH,
-                        "geometry resource digest verification returned an invalid span",
-                        run_id=self.run_id,
-                        generation=descriptor.generation,
-                    ) from None
-                digest.update(block)
-                offset += length
-            if digest.hexdigest() != descriptor.sha256:
-                raise SceneGeometryError(
-                    SceneGeometryErrorCode.GEOMETRY_HASH_MISMATCH,
-                    "geometry resource bytes do not match the catalog digest",
-                    run_id=self.run_id,
-                    generation=descriptor.generation,
-                ) from None
+            descriptor = _map_resource_descriptor(raw_resource, current.geometry_catalog)
+            self._validate_resource_binding_once(current.geometry_catalog, descriptor)
 
             resource = _ProviderStreamGeometryResource(
                 descriptor=descriptor,
@@ -916,7 +2530,7 @@ class ApplicationPlanningReadProvider:
         except SceneGeometryError:
             raise
         except _RawPlanningResourceError as error:
-            public = _resource_error(error, self.run_id, current.scene_state.generation)
+            public = _resource_error(error, self.run_id, generation)
             _scrub(error)
             raise public from None
         except BaseException as error:
@@ -925,17 +2539,59 @@ class ApplicationPlanningReadProvider:
                 SceneGeometryErrorCode.REPRESENTATION_UNAVAILABLE,
                 "geometry resource metadata cannot be represented by the public contract",
                 run_id=self.run_id,
-                generation=current.scene_state.generation,
+                generation=generation,
             ) from None
         finally:
             if raw_resource is not None:
                 try:
                     self._raw.close_resource(
                         raw_resource,
-                        generation=current.scene_state.generation,
+                        generation=generation,
                     )
                 except BaseException as error:
                     _scrub(error)
+
+    def _compiled_geometry_query_entities(
+        self,
+        query: GeometryQuery | None,
+    ) -> frozenset[str] | None:
+        if query is None or not query.entity_ids:
+            return None
+        with self._condition:
+            cached = self._geometry_query_entities.get(query)
+            if cached is not None:
+                return cached
+            if len(self._geometry_query_entities) >= _COMPILED_GEOMETRY_QUERY_CAPACITY:
+                self._geometry_query_entities.clear()
+            compiled = frozenset(query.entity_ids)
+            self._geometry_query_entities[query] = compiled
+            return compiled
+
+    def _validate_resource_binding_once(
+        self,
+        catalog: GeometryCatalogSnapshot,
+        descriptor: GeometryResourceLeaseDescriptor,
+    ) -> None:
+        proof = (
+            catalog.generation,
+            catalog.catalog_revision,
+            catalog.geometry_revision,
+            catalog.content_sha256,
+            descriptor.geometry_id,
+            descriptor.representation,
+            descriptor.format,
+            descriptor.byte_size,
+            descriptor.sha256,
+            descriptor.schema,
+        )
+        with self._condition:
+            if proof in self._validated_resource_bindings:
+                return
+        validate_geometry_resource_binding(catalog, descriptor, self.geometry_capabilities)
+        with self._condition:
+            if len(self._validated_resource_bindings) >= _RESOURCE_BINDING_PROOF_CAPACITY:
+                self._validated_resource_bindings.clear()
+            self._validated_resource_bindings.add(proof)
 
     def _prime(self) -> None:
         try:
@@ -945,7 +2601,7 @@ class ApplicationPlanningReadProvider:
                 self._plan,
                 self._planning_frame_intents,
             )
-            self._install_mapped(mapped)
+            self._install_mapped(mapped, dynamic=_dynamic_store_from_mapped(mapped))
         except BaseException as error:
             _scrub(error)
             self.close()
@@ -960,7 +2616,12 @@ class ApplicationPlanningReadProvider:
                     return
             subscription: _RawSubscription | None = None
             try:
-                subscription = self._raw.subscribe(capacity=_MAPPER_SUBSCRIPTION_CAPACITY)
+                subscribe = self._subscribe_updates
+                subscription = (
+                    subscribe(capacity=_MAPPER_SUBSCRIPTION_CAPACITY)
+                    if subscribe is not None
+                    else self._raw.subscribe(capacity=_MAPPER_SUBSCRIPTION_CAPACITY)
+                )
                 with self._condition:
                     if self._closed:
                         subscription.close()
@@ -979,17 +2640,55 @@ class ApplicationPlanningReadProvider:
                         continue
                     except _RawPlanningSubscriptionClosedError:
                         break
-                    if type(update) is not _RawPlanningUpdate:
-                        raise RuntimeError("raw planning subscription returned an invalid update")
-                    if update.resync_required or update.terminal or update.publication is None:
+                    with self._condition:
+                        previous = self._current
+                    if previous is None:
                         self._invalidate_for_resync()
                         break
-                    mapped = _map_planning_snapshot(
-                        update.publication,
-                        self._plan,
-                        self._planning_frame_intents,
-                    )
-                    self._install_mapped(mapped)
+                    if type(update) is _RawPlanningUpdate:
+                        if update.resync_required or update.terminal or update.publication is None:
+                            self._invalidate_for_resync()
+                            break
+                        mapped = _map_planning_snapshot(
+                            update.publication,
+                            self._plan,
+                            self._planning_frame_intents,
+                            previous=cast(_MappedPlanningComposite, previous),
+                        )
+                        self._install_mapped(mapped, dynamic=_dynamic_store_from_mapped(mapped))
+                        continue
+                    if _changed_update_kind(update) == "resync":
+                        if type(update) is _RawPlanningChangedUpdate and update.native_change_only is not True:
+                            self._capture_update = None
+                            self._subscribe_updates = None
+                            publication = self._raw.capture()
+                            mapped = _map_planning_snapshot(
+                                publication,
+                                self._plan,
+                                self._planning_frame_intents,
+                                previous=cast(_MappedPlanningComposite, previous),
+                            )
+                            self._install_mapped(mapped, dynamic=_dynamic_store_from_mapped(mapped))
+                            break
+                        self._invalidate_for_resync()
+                        break
+                    if self._consume_changed_update(update, previous) is None:
+                        legacy_changed_update = (
+                            type(update) is _RawPlanningChangedUpdate and update.native_change_only is not True
+                        )
+                        if legacy_changed_update:
+                            self._capture_update = None
+                            self._subscribe_updates = None
+                        publication = self._raw.capture()
+                        mapped = _map_planning_snapshot(
+                            publication,
+                            self._plan,
+                            self._planning_frame_intents,
+                            previous=cast(_MappedPlanningComposite, previous),
+                        )
+                        self._install_mapped(mapped, dynamic=_dynamic_store_from_mapped(mapped))
+                        if legacy_changed_update:
+                            break
             except _RawPlanningUnavailableError as error:
                 _scrub(error)
                 if self._raw.closed:
@@ -1019,13 +2718,23 @@ class ApplicationPlanningReadProvider:
             if self._closed or self._failure is not None:
                 return self._require_current(service)
         try:
+            with self._condition:
+                current = self._current
+            if current is not None and self._capture_update is not None:
+                update = self._capture_update(
+                    _composite_sequence(current),
+                    generation=_composite_generation(current),
+                )
+                changed = self._consume_changed_update(update, current)
+                if changed is not None:
+                    return changed
             publication = self._raw.capture()
             with self._condition:
                 current = self._current
                 if (
                     current is not None
-                    and current.scene_state.generation == publication.generation
-                    and current.scene_state.sequence == publication.sequence
+                    and _composite_generation(current) == publication.generation
+                    and _composite_sequence(current) == publication.sequence
                     and not self._closed
                     and self._failure is None
                 ):
@@ -1034,33 +2743,379 @@ class ApplicationPlanningReadProvider:
                 publication,
                 self._plan,
                 self._planning_frame_intents,
+                previous=current,
             )
         except BaseException as error:
             _scrub(error)
             raise RuntimeError("planning publication could not be refreshed") from None
-        return self._install_mapped(mapped)
+        return self._install_mapped(mapped, dynamic=_dynamic_store_from_mapped(mapped))
 
-    def _install_mapped(self, mapped: _MappedPlanningComposite) -> _MappedPlanningComposite:
+    def _consume_changed_update(
+        self,
+        update: object,
+        previous: _MappedPlanningComposite | _PatchedPlanningComposite,
+    ) -> _MappedPlanningComposite | _PatchedPlanningComposite | None:
+        """Consume the optional private changed-only SPI without requiring it.
+
+        Older UniRoboSim providers do not expose ``capture_update`` and remain
+        on the exact full-publication path.  The capability is probed once at
+        construction; this method intentionally depends only on the frozen
+        private shape and never imports a not-yet-installed public Uni type.
+        """
+
+        if type(update) is not _RawPlanningChangedUpdate:
+            return None
+        kind = _changed_update_kind(update)
+        if kind is None:
+            return None
+        if kind == "resync":
+            if update.native_change_only is not True:
+                self._capture_update = None
+                self._subscribe_updates = None
+            return None
+        if kind == "structural":
+            if (
+                update.catalog is None
+                or update.state is None
+                or type(update.envelope.catalog_content_sha256) is not str
+            ):
+                raise RuntimeError("structural planning update has no exact full publication")
+            envelope = update.envelope
+            publication = _RawPlanningSnapshot(
+                run_id=envelope.run_id,
+                plan_digest=envelope.plan_digest,
+                provider_id=envelope.provider_id,
+                world_id=envelope.world_id,
+                environment_index=envelope.environment_index,
+                generation=envelope.generation,
+                sim_tick=envelope.sim_tick,
+                sim_time_s=envelope.sim_time_s,
+                sequence=envelope.sequence,
+                catalog_revision=envelope.catalog_revision,
+                catalog_content_sha256=envelope.catalog_content_sha256,
+                world_revision=envelope.world_revision,
+                geometry_revision=envelope.geometry_revision,
+                transform_revision=envelope.transform_revision,
+                attachment_revision=envelope.attachment_revision,
+                catalog=update.catalog,
+                state=update.state,
+            )
+            mapped = _map_planning_snapshot(
+                publication,
+                self._plan,
+                self._planning_frame_intents,
+                previous=cast(_MappedPlanningComposite, previous),
+            )
+            return self._install_mapped(mapped, dynamic=_dynamic_store_from_mapped(mapped))
+
+        if update.native_change_only is not True:
+            # Legacy delta implementations may produce a K-looking patch only
+            # after they already flattened the full state.  Keep those roots
+            # on the established full capture path; the changed-only speedup
+            # is admitted exclusively for a native dirty-record authority.
+            self._capture_update = None
+            self._subscribe_updates = None
+            return None
+
+        envelope = _changed_update_envelope(update, previous, self._plan)
+        if envelope.sequence == _composite_sequence(previous):
+            if kind != "unchanged":
+                raise RuntimeError("non-empty planning update did not advance sequence")
+            return previous
+        if kind == "unchanged":
+            state_patch = None
+            attachment_patch = None
+        else:
+            state_patch = getattr(update, "state_patch", None)
+            attachment_patch = getattr(update, "attachment_patch", None)
+
+        with self._condition:
+            dynamic = self._dynamic
+        if dynamic is None:
+            if type(previous) is not _MappedPlanningComposite:
+                raise RuntimeError("changed planning update has no retained dynamic base")
+            dynamic = _dynamic_store_from_mapped(previous)
+
+        world_frame_id = previous.world_frame_id
+        entity_states = _map_changed_entity_states(state_patch, previous.raw_entity_ids, world_frame_id)
+        link_states = _map_changed_link_states(state_patch, world_frame_id)
+        articulation_states = _map_changed_articulation_states(state_patch, previous.raw_entity_ids)
+        frame_poses = _map_changed_frame_poses(state_patch, world_frame_id)
+        geometry_transforms = _map_changed_geometry_transforms(state_patch, world_frame_id)
+        scene_attachment_upserts, geometry_attachment_upserts, removed_attachment_ids = (
+            _map_changed_attachments(attachment_patch, previous.raw_entity_ids)
+        )
+        has_state = bool(entity_states or link_states or articulation_states)
+        has_frames = bool(frame_poses)
+        has_geometry = bool(geometry_transforms)
+        has_attachments = bool(scene_attachment_upserts or removed_attachment_ids)
+        if kind == "state_patch" and not (has_state or has_frames or has_geometry):
+            raise RuntimeError("state planning patch is empty")
+        if kind == "attachment_patch" and not has_attachments:
+            raise RuntimeError("attachment planning patch is empty")
+
+        # The private changed-only SPI can apply attachment and state records
+        # atomically.  Existing public scene/geometry delta contracts cannot
+        # encode both kinds in one item, so retain the exact composite and
+        # terminate only the affected legacy streams with a bounded RESYNC.
+        # Point reads and fresh snapshots continue from the patched state and
+        # never rebuild the N-record publication here.
+        scene_requires_resync = has_attachments and has_state
+        geometry_requires_resync = has_attachments and has_geometry
+        changed_frame_transforms = tuple(
+            FrameTransform(world_frame_id, item.frame_id, item.world_pose) for item in frame_poses
+        )
+        affected_geometry_entity_ids: set[str] = set()
+        for item in geometry_transforms:
+            entry = previous.geometry_by_id.get(item.geometry_id)
+            if entry is None:
+                raise RuntimeError("changed planning record references an unknown static identity")
+            affected_geometry_entity_ids.add(entry.entity_id)
+        for attachment in geometry_attachment_upserts:
+            previous_attachment = dynamic.geometry_attachments.get(attachment.attachment_id)
+            if previous_attachment is not None:
+                previous_attachment = cast(GeometryAttachmentRecord, previous_attachment)
+                affected_geometry_entity_ids.update(
+                    (previous_attachment.parent_entity_id, previous_attachment.child_entity_id)
+                )
+                affected_geometry_entity_ids.update(
+                    previous.geometry_by_id[geometry_id].entity_id
+                    for geometry_id in previous_attachment.geometry_ids
+                    if geometry_id in previous.geometry_by_id
+                )
+            affected_geometry_entity_ids.update(
+                (attachment.parent_entity_id, attachment.child_entity_id)
+            )
+            affected_geometry_entity_ids.update(
+                previous.geometry_by_id[geometry_id].entity_id
+                for geometry_id in attachment.geometry_ids
+                if geometry_id in previous.geometry_by_id
+            )
+        for attachment_id in removed_attachment_ids:
+            removed_attachment = dynamic.geometry_attachments.get(attachment_id)
+            if removed_attachment is None:
+                raise RuntimeError("changed planning patch removes an unknown attachment")
+            removed_attachment = cast(GeometryAttachmentRecord, removed_attachment)
+            affected_geometry_entity_ids.update(
+                (removed_attachment.parent_entity_id, removed_attachment.child_entity_id)
+            )
+            affected_geometry_entity_ids.update(
+                previous.geometry_by_id[geometry_id].entity_id
+                for geometry_id in removed_attachment.geometry_ids
+                if geometry_id in previous.geometry_by_id
+            )
+        physical_patch = (
+            None
+            if not (has_state or has_frames or has_geometry or has_attachments)
+            else _PhysicalPatch(
+                entity_states,
+                link_states,
+                articulation_states,
+                changed_frame_transforms,
+                geometry_transforms,
+                scene_attachment_upserts,
+                removed_attachment_ids,
+                tuple(sorted(affected_geometry_entity_ids, key=str.encode)),
+            )
+        )
+
+        next_scene_attachments = dynamic.scene_attachments.patch(
+            cast(tuple[object, ...], scene_attachment_upserts),
+            removed_attachment_ids,
+        )
+        next_geometry_attachments = dynamic.geometry_attachments.patch(
+            cast(tuple[object, ...], geometry_attachment_upserts),
+            removed_attachment_ids,
+        )
+        next_dynamic = (
+            dynamic
+            if not (has_state or has_frames or has_geometry or has_attachments)
+            else _MappedDynamicStore(
+                dynamic.entity_states.replace_many(cast(tuple[object, ...], entity_states)),
+                dynamic.link_states.replace_many(cast(tuple[object, ...], link_states)),
+                dynamic.articulation_states.replace_many(cast(tuple[object, ...], articulation_states)),
+                dynamic.frame_world_poses.replace_many(cast(tuple[object, ...], frame_poses)),
+                dynamic.geometry_transforms.replace_many(cast(tuple[object, ...], geometry_transforms)),
+                next_scene_attachments,
+                next_geometry_attachments,
+            )
+        )
+        captured_ns = time.monotonic_ns()
+        scene_delta: SceneDelta | None = None
+        frame_delta: FrameDelta | None = None
+        geometry_delta: GeometryDelta | None = None
+        if not scene_requires_resync:
+            if has_state:
+                scene_delta = SceneDelta(
+                    previous.scene_catalog.run_id,
+                    envelope.generation,
+                    envelope.sim_tick,
+                    envelope.sim_time_s,
+                    envelope.sequence,
+                    captured_ns,
+                    envelope.base_sequence,
+                    envelope.previous_world_revision,
+                    envelope.world_revision,
+                    envelope.previous_catalog_revision,
+                    envelope.catalog_revision,
+                    previous.scene_catalog.content_sha256,
+                    previous.scene_catalog.content_sha256,
+                    envelope.previous_attachment_revision,
+                    envelope.attachment_revision,
+                    SceneDeltaKind.STATE,
+                    entity_states=entity_states,
+                    link_states=link_states,
+                    articulation_states=articulation_states,
+                )
+            elif has_attachments:
+                scene_delta = SceneDelta(
+                    previous.scene_catalog.run_id,
+                    envelope.generation,
+                    envelope.sim_tick,
+                    envelope.sim_time_s,
+                    envelope.sequence,
+                    captured_ns,
+                    envelope.base_sequence,
+                    envelope.previous_world_revision,
+                    envelope.world_revision,
+                    envelope.previous_catalog_revision,
+                    envelope.catalog_revision,
+                    previous.scene_catalog.content_sha256,
+                    previous.scene_catalog.content_sha256,
+                    envelope.previous_attachment_revision,
+                    envelope.attachment_revision,
+                    SceneDeltaKind.ATTACHMENT,
+                    attachments=scene_attachment_upserts,
+                    removed_attachment_ids=removed_attachment_ids,
+                )
+        if has_frames:
+            frame_delta = FrameDelta(
+                previous.scene_catalog.run_id,
+                envelope.generation,
+                envelope.sim_tick,
+                envelope.sim_time_s,
+                envelope.sequence,
+                captured_ns,
+                envelope.base_sequence,
+                envelope.previous_world_revision,
+                envelope.world_revision,
+                envelope.previous_catalog_revision,
+                envelope.catalog_revision,
+                previous.frame_catalog.content_sha256,
+                previous.frame_catalog.content_sha256,
+                envelope.previous_transform_revision,
+                envelope.transform_revision,
+                transforms=changed_frame_transforms,
+            )
+        if not geometry_requires_resync:
+            if has_geometry:
+                geometry_delta = GeometryDelta(
+                    previous.scene_catalog.run_id,
+                    envelope.generation,
+                    envelope.sim_tick,
+                    envelope.sim_time_s,
+                    envelope.sequence,
+                    captured_ns,
+                    envelope.base_sequence,
+                    envelope.previous_world_revision,
+                    envelope.world_revision,
+                    envelope.previous_catalog_revision,
+                    envelope.catalog_revision,
+                    previous.geometry_catalog.content_sha256,
+                    previous.geometry_catalog.content_sha256,
+                    envelope.previous_geometry_revision,
+                    envelope.geometry_revision,
+                    envelope.previous_transform_revision,
+                    envelope.transform_revision,
+                    envelope.previous_attachment_revision,
+                    envelope.attachment_revision,
+                    world_frame_id,
+                    GeometryDeltaKind.TRANSFORM,
+                    transforms=geometry_transforms,
+                )
+            elif has_attachments:
+                geometry_delta = GeometryDelta(
+                    previous.scene_catalog.run_id,
+                    envelope.generation,
+                    envelope.sim_tick,
+                    envelope.sim_time_s,
+                    envelope.sequence,
+                    captured_ns,
+                    envelope.base_sequence,
+                    envelope.previous_world_revision,
+                    envelope.world_revision,
+                    envelope.previous_catalog_revision,
+                    envelope.catalog_revision,
+                    previous.geometry_catalog.content_sha256,
+                    previous.geometry_catalog.content_sha256,
+                    envelope.previous_geometry_revision,
+                    envelope.geometry_revision,
+                    envelope.previous_transform_revision,
+                    envelope.transform_revision,
+                    envelope.previous_attachment_revision,
+                    envelope.attachment_revision,
+                    world_frame_id,
+                    GeometryDeltaKind.STRUCTURAL,
+                    attachments=geometry_attachment_upserts,
+                    removed_attachment_ids=removed_attachment_ids,
+                )
+        mapped = _PatchedPlanningComposite(
+            previous,
+            next_dynamic,
+            generation=envelope.generation,
+            sim_tick=envelope.sim_tick,
+            sim_time_s=envelope.sim_time_s,
+            sequence=envelope.sequence,
+            world_revision=envelope.world_revision,
+            catalog_revision=envelope.catalog_revision,
+            geometry_revision=envelope.geometry_revision,
+            transform_revision=envelope.transform_revision,
+            attachment_revision=envelope.attachment_revision,
+            change_set=_MappedChangeSet(
+                scene_delta,
+                frame_delta,
+                geometry_delta,
+                frozenset(
+                    service
+                    for service, required in (
+                        ("scene", scene_requires_resync),
+                        ("geometry", geometry_requires_resync),
+                    )
+                    if required
+                ),
+            ),
+            physical_patch=physical_patch,
+        )
+        return self._install_mapped(mapped, dynamic=next_dynamic)
+
+    def _install_mapped(
+        self,
+        mapped: _MappedPlanningComposite | _PatchedPlanningComposite,
+        *,
+        dynamic: _MappedDynamicStore | None = None,
+    ) -> _MappedPlanningComposite | _PatchedPlanningComposite:
         subscriptions_to_revoke: tuple[_MappedSubscription[Any], ...] = ()
         resources_to_revoke: tuple[_ProviderStreamGeometryResource, ...] = ()
         with self._condition:
             if self._closed or self._failure is not None:
                 return self._require_current("planning.capture")
             previous = self._current
-            next_stamp = (mapped.scene_state.generation, mapped.scene_state.sequence)
+            next_stamp = (_composite_generation(mapped), _composite_sequence(mapped))
             if previous is not None:
-                previous_stamp = (previous.scene_state.generation, previous.scene_state.sequence)
+                previous_stamp = (_composite_generation(previous), _composite_sequence(previous))
                 if next_stamp < previous_stamp:
                     return previous
                 if next_stamp == previous_stamp:
                     return previous
-                if mapped.scene_state.generation != previous.scene_state.generation:
+                if _composite_generation(mapped) != _composite_generation(previous):
                     subscriptions_to_revoke = tuple(self._subscriptions)
                     resources_to_revoke = tuple(self._resources)
                     self._subscriptions.clear()
                     self._resources.clear()
                     self._history.clear()
             self._current = mapped
+            if dynamic is not None:
+                self._dynamic = dynamic
             self._history.append(mapped)
             scoped_subscriptions = tuple(self._subscriptions)
             self._condition.notify_all()
@@ -1070,6 +3125,7 @@ class ApplicationPlanningReadProvider:
             resource._revoke()
         for subscription in scoped_subscriptions:
             subscription._offer(mapped)
+        self._revoke_geometry_batches_except(mapped)
         return mapped
 
     def _invalidate_for_resync(self) -> None:
@@ -1079,12 +3135,14 @@ class ApplicationPlanningReadProvider:
             self._subscriptions.clear()
             self._resources.clear()
             self._current = None
+            self._dynamic = None
             self._history.clear()
             self._condition.notify_all()
         for subscription in subscriptions:
             subscription._terminate_resync()
         for resource in resources:
             resource._revoke()
+        self._revoke_geometry_batches_except(None)
 
     def _fail_worker(self) -> None:
         with self._condition:
@@ -1096,12 +3154,14 @@ class ApplicationPlanningReadProvider:
             self._subscriptions.clear()
             self._resources.clear()
             self._current = None
+            self._dynamic = None
             self._history.clear()
             self._condition.notify_all()
         for subscription in subscriptions:
             subscription._terminate_resync()
         for resource in resources:
             resource._revoke()
+        self._revoke_geometry_batches_except(None)
 
     def _require_current(self, service: str) -> _MappedPlanningComposite:
         with self._condition:
@@ -1109,7 +3169,7 @@ class ApplicationPlanningReadProvider:
             closed = self._closed
             failed = self._failure is not None
         raw_generation = self._raw.generation
-        if current is not None and current.scene_state.generation == raw_generation and not closed and not failed:
+        if current is not None and _composite_generation(current) == raw_generation and not closed and not failed:
             return current
         if service == "frame":
             raise FrameQueryError(
@@ -1170,6 +3230,8 @@ def _map_planning_snapshot(
     raw: _RawPlanningSnapshot,
     plan: ExecutionPlan,
     planning_frame_intents: MappingProxyType[tuple[str, str], _LockedPlanningFrameIntent],
+    *,
+    previous: _MappedPlanningComposite | None = None,
 ) -> _MappedPlanningComposite:
     api: Any = import_module("unirobosim.api")
     if type(raw) is not _RawPlanningSnapshot:
@@ -1178,7 +3240,6 @@ def _map_planning_snapshot(
     state = cast(Any, raw.state)
     if type(catalog) is not api.PlanningSceneCatalog or type(state) is not api.PlanningSceneState:
         raise RuntimeError("raw planning publication does not carry exact Uni values")
-    state.validate_against(catalog)
     if (
         raw.plan_digest != plan.digest
         or raw.provider_id != catalog.provider_id
@@ -1204,113 +3265,137 @@ def _map_planning_snapshot(
     ):
         raise RuntimeError("raw planning publication envelope does not close")
 
-    entity_ids: dict[str, str] = {}
-    plan_entities: dict[str, FrozenDict[str, object]] = {}
-    for item in catalog.entities:
-        if item.entity_id == api.PLANNING_SYSTEM_ENTITY_ID:
-            entity_ids[item.entity_id] = SIMULATOR_EFFECTIVE_ENTITY_ID
-            continue
-        logical_id, entity = _match_plan_entity(item, plan)
-        entity_ids[item.entity_id] = logical_id
-        plan_entities[item.entity_id] = entity
-    if len(set(entity_ids.values())) != len(entity_ids):
-        raise RuntimeError("raw planning entities do not map one-to-one to FastSim entities")
-    declared_entities = {entity_id for entity_id, _ in planning_frame_intents}
-    if declared_entities - set(entity_ids.values()):
-        raise RuntimeError("locked planning frame owner entity is missing from the demanded catalog")
+    reuse_static = _can_reuse_static_mapping(raw, plan, previous)
+    if reuse_static:
+        retained = cast(_MappedPlanningComposite, previous)
+        entity_ids = retained.raw_entity_ids
+        scene_catalog = retained.scene_catalog
+        frame_catalog = retained.frame_catalog
+        geometry_catalog = retained.geometry_catalog
+        catalog_sha256 = scene_catalog.content_sha256
+        raw_entity_ids = retained.raw_entity_ids
+        scene_entity_ids = retained.scene_entity_ids
+        geometry_by_id = retained.geometry_by_id
+        resource_geometry_ids = retained.resource_geometry_ids
+    else:
+        # The private raw bridge already validates every publication.  A new
+        # static revision gets one additional application closure check before
+        # its mapped immutable values and indexes are admitted to the cache.
+        state.validate_against(catalog)
+        mutable_entity_ids: dict[str, str] = {}
+        plan_entities: dict[str, FrozenDict[str, object]] = {}
+        for item in catalog.entities:
+            if item.entity_id == api.PLANNING_SYSTEM_ENTITY_ID:
+                mutable_entity_ids[item.entity_id] = SIMULATOR_EFFECTIVE_ENTITY_ID
+                continue
+            logical_id, entity = _match_plan_entity(item, plan)
+            mutable_entity_ids[item.entity_id] = logical_id
+            plan_entities[item.entity_id] = entity
+        if len(set(mutable_entity_ids.values())) != len(mutable_entity_ids):
+            raise RuntimeError("raw planning entities do not map one-to-one to FastSim entities")
+        declared_entities = {entity_id for entity_id, _ in planning_frame_intents}
+        if declared_entities - set(mutable_entity_ids.values()):
+            raise RuntimeError("locked planning frame owner entity is missing from the demanded catalog")
+        entity_ids = mutable_entity_ids
 
-    entities = tuple(
-        sorted(
-            (_map_entity(api, item, entity_ids, plan_entities) for item in catalog.entities),
-            key=lambda item: item.entity_id,
+        entities = tuple(
+            sorted(
+                (_map_entity(api, item, mutable_entity_ids, plan_entities) for item in catalog.entities),
+                key=lambda item: item.entity_id,
+            )
         )
-    )
-    links = tuple(
-        sorted(
-            (
-                LinkDescriptor(
-                    item.link_id,
-                    entity_ids[item.entity_id],
-                    item.authored_name,
-                    item.frame_id,
-                    item.parent_link_id,
-                    item.geometry_ids,
-                )
-                for item in catalog.links
-            ),
-            key=lambda item: item.link_id,
+        links = tuple(
+            sorted(
+                (
+                    LinkDescriptor(
+                        item.link_id,
+                        mutable_entity_ids[item.entity_id],
+                        item.authored_name,
+                        item.frame_id,
+                        item.parent_link_id,
+                        item.geometry_ids,
+                    )
+                    for item in catalog.links
+                ),
+                key=lambda item: item.link_id,
+            )
         )
-    )
-    raw_joint_by_id = {item.joint_id: item for item in catalog.joints}
-    articulations = tuple(
-        sorted(
-            (
-                ArticulationDescriptor(
-                    entity_ids[entity.entity_id],
-                    tuple(_map_joint(raw_joint_by_id[joint_id]) for joint_id in entity.joint_ids),
-                )
-                for entity in catalog.entities
-                if entity.joint_ids
-            ),
-            key=lambda item: item.entity_id,
+        raw_joint_by_id = {item.joint_id: item for item in catalog.joints}
+        articulations = tuple(
+            sorted(
+                (
+                    ArticulationDescriptor(
+                        mutable_entity_ids[entity.entity_id],
+                        tuple(_map_joint(raw_joint_by_id[joint_id]) for joint_id in entity.joint_ids),
+                    )
+                    for entity in catalog.entities
+                    if entity.joint_ids
+                ),
+                key=lambda item: item.entity_id,
+            )
         )
-    )
-    raw_links = {item.link_id: item for item in catalog.links}
-    named_counts: dict[tuple[str, str], int] = {}
-    mapped_frames: list[FrameDescriptor] = []
-    for item in catalog.frames:
-        mapped = _map_frame(api, item, entity_ids, raw_links, planning_frame_intents)
-        mapped_frames.append(mapped)
-        if item.kind is api.PlanningFrameKind.NAMED:
-            if item.owner_entity_id is None or type(item.name) is not str:
-                raise RuntimeError("raw named planning frame has no exact owner and name")
-            key = (entity_ids[item.owner_entity_id], item.name)
-            named_counts[key] = named_counts.get(key, 0) + 1
-    _validate_named_frame_closure(named_counts, planning_frame_intents)
-    frames = tuple(sorted(mapped_frames, key=lambda item: item.frame_id))
-    collision_filters = _collision_filter_table(catalog.geometries)
-    geometry_entries = tuple(
-        sorted(
-            (_map_geometry(api, item, entity_ids, collision_filters) for item in catalog.geometries),
-            key=lambda item: item.geometry_id,
+        raw_links = {item.link_id: item for item in catalog.links}
+        named_counts: dict[tuple[str, str], int] = {}
+        mapped_frames: list[FrameDescriptor] = []
+        for item in catalog.frames:
+            mapped = _map_frame(api, item, mutable_entity_ids, raw_links, planning_frame_intents)
+            mapped_frames.append(mapped)
+            if item.kind is api.PlanningFrameKind.NAMED:
+                if item.owner_entity_id is None or type(item.name) is not str:
+                    raise RuntimeError("raw named planning frame has no exact owner and name")
+                key = (mutable_entity_ids[item.owner_entity_id], item.name)
+                named_counts[key] = named_counts.get(key, 0) + 1
+        _validate_named_frame_closure(named_counts, planning_frame_intents)
+        frames = tuple(sorted(mapped_frames, key=lambda item: item.frame_id))
+        collision_filters = _collision_filter_table(catalog.geometries)
+        geometry_entries = tuple(
+            sorted(
+                (_map_geometry(api, item, mutable_entity_ids, collision_filters) for item in catalog.geometries),
+                key=lambda item: item.geometry_id,
+            )
         )
-    )
-    catalog_sha256 = content_digest(
-        {
-            "schema": _PROJECTION_SCHEMA,
-            "plan_digest": plan.digest,
-            "unirobosim_catalog_sha256": raw.catalog_content_sha256,
-            "entity_id_map": tuple(sorted(entity_ids.items())),
-        }
-    )
-    scene_catalog = SceneCatalogSnapshot(
-        raw.run_id,
-        plan.digest,
-        raw.generation,
-        raw.catalog_revision,
-        catalog_sha256,
-        entities,
-        links,
-        articulations,
-    )
-    frame_catalog = FrameCatalogSnapshot(
-        raw.run_id,
-        plan.digest,
-        raw.generation,
-        raw.catalog_revision,
-        catalog_sha256,
-        frames,
-    )
-    geometry_catalog = GeometryCatalogSnapshot(
-        raw.run_id,
-        plan.digest,
-        raw.generation,
-        raw.world_revision,
-        raw.catalog_revision,
-        raw.geometry_revision,
-        catalog_sha256,
-        geometry_entries,
-    )
+        catalog_sha256 = content_digest(
+            {
+                "schema": _PROJECTION_SCHEMA,
+                "plan_digest": plan.digest,
+                "unirobosim_catalog_sha256": raw.catalog_content_sha256,
+                "entity_id_map": tuple(sorted(mutable_entity_ids.items())),
+            }
+        )
+        scene_catalog = SceneCatalogSnapshot(
+            raw.run_id,
+            plan.digest,
+            raw.generation,
+            raw.catalog_revision,
+            catalog_sha256,
+            entities,
+            links,
+            articulations,
+        )
+        frame_catalog = FrameCatalogSnapshot(
+            raw.run_id,
+            plan.digest,
+            raw.generation,
+            raw.catalog_revision,
+            catalog_sha256,
+            frames,
+        )
+        geometry_catalog = GeometryCatalogSnapshot(
+            raw.run_id,
+            plan.digest,
+            raw.generation,
+            raw.world_revision,
+            raw.catalog_revision,
+            raw.geometry_revision,
+            catalog_sha256,
+            geometry_entries,
+        )
+        raw_entity_ids = MappingProxyType(dict(mutable_entity_ids))
+        scene_entity_ids = frozenset(item.entity_id for item in scene_catalog.entities)
+        geometry_by_id = MappingProxyType({item.geometry_id: item for item in geometry_entries})
+        resource_geometry_ids = tuple(
+            item.geometry_id for item in geometry_entries if item.resource_id is not None
+        )
 
     captured_ns = time.monotonic_ns()
     world_frame_id = state.world_frame_id
@@ -1374,7 +3459,8 @@ def _map_planning_snapshot(
             )
         ),
     )
-    validate_scene_state_against(scene_catalog, scene_state)
+    if not reuse_static:
+        validate_scene_state_against(scene_catalog, scene_state)
 
     frame_world_poses = {item.frame_id: _map_pose(item.world_pose, world_frame_id) for item in state.frames}
     frame_transforms = tuple(
@@ -1425,13 +3511,17 @@ def _map_planning_snapshot(
             )
         ),
     )
-    validate_geometry_projection(
-        scene_catalog,
-        scene_state,
-        frame_catalog,
-        geometry_catalog,
-        geometry_transforms,
-        frame_transforms=frame_transforms,
+    if not reuse_static:
+        validate_geometry_projection(
+            scene_catalog,
+            scene_state,
+            frame_catalog,
+            geometry_catalog,
+            geometry_transforms,
+            frame_transforms=frame_transforms,
+        )
+    geometry_transform_by_id = MappingProxyType(
+        {item.geometry_id: item for item in geometry_transforms.transforms}
     )
     return _MappedPlanningComposite(
         raw.provider_id,
@@ -1445,6 +3535,33 @@ def _map_planning_snapshot(
         geometry_transforms,
         world_frame_id,
         MappingProxyType(frame_world_poses),
+        raw.catalog_content_sha256,
+        raw_entity_ids,
+        scene_entity_ids,
+        geometry_by_id,
+        geometry_transform_by_id,
+        resource_geometry_ids,
+    )
+
+
+def _can_reuse_static_mapping(
+    raw: _RawPlanningSnapshot,
+    plan: ExecutionPlan,
+    previous: _MappedPlanningComposite | None,
+) -> bool:
+    """Return whether ``raw`` shares the already-admitted static revision."""
+
+    return bool(
+        previous is not None
+        and previous.provider_id == raw.provider_id
+        and previous.world_id == raw.world_id
+        and previous.environment_index == raw.environment_index
+        and previous.scene_catalog.run_id == raw.run_id
+        and previous.scene_catalog.plan_digest == plan.digest
+        and previous.scene_catalog.generation == raw.generation
+        and previous.scene_catalog.catalog_revision == raw.catalog_revision
+        and previous.geometry_catalog.geometry_revision == raw.geometry_revision
+        and previous.raw_catalog_content_sha256 == raw.catalog_content_sha256
     )
 
 
@@ -2051,8 +4168,7 @@ def _filter_geometry(
         return catalog, transforms
     if type(query) is not GeometryQuery:
         raise TypeError("geometry query must be an exact GeometryQuery or None")
-    known_entities = {item.entity_id for item in current.scene_catalog.entities}
-    if set(query.entity_ids) - known_entities:
+    if set(query.entity_ids) - current.scene_entity_ids:
         raise SceneGeometryError(
             SceneGeometryErrorCode.ENTITY_NOT_FOUND,
             "geometry query references an unknown entity",
@@ -2068,7 +4184,7 @@ def _filter_geometry(
         and (not query.purposes or item.purpose in query.purposes)
         and (not query.representations or item.representation in query.representations)
     )
-    transform_by_id = {item.geometry_id: item for item in transforms.transforms}
+    transform_by_id = current.geometry_transform_by_id
     if query.aabb is not None:
         world_aabb = _aabb_in_world(query.aabb, current)
         entries = tuple(
@@ -2120,6 +4236,54 @@ def _filter_geometry(
         attachments,
     )
     return scoped_catalog, scoped_transforms
+
+
+def _geometry_entry_matches_query(
+    current: _MappedPlanningComposite,
+    entry: GeometryCatalogEntry,
+    query: GeometryQuery | None,
+    query_entities: frozenset[str] | None,
+) -> bool:
+    """Match one indexed entry without constructing a scoped catalog.
+
+    Resource resolution is a point lookup.  Building and validating a full
+    scoped snapshot here made N resource resolves perform N full catalog
+    scans.  Query values already crossed the public ``GeometryQuery``
+    boundary, so this hot path only checks membership and the requested
+    predicates.
+    """
+
+    if query is None:
+        return True
+    if type(query) is not GeometryQuery:
+        raise TypeError("geometry query must be an exact GeometryQuery or None")
+    if query_entities is not None and query_entities - current.scene_entity_ids:
+        raise SceneGeometryError(
+            SceneGeometryErrorCode.ENTITY_NOT_FOUND,
+            "geometry query references an unknown entity",
+            run_id=current.geometry_catalog.run_id,
+            generation=current.geometry_catalog.generation,
+        ) from None
+    if query_entities is not None and entry.entity_id not in query_entities:
+        return False
+    if query.motion_classes and entry.motion_class not in query.motion_classes:
+        return False
+    if query.collision_layers and entry.collision_filter.layer not in query.collision_layers:
+        return False
+    if query.purposes and entry.purpose not in query.purposes:
+        return False
+    if query.representations and entry.representation not in query.representations:
+        return False
+    if query.aabb is None:
+        return True
+    transform = _composite_geometry_transform(current, entry.geometry_id)
+    if transform is None:
+        return False
+    return _geometry_intersects_aabb(
+        entry,
+        transform.world_pose,
+        _aabb_in_world(query.aabb, current),
+    )
 
 
 def _scoped_digest(service: str, parent: str, query: object, *identities: tuple[str, ...]) -> str:
@@ -2501,6 +4665,86 @@ def _geometry_delta(
         current_transforms.world_frame_id,
         GeometryDeltaKind.TRANSFORM,
         transforms=changed_transforms,
+    )
+
+
+def _resync_delta_fast(
+    service: str,
+    previous: _MappedPlanningComposite | _PatchedPlanningComposite,
+) -> object:
+    """Build a terminal marker without materializing a patched publication."""
+
+    run_id = previous.scene_catalog.run_id
+    generation = _composite_generation(previous)
+    sim_tick = _composite_sim_tick(previous)
+    sim_time_s = _composite_sim_time_s(previous)
+    sequence = _composite_sequence(previous)
+    captured_monotonic_ns = _composite_captured_monotonic_ns(previous)
+    world_revision = _composite_world_revision(previous)
+    attachment_revision = _composite_attachment_revision(previous)
+    if service == "scene":
+        return SceneDelta(
+            run_id,
+            generation,
+            sim_tick,
+            sim_time_s,
+            sequence,
+            captured_monotonic_ns,
+            sequence,
+            world_revision,
+            world_revision,
+            previous.scene_catalog.catalog_revision,
+            previous.scene_catalog.catalog_revision,
+            None,
+            None,
+            attachment_revision,
+            attachment_revision,
+            SceneDeltaKind.RESYNC,
+            resync_required=True,
+        )
+    transform_revision = _composite_transform_revision(previous)
+    if service == "frame":
+        return FrameDelta(
+            run_id,
+            generation,
+            sim_tick,
+            sim_time_s,
+            sequence,
+            captured_monotonic_ns,
+            sequence,
+            world_revision,
+            world_revision,
+            previous.frame_catalog.catalog_revision,
+            previous.frame_catalog.catalog_revision,
+            None,
+            None,
+            transform_revision,
+            transform_revision,
+            resync_required=True,
+        )
+    return GeometryDelta(
+        run_id,
+        generation,
+        sim_tick,
+        sim_time_s,
+        sequence,
+        captured_monotonic_ns,
+        sequence,
+        world_revision,
+        world_revision,
+        previous.geometry_catalog.catalog_revision,
+        previous.geometry_catalog.catalog_revision,
+        None,
+        None,
+        previous.geometry_catalog.geometry_revision,
+        previous.geometry_catalog.geometry_revision,
+        transform_revision,
+        transform_revision,
+        attachment_revision,
+        attachment_revision,
+        previous.world_frame_id,
+        GeometryDeltaKind.RESYNC,
+        resync_required=True,
     )
 
 

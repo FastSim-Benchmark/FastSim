@@ -27,6 +27,7 @@ from fastsim.api.geometry import (
     GeometryRepresentation,
     GeometryTransformSnapshot,
     ResolvedGeometryResource,
+    ResolvedGeometryResourceBatch,
     SceneGeometryError,
     SceneGeometryErrorCode,
 )
@@ -241,6 +242,12 @@ class PlanningReadProvider(Protocol):
         query: GeometryQuery | None = None,
     ) -> ResolvedGeometryResource: ...
 
+    async def resolve_geometry_many(
+        self,
+        geometry_ids: tuple[str, ...] | None = None,
+        query: GeometryQuery | None = None,
+    ) -> ResolvedGeometryResourceBatch: ...
+
     def synchronize_generation(self, generation: int, timeout: float | None = None) -> None: ...
 
     def close(self) -> None: ...
@@ -327,6 +334,14 @@ class _UnavailableApplicationPlanningReadProvider:
         query: GeometryQuery | None = None,
     ) -> ResolvedGeometryResource:
         del geometry_id, representation, query
+        self._geometry_unavailable()
+
+    async def resolve_geometry_many(
+        self,
+        geometry_ids: tuple[str, ...] | None = None,
+        query: GeometryQuery | None = None,
+    ) -> ResolvedGeometryResourceBatch:
+        del geometry_ids, query
         self._geometry_unavailable()
 
     def synchronize_generation(self, generation: int, timeout: float | None = None) -> None:
@@ -734,7 +749,14 @@ class _FrameQueryGrant(_PlanningGrantBase):
 
 
 class _SceneGeometryGrant(_PlanningGrantBase):
-    __slots__ = ("_resources",)
+    __slots__ = (
+        "_all_geometry_ids",
+        "_batches",
+        "_resources",
+        "_scope_catalog_stamp",
+        "_scope_geometry_ids",
+        "_scope_query",
+    )
 
     def __init__(
         self,
@@ -744,6 +766,11 @@ class _SceneGeometryGrant(_PlanningGrantBase):
     ) -> None:
         super().__init__(provider, token, entity_scope)
         self._resources: set[ResolvedGeometryResource] = set()
+        self._batches: set[ResolvedGeometryResourceBatch] = set()
+        self._scope_query = None if entity_scope is None else GeometryQuery(entity_ids=entity_scope)
+        self._scope_catalog_stamp: tuple[int, int, int, str] | None = None
+        self._scope_geometry_ids: frozenset[str] | None = None
+        self._all_geometry_ids: frozenset[str] | None = None
 
     @property
     def service_id(self) -> str:
@@ -800,14 +827,12 @@ class _SceneGeometryGrant(_PlanningGrantBase):
         representation: GeometryRepresentation | str | None = None,
     ) -> ResolvedGeometryResource:
         self._active()
-        scoped = _geometry_query_for_scope(None, self._entity_scope, self._provider)
         if self._entity_scope is not None:
-            scoped_catalog = self._provider.geometry_catalog(scoped)
-            if geometry_id not in {item.geometry_id for item in scoped_catalog.entries}:
-                full_catalog = self._provider.geometry_catalog()
+            scoped_ids, all_ids = self._compiled_geometry_scope()
+            if geometry_id not in scoped_ids:
                 code = (
                     SceneGeometryErrorCode.ENTITY_OUT_OF_SCOPE
-                    if geometry_id in {item.geometry_id for item in full_catalog.entries}
+                    if geometry_id in all_ids
                     else SceneGeometryErrorCode.GEOMETRY_NOT_FOUND
                 )
                 raise SceneGeometryError(
@@ -816,7 +841,7 @@ class _SceneGeometryGrant(_PlanningGrantBase):
                     run_id=self._run_id,
                     generation=self._generation,
                 ) from None
-        resource = await self._provider.resolve_geometry(geometry_id, representation, scoped)
+        resource = await self._provider.resolve_geometry(geometry_id, representation, self._scope_query)
         if not isinstance(resource, ResolvedGeometryResource):
             raise SceneGeometryError(
                 SceneGeometryErrorCode.SERVICE_ACCESS_DENIED,
@@ -825,6 +850,7 @@ class _SceneGeometryGrant(_PlanningGrantBase):
                 generation=self._generation,
             ) from None
         with self._lock:
+            self._resources = {item for item in self._resources if not item.closed}
             self._resources.add(resource)
         try:
             self._active()
@@ -834,6 +860,80 @@ class _SceneGeometryGrant(_PlanningGrantBase):
                 self._resources.discard(resource)
             raise
         return resource
+
+    @_contain_public_planning_errors_async
+    async def resolve_many(
+        self,
+        geometry_ids: tuple[str, ...] | None = None,
+    ) -> ResolvedGeometryResourceBatch:
+        self._active()
+        if geometry_ids is not None and type(geometry_ids) is not tuple:
+            raise TypeError("geometry_ids must be an exact tuple or None")
+        if self._entity_scope is not None and geometry_ids is not None:
+            scoped_ids, all_ids = self._compiled_geometry_scope()
+            for geometry_id in geometry_ids:
+                if type(geometry_id) is not str or not geometry_id:
+                    raise TypeError("geometry_ids must contain exact non-empty strings")
+                if geometry_id not in scoped_ids:
+                    code = (
+                        SceneGeometryErrorCode.ENTITY_OUT_OF_SCOPE
+                        if geometry_id in all_ids
+                        else SceneGeometryErrorCode.GEOMETRY_NOT_FOUND
+                    )
+                    raise SceneGeometryError(
+                        code,
+                        "requested geometry is unavailable in this grant",
+                        run_id=self._run_id,
+                        generation=self._generation,
+                    ) from None
+        batch = await self._provider.resolve_geometry_many(
+            geometry_ids,
+            self._scope_query,
+        )
+        if not isinstance(batch, ResolvedGeometryResourceBatch):
+            raise SceneGeometryError(
+                SceneGeometryErrorCode.SERVICE_ACCESS_DENIED,
+                "planning-read provider returned an invalid geometry resource batch",
+                run_id=self._run_id,
+                generation=self._generation,
+            ) from None
+        with self._lock:
+            self._batches = {item for item in self._batches if not item.closed}
+            self._batches.add(batch)
+        try:
+            self._active()
+        except BaseException:
+            batch.close()
+            with self._lock:
+                self._batches.discard(batch)
+            raise
+        return batch
+
+    def _compiled_geometry_scope(self) -> tuple[frozenset[str], frozenset[str]]:
+        """Compile one revision's scope so point resolves remain O(1)."""
+
+        full = self._provider.geometry_catalog()
+        stamp = (
+            full.generation,
+            full.catalog_revision,
+            full.geometry_revision,
+            full.content_sha256,
+        )
+        with self._lock:
+            if (
+                self._scope_catalog_stamp == stamp
+                and self._scope_geometry_ids is not None
+                and self._all_geometry_ids is not None
+            ):
+                return self._scope_geometry_ids, self._all_geometry_ids
+        scope = frozenset(self._entity_scope or ())
+        all_ids = frozenset(item.geometry_id for item in full.entries)
+        scoped_ids = frozenset(item.geometry_id for item in full.entries if item.entity_id in scope)
+        with self._lock:
+            self._scope_catalog_stamp = stamp
+            self._scope_geometry_ids = scoped_ids
+            self._all_geometry_ids = all_ids
+        return scoped_ids, all_ids
 
     @_contain_public_planning_errors
     def transforms(self, query: GeometryQuery | None = None) -> GeometryTransformSnapshot:
@@ -875,12 +975,20 @@ class _SceneGeometryGrant(_PlanningGrantBase):
         with self._lock:
             resources = tuple(self._resources)
             self._resources.clear()
+            batches = tuple(self._batches)
+            self._batches.clear()
         for resource in resources:
             try:
                 resource.close()
             except Exception as error:
                 _discard_exception(error)
                 failures.append(RuntimeError("planning geometry resource cleanup failed"))
+        for batch in batches:
+            try:
+                batch.close()
+            except Exception as error:
+                _discard_exception(error)
+                failures.append(RuntimeError("planning geometry resource batch cleanup failed"))
         if failures:
             raise ExceptionGroup("scene geometry grant revocation failed", failures)
 
@@ -1052,30 +1160,34 @@ def _geometry_query_for_scope(
 ) -> GeometryQuery | None:
     if scope is None:
         return query
+    if query is None:
+        # ``scope`` was compiled from the locked binding when the grant was
+        # created.  Re-reading and scanning the full scene catalog on every
+        # unqualified access adds no protection.
+        return GeometryQuery(entity_ids=scope)
     full = provider.scene_catalog()
     known_entities = {item.entity_id for item in full.entities}
-    if query is not None:
-        if set(query.entity_ids) - known_entities:
-            raise SceneGeometryError(
-                SceneGeometryErrorCode.ENTITY_NOT_FOUND,
-                "geometry query references an unknown entity",
-                run_id=provider.run_id,
-                generation=provider.generation,
-            ) from None
-        if set(query.entity_ids) - set(scope):
-            raise SceneGeometryError(
-                SceneGeometryErrorCode.ENTITY_OUT_OF_SCOPE,
-                "geometry query references an entity outside this grant",
-                run_id=provider.run_id,
-                generation=provider.generation,
-            ) from None
+    if set(query.entity_ids) - known_entities:
+        raise SceneGeometryError(
+            SceneGeometryErrorCode.ENTITY_NOT_FOUND,
+            "geometry query references an unknown entity",
+            run_id=provider.run_id,
+            generation=provider.generation,
+        ) from None
+    if set(query.entity_ids) - set(scope):
+        raise SceneGeometryError(
+            SceneGeometryErrorCode.ENTITY_OUT_OF_SCOPE,
+            "geometry query references an entity outside this grant",
+            run_id=provider.run_id,
+            generation=provider.generation,
+        ) from None
     return GeometryQuery(
-        entity_ids=scope if query is None or not query.entity_ids else query.entity_ids,
-        aabb=None if query is None else query.aabb,
-        motion_classes=() if query is None else query.motion_classes,
-        collision_layers=() if query is None else query.collision_layers,
-        purposes=() if query is None else query.purposes,
-        representations=() if query is None else query.representations,
+        entity_ids=scope if not query.entity_ids else query.entity_ids,
+        aabb=query.aabb,
+        motion_classes=query.motion_classes,
+        collision_layers=query.collision_layers,
+        purposes=query.purposes,
+        representations=query.representations,
     )
 
 

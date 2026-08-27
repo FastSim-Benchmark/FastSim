@@ -27,6 +27,7 @@ from fastsim.api.scene import (
 SCENE_GEOMETRY_SERVICE_KEY = "scene.geometry"
 SCENE_GEOMETRY_SERVICE_ID = "fastsim.scene.geometry@2"
 GEOMETRY_RESOURCE_READ_LIMIT_BYTES = 64 * 1024 * 1024
+GEOMETRY_RESOURCE_BATCH_READ_LIMIT_BYTES = GEOMETRY_RESOURCE_READ_LIMIT_BYTES
 GEOMETRY_RESOURCE_DECODED_LIMIT_BYTES = 1024 * 1024 * 1024
 
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]*$")
@@ -1505,6 +1506,63 @@ class GeometryResourceLeaseDescriptor:
         return offset, length
 
 
+@dataclass(frozen=True, slots=True)
+class GeometryResourceReadRequest:
+    """One ordered, bounded byte-span request within a resolved batch."""
+
+    geometry_id: str
+    offset: int = 0
+    length: int | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "geometry_id", _identifier(self.geometry_id, "geometry read geometry_id"))
+        object.__setattr__(
+            self,
+            "offset",
+            _bounded_non_negative_int(
+                self.offset,
+                "geometry read offset",
+                upper=_BYTE_SIZE_LIMIT,
+            ),
+        )
+        if self.length is not None:
+            object.__setattr__(
+                self,
+                "length",
+                _bounded_non_negative_int(
+                    self.length,
+                    "geometry read length",
+                    upper=GEOMETRY_RESOURCE_READ_LIMIT_BYTES,
+                ),
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class GeometryResourceReadResult:
+    """One immutable payload result in the exact order requested by a caller."""
+
+    request: GeometryResourceReadRequest
+    data: bytes
+
+    def __post_init__(self) -> None:
+        if type(self.request) is not GeometryResourceReadRequest:
+            raise TypeError("geometry read result request must be an exact contract value")
+        if type(self.data) is not bytes:
+            raise TypeError("geometry read result data must be exact immutable bytes")
+        if len(self.data) > GEOMETRY_RESOURCE_READ_LIMIT_BYTES:
+            raise ValueError("geometry read result exceeds the per-span byte limit")
+        if self.request.length is not None and len(self.data) != self.request.length:
+            raise ValueError("geometry read result length differs from its request")
+
+    @property
+    def geometry_id(self) -> str:
+        return self.request.geometry_id
+
+    @property
+    def offset(self) -> int:
+        return self.request.offset
+
+
 @runtime_checkable
 class ResolvedGeometryResource(Protocol):
     """Live provider-owned lease around an immutable resource descriptor.
@@ -1525,6 +1583,47 @@ class ResolvedGeometryResource(Protocol):
     def closed(self) -> bool: ...
 
     def read(self, offset: int = 0, length: int | None = None) -> bytes: ...
+
+    def close(self) -> None: ...
+
+
+@runtime_checkable
+class ResolvedGeometryResourceBatch(Protocol):
+    """Generation-scoped lease over ordered immutable geometry resources.
+
+    ``descriptors`` is shared by lightweight aliases of the same compiled
+    batch.  ``read`` addresses one member by geometry ID without exposing a
+    native handle or requiring one Python lease object per resource.
+    ``read_many`` validates the complete request before one provider batch
+    operation.  Results preserve request order; exact duplicate spans retain
+    duplicate logical results while providers may read their native bytes once.
+    Logical result bytes, including duplicates, must fit ``max_total_bytes``;
+    callers split larger worlds into bounded batches.  High-rate callers should
+    compile and retain one immutable request tuple per static catalog revision;
+    providers may reuse its validated spans and immutable results by identity.
+    Rebuilding an equivalent tuple is a new public-boundary request and may
+    require O(N) validation again.
+    """
+
+    @property
+    def descriptors(self) -> tuple[GeometryResourceLeaseDescriptor, ...]: ...
+
+    @property
+    def closed(self) -> bool: ...
+
+    def read(
+        self,
+        geometry_id: str,
+        offset: int = 0,
+        length: int | None = None,
+    ) -> bytes: ...
+
+    def read_many(
+        self,
+        requests: tuple[GeometryResourceReadRequest, ...],
+        *,
+        max_total_bytes: int = GEOMETRY_RESOURCE_BATCH_READ_LIMIT_BYTES,
+    ) -> tuple[GeometryResourceReadResult, ...]: ...
 
     def close(self) -> None: ...
 
@@ -2673,11 +2772,22 @@ class SceneGeometryService(Protocol):
     def subscribe(self, query: GeometryQuery | None = None, capacity: int = 16) -> GeometryDeltaSubscription: ...
 
 
+@runtime_checkable
+class SceneGeometryBatchService(SceneGeometryService, Protocol):
+    """Optional additive batch-resource extension for scene geometry."""
+
+    async def resolve_many(
+        self,
+        geometry_ids: tuple[str, ...] | None = None,
+    ) -> ResolvedGeometryResourceBatch: ...
+
+
 guard_value_constructor(SceneGeometryError)
 install_module_dataclass_guards(globals(), __name__)
 
 
 __all__ = (
+    "GEOMETRY_RESOURCE_BATCH_READ_LIMIT_BYTES",
     "GEOMETRY_RESOURCE_DECODED_LIMIT_BYTES",
     "GEOMETRY_RESOURCE_READ_LIMIT_BYTES",
     "SCENE_GEOMETRY_SERVICE_ID",
@@ -2702,6 +2812,8 @@ __all__ = (
     "GeometryQuery",
     "GeometryRepresentation",
     "GeometryResourceLeaseDescriptor",
+    "GeometryResourceReadRequest",
+    "GeometryResourceReadResult",
     "GeometryResourceSchema",
     "GeometrySdfSignConvention",
     "GeometryStorageKind",
@@ -2720,6 +2832,8 @@ __all__ = (
     "InlineSphere",
     "MeshResourceSchema",
     "ResolvedGeometryResource",
+    "ResolvedGeometryResourceBatch",
+    "SceneGeometryBatchService",
     "SceneGeometryError",
     "SceneGeometryErrorCode",
     "SceneGeometryService",

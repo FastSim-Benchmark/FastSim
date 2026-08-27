@@ -4,8 +4,11 @@ import asyncio
 import gc
 import math
 import statistics
+import threading
 import time
+from collections import deque
 from dataclasses import dataclass, replace
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
@@ -43,10 +46,25 @@ from fastsim.application._planning_capture import (
     _LINEAR_POSITION_TOLERANCE_M,
     _LINEAR_VELOCITY_TOLERANCE_M_S,
     _planning_world_equivalent,
+    _shared_physical_dependency,
     _target_catalog_digest,
     _world_dependency,
 )
-from fastsim.application._planning_provider import _scoped_digest
+from fastsim.application._planning_provider import (
+    ApplicationPlanningReadProvider,
+    _dynamic_store_from_mapped,
+    _MappedPlanningComposite,
+    _MappedSubscription,
+    _PatchedPlanningComposite,
+    _PersistentRecordMap,
+    _scoped_digest,
+)
+from fastsim.integrations.unirobosim._planning_raw import (
+    _RawPlanningAttachmentPatch,
+    _RawPlanningChangedUpdate,
+    _RawPlanningStatePatch,
+    _RawPlanningUpdateEnvelope,
+)
 from fastsim.plan import content_digest
 from fastsim.plan.immutable import PortableValueError
 
@@ -773,3 +791,842 @@ def test_target_catalog_digest_is_cached_across_capture_and_revalidation(
             await _close_easy_vertical(vertical)
 
     asyncio.run(scenario())
+
+
+def test_capture_dependency_is_hashed_once_per_publication_and_profile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.unit.application.test_application_planning_provider_live import (
+        _close_easy_vertical,
+        _easy_vertical,
+        _refresh_easy_planning,
+    )
+
+    import fastsim.application._planning_capture as capture_module
+
+    original = capture_module._world_dependency
+    calls = 0
+
+    def counted(composite, *, profile: str):
+        nonlocal calls
+        calls += 1
+        return original(composite, profile=profile)
+
+    monkeypatch.setattr(capture_module, "_world_dependency", counted)
+
+    async def scenario() -> None:
+        vertical = _easy_vertical()
+        captures = []
+        try:
+            _refresh_easy_planning(vertical)
+            first = await vertical["client"].capture(
+                "robot",
+                "arm",
+                geometry=True,
+                timeout=0.5,
+            )
+            captures.append(first)
+            second = await vertical["client"].capture(
+                "robot",
+                "arm",
+                geometry=True,
+                timeout=0.5,
+            )
+            captures.append(second)
+
+            assert calls == 1
+            assert second.view.planning.dependency is first.view.planning.dependency
+            assert second.view.planning.publication is first.view.planning.publication
+
+            static_first = await vertical["client"].capture(
+                "robot",
+                "arm",
+                geometry=False,
+                timeout=0.5,
+            )
+            captures.append(static_first)
+            static_second = await vertical["client"].capture(
+                "robot",
+                "arm",
+                geometry=False,
+                timeout=0.5,
+            )
+            captures.append(static_second)
+
+            assert calls == 2
+            assert static_second.view.planning.dependency is static_first.view.planning.dependency
+            assert static_second.view.planning.publication is static_first.view.planning.publication
+
+            _refresh_easy_planning(vertical)
+            next_publication = await vertical["client"].capture(
+                "robot",
+                "arm",
+                geometry=True,
+                timeout=0.5,
+            )
+            captures.append(next_publication)
+
+            assert calls == 3
+            assert next_publication.view.planning.dependency is not first.view.planning.dependency
+            assert next_publication.view.planning.publication is not first.view.planning.publication
+        finally:
+            for capture in reversed(captures):
+                await capture.close()
+            await _close_easy_vertical(vertical)
+
+    asyncio.run(scenario())
+
+
+def test_revalidation_skips_world_comparison_for_same_composite_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.unit.application.test_application_planning_provider_live import (
+        _close_easy_vertical,
+        _easy_vertical,
+        _refresh_easy_planning,
+    )
+
+    import fastsim.application._planning_capture as capture_module
+
+    calls = 0
+
+    def counted(*args, **kwargs) -> bool:
+        del args, kwargs
+        nonlocal calls
+        calls += 1
+        return True
+
+    monkeypatch.setattr(capture_module, "_planning_world_equivalent", counted)
+
+    async def scenario() -> None:
+        vertical = _easy_vertical()
+        capture = None
+        revalidation = None
+        try:
+            _refresh_easy_planning(vertical)
+            capture = await vertical["client"].capture(
+                "robot",
+                "arm",
+                geometry=True,
+                timeout=0.5,
+            )
+            revalidation = await capture._lease.revalidate(timeout=0.5)
+
+            assert calls == 0
+            assert revalidation.validated_at.dependency is capture.view.planning.dependency
+        finally:
+            if revalidation is not None:
+                await revalidation.close()
+            if capture is not None:
+                await capture.close()
+            await _close_easy_vertical(vertical)
+
+    asyncio.run(scenario())
+
+
+def test_revalidation_compares_different_but_equivalent_composites(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.unit.application.test_application_planning_provider_live import (
+        _close_easy_vertical,
+        _easy_vertical,
+        _refresh_easy_planning,
+    )
+
+    import fastsim.application._planning_capture as capture_module
+
+    original = capture_module._planning_world_equivalent
+    calls = 0
+
+    def counted(*args, **kwargs) -> bool:
+        nonlocal calls
+        calls += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(capture_module, "_planning_world_equivalent", counted)
+
+    async def scenario() -> None:
+        vertical = _easy_vertical()
+        capture = None
+        revalidation = None
+        try:
+            _refresh_easy_planning(vertical)
+            capture = await vertical["client"].capture(
+                "robot",
+                "arm",
+                geometry=True,
+                timeout=0.5,
+            )
+            captured_composite = capture._lease._composite
+            _refresh_easy_planning(vertical)
+            assert vertical["provider"].capture_composite() is not captured_composite
+
+            revalidation = await capture._lease.revalidate(timeout=0.5)
+
+            assert calls == 1
+            assert revalidation.result.dependency == capture.view.planning.dependency
+        finally:
+            if revalidation is not None:
+                await revalidation.close()
+            if capture is not None:
+                await capture.close()
+            await _close_easy_vertical(vertical)
+
+    asyncio.run(scenario())
+
+
+def test_same_composite_revalidation_proof_is_cached_by_expected_motion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.unit.application.test_application_planning_provider_live import (
+        _close_easy_vertical,
+        _easy_vertical,
+        _refresh_easy_planning,
+    )
+
+    import fastsim.application._planning_capture as capture_module
+
+    original = capture_module._canonical_digest
+    calls = 0
+
+    def counted(value: object) -> str:
+        nonlocal calls
+        calls += 1
+        return original(value)
+
+    monkeypatch.setattr(capture_module, "_canonical_digest", counted)
+
+    async def scenario() -> None:
+        vertical = _easy_vertical()
+        capture = None
+        revalidations = []
+        try:
+            _refresh_easy_planning(vertical)
+            capture = await vertical["client"].capture(
+                "robot",
+                "arm",
+                geometry=True,
+                timeout=0.5,
+            )
+            calls_after_capture = calls
+
+            first = await capture._lease.revalidate(timeout=0.5)
+            revalidations.append(first)
+            calls_after_first = calls
+            second = await capture._lease.revalidate(timeout=0.5)
+            revalidations.append(second)
+
+            assert calls_after_first == calls_after_capture + 1
+            assert calls == calls_after_first
+            assert first.validated_at is capture.view.planning
+            assert second.validated_at is capture.view.planning
+            assert second.result.revalidation_digest == first.result.revalidation_digest
+
+            motion_first = await capture._lease.revalidate(
+                expected_motion_entities=("robots.arm",),
+                timeout=0.5,
+            )
+            revalidations.append(motion_first)
+            calls_after_motion = calls
+            motion_second = await capture._lease.revalidate(
+                expected_motion_entities=("robots.arm",),
+                timeout=0.5,
+            )
+            revalidations.append(motion_second)
+
+            assert calls_after_motion == calls_after_first + 1
+            assert calls == calls_after_motion
+            assert motion_second.result.revalidation_digest == motion_first.result.revalidation_digest
+            assert motion_first.result.revalidation_digest != first.result.revalidation_digest
+        finally:
+            for revalidation in reversed(revalidations):
+                await revalidation.close()
+            if capture is not None:
+                await capture.close()
+            await _close_easy_vertical(vertical)
+
+    asyncio.run(scenario())
+
+
+def _changed_consumer_base(large: _LargeComposite) -> _MappedPlanningComposite:
+    frame_world_poses = MappingProxyType(
+        {
+            "frame.alpha": _pose("world"),
+            "frame.beta": _pose("world"),
+            "world": _pose("world"),
+        }
+    )
+    return _MappedPlanningComposite(
+        large.provider_id,
+        large.world_id,
+        large.environment_index,
+        large.scene_catalog,
+        large.scene_state,
+        large.frame_catalog,
+        large.frame_transforms,
+        large.geometry_catalog,
+        large.geometry_transforms,
+        "world",
+        frame_world_poses,
+        _CATALOG_DIGEST,
+        MappingProxyType(
+            {
+                "objects.alpha": "objects.alpha",
+                "objects.beta": "objects.beta",
+            }
+        ),
+        frozenset(("objects.alpha", "objects.beta")),
+        MappingProxyType({item.geometry_id: item for item in large.geometry_catalog.entries}),
+        MappingProxyType({item.geometry_id: item for item in large.geometry_transforms.transforms}),
+        (),
+    )
+
+
+def _changed_consumer_shell(base: _MappedPlanningComposite) -> ApplicationPlanningReadProvider:
+    provider = object.__new__(ApplicationPlanningReadProvider)
+    provider._plan = SimpleNamespace(digest=_PLAN_DIGEST)
+    provider._planning_frame_intents = MappingProxyType({})
+    provider._raw = SimpleNamespace(generation=1, run_id=_RUN_ID, plan_digest=_PLAN_DIGEST)
+    provider._capture_update = None
+    provider._batch_lock = threading.Lock()
+    provider._condition = threading.Condition()
+    provider._current = base
+    provider._dynamic = _dynamic_store_from_mapped(base)
+    provider._history = deque((base,), maxlen=128)
+    provider._failure = None
+    provider._subscriptions = set()
+    provider._resources = set()
+    provider._closed = False
+    provider._geometry_batch_cache = {}
+    provider._geometry_batch_cache_handle_count = 0
+    provider._geometry_batch_contents = set()
+    provider._geometry_batch_selections = {}
+    provider._geometry_query_entities = {}
+    provider._validated_resource_bindings = set()
+    return provider
+
+
+def _changed_envelope(*, sequence: int = 2, world_revision: int = 2, transform_revision: int = 2):
+    return _RawPlanningUpdateEnvelope(
+        _RUN_ID,
+        _PLAN_DIGEST,
+        "provider.test",
+        "world.test",
+        0,
+        1,
+        sequence - 1,
+        (sequence - 1) / 60.0,
+        1,
+        sequence,
+        1,
+        world_revision,
+        1,
+        1,
+        _CATALOG_DIGEST,
+        _CATALOG_DIGEST,
+        1,
+        1,
+        1,
+        transform_revision,
+        1,
+        1,
+    )
+
+
+def _changed_geometry_update(base: _MappedPlanningComposite, count: int):
+    raw_transforms = tuple(
+        SimpleNamespace(
+            geometry_id=item.geometry_id,
+            world_pose=SimpleNamespace(
+                frame_id="world",
+                position_m=(float(index + 1), 0.0, 0.0),
+                orientation_xyzw=(0.0, 0.0, 0.0, 1.0),
+            ),
+        )
+        for index, item in enumerate(base.geometry_transforms.transforms[:count])
+    )
+    state_patch = _RawPlanningStatePatch(geometry_transforms=raw_transforms)
+    return _RawPlanningChangedUpdate(
+        _changed_envelope(),
+        "state_patch",
+        state_patch=state_patch,
+        native_change_only=True,
+    )
+
+
+@pytest.mark.parametrize("changed_count", (1, 10, 100, _LARGE_GEOMETRY_COUNT))
+def test_changed_only_4247_maps_and_publishes_exactly_k_records(
+    large_composite: _LargeComposite,
+    monkeypatch: pytest.MonkeyPatch,
+    changed_count: int,
+) -> None:
+    import fastsim.application._planning_provider as provider_module
+
+    base = _changed_consumer_base(large_composite)
+    provider = _changed_consumer_shell(base)
+    base_dynamic = provider._dynamic
+    assert base_dynamic is not None
+    update = _changed_geometry_update(base, changed_count)
+    pose_calls = 0
+    materialize_calls = 0
+    original_pose = provider_module._map_pose
+    original_materialize = provider_module._PersistentRecordVector.materialize
+
+    def counted_pose(*args, **kwargs):
+        nonlocal pose_calls
+        pose_calls += 1
+        return original_pose(*args, **kwargs)
+
+    def counted_materialize(*args, **kwargs):
+        nonlocal materialize_calls
+        materialize_calls += 1
+        return original_materialize(*args, **kwargs)
+
+    monkeypatch.setattr(provider_module, "_map_pose", counted_pose)
+    monkeypatch.setattr(provider_module._PersistentRecordVector, "materialize", counted_materialize)
+
+    mapped = provider._consume_changed_update(update, base)
+
+    assert type(mapped) is _PatchedPlanningComposite
+    assert pose_calls == changed_count
+    assert materialize_calls == 0
+    assert mapped.change_set.geometry_delta is not None
+    assert mapped.physical_revision_token is not base.physical_revision_token
+    assert len(mapped.change_set.geometry_delta.transforms) == changed_count
+    assert mapped._dynamic.geometry_transforms.records.root is not base_dynamic.geometry_transforms.records.root
+    if changed_count < _LARGE_GEOMETRY_COUNT:
+        assert (
+            mapped._dynamic.geometry_transforms.records.root[-1]
+            is base_dynamic.geometry_transforms.records.root[-1]
+        )
+
+    full = mapped.geometry_transforms
+    assert len(full.transforms) == _LARGE_GEOMETRY_COUNT
+    assert materialize_calls == 1
+    assert mapped.geometry_transforms is full
+    assert materialize_calls == 1
+    for index, transform in enumerate(full.transforms):
+        expected_x = float(index + 1) if index < changed_count else 0.0
+        assert transform.world_pose.xyz_m == (expected_x, 0.0, 0.0)
+
+
+def test_changed_only_unchanged_tick_shares_records_without_pose_or_flatten(
+    large_composite: _LargeComposite,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fastsim.application._planning_provider as provider_module
+
+    base = _changed_consumer_base(large_composite)
+    provider = _changed_consumer_shell(base)
+    baseline_dependency = _shared_physical_dependency(
+        base.physical_revision_token,
+        base,
+        "collision-aware",
+    )
+    base_dynamic = provider._dynamic
+    assert base_dynamic is not None
+    pose_calls = 0
+    materialize_calls = 0
+    original_pose = provider_module._map_pose
+    original_materialize = provider_module._PersistentRecordVector.materialize
+
+    def counted_pose(*args, **kwargs):
+        nonlocal pose_calls
+        pose_calls += 1
+        return original_pose(*args, **kwargs)
+
+    def counted_materialize(*args, **kwargs):
+        nonlocal materialize_calls
+        materialize_calls += 1
+        return original_materialize(*args, **kwargs)
+
+    monkeypatch.setattr(provider_module, "_map_pose", counted_pose)
+    monkeypatch.setattr(provider_module._PersistentRecordVector, "materialize", counted_materialize)
+    update = _RawPlanningChangedUpdate(
+        _changed_envelope(),
+        "unchanged",
+        native_change_only=True,
+    )
+
+    mapped = provider._consume_changed_update(update, base)
+
+    assert type(mapped) is _PatchedPlanningComposite
+    assert pose_calls == 0
+    assert materialize_calls == 0
+    assert mapped._dynamic is base_dynamic
+    assert mapped.physical_revision_token is base.physical_revision_token
+    assert mapped.change_set == provider_module._MappedChangeSet(None, None, None)
+    assert mapped.sequence == 2
+    assert mapped.transform_revision == 2
+    assert _planning_world_equivalent(base, mapped, profile="collision-aware")
+    assert (
+        _shared_physical_dependency(
+            mapped.physical_revision_token,
+            mapped,
+            "collision-aware",
+        )
+        is baseline_dependency
+    )
+    assert materialize_calls == 0
+
+
+def test_changed_only_k_dependency_is_shared_and_updates_only_affected_scope(
+    large_composite: _LargeComposite,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fastsim.application._planning_capture as capture_module
+    import fastsim.application._planning_provider as provider_module
+
+    base = _changed_consumer_base(large_composite)
+    provider = _changed_consumer_shell(base)
+    baseline = _shared_physical_dependency(
+        base.physical_revision_token,
+        base,
+        "collision-aware",
+    )
+    mapped = provider._consume_changed_update(_changed_geometry_update(base, 1), base)
+    assert type(mapped) is _PatchedPlanningComposite
+
+    materialize_calls = 0
+    incremental_calls = 0
+    original_materialize = provider_module._PersistentRecordVector.materialize
+    original_incremental = capture_module._incremental_physical_dependency
+
+    def counted_materialize(*args, **kwargs):
+        nonlocal materialize_calls
+        materialize_calls += 1
+        return original_materialize(*args, **kwargs)
+
+    def counted_incremental(*args, **kwargs):
+        nonlocal incremental_calls
+        incremental_calls += 1
+        time.sleep(0.01)
+        return original_incremental(*args, **kwargs)
+
+    def reject_full_dependency(*_args, **_kwargs):
+        raise AssertionError("K-only dependency must not rebuild the N-record world")
+
+    monkeypatch.setattr(provider_module._PersistentRecordVector, "materialize", counted_materialize)
+    monkeypatch.setattr(capture_module, "_incremental_physical_dependency", counted_incremental)
+    monkeypatch.setattr(capture_module, "_world_dependency", reject_full_dependency)
+
+    results = []
+    failures = []
+
+    def build() -> None:
+        try:
+            results.append(
+                _shared_physical_dependency(
+                    mapped.physical_revision_token,
+                    mapped,
+                    "collision-aware",
+                )
+            )
+        except BaseException as error:
+            failures.append(error)
+
+    threads = (threading.Thread(target=build), threading.Thread(target=build))
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(1.0)
+
+    assert not failures
+    assert len(results) == 2
+    assert results[0] is results[1]
+    assert incremental_calls == 1
+    assert materialize_calls == 0
+    assert results[0].dependency.scene_revision == baseline.dependency.scene_revision
+    assert results[0].dependency.collision_revision != baseline.dependency.collision_revision
+    before_scopes = dict(baseline.dependency.scoped_revisions)
+    after_scopes = dict(results[0].dependency.scoped_revisions)
+    assert after_scopes["entity:objects.alpha"] != before_scopes["entity:objects.alpha"]
+    assert after_scopes["entity:objects.beta"] == before_scopes["entity:objects.beta"]
+
+
+def test_changed_only_same_sequence_peek_returns_same_composite(large_composite: _LargeComposite) -> None:
+    base = _changed_consumer_base(large_composite)
+    provider = _changed_consumer_shell(base)
+    update = _RawPlanningChangedUpdate(
+        _changed_envelope(sequence=1, world_revision=1, transform_revision=1),
+        "unchanged",
+        native_change_only=True,
+    )
+
+    assert provider._consume_changed_update(update, base) is base
+
+
+def test_changed_only_geometry_subscription_delivers_k_without_full_diff(
+    large_composite: _LargeComposite,
+) -> None:
+    base = _changed_consumer_base(large_composite)
+    provider = _changed_consumer_shell(base)
+
+    def reject_full_diff(*_args):
+        raise AssertionError("changed-only subscription must not invoke the full N-record diff")
+
+    subscription = _MappedSubscription(
+        service="geometry",
+        capacity=4,
+        initial=base,
+        make_delta=reject_full_diff,
+        discard=lambda _subscription: None,
+        use_direct_change=True,
+    )
+    provider._subscriptions.add(subscription)
+
+    mapped = provider._consume_changed_update(_changed_geometry_update(base, 10), base)
+    delta = subscription._get(0.1)
+
+    assert type(mapped) is _PatchedPlanningComposite
+    assert delta is mapped.change_set.geometry_delta
+    assert len(delta.transforms) == 10
+    assert mapped._geometry_transforms_cache is None
+
+
+def test_changed_only_continuity_and_unknown_id_fail_atomically(
+    large_composite: _LargeComposite,
+) -> None:
+    base = _changed_consumer_base(large_composite)
+    provider = _changed_consumer_shell(base)
+    base_dynamic = provider._dynamic
+    original = _changed_geometry_update(base, 1)
+    broken_continuity = replace(
+        original,
+        envelope=replace(original.envelope, base_sequence=7),
+    )
+
+    with pytest.raises(RuntimeError, match="continuity"):
+        provider._consume_changed_update(broken_continuity, base)
+    assert provider._current is base
+    assert provider._dynamic is base_dynamic
+
+    unknown = _changed_geometry_update(base, 1)
+    unknown.state_patch.geometry_transforms[0].geometry_id = "geometry.unknown"
+    with pytest.raises(RuntimeError, match="unknown static identity"):
+        provider._consume_changed_update(unknown, base)
+    assert provider._current is base
+    assert provider._dynamic is base_dynamic
+
+
+def test_changed_only_attachment_add_remove_matches_exact_full_state(
+    large_composite: _LargeComposite,
+) -> None:
+    base = _changed_consumer_base(large_composite)
+    provider = _changed_consumer_shell(base)
+    geometry_id = next(
+        item.geometry_id for item in base.geometry_catalog.entries if item.entity_id == "objects.beta"
+    )
+    raw_attachment = SimpleNamespace(
+        attachment_id="attachment.alpha-beta",
+        parent_entity_id="objects.alpha",
+        child_entity_id="objects.beta",
+        parent_frame_id="frame.alpha",
+        child_frame_id="frame.beta",
+        parent_T_child=SimpleNamespace(
+            position_m=(0.0, 0.0, 0.0),
+            orientation_xyzw=(0.0, 0.0, 0.0, 1.0),
+        ),
+        geometry_ids=(geometry_id,),
+        parent_link_id=None,
+        child_link_id=None,
+    )
+    add = _RawPlanningChangedUpdate(
+        replace(_changed_envelope(transform_revision=1), attachment_revision=2),
+        "attachment_patch",
+        attachment_patch=_RawPlanningAttachmentPatch(upserted=(raw_attachment,)),
+        native_change_only=True,
+    )
+
+    added = provider._consume_changed_update(add, base)
+
+    assert type(added) is _PatchedPlanningComposite
+    assert added._scene_state_cache is None
+    assert added._geometry_transforms_cache is None
+    assert added.change_set.scene_delta is not None
+    assert added.change_set.geometry_delta is not None
+    assert tuple(item.attachment_id for item in added.scene_state.attachments) == (
+        "attachment.alpha-beta",
+    )
+    assert tuple(item.attachment_id for item in added.geometry_transforms.attachments) == (
+        "attachment.alpha-beta",
+    )
+
+    remove_envelope = replace(
+        add.envelope,
+        sim_tick=2,
+        sim_time_s=2.0 / 60.0,
+        base_sequence=2,
+        sequence=3,
+        previous_world_revision=2,
+        world_revision=3,
+        previous_attachment_revision=2,
+        attachment_revision=3,
+    )
+    remove = _RawPlanningChangedUpdate(
+        remove_envelope,
+        "attachment_patch",
+        attachment_patch=_RawPlanningAttachmentPatch(removed_ids=("attachment.alpha-beta",)),
+        native_change_only=True,
+    )
+
+    removed = provider._consume_changed_update(remove, added)
+
+    assert type(removed) is _PatchedPlanningComposite
+    assert removed.scene_state.attachments == ()
+    assert removed.geometry_transforms.attachments == ()
+
+
+def test_changed_only_mixed_attachment_and_state_is_atomic_without_full_diff(
+    large_composite: _LargeComposite,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fastsim.application._planning_provider as provider_module
+
+    base = _changed_consumer_base(large_composite)
+    provider = _changed_consumer_shell(base)
+    baseline_dependency = _shared_physical_dependency(
+        base.physical_revision_token,
+        base,
+        "collision-aware",
+    )
+    geometry_id = next(
+        item.geometry_id for item in base.geometry_catalog.entries if item.entity_id == "objects.beta"
+    )
+    raw_attachment = SimpleNamespace(
+        attachment_id="attachment.alpha-beta",
+        parent_entity_id="objects.alpha",
+        child_entity_id="objects.beta",
+        parent_frame_id="frame.alpha",
+        child_frame_id="frame.beta",
+        parent_T_child=SimpleNamespace(
+            position_m=(0.0, 0.0, 0.0),
+            orientation_xyzw=(0.0, 0.0, 0.0, 1.0),
+        ),
+        geometry_ids=(geometry_id,),
+        parent_link_id=None,
+        child_link_id=None,
+    )
+    raw_entity = SimpleNamespace(
+        entity_id="objects.alpha",
+        pose=SimpleNamespace(
+            frame_id="world",
+            position_m=(0.5, 0.0, 0.0),
+            orientation_xyzw=(0.0, 0.0, 0.0, 1.0),
+        ),
+        twist=SimpleNamespace(
+            frame_id="world",
+            linear_m_s=(0.0, 0.0, 0.0),
+            angular_rad_s=(0.0, 0.0, 0.0),
+        ),
+    )
+    raw_transform = SimpleNamespace(
+        geometry_id=geometry_id,
+        world_pose=SimpleNamespace(
+            frame_id="world",
+            position_m=(0.75, 0.0, 0.0),
+            orientation_xyzw=(0.0, 0.0, 0.0, 1.0),
+        ),
+    )
+    update = _RawPlanningChangedUpdate(
+        replace(_changed_envelope(), attachment_revision=2),
+        "attachment_patch",
+        state_patch=_RawPlanningStatePatch(
+            entities=(raw_entity,),
+            geometry_transforms=(raw_transform,),
+        ),
+        attachment_patch=_RawPlanningAttachmentPatch(upserted=(raw_attachment,)),
+        native_change_only=True,
+    )
+    materialize_calls = 0
+    original_materialize = provider_module._PersistentRecordVector.materialize
+
+    def counted_materialize(*args, **kwargs):
+        nonlocal materialize_calls
+        materialize_calls += 1
+        return original_materialize(*args, **kwargs)
+
+    monkeypatch.setattr(provider_module._PersistentRecordVector, "materialize", counted_materialize)
+
+    def reject_full_diff(*_args):
+        raise AssertionError("mixed changed-only delivery must not diff the full publication")
+
+    scene_subscription = _MappedSubscription(
+        service="scene",
+        capacity=4,
+        initial=base,
+        make_delta=reject_full_diff,
+        discard=lambda _subscription: None,
+        use_direct_change=True,
+    )
+    geometry_subscription = _MappedSubscription(
+        service="geometry",
+        capacity=4,
+        initial=base,
+        make_delta=reject_full_diff,
+        discard=lambda _subscription: None,
+        use_direct_change=True,
+    )
+    provider._subscriptions.update((scene_subscription, geometry_subscription))
+
+    mapped = provider._consume_changed_update(update, base)
+
+    assert type(mapped) is _PatchedPlanningComposite
+    assert mapped.change_set.resync_services == frozenset(("geometry", "scene"))
+    assert materialize_calls == 0
+    scene_delta = scene_subscription._get(0.1)
+    geometry_delta = geometry_subscription._get(0.1)
+    assert scene_delta.resync_required is True
+    assert geometry_delta.resync_required is True
+    assert scene_subscription.closed is True
+    assert geometry_subscription.closed is True
+    assert materialize_calls == 0
+    mixed_dependency = _shared_physical_dependency(
+        mapped.physical_revision_token,
+        mapped,
+        "collision-aware",
+    )
+    assert mixed_dependency.dependency.scene_revision != baseline_dependency.dependency.scene_revision
+    assert (
+        mixed_dependency.dependency.collision_revision
+        != baseline_dependency.dependency.collision_revision
+    )
+    assert materialize_calls == 0
+
+    alpha_state = next(item for item in mapped.scene_state.entity_states if item.entity_id == "objects.alpha")
+    changed_geometry = next(
+        item for item in mapped.geometry_transforms.transforms if item.geometry_id == geometry_id
+    )
+    assert alpha_state.pose.xyz_m == (0.5, 0.0, 0.0)
+    assert changed_geometry.world_pose.xyz_m == (0.75, 0.0, 0.0)
+    assert tuple(item.attachment_id for item in mapped.scene_state.attachments) == (
+        "attachment.alpha-beta",
+    )
+    assert tuple(item.attachment_id for item in mapped.geometry_transforms.attachments) == (
+        "attachment.alpha-beta",
+    )
+
+
+@pytest.mark.parametrize("attachment_count", (0, 100, 10_000))
+def test_persistent_attachment_map_updates_one_record_without_mutating_base(
+    attachment_count: int,
+) -> None:
+    records = tuple(
+        SimpleNamespace(attachment_id=f"attachment.{index:05d}", value=index)
+        for index in range(attachment_count)
+    )
+    base = _PersistentRecordMap.from_records(records, "attachment_id")
+    changed_index = attachment_count // 2 if attachment_count else 0
+    changed = SimpleNamespace(
+        attachment_id=f"attachment.{changed_index:05d}",
+        value=-1,
+    )
+
+    updated = base.patch((changed,), ())
+
+    assert updated.size == (attachment_count or 1)
+    assert updated.get(changed.attachment_id) is changed
+    if attachment_count:
+        assert base.get(changed.attachment_id) is records[changed_index]
+    else:
+        assert base.get(changed.attachment_id) is None

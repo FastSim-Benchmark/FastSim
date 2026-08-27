@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import gc
 import hashlib
+import statistics
+import time
 import weakref
 from contextlib import contextmanager
 from dataclasses import replace
@@ -333,6 +335,110 @@ def test_planning_demand_ignores_non_planning_requirement_access_intersection() 
     plan = _with_service_sets(required=("run.info",), accessed=("run.info",))
 
     assert planning_read_demand(plan) is False
+
+
+def test_geometry_grant_compiles_4247_item_scope_and_keeps_point_resolve_below_budget() -> None:
+    class ActiveToken:
+        def require_active(self, service_id: str) -> None:
+            del service_id
+
+    class Resolved:
+        def __init__(self) -> None:
+            self.descriptor = object()
+            self.closed = False
+
+        def read(self, offset=0, length=None):
+            del offset, length
+            return b""
+
+        def close(self) -> None:
+            self.closed = True
+
+    count = 4_247
+    geometry_ids = tuple(f"geometry.{index:05d}" for index in range(count))
+    geometry_id_set = frozenset(geometry_ids)
+
+    class LargeProvider(_FakePlanningReadRoot):
+        def __init__(self, *, run_id: str, plan_digest: str) -> None:
+            super().__init__(run_id=run_id, plan_digest=plan_digest)
+            shared_pose = _pose("box.base")
+            shared_filter = CollisionFilterMetadata("objects", ("objects",))
+            entries = tuple(
+                GeometryCatalogEntry(
+                    geometry_id=geometry_id,
+                    entity_id="objects.box",
+                    link_id=None,
+                    purpose=GeometryPurpose.COLLISION,
+                    representation=GeometryRepresentation.BOX,
+                    local_pose=shared_pose,
+                    scale_xyz=(1.0, 1.0, 1.0),
+                    motion_class=GeometryMotionClass.STATIC,
+                    collision_filter=shared_filter,
+                    provenance_sha256="a" * 64,
+                    inline=InlineBox((0.1, 0.1, 0.1)),
+                )
+                for geometry_id in geometry_ids
+            )
+            self._geometry_catalog = GeometryCatalogSnapshot(
+                run_id,
+                plan_digest,
+                1,
+                1,
+                1,
+                1,
+                "e" * 64,
+                entries,
+            )
+            self.geometry_catalog_calls = 0
+            self.filtered_geometry_catalog_calls = 0
+            self.resolve_calls = 0
+
+        def geometry_catalog(self, query=None):
+            self.geometry_catalog_calls += 1
+            if query is not None:
+                self.filtered_geometry_catalog_calls += 1
+            return self._geometry_catalog
+
+        async def resolve_geometry(self, geometry_id, representation=None, query=None):
+            del representation
+            self.resolve_calls += 1
+            assert query is not None
+            assert query.entity_ids == ("objects.box",)
+            assert geometry_id in geometry_id_set
+            return Resolved()
+
+    plugin = _plugin(
+        "plugin://example/large-geometry-reader",
+        bindings={"target": "objects.box"},
+        services=["scene.geometry"],
+    )
+    plan = _plan({"reader": plugin})
+    provider = LargeProvider(run_id="run-1", plan_digest=plan.digest)
+    services = planning_service_grants(
+        ("scene.geometry",),
+        provider,
+        ActiveToken(),
+        PluginBinding.from_plan(plan, "reader"),
+    )
+    geometry = services["scene.geometry"]
+
+    async def scenario() -> list[int]:
+        warm = await geometry.resolve(geometry_ids[0])
+        warm.close()
+        samples: list[int] = []
+        for geometry_id in geometry_ids:
+            started = time.perf_counter_ns()
+            resource = await geometry.resolve(geometry_id)
+            samples.append(time.perf_counter_ns() - started)
+            resource.close()
+        return samples
+
+    samples = asyncio.run(scenario())
+    assert statistics.median(samples) < 950_000
+    assert provider.filtered_geometry_catalog_calls == 0
+    assert provider.resolve_calls == count + 1
+    assert len(geometry._scope_geometry_ids) == count
+    assert len(geometry._resources) == 1
 
 
 @pytest.mark.parametrize(

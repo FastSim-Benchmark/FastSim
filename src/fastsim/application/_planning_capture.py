@@ -20,6 +20,7 @@ from fastsim.api.geometry import (
     GeometryTransform,
     GeometryTransformSnapshot,
     ResolvedGeometryResource,
+    ResolvedGeometryResourceBatch,
 )
 from fastsim.api.planning import (
     PLANNING_CAPTURE_SERVICE_ID,
@@ -49,6 +50,7 @@ from fastsim.control._planning_submission import (
 from fastsim.plan import content_digest
 from fastsim.plugins.spi import PluginBinding
 
+from ._planning_physical import _PhysicalPatch, _PhysicalRevisionToken
 from ._planning_services import PlanningReadProvider
 
 _CAPTURE_TTL_NS = 300_000_000_000
@@ -86,6 +88,40 @@ class _Composite(Protocol):
 
 class _CoherentProvider(PlanningReadProvider, Protocol):
     def capture_composite(self) -> _Composite: ...
+
+
+def _physical_revision_token(composite: _Composite) -> object:
+    token = getattr(composite, "physical_revision_token", None)
+    return token if type(token) is _PhysicalRevisionToken else composite
+
+
+def _composite_generation(composite: _Composite) -> int:
+    value = getattr(composite, "generation", None)
+    return composite.scene_state.generation if type(value) is not int else value
+
+
+def _composite_sequence(composite: _Composite) -> int:
+    value = getattr(composite, "sequence", None)
+    return composite.scene_state.sequence if type(value) is not int else value
+
+
+def _composite_sim_tick(composite: _Composite) -> int:
+    value = getattr(composite, "sim_tick", None)
+    return composite.scene_state.sim_tick if type(value) is not int else value
+
+
+def _composite_sim_time_s(composite: _Composite) -> float:
+    value = getattr(composite, "sim_time_s", None)
+    return composite.scene_state.sim_time_s if type(value) is not float else value
+
+
+def _composite_captured_monotonic_ns(composite: _Composite) -> int:
+    value = getattr(composite, "_captured_monotonic_ns", None)
+    return composite.scene_state.captured_monotonic_ns if type(value) is not int else value
+
+
+def _composite_run_id(composite: _Composite) -> str:
+    return composite.scene_catalog.run_id
 
 
 def _positive_timeout(value: float | None) -> float | None:
@@ -442,6 +478,8 @@ def _planning_world_equivalent(first: _Composite, second: _Composite, *, profile
 
     if profile not in {"static", "collision-aware"}:
         return False
+    if _physical_revision_token(first) is _physical_revision_token(second):
+        return True
     if (
         first.provider_id,
         first.world_id,
@@ -614,26 +652,30 @@ def _world_dependency(composite: _Composite, *, profile: str) -> tuple[tuple[str
 
 
 def _publication(composite: _Composite, dependency: WorldDependencyStamp) -> PlanningPublicationIdentity:
+    run_id = _composite_run_id(composite)
+    generation = _composite_generation(composite)
+    raw_sequence = _composite_sequence(composite)
+    sim_tick = _composite_sim_tick(composite)
     payload = {
-        "run_id": composite.scene_state.run_id,
+        "run_id": run_id,
         "plan_digest": composite.scene_catalog.plan_digest,
         "provider_id": composite.provider_id,
         "world_id": composite.world_id,
         "environment_index": composite.environment_index,
-        "generation": composite.scene_state.generation,
-        "raw_sequence": composite.scene_state.sequence,
-        "sim_tick": composite.scene_state.sim_tick,
+        "generation": generation,
+        "raw_sequence": raw_sequence,
+        "sim_tick": sim_tick,
         "dependency": dependency,
     }
     return PlanningPublicationIdentity(
-        run_id=composite.scene_state.run_id,
+        run_id=run_id,
         plan_digest=composite.scene_catalog.plan_digest,
         provider_id=composite.provider_id,
         world_id=composite.world_id,
         environment_index=composite.environment_index,
-        generation=composite.scene_state.generation,
-        raw_sequence=composite.scene_state.sequence,
-        sim_tick=composite.scene_state.sim_tick,
+        generation=generation,
+        raw_sequence=raw_sequence,
+        sim_tick=sim_tick,
         publication_sha256=_canonical_digest(payload),
     )
 
@@ -649,6 +691,146 @@ class _CaptureCounters:
     submissions_issued: int = 0
 
 
+@dataclass(frozen=True, slots=True)
+class _CachedPlanningDependency:
+    """Exact immutable dependency artifacts for one admitted publication.
+
+    ``record_digests`` and ``scope_records`` are reserved for the changed-only
+    v2 handoff.  They intentionally remain ``None`` until UniRoboSim publishes
+    trusted dirty IDs; inferring changes from tick-level revisions would make a
+    stationary world stale on every simulation tick.
+    """
+
+    composite: _Composite
+    scopes: tuple[str, ...]
+    dependency: WorldDependencyStamp
+    publication: PlanningPublicationIdentity
+    record_digests: Mapping[str, str] | None = None
+    scope_records: Mapping[str, tuple[str, ...]] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _SharedPhysicalDependency:
+    """Provider-token-owned facts shared across every plugin grant."""
+
+    scopes: tuple[str, ...]
+    dependency: WorldDependencyStamp
+
+
+def _chain_physical_revision(
+    prefix: str,
+    previous: str,
+    patch_digest: str,
+    scope: str | None = None,
+) -> str:
+    digest = hashlib.sha256()
+    for value in ("fastsim-physical-revision-chain/1", prefix, previous, patch_digest, scope or ""):
+        payload = value.encode("utf-8", "strict")
+        digest.update(len(payload).to_bytes(4, "big"))
+        digest.update(payload)
+    return f"{prefix}.{digest.hexdigest()}"
+
+
+def _incremental_physical_dependency(
+    previous: _SharedPhysicalDependency,
+    patch: _PhysicalPatch,
+    *,
+    generation: int,
+    profile: str,
+) -> _SharedPhysicalDependency:
+    patch_digest = _stream_content_digest("fastsim-planning-physical-patch/1", patch)
+    previous_dependency = previous.dependency
+    scene_revision = previous_dependency.scene_revision
+    if patch.affects_scene:
+        scene_revision = _chain_physical_revision("scene", scene_revision, patch_digest)
+    if profile == "static":
+        dependency = WorldDependencyStamp(generation, scene_revision, "collision.static")
+        return _SharedPhysicalDependency((), dependency)
+
+    collision_revision = previous_dependency.collision_revision
+    if patch.affects_collision:
+        collision_revision = _chain_physical_revision(
+            "collision",
+            collision_revision,
+            patch_digest,
+        )
+    affected_scopes = frozenset(f"entity:{entity_id}" for entity_id in patch.affected_geometry_entity_ids)
+    scoped_revisions = tuple(
+        (
+            scope,
+            (
+                _chain_physical_revision("revision", revision, patch_digest, scope)
+                if scope in affected_scopes
+                else revision
+            ),
+        )
+        for scope, revision in previous_dependency.scoped_revisions
+    )
+    dependency = WorldDependencyStamp(
+        generation,
+        scene_revision,
+        collision_revision,
+        scoped_revisions,
+    )
+    return _SharedPhysicalDependency(previous.scopes, dependency)
+
+
+def _shared_physical_dependency(
+    token: _PhysicalRevisionToken,
+    composite: _Composite,
+    profile: str,
+) -> _SharedPhysicalDependency:
+    """Single-flight cold or K-only dependency construction on a provider token."""
+
+    while True:
+        with token.condition:
+            cached = token.artifacts.get(profile)
+            if type(cached) is _SharedPhysicalDependency:
+                return cached
+            if profile not in token.building:
+                token.building.add(profile)
+                parent = token.parent
+                patch = token.patch
+                break
+            token.condition.wait()
+
+    try:
+        parent_artifact: _SharedPhysicalDependency | None = None
+        if parent is not None and patch is not None:
+            with parent.condition:
+                while profile in parent.building:
+                    parent.condition.wait()
+                candidate = parent.artifacts.get(profile)
+                if type(candidate) is _SharedPhysicalDependency:
+                    parent_artifact = candidate
+        if parent_artifact is None or patch is None:
+            scopes, dependency = _world_dependency(composite, profile=profile)
+            built = _SharedPhysicalDependency(scopes, dependency)
+        else:
+            built = _incremental_physical_dependency(
+                parent_artifact,
+                patch,
+                generation=_composite_generation(composite),
+                profile=profile,
+            )
+    except BaseException:
+        with token.condition:
+            token.building.discard(profile)
+            token.condition.notify_all()
+        raise
+
+    with token.condition:
+        token.artifacts[profile] = built
+        token.building.discard(profile)
+        # One completed artifact is enough to break the strong lineage.  A
+        # profile requested later can cold-build from this exact composite;
+        # this prevents an unbounded token chain when only one profile is used.
+        token.parent = None
+        token.patch = None
+        token.condition.notify_all()
+        return built
+
+
 class ScopedPlanningCaptureGrant:
     """One plugin's revocable coherent planning authority."""
 
@@ -658,10 +840,16 @@ class ScopedPlanningCaptureGrant:
         "_captures",
         "_counter",
         "_counters",
+        "_dependency_authorizations",
+        "_dependency_cache",
+        "_dependency_composite",
+        "_dependency_token",
         "_lock",
         "_owns_session",
         "_profile",
         "_provider",
+        "_resource_ref_catalog",
+        "_resource_refs_cache",
         "_target_digest",
         "_targets",
         "_token",
@@ -700,8 +888,14 @@ class ScopedPlanningCaptureGrant:
         self._target_digest = _target_catalog_digest(self._targets)
         self._owns_session = owns_session
         self._profile = profile
+        self._resource_ref_catalog: GeometryCatalogSnapshot | None = None
+        self._resource_refs_cache: tuple[PlanningGeometryResourceRef, ...] = ()
         self._counter = 0
         self._lock = threading.RLock()
+        self._dependency_composite: _Composite | None = None
+        self._dependency_token: object | None = None
+        self._dependency_cache: dict[str, _CachedPlanningDependency] = {}
+        self._dependency_authorizations: dict[tuple[str, str], str] = {}
         self._captures: set[_PlanningCaptureLease] = set()
         self._active = True
         self._counters = _CaptureCounters()
@@ -781,44 +975,36 @@ class ScopedPlanningCaptureGrant:
                 "CAPTURE_PROFILE_MISMATCH",
                 "effective planning capture profile is invalid",
             ) from None
-        generation = composite.scene_state.generation
+        generation = _composite_generation(composite)
         if generation != self._provider.generation:
             raise PlanningCaptureError("CAPTURE_STALE", "planning publication changed during capture") from None
-        scopes, dependency = _world_dependency(composite, profile=profile)
-        publication = _publication(composite, dependency)
-        authorization_digest = _canonical_digest(
-            {
-                "schema": "fastsim-dependency-authorization/1",
-                "run_id": composite.scene_state.run_id,
-                "plan_digest": composite.scene_catalog.plan_digest,
-                "provider_id": composite.provider_id,
-                "world_id": composite.world_id,
-                "environment_index": composite.environment_index,
-                "generation": generation,
-                "plugin": self._binding.instance,
-                "session": session_id,
-                "profile": profile,
-                "scopes": scopes,
-                "targets": self._target_digest,
-            }
+        cached = self._cached_dependency(composite, profile)
+        scopes = cached.scopes
+        dependency = cached.dependency
+        publication = cached.publication
+        authorization_digest = self._cached_authorization(
+            composite,
+            session_id=session_id,
+            profile=profile,
+            scopes=scopes,
         )
         capture_id = f"capture-{capture_ordinal:08d}"
         observation = ControlObservationRef(
-            run_id=composite.scene_state.run_id,
+            run_id=_composite_run_id(composite),
             generation=generation,
-            sim_tick=composite.scene_state.sim_tick,
-            sim_time_s=composite.scene_state.sim_time_s,
-            sequence=composite.scene_state.sequence,
-            captured_monotonic_ns=composite.scene_state.captured_monotonic_ns,
+            sim_tick=_composite_sim_tick(composite),
+            sim_time_s=_composite_sim_time_s(composite),
+            sequence=_composite_sequence(composite),
+            captured_monotonic_ns=_composite_captured_monotonic_ns(composite),
             schema_version="fastsim.planning.capture-observation@1",
         )
         geometry_catalog = composite.geometry_catalog if profile == "collision-aware" else None
         geometry_transforms = composite.geometry_transforms if profile == "collision-aware" else None
-        resources = () if geometry_catalog is None else _resource_refs(geometry_catalog)
+        resources = () if geometry_catalog is None else self._cached_resource_refs(geometry_catalog)
         return PlanningCaptureView(
             schema_version="fastsim-planning-capture/1",
             capture_id=capture_id,
-            run_id=composite.scene_state.run_id,
+            run_id=_composite_run_id(composite),
             plan_digest=composite.scene_catalog.plan_digest,
             generation=generation,
             plugin_instance_id=self._binding.instance,
@@ -838,6 +1024,106 @@ class ScopedPlanningCaptureGrant:
             geometry_transforms=geometry_transforms,
             geometry_resources=resources,
         )
+
+    def _cached_dependency(
+        self,
+        composite: _Composite,
+        profile: str,
+    ) -> _CachedPlanningDependency:
+        """Return exact artifacts without re-hashing one immutable publication."""
+
+        token = _physical_revision_token(composite)
+        with self._lock:
+            if self._dependency_token is token:
+                cached = self._dependency_cache.get(profile)
+                if cached is not None:
+                    if cached.composite is composite:
+                        return cached
+                    # A native unchanged update may advance observation/tick
+                    # metadata while retaining the exact same physical facts.
+                    # Reuse the dependency and build only its O(1) envelope.
+                    refreshed = _CachedPlanningDependency(
+                        composite=composite,
+                        scopes=cached.scopes,
+                        dependency=cached.dependency,
+                        publication=_publication(composite, cached.dependency),
+                        record_digests=cached.record_digests,
+                        scope_records=cached.scope_records,
+                    )
+                    self._dependency_composite = composite
+                    self._dependency_cache[profile] = refreshed
+                    return refreshed
+        if type(token) is _PhysicalRevisionToken:
+            shared = _shared_physical_dependency(token, composite, profile)
+            scopes, dependency = shared.scopes, shared.dependency
+        else:
+            scopes, dependency = _world_dependency(composite, profile=profile)
+        cached = _CachedPlanningDependency(
+            composite=composite,
+            scopes=scopes,
+            dependency=dependency,
+            publication=_publication(composite, dependency),
+        )
+        with self._lock:
+            if self._dependency_token is not token:
+                self._dependency_token = token
+                self._dependency_composite = composite
+                self._dependency_cache.clear()
+                self._dependency_authorizations.clear()
+            else:
+                self._dependency_composite = composite
+            self._dependency_cache[profile] = cached
+        return cached
+
+    def _cached_authorization(
+        self,
+        composite: _Composite,
+        *,
+        session_id: str,
+        profile: str,
+        scopes: tuple[str, ...],
+    ) -> str:
+        key = (session_id, profile)
+        with self._lock:
+            if self._dependency_token is _physical_revision_token(composite):
+                cached = self._dependency_authorizations.get(key)
+                if cached is not None:
+                    return cached
+        authorization = _canonical_digest(
+            {
+                "schema": "fastsim-dependency-authorization/1",
+                "run_id": _composite_run_id(composite),
+                "plan_digest": composite.scene_catalog.plan_digest,
+                "provider_id": composite.provider_id,
+                "world_id": composite.world_id,
+                "environment_index": composite.environment_index,
+                "generation": _composite_generation(composite),
+                "plugin": self._binding.instance,
+                "session": session_id,
+                "profile": profile,
+                "scopes": scopes,
+                "targets": self._target_digest,
+            }
+        )
+        with self._lock:
+            if self._dependency_token is _physical_revision_token(composite):
+                self._dependency_authorizations[key] = authorization
+        return authorization
+
+    def _cached_resource_refs(
+        self,
+        catalog: GeometryCatalogSnapshot,
+    ) -> tuple[PlanningGeometryResourceRef, ...]:
+        """Build immutable resource refs once per admitted catalog identity."""
+
+        with self._lock:
+            if self._resource_ref_catalog is catalog:
+                return self._resource_refs_cache
+        refs = _resource_refs(catalog)
+        with self._lock:
+            self._resource_ref_catalog = catalog
+            self._resource_refs_cache = refs
+        return refs
 
     async def _resolve(
         self,
@@ -890,6 +1176,105 @@ class ScopedPlanningCaptureGrant:
         except TimeoutError:
             raise PlanningCaptureError("CAPTURE_TIMEOUT", "geometry resource resolve timed out") from None
 
+    async def _resolve_many(
+        self,
+        lease: _PlanningCaptureLease | _PlanningRevalidationLease,
+        refs: tuple[PlanningGeometryResourceRef, ...] | None,
+        timeout: float | None,
+    ) -> ResolvedGeometryResourceBatch:
+        timeout = _positive_timeout(timeout)
+        view = lease.view
+        geometry_ids: tuple[str, ...] | None
+        if refs is None:
+            # The provider's canonical all-resource selection corresponds to
+            # this immutable capture catalog.  Keep the warm path O(1): do not
+            # rebuild IDs or scan membership for the common full-world read.
+            geometry_ids = () if view.geometry_catalog is None else None
+        else:
+            if type(refs) is not tuple:
+                raise PlanningCaptureError(
+                    "CAPTURE_RESOURCE_REVOKED",
+                    "geometry resource refs must be an exact tuple or null",
+                ) from None
+            if any(type(ref) is not PlanningGeometryResourceRef for ref in refs):
+                raise PlanningCaptureError(
+                    "CAPTURE_RESOURCE_REVOKED",
+                    "geometry resource ref does not belong to this live capture",
+                ) from None
+            available = frozenset(view.geometry_resources)
+            if len(set(refs)) != len(refs) or any(ref not in available for ref in refs):
+                raise PlanningCaptureError(
+                    "CAPTURE_RESOURCE_REVOKED",
+                    "geometry resource ref does not belong to this live capture",
+                ) from None
+            geometry_ids = tuple(ref.geometry_id for ref in refs)
+
+        async def resolve() -> ResolvedGeometryResourceBatch:
+            batch = await self._provider.resolve_geometry_many(geometry_ids)
+            descriptors = batch.descriptors
+            if refs is None:
+                if len(descriptors) != len(view.geometry_resources):
+                    batch.close()
+                    raise PlanningCaptureError(
+                        "CAPTURE_RESOURCE_REVOKED",
+                        "resolved geometry batch differs from the captured catalog",
+                    ) from None
+                if descriptors:
+                    first = descriptors[0]
+                    if (
+                        first.run_id != view.run_id
+                        or first.generation != view.generation
+                        or first.catalog_revision != view.geometry_catalog.catalog_revision
+                        or first.geometry_revision != view.geometry_catalog.geometry_revision
+                    ):
+                        batch.close()
+                        raise PlanningCaptureError(
+                            "CAPTURE_RESOURCE_REVOKED",
+                            "resolved geometry batch differs from the captured catalog",
+                        ) from None
+            else:
+                if len(descriptors) != len(refs):
+                    batch.close()
+                    raise PlanningCaptureError(
+                        "CAPTURE_RESOURCE_REVOKED",
+                        "resolved geometry batch differs from the requested refs",
+                    ) from None
+                for descriptor, ref in zip(descriptors, refs, strict=True):
+                    if descriptor.byte_size > _RESOURCE_LIMIT_BYTES or (
+                        descriptor.run_id,
+                        descriptor.generation,
+                        descriptor.catalog_revision,
+                        descriptor.geometry_revision,
+                        descriptor.geometry_id,
+                        descriptor.representation,
+                        descriptor.format,
+                        descriptor.sha256,
+                    ) != (
+                        view.run_id,
+                        view.generation,
+                        ref.catalog_revision,
+                        ref.geometry_revision,
+                        ref.geometry_id,
+                        ref.representation,
+                        ref.content_profile,
+                        ref.sha256,
+                    ):
+                        batch.close()
+                        raise PlanningCaptureError(
+                            "CAPTURE_RESOURCE_REVOKED",
+                            "resolved geometry batch differs from the requested refs",
+                        ) from None
+            count = len(descriptors)
+            lease._retain_batch(batch, count)
+            with self._lock:
+                self._counters.resources_opened += count
+            return batch
+
+        try:
+            return await resolve() if timeout is None else await asyncio.wait_for(resolve(), timeout)
+        except TimeoutError:
+            raise PlanningCaptureError("CAPTURE_TIMEOUT", "geometry resource batch resolve timed out") from None
+
     async def _revalidate(
         self,
         lease: _PlanningCaptureLease,
@@ -920,13 +1305,20 @@ class ScopedPlanningCaptureGrant:
                     raise PlanningCaptureError("CAPTURE_REVOKED", "planning capture service was revoked") from None
                 self._counter += 1
                 ordinal = self._counter
-            validated = self._build_view(
-                composite,
-                session_id=lease.view.session_id,
-                capture_ordinal=ordinal,
-                profile=lease.view.profile,
-            )
             planned = lease.view
+            same_physical_revision = (
+                _physical_revision_token(lease._composite) is _physical_revision_token(composite)
+            )
+            validated = (
+                planned
+                if same_physical_revision
+                else self._build_view(
+                    composite,
+                    session_id=planned.session_id,
+                    capture_ordinal=ordinal,
+                    profile=planned.profile,
+                )
+            )
             if validated.generation != planned.generation:
                 raise PlanningCaptureError("CAPTURE_RESET", "simulation reset during planning") from None
             if (
@@ -937,31 +1329,42 @@ class ScopedPlanningCaptureGrant:
                 planned.profile,
                 planned.authorization_digest,
                 planned.targets,
-            ) or not _planning_world_equivalent(
-                lease._composite,
-                composite,
-                profile=planned.profile,
+            ) or (
+                not same_physical_revision
+                and not _planning_world_equivalent(
+                    lease._composite,
+                    composite,
+                    profile=planned.profile,
+                )
             ):
                 raise PlanningCaptureError("CAPTURE_STALE", "planning dependency changed during planning") from None
             target_digest = self._target_digest
-            revalidation_digest = _canonical_digest(
-                {
-                    "planned_from": planned.capture_id,
-                    "validated_at": validated.capture_id,
-                    "run_id": planned.run_id,
-                    "plan_digest": planned.plan_digest,
-                    "generation": planned.generation,
-                    "session_id": planned.session_id,
-                    "profile": planned.profile,
-                    "authorization_digest": planned.authorization_digest,
-                    "planned_publication": planned.publication,
-                    "validated_publication": validated.publication,
-                    "dependency": validated.dependency,
-                    "observation": validated.observation_ref.observation_id,
-                    "target_catalog_digest": target_digest,
-                    "expected_motion_entities": expected_motion_entities,
-                }
+            revalidation_digest = (
+                lease._cached_revalidation_digest(expected_motion_entities)
+                if same_physical_revision
+                else None
             )
+            if revalidation_digest is None:
+                revalidation_digest = _canonical_digest(
+                    {
+                        "planned_from": planned.capture_id,
+                        "validated_at": validated.capture_id,
+                        "run_id": planned.run_id,
+                        "plan_digest": planned.plan_digest,
+                        "generation": planned.generation,
+                        "session_id": planned.session_id,
+                        "profile": planned.profile,
+                        "authorization_digest": planned.authorization_digest,
+                        "planned_publication": planned.publication,
+                        "validated_publication": validated.publication,
+                        "dependency": validated.dependency,
+                        "observation": validated.observation_ref.observation_id,
+                        "target_catalog_digest": target_digest,
+                        "expected_motion_entities": expected_motion_entities,
+                    }
+                )
+                if same_physical_revision:
+                    lease._cache_revalidation_digest(expected_motion_entities, revalidation_digest)
             result = PlanningRevalidation(
                 schema_version="fastsim-planning-revalidation/1",
                 planned_from_capture_id=planned.capture_id,
@@ -1033,9 +1436,9 @@ class ScopedPlanningCaptureGrant:
                 self._captures.remove(lease)
                 self._counters.captures_closed += 1
 
-    def _resource_closed(self) -> None:
+    def _resource_closed(self, count: int = 1) -> None:
         with self._lock:
-            self._counters.resources_closed += 1
+            self._counters.resources_closed += count
 
     def _revalidation_closed(self) -> None:
         with self._lock:
@@ -1048,12 +1451,19 @@ class ScopedPlanningCaptureGrant:
                 return
             self._active = False
             captures = tuple(self._captures)
+            self._dependency_composite = None
+            self._dependency_token = None
+            self._dependency_cache.clear()
+            self._dependency_authorizations.clear()
+            self._resource_ref_catalog = None
+            self._resource_refs_cache = ()
         for capture in captures:
             await capture._revoke()
 
 
 class _PlanningCaptureLease:
     __slots__ = (
+        "_batches",
         "_closed",
         "_composite",
         "_expires",
@@ -1062,6 +1472,7 @@ class _PlanningCaptureLease:
         "_resources",
         "_revalidations",
         "_revoked",
+        "_same_composite_revalidation_digests",
         "_view",
     )
 
@@ -1078,7 +1489,9 @@ class _PlanningCaptureLease:
         self._closed = False
         self._lock = threading.RLock()
         self._revoked = False
+        self._batches: list[tuple[ResolvedGeometryResourceBatch, int]] = []
         self._resources: list[ResolvedGeometryResource] = []
+        self._same_composite_revalidation_digests: dict[tuple[str, ...], str] = {}
         self._revalidations: set[_PlanningRevalidationLease] = set()
 
     @property
@@ -1110,6 +1523,14 @@ class _PlanningCaptureLease:
     ) -> ResolvedGeometryResource:
         return await self._grant._resolve(self, ref, timeout)
 
+    async def resolve_many(
+        self,
+        refs: tuple[PlanningGeometryResourceRef, ...] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> ResolvedGeometryResourceBatch:
+        return await self._grant._resolve_many(self, refs, timeout)
+
     async def revalidate(
         self,
         *,
@@ -1134,11 +1555,31 @@ class _PlanningCaptureLease:
                 raise PlanningCaptureError("CAPTURE_CLOSED", "planning capture lease is closed") from None
             self._resources.append(resource)
 
+    def _retain_batch(self, batch: ResolvedGeometryResourceBatch, count: int) -> None:
+        with self._lock:
+            if self._closed:
+                batch.close()
+                raise PlanningCaptureError("CAPTURE_CLOSED", "planning capture lease is closed") from None
+            self._batches.append((batch, count))
+
     def _retain_revalidation(self, lease: _PlanningRevalidationLease) -> None:
         with self._lock:
             if self._closed:
                 raise PlanningCaptureError("CAPTURE_CLOSED", "planning capture lease is closed") from None
             self._revalidations.add(lease)
+
+    def _cached_revalidation_digest(self, expected_motion_entities: tuple[str, ...]) -> str | None:
+        with self._lock:
+            return self._same_composite_revalidation_digests.get(expected_motion_entities)
+
+    def _cache_revalidation_digest(
+        self,
+        expected_motion_entities: tuple[str, ...],
+        digest: str,
+    ) -> None:
+        with self._lock:
+            if not self._closed:
+                self._same_composite_revalidation_digests.setdefault(expected_motion_entities, digest)
 
     def _discard_revalidation(self, lease: _PlanningRevalidationLease) -> None:
         with self._lock:
@@ -1151,8 +1592,11 @@ class _PlanningCaptureLease:
             self._closed = True
             resources = tuple(self._resources)
             self._resources.clear()
+            batches = tuple(self._batches)
+            self._batches.clear()
             revalidations = tuple(self._revalidations)
             self._revalidations.clear()
+            self._same_composite_revalidation_digests.clear()
         failure: BaseException | None = None
         for revalidation in revalidations:
             try:
@@ -1168,6 +1612,14 @@ class _PlanningCaptureLease:
             except BaseException as error:
                 if failure is None:
                     failure = error
+        for batch, count in batches:
+            try:
+                if not batch.closed:
+                    batch.close()
+                    self._grant._resource_closed(count)
+            except BaseException as error:
+                if failure is None:
+                    failure = error
         self._grant._discard_capture(self)
         if failure is not None:
             raise failure
@@ -1175,6 +1627,7 @@ class _PlanningCaptureLease:
 
 class _PlanningRevalidationLease:
     __slots__ = (
+        "_batches",
         "_closed",
         "_grant",
         "_lock",
@@ -1200,6 +1653,7 @@ class _PlanningRevalidationLease:
         self._submission = submission
         self._closed = False
         self._lock = threading.RLock()
+        self._batches: list[tuple[ResolvedGeometryResourceBatch, int]] = []
         self._resources: list[ResolvedGeometryResource] = []
 
     @property
@@ -1244,12 +1698,27 @@ class _PlanningRevalidationLease:
     ) -> ResolvedGeometryResource:
         return await self._grant._resolve(self, ref, timeout)
 
+    async def resolve_many(
+        self,
+        refs: tuple[PlanningGeometryResourceRef, ...] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> ResolvedGeometryResourceBatch:
+        return await self._grant._resolve_many(self, refs, timeout)
+
     def _retain_resource(self, resource: ResolvedGeometryResource) -> None:
         with self._lock:
             if self._closed:
                 resource.close()
                 raise PlanningCaptureError("CAPTURE_CLOSED", "planning revalidation lease is closed") from None
             self._resources.append(resource)
+
+    def _retain_batch(self, batch: ResolvedGeometryResourceBatch, count: int) -> None:
+        with self._lock:
+            if self._closed:
+                batch.close()
+                raise PlanningCaptureError("CAPTURE_CLOSED", "planning revalidation lease is closed") from None
+            self._batches.append((batch, count))
 
     async def close(self) -> None:
         with self._lock:
@@ -1258,6 +1727,8 @@ class _PlanningRevalidationLease:
             self._closed = True
             resources = tuple(self._resources)
             self._resources.clear()
+            batches = tuple(self._batches)
+            self._batches.clear()
             submission = self._submission
         failure: BaseException | None = None
         for resource in resources:
@@ -1265,6 +1736,14 @@ class _PlanningRevalidationLease:
                 if not resource.closed:
                     resource.close()
                     self._grant._resource_closed()
+            except BaseException as error:
+                if failure is None:
+                    failure = error
+        for batch, count in batches:
+            try:
+                if not batch.closed:
+                    batch.close()
+                    self._grant._resource_closed(count)
             except BaseException as error:
                 if failure is None:
                     failure = error

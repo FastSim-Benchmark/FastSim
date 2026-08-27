@@ -18,6 +18,7 @@ from fastsim.api.frames import (
     TransformStamped,
 )
 from fastsim.api.geometry import (
+    GEOMETRY_RESOURCE_BATCH_READ_LIMIT_BYTES,
     GEOMETRY_RESOURCE_DECODED_LIMIT_BYTES,
     GEOMETRY_RESOURCE_READ_LIMIT_BYTES,
     SCENE_GEOMETRY_SERVICE_ID,
@@ -42,6 +43,8 @@ from fastsim.api.geometry import (
     GeometryQuery,
     GeometryRepresentation,
     GeometryResourceLeaseDescriptor,
+    GeometryResourceReadRequest,
+    GeometryResourceReadResult,
     GeometrySdfSignConvention,
     GeometryStorageKind,
     GeometryTransform,
@@ -57,6 +60,8 @@ from fastsim.api.geometry import (
     InlineSphere,
     MeshResourceSchema,
     ResolvedGeometryResource,
+    ResolvedGeometryResourceBatch,
+    SceneGeometryBatchService,
     SceneGeometryError,
     SceneGeometryErrorCode,
     SceneGeometryService,
@@ -1494,6 +1499,22 @@ def test_resource_reads_are_bounded_chunkable_and_never_implicitly_allocate_unbo
         descriptor.read_span(descriptor.byte_size + 1, 0)
 
 
+def test_batch_read_request_and_result_are_small_exact_portable_values() -> None:
+    request = GeometryResourceReadRequest("geometry.mesh", offset=7, length=3)
+    result = GeometryResourceReadResult(request, b"abc")
+
+    assert GEOMETRY_RESOURCE_BATCH_READ_LIMIT_BYTES == 64 * 1024 * 1024
+    assert (result.geometry_id, result.offset, result.data) == ("geometry.mesh", 7, b"abc")
+    with pytest.raises(TypeError, match="offset"):
+        GeometryResourceReadRequest("geometry.mesh", offset=True)
+    with pytest.raises(TypeError, match="length"):
+        GeometryResourceReadRequest("geometry.mesh", length=True)
+    with pytest.raises(TypeError, match="immutable bytes"):
+        GeometryResourceReadResult(request, bytearray(b"abc"))
+    with pytest.raises(ValueError, match="differs"):
+        GeometryResourceReadResult(request, b"ab")
+
+
 def test_transform_snapshot_keeps_geometry_and_attachment_revisions_without_mesh_payload() -> None:
     snapshot = _geometry_transform_snapshot(
         run_id="run-1",
@@ -2881,6 +2902,21 @@ def test_typed_errors_are_bounded_portable_and_fail_closed() -> None:
 
 
 def test_service_and_bounded_async_subscription_protocols_are_runtime_checkable() -> None:
+    class Batch:
+        descriptors = ()
+        closed = False
+
+        def read(self, geometry_id, offset=0, length=None):
+            del geometry_id, offset, length
+            return b""
+
+        def read_many(self, requests, *, max_total_bytes=GEOMETRY_RESOURCE_BATCH_READ_LIMIT_BYTES):
+            del requests, max_total_bytes
+            return ()
+
+        def close(self):
+            self.closed = True
+
     class Subscription:
         dropped = 0
         closed = False
@@ -2892,7 +2928,7 @@ def test_service_and_bounded_async_subscription_protocols_are_runtime_checkable(
         def close(self):
             self.closed = True
 
-    class Service:
+    class LegacyService:
         service_id = SCENE_GEOMETRY_SERVICE_ID
         capabilities = GeometryCapabilities(
             representations=(GeometryRepresentation.TRIANGLE_MESH,),
@@ -2919,5 +2955,14 @@ def test_service_and_bounded_async_subscription_protocols_are_runtime_checkable(
             del query, capacity
             return Subscription()
 
+    class Service(LegacyService):
+        async def resolve_many(self, geometry_ids=None):
+            del geometry_ids
+            return Batch()
+
     assert isinstance(Subscription(), GeometryDeltaSubscription)
+    assert isinstance(Batch(), ResolvedGeometryResourceBatch)
+    assert isinstance(LegacyService(), SceneGeometryService)
+    assert not isinstance(LegacyService(), SceneGeometryBatchService)
     assert isinstance(Service(), SceneGeometryService)
+    assert isinstance(Service(), SceneGeometryBatchService)

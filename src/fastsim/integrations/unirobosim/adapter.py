@@ -61,6 +61,7 @@ _APPLIED_CONTROL_TRACE_CAPACITY = 1024
 _AUTHORITY_REJECTION_CAPACITY = 64
 _RUNTIME_DIAGNOSTICS_TRACE_CAPACITY = 64
 _RUNTIME_DIAGNOSTICS_CAPABILITY = "runtime.diagnostics@1"
+_PLANNING_BATCH_READ_LIMIT_BYTES = 512 * 1024 * 1024
 # Controller-done is deliberately based on observed position changes instead
 # of backend-reported joint velocities.  Some PhysX/TGS articulations can hold
 # an exactly constant position while continuing to report a non-zero velocity.
@@ -159,11 +160,71 @@ class _PlanningSceneDeltaCapture:
 
 
 @dataclass(frozen=True, slots=True)
+class _PlanningSceneChangedCapture:
+    """One native update or legacy delta with an exact authority identity."""
+
+    value: object
+    native_change_only: bool
+    provider_id: str
+    world_id: str
+    generation: int
+    tick: object
+
+
+@dataclass(frozen=True, slots=True)
+class _PlanningStaticView:
+    """One validated immutable catalog revision and its hot lookup indexes."""
+
+    key: tuple[int, int, int, str]
+    catalog: Any
+    geometry_by_id: Mapping[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
 class _PlanningResourceOpen:
     """Detached resource metadata returned across the authority mailbox."""
 
     token: str
     descriptor: object
+
+
+@dataclass(frozen=True, slots=True)
+class _PlanningResourceRequest:
+    """One trusted cold-miss request inside a private authority batch."""
+
+    geometry_id: str
+    representation: object
+    sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class _PlanningResourceOpenBatch:
+    """Ordered native opens committed atomically to the adapter registry."""
+
+    items: tuple[_PlanningResourceOpen, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _PlanningResourceReadRequest:
+    """One already-bounded span in a private authority read batch."""
+
+    token: str
+    offset: int
+    length: int
+
+
+@dataclass(slots=True, eq=False)
+class _NativePlanningLeaseGroup:
+    """Shared native batch whose close is delayed until its final token."""
+
+    lease: object
+    generation: int
+    close: Callable[[], object]
+    read_many: Callable[..., object] | None
+    geometry_ids: tuple[str, ...]
+    tokens: set[str]
+    ordered_tokens: tuple[str, ...] = ()
+    payloads: tuple[bytes, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,6 +236,7 @@ class _NativePlanningLease:
     generation: int
     read: Callable[..., object]
     close: Callable[[], object]
+    group: _NativePlanningLeaseGroup | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,6 +259,10 @@ class _PlanningResourceFault(RuntimeError):
 
 class _PlanningDeltaContinuityFault(RuntimeError):
     """Stable signal requesting a full planning-scene recapture."""
+
+
+class _PlanningChangedUnsupported(RuntimeError):
+    """The provider has no native changed-only planning-scene port."""
 
 
 class _SimulationQueryFault(RuntimeError):
@@ -262,6 +328,10 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._native_commands = 0
         self._world_close_attempts = 0
         self._session_close_attempts = 0
+        self._planning_static_view: _PlanningStaticView | None = None
+        self._planning_world_attested = False
+        self._planning_native_batch_supported: bool | None = None
+        self._planning_native_update_supported: bool | None = None
 
     @property
     def generation(self) -> int:
@@ -273,26 +343,30 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._require_prepared("planning_scene.capture")
         api = _api()
         world = cast(Any, self._required_world())
-        if not _invoke(
-            "planning_scene.protocol",
-            self._projection.backend.alias,
-            lambda: isinstance(world, api.PlanningSceneWorld),
-        ):
-            raise _runtime_error(
-                "planning_scene",
-                self._projection.backend.alias,
-                "PLANNING_SCENE_INCOMPLETE",
-            )
-        catalog = _invoke(
-            "planning_scene.catalog",
-            self._projection.backend.alias,
-            lambda: world.planning_scene_catalog(0),
-        )
+        self._attest_planning_world(world, api)
         state = _invoke(
             "planning_scene.state",
             self._projection.backend.alias,
             lambda: world.planning_scene_state(0),
         )
+        if type(state) is not api.PlanningSceneState:
+            raise _runtime_error(
+                "planning_scene",
+                self._projection.backend.alias,
+                "PLANNING_SCENE_INCOMPLETE",
+            )
+        static_view = self._planning_static_view
+        state_static_key = _planning_state_static_key(state)
+        if static_view is not None and static_view.key == state_static_key:
+            # Catalogs are immutable and content-addressed.  A state-only tick
+            # therefore reuses the already validated object and its indexes.
+            catalog = static_view.catalog
+        else:
+            catalog = _invoke(
+                "planning_scene.catalog",
+                self._projection.backend.alias,
+                lambda: world.planning_scene_catalog(0),
+            )
         native_identity = _invoke(
             "planning_scene.identity",
             self._projection.backend.alias,
@@ -304,7 +378,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                 self._projection.backend.alias,
                 "PLANNING_SCENE_INCOMPLETE",
             )
-        if type(state) is not api.PlanningSceneState or state.tick != native_identity[1]:
+        if state.tick != native_identity[1]:
             raise _runtime_error(
                 "planning_scene",
                 self._projection.backend.alias,
@@ -337,16 +411,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             )
         api = _api()
         world = cast(Any, self._required_world())
-        if not _invoke(
-            "planning_scene.protocol",
-            self._projection.backend.alias,
-            lambda: isinstance(world, api.PlanningSceneWorld),
-        ):
-            raise _runtime_error(
-                "planning_scene",
-                self._projection.backend.alias,
-                "PLANNING_SCENE_INCOMPLETE",
-            )
+        self._attest_planning_world(world, api)
         try:
             delta = world.planning_scene_delta(base_sequence, 0)
         except api.PlanningSceneDeltaContinuityError as error:
@@ -382,6 +447,11 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         )
         state = None if delta.state is None else replace(delta.state, tick=local_tick)
         delta = replace(delta, tick=local_tick, state=state)
+        if delta.kind is api.PlanningSceneDeltaKind.STRUCTURAL:
+            # A structural revision crosses the trust boundary once.  State
+            # and attachment deltas keep using the existing static attestation.
+            assert delta.catalog is not None and delta.state is not None
+            self._validate_planning_axis_units(delta.catalog, delta.state, deep_validate=False)
         return _PlanningSceneDeltaCapture(
             delta=delta,
             provider_id=self._provider_id,
@@ -390,7 +460,88 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             tick=local_tick,
         )
 
-    def _validate_planning_axis_units(self, catalog: object, state: object) -> None:
+    def _planning_update(self, base_sequence: int) -> _PlanningSceneChangedCapture:
+        """Capture the native changed-only SPI without flattening legacy full state."""
+
+        self._require_prepared("planning_scene.update")
+        if type(base_sequence) is not int or base_sequence <= 0:
+            raise _runtime_error(
+                "planning_scene.update",
+                self._projection.backend.alias,
+                "base sequence must be a positive exact integer",
+            )
+        api = _api()
+        world = cast(Any, self._required_world())
+        self._attest_planning_world(world, api)
+        supported = self._planning_native_update_supported
+        if supported is None:
+            protocol = getattr(api, "PlanningSceneUpdateWorld", None)
+            try:
+                supported = isinstance(protocol, type) and isinstance(world, protocol)
+            except BaseException as error:
+                _scrub_exception(error)
+                supported = False
+            self._planning_native_update_supported = supported
+        if not supported:
+            # The legacy delta SPI carries a full dynamic state for ordinary
+            # updates.  Turning that N-record value back into a K-record patch
+            # would still pay O(N) every tick and can drift from the full
+            # checkpoint.  Signal the raw layer to stay on its established
+            # full-publication path instead.
+            raise _PlanningChangedUnsupported("native planning changed-only SPI is unavailable")
+        try:
+            value = world.planning_scene_update(base_sequence, 0)
+        except api.PlanningSceneDeltaContinuityError as error:
+            _scrub_exception(error)
+            raise _PlanningDeltaContinuityFault("planning update continuity was lost") from None
+        except BaseException as error:
+            _scrub_exception(error)
+            raise _runtime_error(
+                "planning_scene.update",
+                self._projection.backend.alias,
+                "PLANNING_SCENE_INCOMPLETE",
+            ) from None
+        native_identity = _invoke(
+            "planning_scene.update_identity",
+            self._projection.backend.alias,
+            lambda: (world.world_id, world.tick),
+        )
+        if (
+            type(native_identity) is not tuple
+            or len(native_identity) != 2
+            or self._provider_id is None
+            or type(value) is not api.PlanningSceneUpdate
+            or value.tick != native_identity[1]
+        ):
+            raise _runtime_error(
+                "planning_scene.update",
+                self._projection.backend.alias,
+                "PLANNING_SCENE_INCOMPLETE",
+            )
+        local_tick = api.Tick(
+            self._local_tick,
+            self._local_tick * self._projection.physics_dt_seconds,
+        )
+        value = _trusted_retick_planning_value(value, local_tick, api)
+        if value.kind is api.PlanningSceneUpdateKind.STRUCTURAL:
+            assert value.catalog is not None and value.state is not None
+            self._validate_planning_axis_units(value.catalog, value.state, deep_validate=False)
+        return _PlanningSceneChangedCapture(
+            value=value,
+            native_change_only=True,
+            provider_id=self._provider_id,
+            world_id=native_identity[0],
+            generation=self._generation,
+            tick=local_tick,
+        )
+
+    def _validate_planning_axis_units(
+        self,
+        catalog: object,
+        state: object,
+        *,
+        deep_validate: bool = True,
+    ) -> None:
         """Close native planning names and units against the frozen projection."""
 
         api = _api()
@@ -400,15 +551,31 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                 self._projection.backend.alias,
                 "PLANNING_SCENE_INCOMPLETE",
             )
-        _invoke(
-            "planning_scene.validate",
-            self._projection.backend.alias,
-            lambda: state.validate_against(catalog),
-        )
+        key = _planning_catalog_static_key(catalog)
+        if key != _planning_state_static_key(state):
+            raise _runtime_error(
+                "planning_scene",
+                self._projection.backend.alias,
+                "PLANNING_SCENE_INCOMPLETE",
+            )
+        current = self._planning_static_view
+        if current is not None and current.key == key:
+            # The provider's immutable digest is an attestation for this
+            # in-process catalog revision.  Do not repeatedly walk the graph.
+            return
+        if deep_validate:
+            _invoke(
+                "planning_scene.validate",
+                self._projection.backend.alias,
+                lambda: state.validate_against(catalog),
+            )
         joint_by_id = {joint.joint_id: joint for joint in catalog.joints}
+        entity_by_path: dict[str, list[Any]] = {}
+        for entity in catalog.entities:
+            entity_by_path.setdefault(entity.path, []).append(entity)
         state_by_entity = {item.entity_id: item for item in state.articulations}
         for projected in self._projection.articulations:
-            matching_entities = tuple(item for item in catalog.entities if item.path == projected.path.value)
+            matching_entities = entity_by_path.get(projected.path.value, ())
             if len(matching_entities) != 1:
                 raise _runtime_error(
                     "planning_scene",
@@ -467,6 +634,18 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                     self._projection.backend.alias,
                     "PLANNING_SCENE_INCOMPLETE",
                 )
+        geometry_by_id = {item.geometry_id: item for item in catalog.geometries}
+        if len(geometry_by_id) != len(catalog.geometries):
+            raise _runtime_error(
+                "planning_scene",
+                self._projection.backend.alias,
+                "PLANNING_SCENE_INCOMPLETE",
+            )
+        self._planning_static_view = _PlanningStaticView(
+            key=key,
+            catalog=catalog,
+            geometry_by_id=MappingProxyType(geometry_by_id),
+        )
 
     def _planning_open_resource(
         self,
@@ -478,24 +657,37 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         catalog_revision: int,
         sha256: str,
     ) -> _PlanningResourceOpen:
-        """Open and retain one native geometry lease on simulation authority."""
+        """Compatibility wrapper over the single-mailbox batch path."""
 
-        self._require_prepared("planning_geometry.open")
+        batch = self._planning_open_resources(
+            (_PlanningResourceRequest(geometry_id, representation, sha256),),
+            catalog,
+            generation=generation,
+            catalog_revision=catalog_revision,
+        )
+        return batch.items[0]
+
+    def _planning_open_resources(
+        self,
+        requests: tuple[_PlanningResourceRequest, ...],
+        catalog: object,
+        *,
+        generation: int,
+        catalog_revision: int,
+    ) -> _PlanningResourceOpenBatch:
+        """Open an ordered resource batch in one authority operation."""
+
+        self._require_prepared("planning_geometry.open_many")
         api = _api()
         if (
-            type(geometry_id) is not str
-            or not geometry_id
-            or type(representation) is not api.PlanningGeometryRepresentation
+            type(requests) is not tuple
             or type(catalog) is not api.PlanningSceneCatalog
             or type(generation) is not int
             or generation != self._generation
             or type(catalog_revision) is not int
             or catalog_revision <= 0
-            or type(sha256) is not str
-            or len(sha256) != 64
-            or not frozenset(sha256) <= frozenset("0123456789abcdef")
         ):
-            raise _PlanningResourceFault("integrity", "planning resource request is invalid") from None
+            raise _PlanningResourceFault("integrity", "planning resource batch request is invalid") from None
         catalog_value = cast(Any, catalog)
         if (
             catalog_value.provider_id != self._provider_id
@@ -505,60 +697,77 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             or catalog_value.catalog_revision != catalog_revision
         ):
             raise _PlanningResourceFault("stale_generation", "planning resource catalog is stale") from None
-        geometry = next((item for item in catalog_value.geometries if item.geometry_id == geometry_id), None)
-        if geometry is None:
-            raise _PlanningResourceFault("lookup", "planning geometry is absent") from None
-        if geometry.representation is not representation:
-            raise _PlanningResourceFault("representation", "planning geometry representation differs") from None
-        if geometry.sha256 != sha256 or geometry.resolution_key is None:
-            raise _PlanningResourceFault("integrity", "planning geometry digest is inconsistent") from None
+        static_view = self._planning_static_view
+        if static_view is None or static_view.key != _planning_catalog_static_key(catalog_value):
+            raise _PlanningResourceFault("stale_generation", "planning resource catalog changed") from None
+        if not requests:
+            return _PlanningResourceOpenBatch(())
 
-        lease: object | None = None
-        lease_close: Callable[[], object] | None = None
+        ordered_keys: list[tuple[str, object, str]] = []
+        unique_requests: dict[tuple[str, object, str], _PlanningResourceRequest] = {}
+        for request in requests:
+            if (
+                type(request) is not _PlanningResourceRequest
+                or type(request.geometry_id) is not str
+                or not request.geometry_id
+                or type(request.representation) is not api.PlanningGeometryRepresentation
+                or type(request.sha256) is not str
+            ):
+                raise _PlanningResourceFault("integrity", "planning resource batch item is invalid") from None
+            geometry = static_view.geometry_by_id.get(request.geometry_id)
+            if geometry is None:
+                raise _PlanningResourceFault("lookup", "planning geometry is absent") from None
+            if geometry.representation is not request.representation:
+                raise _PlanningResourceFault(
+                    "representation", "planning geometry representation differs"
+                ) from None
+            if geometry.sha256 != request.sha256 or geometry.resolution_key is None:
+                raise _PlanningResourceFault(
+                    "integrity", "planning geometry digest is inconsistent"
+                ) from None
+            key = (request.geometry_id, request.representation, request.sha256)
+            ordered_keys.append(key)
+            unique_requests.setdefault(key, request)
+
+        world = cast(Any, self._required_world())
+        pending = self._open_native_planning_leases(
+            world,
+            tuple(unique_requests.items()),
+            generation=generation,
+            catalog_revision=catalog_revision,
+            api=api,
+        )
+
         try:
-            world = cast(Any, self._required_world())
-            current_catalog = world.planning_scene_catalog(0)
-            if type(current_catalog) is not api.PlanningSceneCatalog or current_catalog != catalog:
-                raise _PlanningResourceFault("stale_generation", "planning resource catalog changed") from None
-            lease = world.resolve_planning_geometry(geometry_id, representation, 0)
-            lease_value = cast(Any, lease)
-            descriptor = lease_value.descriptor
-            closed = lease_value.closed
-            read = lease_value.read
-            close = lease_value.close
-            lease_close = close
-            if (
-                type(descriptor) is not api.PlanningGeometryResourceDescriptor
-                or type(closed) is not bool
-                or not callable(read)
-                or not callable(close)
-            ):
-                raise _PlanningResourceFault("integrity", "planning resource descriptor is invalid") from None
-            if closed:
-                raise _PlanningResourceFault("unavailable", "planning resource lease is closed") from None
-            descriptor.validate_against(catalog)
-            if (
-                descriptor.geometry_id != geometry_id
-                or descriptor.representation is not representation
-                or descriptor.sha256 != sha256
-                or descriptor.catalog_revision != catalog_revision
-                or descriptor.generation != generation
-                or descriptor.byte_size > 8 * 1024 * 1024 * 1024
-            ):
-                raise _PlanningResourceFault("integrity", "planning resource descriptor closure failed") from None
-            registry = self._planning_resource_registry()
-            token = secrets.token_hex(32)
-            while token in registry:
-                token = secrets.token_hex(32)
-            registry[token] = _NativePlanningLease(lease, descriptor, generation, read, close)
-            return _PlanningResourceOpen(token=token, descriptor=descriptor)
-        except _PlanningResourceFault:
-            if lease is not None:
-                self._close_or_retain_unregistered_planning_lease(lease, lease_close)
-            raise
+            registry = cast(
+                dict[str, _NativePlanningLease] | None,
+                getattr(self, "_planning_resource_leases", None),
+            )
+            existing = {} if registry is None else registry
+            next_registry = dict(existing)
+            tokens = _planning_resource_batch_tokens(existing, len(pending))
+            opened_by_key: dict[tuple[str, object, str], _PlanningResourceOpen] = {}
+            committed: dict[str, _NativePlanningLease] = {}
+            for token, (key, retained) in zip(tokens, pending, strict=True):
+                committed[token] = retained
+                if retained.group is not None:
+                    retained.group.tokens.add(token)
+                opened_by_key[key] = _PlanningResourceOpen(token=token, descriptor=retained.descriptor)
+            groups = {retained.group for _, retained in pending if retained.group is not None}
+            if len(groups) == 1:
+                group = next(iter(groups))
+                assert group is not None
+                group.ordered_tokens = tokens
+            ordered = tuple(opened_by_key[key] for key in ordered_keys)
+            batch = _PlanningResourceOpenBatch(ordered)
+            if committed:
+                next_registry.update(committed)
+                self._planning_resource_leases = next_registry
+            return batch
         except BaseException as error:
-            if lease is not None:
-                self._close_or_retain_unregistered_planning_lease(lease, lease_close)
+            self._discard_unregistered_planning_leases(tuple(item for _, item in pending))
+            if isinstance(error, _PlanningResourceFault):
+                raise
             fault = _planning_resource_fault(error)
             _scrub_exception(error)
             raise fault from None
@@ -601,33 +810,237 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             _scrub_exception(error)
             raise fault from None
 
-    def _planning_close_resource(self, token: str, *, generation: int) -> None:
-        """Close one adapter-retained native lease; failed closes remain retryable."""
+    def _planning_read_resources(
+        self,
+        requests: tuple[_PlanningResourceReadRequest, ...],
+        *,
+        generation: int,
+    ) -> tuple[bytes, ...]:
+        """Read bounded spans through one authority operation.
 
-        self._require_prepared("planning_geometry.close")
-        if type(token) is not str or not token or type(generation) is not int:
-            raise _PlanningResourceFault("lookup", "planning resource token is invalid") from None
+        Repeated exact spans preserve output order but execute only once.
+        Native batch leases additionally collapse full-resource reads into one
+        provider ``read_many`` call per lease group.
+        """
+
+        self._require_prepared("planning_geometry.read_many")
+        if (
+            type(requests) is not tuple
+            or len(requests) > 100_000
+            or type(generation) is not int
+            or generation <= 0
+            or any(
+                type(request) is not _PlanningResourceReadRequest
+                or type(request.token) is not str
+                or not request.token
+                or type(request.offset) is not int
+                or type(request.length) is not int
+                for request in requests
+            )
+        ):
+            raise _PlanningResourceFault("integrity", "planning resource read batch is invalid") from None
+        if not requests:
+            return ()
         registry = cast(dict[str, _NativePlanningLease] | None, getattr(self, "_planning_resource_leases", None))
-        retained = None if registry is None else registry.get(token)
-        if retained is None:
-            return
-        if generation != self._generation or retained.generation != generation:
-            raise _PlanningResourceFault("stale_generation", "planning resource generation is stale") from None
+        if registry is None:
+            raise _PlanningResourceFault("lookup", "planning resource token is unavailable") from None
+        first = registry.get(requests[0].token)
+        cached_group = None if first is None else first.group
+        if (
+            cached_group is not None
+            and cached_group.payloads is not None
+            and len(requests) == len(cached_group.ordered_tokens)
+            and all(
+                request.token == token
+                and request.offset == 0
+                and request.length == len(payload)
+                for request, token, payload in zip(
+                    requests,
+                    cached_group.ordered_tokens,
+                    cached_group.payloads,
+                    strict=True,
+                )
+            )
+        ):
+            return cached_group.payloads
+        api = _api()
+        ordered_keys: list[tuple[str, int, int]] = []
+        unique: dict[
+            tuple[str, int, int],
+            tuple[_NativePlanningLease, Any],
+        ] = {}
+        total = 0
         try:
-            result = retained.close()
-            closed = cast(Any, retained.lease).closed
-            if result is not None or type(closed) is not bool or not closed:
-                raise _PlanningResourceFault("integrity", "planning resource close was incomplete") from None
+            for request in requests:
+                retained = registry.get(request.token)
+                if retained is None:
+                    raise _PlanningResourceFault("lookup", "planning resource token is unavailable") from None
+                if generation != self._generation or retained.generation != generation:
+                    raise _PlanningResourceFault(
+                        "stale_generation", "planning resource generation is stale"
+                    ) from None
+                descriptor = cast(Any, retained.descriptor)
+                if type(descriptor) is not api.PlanningGeometryResourceDescriptor:
+                    raise _PlanningResourceFault("integrity", "planning resource descriptor is invalid") from None
+                span_offset, span_length = descriptor.read_span(request.offset, request.length)
+                if span_length > 64 * 1024 * 1024:
+                    raise _PlanningResourceFault(
+                        "integrity", "planning resource read exceeds 64 MiB"
+                    ) from None
+                key = request.token, span_offset, span_length
+                ordered_keys.append(key)
+                if key not in unique:
+                    unique[key] = retained, descriptor
+                total += span_length
+            if total > _PLANNING_BATCH_READ_LIMIT_BYTES:
+                raise _PlanningResourceFault(
+                    "integrity", "planning resource read batch exceeds 512 MiB"
+                ) from None
+
+            payload_by_key: dict[tuple[str, int, int], bytes] = {}
+            full_by_group: dict[
+                _NativePlanningLeaseGroup,
+                list[tuple[tuple[str, int, int], _NativePlanningLease, Any]],
+            ] = {}
+            direct: list[tuple[tuple[str, int, int], _NativePlanningLease]] = []
+            for key, (retained, descriptor) in unique.items():
+                group = retained.group
+                if group is not None and key[1] == 0 and key[2] == descriptor.byte_size:
+                    full_by_group.setdefault(group, []).append((key, retained, descriptor))
+                else:
+                    direct.append((key, retained))
+            for group, grouped in full_by_group.items():
+                if group.read_many is None:
+                    direct.extend((key, retained) for key, retained, _ in grouped)
+                    continue
+                geometry_ids = tuple(descriptor.geometry_id for _, _, descriptor in grouped)
+                native_payloads = (
+                    group.read_many()
+                    if geometry_ids == group.geometry_ids
+                    else group.read_many(geometry_ids)
+                )
+                if type(native_payloads) is not tuple or len(native_payloads) != len(grouped):
+                    raise _PlanningResourceFault(
+                        "integrity", "planning native batch read result is invalid"
+                    ) from None
+                for (key, _, descriptor), native_item in zip(grouped, native_payloads, strict=True):
+                    if type(native_item) is not tuple or len(native_item) != 2:
+                        raise _PlanningResourceFault(
+                            "integrity", "planning native batch read item is invalid"
+                        ) from None
+                    geometry_id, payload = native_item
+                    if (
+                        geometry_id != descriptor.geometry_id
+                        or type(payload) is not bytes
+                        or len(payload) != key[2]
+                    ):
+                        raise _PlanningResourceFault(
+                            "integrity", "planning native batch read payload differs"
+                        ) from None
+                    payload_by_key[key] = payload
+            for key, retained in direct:
+                payload = retained.read(key[1], key[2])
+                if type(payload) is not bytes or len(payload) != key[2]:
+                    raise _PlanningResourceFault(
+                        "integrity", "planning resource read length differs"
+                    ) from None
+                payload_by_key[key] = payload
+            result = tuple(payload_by_key[key] for key in ordered_keys)
+            if len(full_by_group) == 1 and not direct:
+                group = next(iter(full_by_group))
+                if tuple(key[0] for key in ordered_keys) == group.ordered_tokens:
+                    group.payloads = result
+            return result
         except _PlanningResourceFault:
             raise
         except BaseException as error:
             fault = _planning_resource_fault(error)
             _scrub_exception(error)
             raise fault from None
-        assert registry is not None
-        registry.pop(token, None)
+
+    def _planning_close_resource(self, token: str, *, generation: int) -> None:
+        """Compatibility wrapper over the single-mailbox batch close path."""
+
+        self._planning_close_resources((token,), generation=generation)
+
+    def _planning_close_resources(self, tokens: tuple[str, ...], *, generation: int) -> None:
+        """Close every retained token through one authority operation."""
+
+        self._require_prepared("planning_geometry.close_many")
+        if (
+            type(tokens) is not tuple
+            or type(generation) is not int
+            or generation <= 0
+            or any(type(token) is not str or not token for token in tokens)
+        ):
+            raise _PlanningResourceFault("lookup", "planning resource batch tokens are invalid") from None
+        if not tokens:
+            return
+        registry = cast(dict[str, _NativePlanningLease] | None, getattr(self, "_planning_resource_leases", None))
+        if registry is None:
+            return
+        unique_tokens = tuple(dict.fromkeys(tokens))
+        retained = tuple((token, registry[token]) for token in unique_tokens if token in registry)
+        if not retained:
+            return
+        if generation != self._generation or any(item.generation != generation for _, item in retained):
+            raise _PlanningResourceFault("stale_generation", "planning resource generation is stale") from None
+        failures: list[_PlanningResourceFault] = []
+        grouped: dict[_NativePlanningLeaseGroup, list[str]] = {}
+        singles: list[tuple[str, _NativePlanningLease]] = []
+        for token, item in retained:
+            if item.group is None:
+                singles.append((token, item))
+            else:
+                grouped.setdefault(item.group, []).append(token)
+        for token, item in singles:
+            try:
+                result = item.close()
+                closed = cast(Any, item.lease).closed
+                if result is not None or type(closed) is not bool or not closed:
+                    raise _PlanningResourceFault(
+                        "integrity", "planning resource close was incomplete"
+                    ) from None
+            except _PlanningResourceFault as error:
+                failures.append(error)
+            except BaseException as error:
+                failures.append(_planning_resource_fault(error))
+                _scrub_exception(error)
+            else:
+                registry.pop(token, None)
+        for group, requested_tokens in grouped.items():
+            requested = set(requested_tokens)
+            remaining = group.tokens - requested
+            if remaining:
+                for token in requested:
+                    registry.pop(token, None)
+                group.tokens = remaining
+                continue
+            try:
+                result = group.close()
+                closed = cast(Any, group.lease).closed
+                if result is not None or type(closed) is not bool or not closed:
+                    raise _PlanningResourceFault(
+                        "integrity", "planning resource batch close was incomplete"
+                    ) from None
+            except _PlanningResourceFault as error:
+                failures.append(error)
+            except BaseException as error:
+                failures.append(_planning_resource_fault(error))
+                _scrub_exception(error)
+            else:
+                for token in requested:
+                    registry.pop(token, None)
+                group.tokens.clear()
         if not registry:
             delattr(self, "_planning_resource_leases")
+        if len(failures) == 1:
+            raise failures[0]
+        if failures:
+            raise _PlanningResourceFault(
+                "unavailable",
+                f"planning resource batch close failed for {len(failures)} lease(s)",
+            ) from None
 
     def _planning_revoke_resources(self) -> None:
         """Attempt every native lease close and aggregate a bounded failure."""
@@ -640,12 +1053,231 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                 f"planning resource revoke failed for {len(failures)} lease(s)",
             ) from None
 
-    def _planning_resource_registry(self) -> dict[str, _NativePlanningLease]:
-        registry = cast(dict[str, _NativePlanningLease] | None, getattr(self, "_planning_resource_leases", None))
-        if registry is None:
-            registry = {}
-            self._planning_resource_leases = registry
-        return registry
+    def _open_native_planning_leases(
+        self,
+        world: Any,
+        requests: tuple[tuple[tuple[str, object, str], _PlanningResourceRequest], ...],
+        *,
+        generation: int,
+        catalog_revision: int,
+        api: Any,
+    ) -> list[tuple[tuple[str, object, str], _NativePlanningLease]]:
+        """Prefer the optional native batch SPI and preserve old-provider fallback."""
+
+        supported = self._planning_native_batch_supported
+        if supported is None:
+            request_type = getattr(api, "PlanningGeometryRequest", None)
+            batch_protocol = getattr(api, "PlanningGeometryBatchWorld", None)
+            try:
+                supported = (
+                    isinstance(request_type, type)
+                    and isinstance(batch_protocol, type)
+                    and isinstance(world, batch_protocol)
+                )
+            except BaseException as error:
+                _scrub_exception(error)
+                supported = False
+            self._planning_native_batch_supported = supported
+        if supported:
+            return self._open_native_planning_batch(
+                world,
+                requests,
+                generation=generation,
+                catalog_revision=catalog_revision,
+                api=api,
+            )
+
+        pending: list[tuple[tuple[str, object, str], _NativePlanningLease]] = []
+        try:
+            for key, request in requests:
+                pending.append(
+                    (
+                        key,
+                        self._open_native_planning_lease(
+                            world,
+                            request,
+                            generation=generation,
+                            catalog_revision=catalog_revision,
+                            api=api,
+                        ),
+                    )
+                )
+            return pending
+        except BaseException:
+            self._discard_unregistered_planning_leases(tuple(item for _, item in pending))
+            raise
+
+    def _open_native_planning_batch(
+        self,
+        world: Any,
+        requests: tuple[tuple[tuple[str, object, str], _PlanningResourceRequest], ...],
+        *,
+        generation: int,
+        catalog_revision: int,
+        api: Any,
+    ) -> list[tuple[tuple[str, object, str], _NativePlanningLease]]:
+        lease: object | None = None
+        lease_close: Callable[[], object] | None = None
+        try:
+            request_type = api.PlanningGeometryRequest
+            native_requests = tuple(
+                _trusted_native_planning_request(
+                    request_type,
+                    request.geometry_id,
+                    request.representation,
+                )
+                for _, request in requests
+            )
+            lease = world.resolve_planning_geometries(native_requests, 0)
+            lease_value = cast(Any, lease)
+            descriptors = lease_value.descriptors
+            closed = lease_value.closed
+            read = lease_value.read
+            read_many = lease_value.read_many
+            close = lease_value.close
+            lease_close = close
+            if (
+                type(descriptors) is not tuple
+                or len(descriptors) != len(requests)
+                or type(closed) is not bool
+                or not callable(read)
+                or not callable(read_many)
+                or not callable(close)
+            ):
+                raise _PlanningResourceFault("integrity", "planning resource batch lease is invalid") from None
+            if closed:
+                raise _PlanningResourceFault("unavailable", "planning resource batch lease is closed") from None
+            geometry_ids = tuple(descriptor.geometry_id for descriptor in descriptors)
+            group = _NativePlanningLeaseGroup(
+                lease,
+                generation,
+                close,
+                read_many,
+                geometry_ids,
+                set(),
+            )
+            pending: list[tuple[tuple[str, object, str], _NativePlanningLease]] = []
+            for (key, request), descriptor in zip(requests, descriptors, strict=True):
+                self._validate_native_planning_descriptor(
+                    descriptor,
+                    request,
+                    generation=generation,
+                    catalog_revision=catalog_revision,
+                    api=api,
+                )
+
+                def read_span(
+                    offset: int,
+                    length: int,
+                    geometry_id: str = request.geometry_id,
+                    native_lease: Any = lease_value,
+                ) -> object:
+                    return native_lease.read(geometry_id, offset, length)
+
+                pending.append(
+                    (
+                        key,
+                        _NativePlanningLease(
+                            lease,
+                            descriptor,
+                            generation,
+                            read_span,
+                            close,
+                            group,
+                        ),
+                    )
+                )
+            return pending
+        except _PlanningResourceFault:
+            if lease is not None:
+                self._close_or_retain_unregistered_planning_lease(lease, lease_close)
+            raise
+        except BaseException as error:
+            if lease is not None:
+                self._close_or_retain_unregistered_planning_lease(lease, lease_close)
+            fault = _planning_resource_fault(error)
+            _scrub_exception(error)
+            raise fault from None
+
+    @staticmethod
+    def _validate_native_planning_descriptor(
+        descriptor: object,
+        request: _PlanningResourceRequest,
+        *,
+        generation: int,
+        catalog_revision: int,
+        api: Any,
+    ) -> None:
+        descriptor_value = cast(Any, descriptor)
+        if type(descriptor_value) is not api.PlanningGeometryResourceDescriptor:
+            raise _PlanningResourceFault("integrity", "planning resource descriptor is invalid") from None
+        if (
+            descriptor_value.geometry_id != request.geometry_id
+            or descriptor_value.representation is not request.representation
+            or descriptor_value.sha256 != request.sha256
+            or descriptor_value.catalog_revision != catalog_revision
+            or descriptor_value.generation != generation
+            or descriptor_value.byte_size > 8 * 1024 * 1024 * 1024
+        ):
+            raise _PlanningResourceFault("integrity", "planning resource descriptor closure failed") from None
+
+    def _open_native_planning_lease(
+        self,
+        world: Any,
+        request: _PlanningResourceRequest,
+        *,
+        generation: int,
+        catalog_revision: int,
+        api: Any,
+    ) -> _NativePlanningLease:
+        lease: object | None = None
+        lease_close: Callable[[], object] | None = None
+        try:
+            lease = world.resolve_planning_geometry(
+                request.geometry_id,
+                request.representation,
+                0,
+            )
+            lease_value = cast(Any, lease)
+            descriptor = lease_value.descriptor
+            closed = lease_value.closed
+            read = lease_value.read
+            close = lease_value.close
+            lease_close = close
+            if type(closed) is not bool or not callable(read) or not callable(close):
+                raise _PlanningResourceFault("integrity", "planning resource descriptor is invalid") from None
+            if closed:
+                raise _PlanningResourceFault("unavailable", "planning resource lease is closed") from None
+            self._validate_native_planning_descriptor(
+                descriptor,
+                request,
+                generation=generation,
+                catalog_revision=catalog_revision,
+                api=api,
+            )
+            return _NativePlanningLease(lease, descriptor, generation, read, close)
+        except _PlanningResourceFault:
+            if lease is not None:
+                self._close_or_retain_unregistered_planning_lease(lease, lease_close)
+            raise
+        except BaseException as error:
+            if lease is not None:
+                self._close_or_retain_unregistered_planning_lease(lease, lease_close)
+            fault = _planning_resource_fault(error)
+            _scrub_exception(error)
+            raise fault from None
+
+    def _discard_unregistered_planning_leases(
+        self,
+        retained: tuple[_NativePlanningLease, ...],
+    ) -> None:
+        seen: set[int] = set()
+        for item in reversed(retained):
+            identity = id(item.lease)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            self._close_or_retain_unregistered_planning_lease(item.lease, item.close)
 
     def _close_or_retain_unregistered_planning_lease(
         self,
@@ -692,7 +1324,14 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         registry = cast(dict[str, _NativePlanningLease] | None, getattr(self, "_planning_resource_leases", None))
         failures: list[BaseException] = []
         if registry:
+            groups: dict[_NativePlanningLeaseGroup, list[str]] = {}
+            singles: list[tuple[str, _NativePlanningLease]] = []
             for token, registered in tuple(registry.items()):
+                if registered.group is None:
+                    singles.append((token, registered))
+                else:
+                    groups.setdefault(registered.group, []).append(token)
+            for token, registered in singles:
                 try:
                     result = registered.close()
                     closed = cast(Any, registered.lease).closed
@@ -705,6 +1344,23 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                     _scrub_exception(error)
                 else:
                     registry.pop(token, None)
+            for group, tokens in groups.items():
+                try:
+                    result = group.close()
+                    closed = cast(Any, group.lease).closed
+                    if result is not None or type(closed) is not bool or not closed:
+                        raise _PlanningResourceFault(
+                            "integrity", "planning resource batch close was incomplete"
+                        ) from None
+                except _PlanningResourceFault as error:
+                    failures.append(error)
+                except BaseException as error:
+                    failures.append(_planning_resource_fault(error))
+                    _scrub_exception(error)
+                else:
+                    for token in tokens:
+                        registry.pop(token, None)
+                    group.tokens.clear()
         if registry is not None and not registry:
             delattr(self, "_planning_resource_leases")
         cleanup = cast(
@@ -978,6 +1634,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._live_fluids.clear()
         self._live_cameras.clear()
         self._invalidate_caches()
+        self._invalidate_planning_static_view()
         self._persistent_targets.clear()
         self._position_convergence_samples.clear()
         try:
@@ -1005,6 +1662,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             self._live_fluids.clear()
             self._live_cameras.clear()
             self._invalidate_caches()
+            self._invalidate_planning_static_view()
             self._persistent_targets.clear()
             self._position_convergence_samples.clear()
             raise
@@ -2078,6 +2736,24 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._state_cache.clear()
         self._camera_rgb_cache.clear()
 
+    def _invalidate_planning_static_view(self) -> None:
+        self._planning_static_view = None
+
+    def _attest_planning_world(self, world: Any, api: Any) -> None:
+        if self._planning_world_attested:
+            return
+        if not _invoke(
+            "planning_scene.protocol",
+            self._projection.backend.alias,
+            lambda: isinstance(world, api.PlanningSceneWorld),
+        ):
+            raise _runtime_error(
+                "planning_scene",
+                self._projection.backend.alias,
+                "PLANNING_SCENE_INCOMPLETE",
+            )
+        self._planning_world_attested = True
+
     def _cleanup(self) -> tuple[BaseException, ...]:
         """Release owned resources in reverse order without losing retry handles."""
 
@@ -2143,6 +2819,10 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._live_fluids.clear()
         self._live_cameras.clear()
         self._invalidate_caches()
+        self._invalidate_planning_static_view()
+        self._planning_world_attested = False
+        self._planning_native_batch_supported = None
+        self._planning_native_update_supported = None
         self._persistent_targets.clear()
         self._position_convergence_samples.clear()
         return tuple(errors)
@@ -2445,6 +3125,73 @@ def _normalized_distribution_name(value: object) -> str:
     if not isinstance(value, str) or not value:
         return ""
     return re.sub(r"[-_.]+", "-", value).lower()
+
+
+def _planning_catalog_static_key(catalog: Any) -> tuple[int, int, int, str]:
+    """Return the immutable catalog attestation carried by an exact Uni value."""
+
+    return (
+        catalog.generation,
+        catalog.catalog_revision,
+        catalog.geometry_revision,
+        catalog.content_sha256,
+    )
+
+
+def _planning_state_static_key(state: Any) -> tuple[int, int, int, str]:
+    """Return the catalog attestation embedded in one dynamic state value."""
+
+    return (
+        state.generation,
+        state.catalog_revision,
+        state.geometry_revision,
+        state.catalog_content_sha256,
+    )
+
+
+def _trusted_native_planning_request(request_type: type, geometry_id: str, representation: object) -> object:
+    """Project values already closed against FastSim's attested catalog index."""
+
+    request = object.__new__(request_type)
+    object.__setattr__(request, "geometry_id", geometry_id)
+    object.__setattr__(request, "representation", representation)
+    return request
+
+
+def _trusted_retick_planning_value(value: object, tick: object, api: Any) -> object:
+    """Retick an already-validated native value without rewalking its payload."""
+
+    value_type = type(value)
+    if value_type not in {api.PlanningSceneUpdate, api.PlanningSceneDelta}:
+        raise TypeError("planning value type is invalid")
+    state = value.state
+    if state is not None:
+        if type(state) is not api.PlanningSceneState:
+            raise TypeError("planning state type is invalid")
+        next_state = object.__new__(type(state))
+        for name in type(state).__slots__:
+            object.__setattr__(next_state, name, tick if name == "tick" else getattr(state, name))
+        state = next_state
+    result = object.__new__(value_type)
+    for name in value_type.__slots__:
+        replacement = tick if name == "tick" else state if name == "state" else getattr(value, name)
+        object.__setattr__(result, name, replacement)
+    return result
+
+
+def _planning_resource_batch_tokens(
+    registry: Mapping[str, _NativePlanningLease],
+    count: int,
+) -> tuple[str, ...]:
+    """Allocate ordered opaque tokens with one entropy draw per batch."""
+
+    if count == 0:
+        return ()
+    while True:
+        prefix = secrets.token_hex(32)
+        tokens = tuple(f"{prefix}.{index:x}" for index in range(count))
+        if all(token not in registry for token in tokens):
+            return tokens
 
 
 def _portable_provider_descriptor(descriptor: object) -> dict[str, object]:

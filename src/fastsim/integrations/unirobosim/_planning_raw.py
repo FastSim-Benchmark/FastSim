@@ -7,7 +7,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib import import_module
 from typing import Any, ClassVar, NoReturn, cast
 
@@ -33,10 +33,15 @@ from fastsim.runtime._authority_reads import (
 from fastsim.runtime.contracts import RuntimeBackend
 
 from .adapter import (
+    _PlanningChangedUnsupported,
     _PlanningDeltaContinuityFault,
     _PlanningResourceFault,
     _PlanningResourceOpen,
+    _PlanningResourceOpenBatch,
+    _PlanningResourceReadRequest,
+    _PlanningResourceRequest,
     _PlanningSceneCapture,
+    _PlanningSceneChangedCapture,
     _PlanningSceneDeltaCapture,
     _UniRoboSimAdapter,
 )
@@ -49,6 +54,7 @@ _MAX_COUNTER = 2**63 - 1
 _MAX_SUBSCRIPTION_CAPACITY = 65_536
 _MAX_RESOURCE_BYTES = 8 * 1024 * 1024 * 1024
 _MAX_RESOURCE_READ_BYTES = 64 * 1024 * 1024
+_MAX_RESOURCE_BATCH_READ_BYTES = 512 * 1024 * 1024
 _LOWER_HEX = frozenset("0123456789abcdef")
 
 
@@ -72,7 +78,7 @@ class _RawPlanningResourceError(RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class _RawPlanningSnapshot:
-    """One complete immutable Uni catalog/state publication."""
+    """The most recent complete immutable Uni catalog/state checkpoint."""
 
     run_id: str
     plan_digest: str
@@ -106,6 +112,95 @@ class _RawPlanningUpdate:
 
 
 @dataclass(frozen=True, slots=True)
+class _RawPlanningUpdateEnvelope:
+    """Detached identity and revision cursor for one changed-only update."""
+
+    run_id: str
+    plan_digest: str
+    provider_id: str
+    world_id: str
+    environment_index: int
+    generation: int
+    sim_tick: int
+    sim_time_s: float
+    base_sequence: int
+    sequence: int
+    previous_world_revision: int
+    world_revision: int
+    previous_catalog_revision: int
+    catalog_revision: int
+    previous_catalog_content_sha256: str | None
+    catalog_content_sha256: str | None
+    previous_geometry_revision: int
+    geometry_revision: int
+    previous_transform_revision: int
+    transform_revision: int
+    previous_attachment_revision: int
+    attachment_revision: int
+
+
+@dataclass(frozen=True, slots=True)
+class _RawPlanningStatePatch:
+    """Changed records only, already canonical and unique at the Uni boundary."""
+
+    entities: tuple[object, ...] = ()
+    links: tuple[object, ...] = ()
+    frames: tuple[object, ...] = ()
+    articulations: tuple[object, ...] = ()
+    geometry_transforms: tuple[object, ...] = ()
+
+    @property
+    def count(self) -> int:
+        return sum(
+            map(
+                len,
+                (
+                    self.entities,
+                    self.links,
+                    self.frames,
+                    self.articulations,
+                    self.geometry_transforms,
+                ),
+            )
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _RawPlanningAttachmentPatch:
+    """Changed attachment records and canonical removal identities."""
+
+    upserted: tuple[object, ...] = ()
+    removed_ids: tuple[str, ...] = ()
+
+    @property
+    def count(self) -> int:
+        return len(self.upserted) + len(self.removed_ids)
+
+
+@dataclass(frozen=True, slots=True)
+class _RawPlanningChangedUpdate:
+    """One detached native or legacy-normalized changed-only publication."""
+
+    envelope: _RawPlanningUpdateEnvelope
+    kind: str
+    state_patch: _RawPlanningStatePatch | None = None
+    attachment_patch: _RawPlanningAttachmentPatch | None = None
+    catalog: object | None = None
+    state: object | None = None
+    publication: _RawPlanningSnapshot | None = None
+    resync_required: bool = False
+    native_change_only: bool = False
+    terminal: bool = False
+    reason: str = ""
+
+    @property
+    def changed_record_count(self) -> int:
+        return (0 if self.state_patch is None else self.state_patch.count) + (
+            0 if self.attachment_patch is None else self.attachment_patch.count
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class _RawPlanningResource:
     """Detached metadata keyed by an opaque adapter-owned lease token."""
 
@@ -118,6 +213,35 @@ class _RawPlanningResource:
     representation: object
     sha256: str
     descriptor: object
+
+
+@dataclass(frozen=True, slots=True)
+class _RawPlanningResourceRequest:
+    """One cold resource request accepted by the private raw batch port."""
+
+    geometry_id: str
+    representation: object
+    sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class _RawPlanningResourceBatch:
+    """One ordered, generation-pinned group of raw resource handles."""
+
+    generation: int
+    catalog_revision: int
+    catalog_content_sha256: str
+    geometry_revision: int
+    resources: tuple[_RawPlanningResource, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _RawPlanningResourceSpan:
+    """One ordered span in a bounded raw resource read batch."""
+
+    resource: _RawPlanningResource | str
+    offset: int = 0
+    length: int | None = None
 
 
 class _RawPlanningSubscription:
@@ -210,14 +334,112 @@ class _RawPlanningSubscription:
         self.__discard(self)
 
 
+class _RawPlanningChangedSubscription:
+    """Bounded K-record stream that never reconstructs a full dynamic state."""
+
+    __slots__ = ("__capacity", "__condition", "__discard", "__generation", "__items", "__terminal")
+
+    def __init__(
+        self,
+        *,
+        capacity: int,
+        initial: _RawPlanningChangedUpdate,
+        discard: Callable[[_RawPlanningChangedSubscription], None],
+    ) -> None:
+        self.__capacity = capacity
+        self.__generation = initial.envelope.generation
+        self.__condition = threading.Condition()
+        self.__items: deque[_RawPlanningChangedUpdate] = deque((initial,))
+        self.__terminal = False
+        self.__discard = discard
+
+    @property
+    def capacity(self) -> int:
+        return self.__capacity
+
+    @property
+    def generation(self) -> int:
+        return self.__generation
+
+    @property
+    def closed(self) -> bool:
+        with self.__condition:
+            return self.__terminal
+
+    @property
+    def pending(self) -> int:
+        with self.__condition:
+            return len(self.__items)
+
+    def next(self, timeout: float | None = None) -> _RawPlanningChangedUpdate:
+        timeout = _subscription_timeout(timeout)
+        deadline = None if timeout is None else time.monotonic() + timeout
+        with self.__condition:
+            while not self.__items:
+                if self.__terminal:
+                    raise _RawPlanningSubscriptionClosedError("raw planning subscription is closed")
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0.0:
+                    raise TimeoutError("raw planning subscription wait timed out")
+                self.__condition.wait(remaining)
+            return self.__items.popleft()
+
+    def close(self) -> None:
+        self._terminate(cursor=None, resync_required=False, reason="closed")
+
+    def _offer(self, update: _RawPlanningChangedUpdate) -> bool:
+        with self.__condition:
+            if self.__terminal:
+                return False
+            if update.envelope.generation != self.__generation:
+                self.__items.clear()
+                self.__items.append(_terminal_changed_update(update.envelope, "stale_generation"))
+                self.__terminal = True
+                self.__condition.notify_all()
+                active = False
+            elif len(self.__items) >= self.__capacity:
+                self.__items.clear()
+                self.__items.append(_terminal_changed_update(update.envelope, "overflow"))
+                self.__terminal = True
+                self.__condition.notify_all()
+                active = False
+            else:
+                self.__items.append(update)
+                self.__condition.notify()
+                return True
+        self.__discard(self)
+        return active
+
+    def _terminate(
+        self,
+        *,
+        cursor: _RawPlanningUpdateEnvelope | None,
+        resync_required: bool,
+        reason: str,
+    ) -> None:
+        with self.__condition:
+            if self.__terminal:
+                return
+            self.__items.clear()
+            if resync_required and cursor is not None:
+                self.__items.append(_terminal_changed_update(cursor, reason))
+            self.__terminal = True
+            self.__condition.notify_all()
+        self.__discard(self)
+
+
 class _RawPlanningRoot:
     """Thread-safe detached publications plus private authority-read requests."""
 
     __slots__ = (
+        "__changed_cursor",
+        "__changed_subscriptions",
         "__closed",
         "__current",
         "__last_generation",
+        "__last_read_batch",
         "__lock",
+        "__native_change_only_supported",
         "__plan_digest",
         "__resources",
         "__run_id",
@@ -233,7 +455,13 @@ class _RawPlanningRoot:
         self.__plan_digest = plan_digest
         self.__lock = threading.Lock()
         self.__current: _RawPlanningSnapshot | None = None
+        self.__changed_cursor: _RawPlanningUpdateEnvelope | None = None
+        self.__changed_subscriptions: set[_RawPlanningChangedSubscription] = set()
         self.__last_generation = 0
+        self.__last_read_batch: (
+            tuple[tuple[_RawPlanningResourceSpan, ...], int, tuple[bytes, ...]] | None
+        ) = None
+        self.__native_change_only_supported: bool | None = None
         self.__subscriptions: set[_RawPlanningSubscription] = set()
         self.__resources: dict[str, _RawPlanningResource] = {}
         self.__submit_read: Callable[..., object] | None = None
@@ -321,6 +549,88 @@ class _RawPlanningRoot:
             raise _RawPlanningUnavailableError("raw planning snapshot generation is stale") from None
         return captured
 
+    def capture_update(
+        self,
+        base_sequence: int,
+        *,
+        generation: int | None = None,
+        timeout: float | None = None,
+    ) -> _RawPlanningChangedUpdate:
+        """Capture one changed-only update without flattening K records to N."""
+
+        if type(base_sequence) is not int or base_sequence <= 0:
+            raise TypeError("raw planning update base_sequence must be a positive integer")
+        if generation is not None and (type(generation) is not int or generation <= 0):
+            raise TypeError("raw planning generation must be a positive integer or None")
+        timeout = _subscription_timeout(timeout)
+        with self.__lock:
+            current = self.__current
+            cursor = self.__changed_cursor
+            native_supported = self.__native_change_only_supported
+            runtime_snapshot = self.__runtime_snapshot
+            closed = self.__closed
+        if (
+            closed
+            or current is None
+            or cursor is None
+            or runtime_snapshot is None
+            or (generation is not None and cursor.generation != generation)
+        ):
+            raise _RawPlanningUnavailableError("raw planning update is unavailable")
+        if native_supported is False:
+            self.capture(generation=cursor.generation, timeout=timeout)
+            with self.__lock:
+                refreshed = self.__changed_cursor
+            if refreshed is None:
+                raise _RawPlanningUnavailableError("raw planning update is unavailable")
+            return _raw_resync_update(
+                refreshed,
+                base_sequence=base_sequence,
+                native_change_only=False,
+            )
+        try:
+            runtime = runtime_snapshot()
+        except BaseException as error:
+            _scrub(error)
+            raise _RawPlanningUnavailableError("raw planning authority mailbox is unavailable") from None
+        if (
+            type(runtime) is RuntimeSnapshot
+            and runtime.run_id == self.__run_id
+            and runtime.generation == cursor.generation
+            and runtime.tick == cursor.sim_tick
+            and runtime.sim_time_seconds == cursor.sim_time_s
+            and base_sequence == cursor.sequence
+            and native_supported is True
+        ):
+            return _raw_unchanged_update(cursor, native_change_only=True)
+        request = _CapturePlanningChangedRequest(
+            root=self,
+            run_id=self.__run_id,
+            plan_digest=self.__plan_digest,
+            provider_id=cursor.provider_id,
+            world_id=cursor.world_id,
+            generation=cursor.generation,
+            base_sequence=base_sequence,
+        )
+        captured = self._capture_changed_authority_call(request, timeout=timeout)
+        if type(captured) is not _RawPlanningChangedUpdate:
+            raise _RawPlanningUnavailableError(_CAPTURE_FAILURE) from None
+        if generation is not None and captured.envelope.generation != generation:
+            raise _RawPlanningUnavailableError("raw planning update generation is stale") from None
+        with self.__lock:
+            self.__native_change_only_supported = captured.native_change_only
+        if captured.kind == "structural":
+            checkpoint = _raw_structural_checkpoint(captured)
+            captured = replace(captured, publication=checkpoint)
+            self._publish_changed(captured)
+            self._publish(checkpoint)
+        elif captured.kind == "resync":
+            self._publish_changed(captured)
+            self.capture(generation=captured.envelope.generation, timeout=timeout)
+        else:
+            self._publish_changed(captured)
+        return captured
+
     def subscribe(self, *, capacity: int) -> _RawPlanningSubscription:
         """Create one bounded stream seeded with the current publication."""
 
@@ -337,6 +647,26 @@ class _RawPlanningRoot:
             self.__subscriptions.add(subscription)
             return subscription
 
+    def subscribe_updates(self, *, capacity: int) -> _RawPlanningChangedSubscription:
+        """Create a bounded changed-record stream seeded at the current cursor."""
+
+        if type(capacity) is not int or not 1 <= capacity <= _MAX_SUBSCRIPTION_CAPACITY:
+            raise ValueError(f"raw planning subscription capacity must be in [1, {_MAX_SUBSCRIPTION_CAPACITY}]")
+        with self.__lock:
+            if self.__closed or self.__current is None or self.__changed_cursor is None:
+                raise _RawPlanningUnavailableError("raw planning update is unavailable")
+            initial = _raw_unchanged_update(
+                self.__changed_cursor,
+                native_change_only=self.__native_change_only_supported is True,
+            )
+            subscription = _RawPlanningChangedSubscription(
+                capacity=capacity,
+                initial=initial,
+                discard=self._discard_changed_subscription,
+            )
+            self.__changed_subscriptions.add(subscription)
+            return subscription
+
     def open_resource(
         self,
         geometry_id: str,
@@ -347,20 +677,46 @@ class _RawPlanningRoot:
         sha256: str,
         timeout: float | None = None,
     ) -> _RawPlanningResource:
-        """Open one native resource through the generation-pinned authority mailbox."""
+        """Compatibility wrapper over the single-mailbox batch path."""
+
+        batch = self.open_resources(
+            (_RawPlanningResourceRequest(geometry_id, representation, sha256),),
+            generation=generation,
+            catalog_revision=catalog_revision,
+            timeout=timeout,
+        )
+        return batch.resources[0]
+
+    def open_resources(
+        self,
+        requests: tuple[_RawPlanningResourceRequest, ...],
+        *,
+        generation: int,
+        catalog_revision: int,
+        timeout: float | None = None,
+    ) -> _RawPlanningResourceBatch:
+        """Open an ordered cold-miss batch with one authority submission."""
 
         if (
-            type(geometry_id) is not str
-            or not geometry_id
+            type(requests) is not tuple
             or type(generation) is not int
             or generation <= 0
             or type(catalog_revision) is not int
             or catalog_revision <= 0
-            or type(sha256) is not str
-            or len(sha256) != 64
-            or not frozenset(sha256) <= _LOWER_HEX
         ):
-            raise _RawPlanningResourceError("integrity", "raw planning resource request is invalid") from None
+            raise _RawPlanningResourceError(
+                "integrity", "raw planning resource batch request is invalid"
+            ) from None
+        for request in requests:
+            if (
+                type(request) is not _RawPlanningResourceRequest
+                or type(request.geometry_id) is not str
+                or not request.geometry_id
+                or type(request.sha256) is not str
+            ):
+                raise _RawPlanningResourceError(
+                    "integrity", "raw planning resource batch item is invalid"
+                ) from None
         with self.__lock:
             current = self.__current
             if (
@@ -373,54 +729,87 @@ class _RawPlanningRoot:
             catalog = current.catalog
             catalog_digest = current.catalog_content_sha256
             geometry_revision = current.geometry_revision
+        if not requests:
+            return _RawPlanningResourceBatch(
+                generation=generation,
+                catalog_revision=catalog_revision,
+                catalog_content_sha256=catalog_digest,
+                geometry_revision=geometry_revision,
+                resources=(),
+            )
         opened = self._authority_call(
-            _OpenPlanningResourceRequest(
-                geometry_id=geometry_id,
-                representation=representation,
+            _OpenPlanningResourcesRequest(
+                requests=tuple(
+                    _PlanningResourceRequest(
+                        request.geometry_id,
+                        request.representation,
+                        request.sha256,
+                    )
+                    for request in requests
+                ),
                 catalog=catalog,
                 generation=generation,
                 catalog_revision=catalog_revision,
-                sha256=sha256,
             ),
             timeout=timeout,
         )
-        if type(opened) is not _PlanningResourceOpen:
+        if type(opened) is not _PlanningResourceOpenBatch or len(opened.items) != len(requests):
             raise _RawPlanningResourceError("integrity", _RESOURCE_FAILURE) from None
-        opened = cast(_PlanningResourceOpen, opened)
+        opened = cast(_PlanningResourceOpenBatch, opened)
         api: Any = import_module("unirobosim.api")
-        descriptor = cast(Any, opened.descriptor)
+        resources: list[_RawPlanningResource] = []
+        by_token: dict[str, _RawPlanningResource] = {}
+        opened_tokens: list[str] = []
         try:
-            if type(opened.token) is not str or not opened.token:
-                raise RuntimeInvariantError("planning resource token is invalid")
-            if type(descriptor) is not api.PlanningGeometryResourceDescriptor:
-                raise RuntimeInvariantError("planning resource descriptor is invalid")
-            descriptor.validate_against(catalog)
-            if (
-                descriptor.generation != generation
-                or descriptor.catalog_revision != catalog_revision
-                or descriptor.catalog_content_sha256 != catalog_digest
-                or descriptor.geometry_revision != geometry_revision
-                or descriptor.geometry_id != geometry_id
-                or descriptor.representation is not representation
-                or descriptor.sha256 != sha256
-                or descriptor.byte_size > _MAX_RESOURCE_BYTES
-            ):
-                raise RuntimeInvariantError("planning resource descriptor closure failed")
+            for request, item in zip(requests, opened.items, strict=True):
+                if type(item) is not _PlanningResourceOpen:
+                    raise RuntimeInvariantError("planning resource batch item is invalid")
+                descriptor = cast(Any, item.descriptor)
+                if type(item.token) is not str or not item.token:
+                    raise RuntimeInvariantError("planning resource token is invalid")
+                opened_tokens.append(item.token)
+                if type(descriptor) is not api.PlanningGeometryResourceDescriptor:
+                    raise RuntimeInvariantError("planning resource descriptor is invalid")
+                if (
+                    descriptor.generation != generation
+                    or descriptor.catalog_revision != catalog_revision
+                    or descriptor.catalog_content_sha256 != catalog_digest
+                    or descriptor.geometry_revision != geometry_revision
+                    or descriptor.geometry_id != request.geometry_id
+                    or descriptor.representation is not request.representation
+                    or descriptor.sha256 != request.sha256
+                    or descriptor.byte_size > _MAX_RESOURCE_BYTES
+                ):
+                    raise RuntimeInvariantError("planning resource descriptor closure failed")
+                resource = by_token.get(item.token)
+                if resource is None:
+                    resource = _RawPlanningResource(
+                        token=item.token,
+                        generation=generation,
+                        catalog_revision=catalog_revision,
+                        catalog_content_sha256=catalog_digest,
+                        geometry_revision=geometry_revision,
+                        geometry_id=request.geometry_id,
+                        representation=request.representation,
+                        sha256=request.sha256,
+                        descriptor=descriptor,
+                    )
+                    by_token[item.token] = resource
+                elif (
+                    resource.geometry_id != request.geometry_id
+                    or resource.representation is not request.representation
+                    or resource.sha256 != request.sha256
+                ):
+                    raise RuntimeInvariantError("planning resource token aliases different requests")
+                resources.append(resource)
         except BaseException as error:
             _scrub(error)
-            self._best_effort_close(opened.token, generation, timeout)
+            self._best_effort_close_resources(
+                tuple(dict.fromkeys(opened_tokens)),
+                generation,
+                timeout,
+            )
             raise _RawPlanningResourceError("integrity", _RESOURCE_FAILURE) from None
-        resource = _RawPlanningResource(
-            token=opened.token,
-            generation=generation,
-            catalog_revision=catalog_revision,
-            catalog_content_sha256=catalog_digest,
-            geometry_revision=geometry_revision,
-            geometry_id=geometry_id,
-            representation=representation,
-            sha256=sha256,
-            descriptor=descriptor,
-        )
         with self.__lock:
             latest = self.__current
             stale = (
@@ -432,11 +821,17 @@ class _RawPlanningRoot:
                 or latest.geometry_revision != geometry_revision
             )
             if not stale:
-                self.__resources[resource.token] = resource
+                self.__resources.update(by_token)
         if stale:
-            self._best_effort_close(resource.token, generation, timeout)
+            self._best_effort_close_resources(tuple(by_token), generation, timeout)
             raise _RawPlanningResourceError("stale_generation", "raw planning resource catalog changed") from None
-        return resource
+        return _RawPlanningResourceBatch(
+            generation=generation,
+            catalog_revision=catalog_revision,
+            catalog_content_sha256=catalog_digest,
+            geometry_revision=geometry_revision,
+            resources=tuple(resources),
+        )
 
     def read_resource(
         self,
@@ -475,6 +870,116 @@ class _RawPlanningRoot:
             raise _RawPlanningResourceError("integrity", "raw planning resource read length differs") from None
         return payload
 
+    def read_resources(
+        self,
+        spans: tuple[_RawPlanningResourceSpan, ...],
+        *,
+        generation: int,
+        timeout: float | None = None,
+    ) -> tuple[bytes, ...]:
+        """Read ordered spans with one authority submission.
+
+        Exact duplicate spans retain duplicate outputs while the adapter reads
+        their native payload once.  The logical output size, including
+        duplicates, must fit the 512-MiB raw aggregate budget.
+        """
+
+        if type(spans) is not tuple or type(generation) is not int or generation <= 0:
+            raise _RawPlanningResourceError("integrity", "raw planning resource read batch is invalid") from None
+        with self.__lock:
+            cached = self.__last_read_batch
+            current = self.__current
+            if (
+                cached is not None
+                and cached[0] is spans
+                and cached[1] == generation
+                and current is not None
+                and not self.__closed
+                and current.generation == generation
+            ):
+                return cached[2]
+        if len(spans) > 100_000 or any(type(span) is not _RawPlanningResourceSpan for span in spans):
+            raise _RawPlanningResourceError("integrity", "raw planning resource read batch is invalid") from None
+        if not spans:
+            return ()
+        tokens = tuple(
+            span.resource.token if type(span.resource) is _RawPlanningResource else span.resource
+            for span in spans
+        )
+        if any(type(token) is not str or not token for token in tokens):
+            raise _RawPlanningResourceError("lookup", "raw planning resource token is invalid") from None
+        with self.__lock:
+            current = self.__current
+            retained = tuple(self.__resources.get(cast(str, token)) for token in tokens)
+            if (
+                self.__closed
+                or current is None
+                or current.generation != generation
+                or any(
+                    item is None
+                    or item.generation != generation
+                    or current.catalog_revision != item.catalog_revision
+                    or current.catalog_content_sha256 != item.catalog_content_sha256
+                    or current.geometry_revision != item.geometry_revision
+                    for item in retained
+                )
+            ):
+                raise _RawPlanningResourceError(
+                    "stale_generation", "raw planning resource is stale"
+                ) from None
+        requests: list[_PlanningResourceReadRequest] = []
+        total = 0
+        try:
+            for span, item in zip(spans, retained, strict=True):
+                assert item is not None
+                if type(span.offset) is not int or (
+                    span.length is not None
+                    and (type(span.length) is not int or not 0 <= span.length <= _MAX_RESOURCE_READ_BYTES)
+                ):
+                    raise _RawPlanningResourceError(
+                        "integrity", "raw planning resource read span is invalid"
+                    ) from None
+                descriptor = cast(Any, item.descriptor)
+                span_offset, span_length = descriptor.read_span(span.offset, span.length)
+                if span_length > _MAX_RESOURCE_READ_BYTES:
+                    raise _RawPlanningResourceError(
+                        "integrity", "raw planning resource read exceeds 64 MiB"
+                    ) from None
+                total += span_length
+                requests.append(_PlanningResourceReadRequest(item.token, span_offset, span_length))
+        except _RawPlanningResourceError:
+            raise
+        except BaseException as error:
+            _scrub(error)
+            raise _RawPlanningResourceError(
+                "integrity", "raw planning resource read span is invalid"
+            ) from None
+        if total > _MAX_RESOURCE_BATCH_READ_BYTES:
+            raise _RawPlanningResourceError(
+                "integrity", "raw planning resource read batch exceeds 512 MiB"
+            ) from None
+        payloads = self._authority_call(
+            _ReadPlanningResourcesRequest(tuple(requests), generation),
+            timeout=timeout,
+        )
+        if (
+            type(payloads) is not tuple
+            or len(payloads) != len(requests)
+            or any(
+                type(payload) is not bytes or len(payload) != request.length
+                for request, payload in zip(requests, payloads, strict=True)
+            )
+        ):
+            raise _RawPlanningResourceError(
+                "integrity", "raw planning resource read batch differs"
+            ) from None
+        payloads = cast(tuple[bytes, ...], payloads)
+        with self.__lock:
+            current = self.__current
+            if current is not None and not self.__closed and current.generation == generation:
+                self.__last_read_batch = spans, generation, payloads
+        return payloads
+
     def close_resource(
         self,
         resource: _RawPlanningResource | str,
@@ -482,22 +987,48 @@ class _RawPlanningRoot:
         generation: int,
         timeout: float | None = None,
     ) -> None:
-        """Idempotently close one opaque native lease through authority."""
+        """Compatibility wrapper over the single-mailbox batch close path."""
 
-        token = resource.token if type(resource) is _RawPlanningResource else resource
-        if type(token) is not str or not token or type(generation) is not int or generation <= 0:
+        self.close_resources((resource,), generation=generation, timeout=timeout)
+
+    def close_resources(
+        self,
+        resources: tuple[_RawPlanningResource | str, ...],
+        *,
+        generation: int,
+        timeout: float | None = None,
+    ) -> None:
+        """Idempotently close an ordered resource batch in one authority call."""
+
+        if type(resources) is not tuple or type(generation) is not int or generation <= 0:
+            raise _RawPlanningResourceError("lookup", "raw planning resource batch is invalid") from None
+        tokens = tuple(
+            resource.token if type(resource) is _RawPlanningResource else resource for resource in resources
+        )
+        if any(type(token) is not str or not token for token in tokens):
             raise _RawPlanningResourceError("lookup", "raw planning resource token is invalid") from None
+        unique_tokens = tuple(dict.fromkeys(cast(tuple[str, ...], tokens)))
+        if not unique_tokens:
+            return
         with self.__lock:
-            retained = self.__resources.get(token)
-            if retained is None:
+            retained = tuple(
+                self.__resources[token] for token in unique_tokens if token in self.__resources
+            )
+            if not retained:
                 return
-            if retained.generation != generation:
+            if any(item.generation != generation for item in retained):
                 raise _RawPlanningResourceError(
                     "stale_generation", "raw planning resource generation is stale"
                 ) from None
-        self._authority_call(_ClosePlanningResourceRequest(token=token, generation=generation), timeout=timeout)
+            retained_tokens = tuple(item.token for item in retained)
+        self._authority_call(
+            _ClosePlanningResourcesRequest(tokens=retained_tokens, generation=generation),
+            timeout=timeout,
+        )
         with self.__lock:
-            self.__resources.pop(token, None)
+            for token in retained_tokens:
+                self.__resources.pop(token, None)
+            self.__last_read_batch = None
 
     def close(self, timeout: float | None = None) -> None:
         """Close detached state and make a bounded attempt to close native tokens."""
@@ -507,9 +1038,12 @@ class _RawPlanningRoot:
                 return
             resources = tuple(self.__resources.values())
         failures: list[_RawPlanningResourceError] = []
+        by_generation: dict[int, list[_RawPlanningResource]] = {}
         for resource in resources:
+            by_generation.setdefault(resource.generation, []).append(resource)
+        for generation, grouped in by_generation.items():
             try:
-                self.close_resource(resource, generation=resource.generation, timeout=timeout)
+                self.close_resources(tuple(grouped), generation=generation, timeout=timeout)
             except _RawPlanningResourceError as error:
                 failures.append(error)
         self._close()
@@ -581,6 +1115,65 @@ class _RawPlanningRoot:
             _raise_read_failure("unavailable", _CAPTURE_FAILURE)
         return self._publish(publication)
 
+    def _capture_update_on_authority(
+        self,
+        backend: RuntimeBackend,
+        context: RuntimeSnapshot,
+        *,
+        provider_id: str,
+        world_id: str,
+        generation: int,
+        base_sequence: int,
+    ) -> _RawPlanningChangedUpdate:
+        """Capture and detach K changed records without rebuilding a full state."""
+
+        with self.__lock:
+            checkpoint = self.__current
+            cursor = self.__changed_cursor
+            closed = self.__closed
+        if (
+            closed
+            or checkpoint is None
+            or cursor is None
+            or context.run_id != self.__run_id
+            or context.generation != generation
+            or cursor.generation != generation
+            or cursor.provider_id != provider_id
+            or cursor.world_id != world_id
+        ):
+            _raise_read_failure("stale_generation", "planning update generation is stale")
+        adapter = _authority_adapter(backend)
+        try:
+            captured = adapter._planning_update(base_sequence)
+            update = _raw_changed_update(
+                captured,
+                context,
+                checkpoint=checkpoint,
+                cursor=cursor,
+                expected_base_sequence=base_sequence,
+                run_id=self.__run_id,
+                plan_digest=self.__plan_digest,
+                provider_id=provider_id,
+                world_id=world_id,
+            )
+            if update.kind == "structural" and (
+                update.envelope.catalog_revision != checkpoint.catalog_revision
+                or update.envelope.catalog_content_sha256 != checkpoint.catalog_content_sha256
+                or update.envelope.geometry_revision != checkpoint.geometry_revision
+            ):
+                try:
+                    adapter._planning_revoke_resources()
+                finally:
+                    self._revoke_resource_tokens()
+            return update
+        except _PlanningChangedUnsupported:
+            return _raw_resync_update(cursor, base_sequence=base_sequence, native_change_only=False)
+        except _PlanningDeltaContinuityFault:
+            return _raw_resync_update(cursor, base_sequence=base_sequence, native_change_only=False)
+        except BaseException as error:
+            _scrub(error)
+            _raise_read_failure("unavailable", _CAPTURE_FAILURE)
+
     def _publish(self, snapshot: _RawPlanningSnapshot) -> _RawPlanningSnapshot:
         if type(snapshot) is not _RawPlanningSnapshot:
             raise RuntimeInvariantError("raw planning publication has an invalid type")
@@ -596,6 +1189,7 @@ class _RawPlanningRoot:
             elif snapshot.generation != current.generation or snapshot.sequence <= current.sequence:
                 raise RuntimeInvariantError("raw planning publication sequence did not strictly advance")
             self.__current = snapshot
+            self.__changed_cursor = _raw_update_envelope_from_snapshot(snapshot)
             self.__last_generation = snapshot.generation
             subscriptions = tuple(self.__subscriptions)
         inactive = tuple(subscription for subscription in subscriptions if not subscription._offer(snapshot))
@@ -604,26 +1198,88 @@ class _RawPlanningRoot:
                 self.__subscriptions.difference_update(inactive)
         return snapshot
 
+    def _publish_changed(self, update: _RawPlanningChangedUpdate) -> _RawPlanningChangedUpdate:
+        if type(update) is not _RawPlanningChangedUpdate:
+            raise RuntimeInvariantError("raw planning changed publication has an invalid type")
+        envelope = update.envelope
+        if envelope.run_id != self.__run_id or envelope.plan_digest != self.__plan_digest:
+            raise RuntimeInvariantError("raw planning changed publication identity differs from its root")
+        with self.__lock:
+            if self.__closed or self.__current is None or self.__changed_cursor is None:
+                raise RuntimeInvariantError("raw planning root is closed")
+            cursor = self.__changed_cursor
+            if envelope.generation != cursor.generation:
+                raise RuntimeInvariantError("raw planning changed publication generation differs")
+            if update.kind != "resync" and (
+                envelope.base_sequence != cursor.sequence
+                or envelope.sequence < cursor.sequence
+                or (envelope.sequence == cursor.sequence and update.kind != "unchanged")
+            ):
+                raise RuntimeInvariantError("raw planning changed publication is not contiguous")
+            if update.kind != "resync":
+                self.__changed_cursor = envelope
+            self.__native_change_only_supported = update.native_change_only
+            subscriptions = tuple(self.__changed_subscriptions)
+        inactive = tuple(subscription for subscription in subscriptions if not subscription._offer(update))
+        if inactive:
+            with self.__lock:
+                self.__changed_subscriptions.difference_update(inactive)
+        return update
+
     def _has_live_interest(self) -> bool:
         with self.__lock:
             inactive = tuple(subscription for subscription in self.__subscriptions if subscription.closed)
             self.__subscriptions.difference_update(inactive)
             return bool(self.__subscriptions) and not self.__closed and self.__current is not None
 
+    def _has_changed_interest(self) -> bool:
+        with self.__lock:
+            inactive = tuple(
+                subscription for subscription in self.__changed_subscriptions if subscription.closed
+            )
+            self.__changed_subscriptions.difference_update(inactive)
+            return (
+                bool(self.__changed_subscriptions)
+                and not self.__closed
+                and self.__current is not None
+                and self.__changed_cursor is not None
+            )
+
+    def _changed_envelope(self, *, generation: int) -> _RawPlanningUpdateEnvelope:
+        with self.__lock:
+            cursor = self.__changed_cursor
+            if (
+                self.__closed
+                or cursor is None
+                or type(generation) is not int
+                or cursor.generation != generation
+            ):
+                raise _RawPlanningUnavailableError("raw planning update is unavailable")
+            return cursor
+
     def _revoke(self, *, reason: str) -> None:
         with self.__lock:
             current = self.__current
+            cursor = self.__changed_cursor
             self.__current = None
+            self.__changed_cursor = None
+            self.__native_change_only_supported = None
             subscriptions = tuple(self.__subscriptions)
+            changed_subscriptions = tuple(self.__changed_subscriptions)
             self.__subscriptions.clear()
+            self.__changed_subscriptions.clear()
             self.__resources.clear()
+            self.__last_read_batch = None
         sequence = 0 if current is None else current.sequence
         for subscription in subscriptions:
             subscription._terminate(resync_required=True, reason=reason, sequence=sequence)
+        for subscription in changed_subscriptions:
+            subscription._terminate(cursor=cursor, resync_required=True, reason=reason)
 
     def _revoke_resource_tokens(self) -> None:
         with self.__lock:
             self.__resources.clear()
+            self.__last_read_batch = None
 
     def _close(self) -> None:
         with self.__lock:
@@ -631,15 +1287,26 @@ class _RawPlanningRoot:
                 return
             self.__closed = True
             self.__current = None
+            self.__changed_cursor = None
+            self.__native_change_only_supported = None
             subscriptions = tuple(self.__subscriptions)
+            changed_subscriptions = tuple(self.__changed_subscriptions)
             self.__subscriptions.clear()
+            self.__changed_subscriptions.clear()
             self.__resources.clear()
+            self.__last_read_batch = None
         for subscription in subscriptions:
             subscription._terminate(resync_required=False, reason="root_closed")
+        for subscription in changed_subscriptions:
+            subscription._terminate(cursor=None, resync_required=False, reason="root_closed")
 
     def _discard_subscription(self, subscription: _RawPlanningSubscription) -> None:
         with self.__lock:
             self.__subscriptions.discard(subscription)
+
+    def _discard_changed_subscription(self, subscription: _RawPlanningChangedSubscription) -> None:
+        with self.__lock:
+            self.__changed_subscriptions.discard(subscription)
 
     def _resource(self, resource: _RawPlanningResource | str, *, generation: int) -> _RawPlanningResource:
         token = resource.token if type(resource) is _RawPlanningResource else resource
@@ -709,9 +1376,22 @@ class _RawPlanningRoot:
             raise _RawPlanningUnavailableError(_CAPTURE_FAILURE) from None
         return resolved.value
 
-    def _best_effort_close(self, token: str, generation: int, timeout: float | None) -> None:
+    def _capture_changed_authority_call(self, request: object, *, timeout: float | None) -> object:
+        return self._capture_authority_call(request, timeout=timeout)
+
+    def _best_effort_close_resources(
+        self,
+        tokens: tuple[str, ...],
+        generation: int,
+        timeout: float | None,
+    ) -> None:
+        if not tokens:
+            return
         try:
-            self._authority_call(_ClosePlanningResourceRequest(token=token, generation=generation), timeout=timeout)
+            self._authority_call(
+                _ClosePlanningResourcesRequest(tokens=tokens, generation=generation),
+                timeout=timeout,
+            )
         except BaseException as error:
             _scrub(error)
 
@@ -731,6 +1411,7 @@ class _RawPlanningBridge:
         "__provider_id",
         "__revoke_resources",
         "__root",
+        "__update",
         "__world_id",
     )
 
@@ -743,6 +1424,7 @@ class _RawPlanningBridge:
         *,
         provider_id: str,
         world_id: str,
+        update: Callable[[int], _PlanningSceneChangedCapture] | None = None,
     ) -> None:
         if (
             not callable(capture)
@@ -751,12 +1433,19 @@ class _RawPlanningBridge:
             or type(root) is not _RawPlanningRoot
         ):
             raise RuntimeInvariantError("raw planning bridge dependencies are invalid")
+        if update is None:
+            owner = getattr(capture, "__self__", None)
+            candidate = getattr(owner, "_planning_update", None)
+            update = candidate if callable(candidate) else None
+        if update is not None and not callable(update):
+            raise RuntimeInvariantError("raw planning changed-update dependency is invalid")
         if type(provider_id) is not str or not provider_id or type(world_id) is not str or not world_id:
             raise RuntimeInvariantError("raw planning bridge identity is invalid")
         self.__capture = capture
         self.__delta = delta
         self.__revoke_resources = revoke_resources
         self.__root = root
+        self.__update = update
         self.__provider_id = provider_id
         self.__world_id = world_id
         self.__lock = threading.Lock()
@@ -812,7 +1501,13 @@ class _RawPlanningBridge:
         return None
 
     def after_commit(self, context: AuthorityTickCommit) -> None:
-        if not self.__root._has_live_interest():
+        full_interest = self.__root._has_live_interest()
+        changed_interest = self.__root._has_changed_interest()
+        if not full_interest and not changed_interest:
+            return None
+        if changed_interest and self._publish_changed_tick(context.runtime):
+            return None
+        if not full_interest:
             return None
         previous = self.__root.snapshot(generation=context.runtime.generation)
         try:
@@ -845,10 +1540,7 @@ class _RawPlanningBridge:
                 provider_id=self.__provider_id,
                 world_id=self.__world_id,
             )
-            try:
-                applied = delta.apply(previous.catalog, previous.state)
-            except api.PlanningSceneDeltaContinuityError:
-                applied = None
+            applied = _apply_attested_delta(delta, previous, api)
             if applied is None:
                 captured = self._capture_bounded()
                 replace_resources = True
@@ -883,6 +1575,71 @@ class _RawPlanningBridge:
             _scrub(error)
             raise RuntimeInvariantError(_CAPTURE_FAILURE) from None
         return None
+
+    def _publish_changed_tick(self, runtime: RuntimeSnapshot) -> bool:
+        """Publish K records; return true when a full checkpoint was also published."""
+
+        cursor = self.__root._changed_envelope(generation=runtime.generation)
+        checkpoint = self.__root.snapshot(generation=runtime.generation)
+        try:
+            captured = self._update_bounded(cursor.sequence)
+            update = _raw_changed_update(
+                captured,
+                runtime,
+                checkpoint=checkpoint,
+                cursor=cursor,
+                expected_base_sequence=cursor.sequence,
+                run_id=self.__root.run_id,
+                plan_digest=self.__root.plan_digest,
+                provider_id=self.__provider_id,
+                world_id=self.__world_id,
+            )
+        except _PlanningChangedUnsupported:
+            update = _raw_resync_update(
+                cursor,
+                base_sequence=cursor.sequence,
+                native_change_only=False,
+            )
+        except _PlanningDeltaContinuityFault:
+            update = _raw_resync_update(
+                cursor,
+                base_sequence=cursor.sequence,
+                native_change_only=True,
+            )
+
+        if update.kind == "structural":
+            publication = _raw_structural_checkpoint(update)
+            update = replace(update, publication=publication)
+            if (
+                publication.catalog_revision != checkpoint.catalog_revision
+                or publication.catalog_content_sha256 != checkpoint.catalog_content_sha256
+                or publication.geometry_revision != checkpoint.geometry_revision
+            ):
+                try:
+                    self.__revoke_resources()
+                finally:
+                    self.__root._revoke_resource_tokens()
+            self.__root._publish_changed(update)
+            self.__root._publish(publication)
+            return True
+
+        if update.kind == "resync":
+            self.__root._publish_changed(update)
+            publication = self._publication_bounded(self._capture_bounded(), runtime)
+            if (
+                publication.catalog_revision != checkpoint.catalog_revision
+                or publication.catalog_content_sha256 != checkpoint.catalog_content_sha256
+                or publication.geometry_revision != checkpoint.geometry_revision
+            ):
+                try:
+                    self.__revoke_resources()
+                finally:
+                    self.__root._revoke_resource_tokens()
+            self.__root._publish(publication)
+            return True
+
+        self.__root._publish_changed(update)
+        return False
 
     def generation_ending(self, context: AuthorityGenerationEnding) -> None:
         failure: BaseException | None = None
@@ -937,6 +1694,21 @@ class _RawPlanningBridge:
             _scrub(error)
             raise RuntimeInvariantError(_CAPTURE_FAILURE) from None
 
+    def _update_bounded(self, base_sequence: int) -> _PlanningSceneChangedCapture:
+        update = self.__update
+        if update is None:
+            raise _PlanningChangedUnsupported("native planning changed-only SPI is unavailable")
+        try:
+            captured = update(base_sequence)
+            if type(captured) is not _PlanningSceneChangedCapture:
+                raise RuntimeInvariantError("planning changed-update port returned an invalid value")
+            return captured
+        except (_PlanningChangedUnsupported, _PlanningDeltaContinuityFault):
+            raise
+        except BaseException as error:
+            _scrub(error)
+            raise RuntimeInvariantError(_CAPTURE_FAILURE) from None
+
     def _publication_bounded(
         self,
         captured: _PlanningSceneCapture,
@@ -983,27 +1755,51 @@ class _CapturePlanningSnapshotRequest:
 
 
 @dataclass(frozen=True, slots=True)
-class _OpenPlanningResourceRequest:
-    operation: ClassVar[str] = "planning_geometry.open"
-    geometry_id: str
-    representation: object
+class _CapturePlanningChangedRequest:
+    operation: ClassVar[str] = "planning_scene.capture_update"
+    root: _RawPlanningRoot
+    run_id: str
+    plan_digest: str
+    provider_id: str
+    world_id: str
+    generation: int
+    base_sequence: int
+
+    def execute(self, backend: RuntimeBackend, context: RuntimeSnapshot) -> _RawPlanningChangedUpdate:
+        if (
+            self.root.run_id != self.run_id
+            or self.root.plan_digest != self.plan_digest
+            or context.run_id != self.run_id
+        ):
+            _raise_read_failure("integrity", "planning update identity is invalid")
+        return self.root._capture_update_on_authority(
+            backend,
+            context,
+            provider_id=self.provider_id,
+            world_id=self.world_id,
+            generation=self.generation,
+            base_sequence=self.base_sequence,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _OpenPlanningResourcesRequest:
+    operation: ClassVar[str] = "planning_geometry.open_many"
+    requests: tuple[_PlanningResourceRequest, ...]
     catalog: object
     generation: int
     catalog_revision: int
-    sha256: str
 
-    def execute(self, backend: RuntimeBackend, context: RuntimeSnapshot) -> _PlanningResourceOpen:
+    def execute(self, backend: RuntimeBackend, context: RuntimeSnapshot) -> _PlanningResourceOpenBatch:
         adapter = _authority_adapter(backend)
         if context.generation != self.generation:
             _raise_read_failure("stale_generation", "planning resource request generation is stale")
         try:
-            return adapter._planning_open_resource(
-                self.geometry_id,
-                self.representation,
+            return adapter._planning_open_resources(
+                self.requests,
                 self.catalog,
                 generation=self.generation,
                 catalog_revision=self.catalog_revision,
-                sha256=self.sha256,
             )
         except _PlanningResourceFault as error:
             _raise_adapter_failure(error)
@@ -1033,9 +1829,25 @@ class _ReadPlanningResourceRequest:
 
 
 @dataclass(frozen=True, slots=True)
-class _ClosePlanningResourceRequest:
-    operation: ClassVar[str] = "planning_geometry.close"
-    token: str
+class _ReadPlanningResourcesRequest:
+    operation: ClassVar[str] = "planning_geometry.read_many"
+    requests: tuple[_PlanningResourceReadRequest, ...]
+    generation: int
+
+    def execute(self, backend: RuntimeBackend, context: RuntimeSnapshot) -> tuple[bytes, ...]:
+        adapter = _authority_adapter(backend)
+        if context.generation != self.generation:
+            _raise_read_failure("stale_generation", "planning resource request generation is stale")
+        try:
+            return adapter._planning_read_resources(self.requests, generation=self.generation)
+        except _PlanningResourceFault as error:
+            _raise_adapter_failure(error)
+
+
+@dataclass(frozen=True, slots=True)
+class _ClosePlanningResourcesRequest:
+    operation: ClassVar[str] = "planning_geometry.close_many"
+    tokens: tuple[str, ...]
     generation: int
 
     def execute(self, backend: RuntimeBackend, context: RuntimeSnapshot) -> None:
@@ -1043,7 +1855,7 @@ class _ClosePlanningResourceRequest:
         if context.generation != self.generation:
             _raise_read_failure("stale_generation", "planning resource request generation is stale")
         try:
-            adapter._planning_close_resource(self.token, generation=self.generation)
+            adapter._planning_close_resources(self.tokens, generation=self.generation)
         except _PlanningResourceFault as error:
             _raise_adapter_failure(error)
 
@@ -1067,7 +1879,6 @@ def _planning_snapshot(
         or type(native_tick) is not api.Tick
     ):
         raise RuntimeInvariantError("planning capture did not return exact Uni values")
-    api.PlanningSceneState.validate_against(state, catalog)
     if (
         runtime.run_id != run_id
         or runtime.generation <= 0
@@ -1156,6 +1967,352 @@ def _planning_snapshot(
     )
 
 
+def _raw_update_envelope_from_snapshot(snapshot: _RawPlanningSnapshot) -> _RawPlanningUpdateEnvelope:
+    return _RawPlanningUpdateEnvelope(
+        run_id=snapshot.run_id,
+        plan_digest=snapshot.plan_digest,
+        provider_id=snapshot.provider_id,
+        world_id=snapshot.world_id,
+        environment_index=snapshot.environment_index,
+        generation=snapshot.generation,
+        sim_tick=snapshot.sim_tick,
+        sim_time_s=snapshot.sim_time_s,
+        base_sequence=snapshot.sequence,
+        sequence=snapshot.sequence,
+        previous_world_revision=snapshot.world_revision,
+        world_revision=snapshot.world_revision,
+        previous_catalog_revision=snapshot.catalog_revision,
+        catalog_revision=snapshot.catalog_revision,
+        previous_catalog_content_sha256=snapshot.catalog_content_sha256,
+        catalog_content_sha256=snapshot.catalog_content_sha256,
+        previous_geometry_revision=snapshot.geometry_revision,
+        geometry_revision=snapshot.geometry_revision,
+        previous_transform_revision=snapshot.transform_revision,
+        transform_revision=snapshot.transform_revision,
+        previous_attachment_revision=snapshot.attachment_revision,
+        attachment_revision=snapshot.attachment_revision,
+    )
+
+
+def _raw_unchanged_update(
+    cursor: _RawPlanningUpdateEnvelope,
+    *,
+    native_change_only: bool,
+) -> _RawPlanningChangedUpdate:
+    envelope = replace(
+        cursor,
+        base_sequence=cursor.sequence,
+        previous_world_revision=cursor.world_revision,
+        previous_catalog_revision=cursor.catalog_revision,
+        previous_catalog_content_sha256=cursor.catalog_content_sha256,
+        previous_geometry_revision=cursor.geometry_revision,
+        previous_transform_revision=cursor.transform_revision,
+        previous_attachment_revision=cursor.attachment_revision,
+    )
+    return _RawPlanningChangedUpdate(
+        envelope=envelope,
+        kind="unchanged",
+        native_change_only=native_change_only,
+    )
+
+
+def _raw_resync_update(
+    cursor: _RawPlanningUpdateEnvelope,
+    *,
+    base_sequence: int,
+    native_change_only: bool,
+) -> _RawPlanningChangedUpdate:
+    envelope = replace(
+        cursor,
+        base_sequence=base_sequence,
+        previous_world_revision=cursor.world_revision,
+        previous_catalog_revision=cursor.catalog_revision,
+        previous_catalog_content_sha256=None,
+        catalog_content_sha256=None,
+        previous_geometry_revision=cursor.geometry_revision,
+        previous_transform_revision=cursor.transform_revision,
+        previous_attachment_revision=cursor.attachment_revision,
+    )
+    return _RawPlanningChangedUpdate(
+        envelope=envelope,
+        kind="resync",
+        resync_required=True,
+        native_change_only=native_change_only,
+    )
+
+
+def _terminal_changed_update(
+    cursor: _RawPlanningUpdateEnvelope,
+    reason: str,
+) -> _RawPlanningChangedUpdate:
+    return replace(
+        _raw_resync_update(
+            cursor,
+            base_sequence=cursor.sequence,
+            native_change_only=False,
+        ),
+        terminal=True,
+        reason=reason,
+    )
+
+
+def _raw_changed_update(
+    captured: _PlanningSceneChangedCapture,
+    runtime: RuntimeSnapshot,
+    *,
+    checkpoint: _RawPlanningSnapshot,
+    cursor: _RawPlanningUpdateEnvelope,
+    expected_base_sequence: int,
+    run_id: str,
+    plan_digest: str,
+    provider_id: str,
+    world_id: str,
+) -> _RawPlanningChangedUpdate:
+    api: Any = import_module("unirobosim.api")
+    value = cast(Any, captured.value)
+    tick = cast(Any, captured.tick)
+    if (
+        type(captured) is not _PlanningSceneChangedCapture
+        or captured.native_change_only is not True
+        or type(value) is not api.PlanningSceneUpdate
+        or type(tick) is not api.Tick
+        or captured.provider_id != provider_id
+        or captured.world_id != world_id
+        or captured.generation != runtime.generation
+        or value.provider_id != provider_id
+        or value.world_id != world_id
+        or value.environment_index != 0
+        or value.generation != runtime.generation
+        or value.base_sequence != expected_base_sequence
+        or value.tick != tick
+        or (tick.step_index, tick.sim_time_seconds) != (runtime.tick, runtime.sim_time_seconds)
+    ):
+        raise RuntimeInvariantError("planning update identity or tick is invalid")
+    envelope = _RawPlanningUpdateEnvelope(
+        run_id=run_id,
+        plan_digest=plan_digest,
+        provider_id=provider_id,
+        world_id=world_id,
+        environment_index=value.environment_index,
+        generation=value.generation,
+        sim_tick=tick.step_index,
+        sim_time_s=tick.sim_time_seconds,
+        base_sequence=value.base_sequence,
+        sequence=value.sequence,
+        previous_world_revision=value.previous_world_revision,
+        world_revision=value.world_revision,
+        previous_catalog_revision=value.previous_catalog_revision,
+        catalog_revision=value.catalog_revision,
+        previous_catalog_content_sha256=value.previous_catalog_content_sha256,
+        catalog_content_sha256=value.catalog_content_sha256,
+        previous_geometry_revision=value.previous_geometry_revision,
+        geometry_revision=value.geometry_revision,
+        previous_transform_revision=value.previous_transform_revision,
+        transform_revision=value.transform_revision,
+        previous_attachment_revision=value.previous_attachment_revision,
+        attachment_revision=value.attachment_revision,
+    )
+    _validate_native_changed_closure(value, checkpoint, cursor, api)
+    state_patch = value.state_patch
+    attachment_patch = value.attachment_patch
+    return _RawPlanningChangedUpdate(
+        envelope=envelope,
+        kind=value.kind.value,
+        state_patch=(
+            None
+            if state_patch is None
+            else _RawPlanningStatePatch(
+                state_patch.entities,
+                state_patch.links,
+                state_patch.frames,
+                state_patch.articulations,
+                state_patch.geometry_transforms,
+            )
+        ),
+        attachment_patch=(
+            None
+            if attachment_patch is None
+            else _RawPlanningAttachmentPatch(
+                attachment_patch.upserted,
+                attachment_patch.removed_ids,
+            )
+        ),
+        catalog=value.catalog,
+        state=value.state,
+        resync_required=value.resync_required,
+        native_change_only=True,
+    )
+
+
+def _validate_native_changed_closure(
+    value: Any,
+    checkpoint: _RawPlanningSnapshot,
+    cursor: _RawPlanningUpdateEnvelope,
+    api: Any,
+) -> None:
+    """Close the constant-size update envelope without rewalking K records."""
+
+    kind = value.kind
+    if type(kind) is not api.PlanningSceneUpdateKind:
+        raise RuntimeInvariantError("planning native update kind is invalid")
+    state_patch = value.state_patch
+    attachment_patch = value.attachment_patch
+    if state_patch is not None and type(state_patch) is not api.PlanningSceneStatePatch:
+        raise RuntimeInvariantError("planning native state patch is invalid")
+    if attachment_patch is not None and type(attachment_patch) is not api.PlanningSceneAttachmentPatch:
+        raise RuntimeInvariantError("planning native attachment patch is invalid")
+    if type(value.resync_required) is not bool:
+        raise RuntimeInvariantError("planning native update resync flag is invalid")
+
+    revision_pairs = (
+        (value.previous_world_revision, value.world_revision),
+        (value.previous_catalog_revision, value.catalog_revision),
+        (value.previous_geometry_revision, value.geometry_revision),
+        (value.previous_transform_revision, value.transform_revision),
+        (value.previous_attachment_revision, value.attachment_revision),
+    )
+    if (
+        type(value.base_sequence) is not int
+        or type(value.sequence) is not int
+        or value.base_sequence <= 0
+        or value.sequence <= 0
+        or any(
+            type(previous) is not int
+            or type(current) is not int
+            or previous <= 0
+            or current < previous
+            for previous, current in revision_pairs
+        )
+    ):
+        raise RuntimeInvariantError("planning native update revision envelope is invalid")
+
+    if value.kind is not api.PlanningSceneUpdateKind.RESYNC and (
+        value.base_sequence != cursor.sequence
+        or value.previous_world_revision != cursor.world_revision
+        or value.previous_catalog_revision != cursor.catalog_revision
+        or value.previous_catalog_content_sha256 != cursor.catalog_content_sha256
+        or value.previous_geometry_revision != cursor.geometry_revision
+        or value.previous_transform_revision != cursor.transform_revision
+        or value.previous_attachment_revision != cursor.attachment_revision
+    ):
+        raise RuntimeInvariantError("planning native update previous revision cursor is invalid")
+
+    static_unchanged = (
+        value.catalog_revision == checkpoint.catalog_revision
+        and value.catalog_content_sha256 == checkpoint.catalog_content_sha256
+        and value.geometry_revision == checkpoint.geometry_revision
+    )
+    if kind is api.PlanningSceneUpdateKind.UNCHANGED:
+        valid = (
+            state_patch is None
+            and attachment_patch is None
+            and value.catalog is None
+            and value.state is None
+            and not value.resync_required
+            and static_unchanged
+            and value.attachment_revision == value.previous_attachment_revision
+            and (
+                (
+                    value.sequence == value.base_sequence
+                    and all(previous == current for previous, current in revision_pairs)
+                )
+                or (
+                    value.sequence > value.base_sequence
+                    and value.world_revision > value.previous_world_revision
+                )
+            )
+        )
+    elif kind is api.PlanningSceneUpdateKind.STATE_PATCH:
+        valid = (
+            state_patch is not None
+            and not state_patch.empty
+            and attachment_patch is None
+            and value.catalog is None
+            and value.state is None
+            and not value.resync_required
+            and static_unchanged
+            and value.sequence > value.base_sequence
+            and value.world_revision > value.previous_world_revision
+            and value.transform_revision > value.previous_transform_revision
+            and value.attachment_revision == value.previous_attachment_revision
+        )
+    elif kind is api.PlanningSceneUpdateKind.ATTACHMENT_PATCH:
+        valid = (
+            attachment_patch is not None
+            and not attachment_patch.empty
+            and (state_patch is None or not state_patch.empty)
+            and value.catalog is None
+            and value.state is None
+            and not value.resync_required
+            and static_unchanged
+            and value.sequence > value.base_sequence
+            and value.world_revision > value.previous_world_revision
+            and value.attachment_revision > value.previous_attachment_revision
+            and (
+                value.transform_revision > value.previous_transform_revision
+            )
+            is (state_patch is not None)
+        )
+    elif kind is api.PlanningSceneUpdateKind.STRUCTURAL:
+        valid = (
+            state_patch is None
+            and attachment_patch is None
+            and type(value.catalog) is api.PlanningSceneCatalog
+            and type(value.state) is api.PlanningSceneState
+            and not value.resync_required
+            and value.sequence > value.base_sequence
+            and value.world_revision > value.previous_world_revision
+            and value.catalog_revision > value.previous_catalog_revision
+            and value.catalog.catalog_revision == value.catalog_revision
+            and value.catalog.geometry_revision == value.geometry_revision
+            and value.catalog.content_sha256 == value.catalog_content_sha256
+            and value.state.sequence == value.sequence
+            and value.state.world_revision == value.world_revision
+            and value.state.catalog_revision == value.catalog_revision
+            and value.state.geometry_revision == value.geometry_revision
+            and value.state.transform_revision == value.transform_revision
+            and value.state.attachment_revision == value.attachment_revision
+            and value.state.catalog_content_sha256 == value.catalog_content_sha256
+        )
+    else:
+        valid = (
+            kind is api.PlanningSceneUpdateKind.RESYNC
+            and state_patch is None
+            and attachment_patch is None
+            and value.catalog is None
+            and value.state is None
+            and value.resync_required
+            and value.catalog_content_sha256 is None
+        )
+    if not valid:
+        raise RuntimeInvariantError("planning native update payload does not match its kind")
+
+
+def _raw_structural_checkpoint(update: _RawPlanningChangedUpdate) -> _RawPlanningSnapshot:
+    envelope = update.envelope
+    if update.kind != "structural" or update.catalog is None or update.state is None:
+        raise RuntimeInvariantError("planning structural update is incomplete")
+    return _RawPlanningSnapshot(
+        run_id=envelope.run_id,
+        plan_digest=envelope.plan_digest,
+        provider_id=envelope.provider_id,
+        world_id=envelope.world_id,
+        environment_index=envelope.environment_index,
+        generation=envelope.generation,
+        sim_tick=envelope.sim_tick,
+        sim_time_s=envelope.sim_time_s,
+        sequence=envelope.sequence,
+        catalog_revision=envelope.catalog_revision,
+        catalog_content_sha256=cast(str, envelope.catalog_content_sha256),
+        world_revision=envelope.world_revision,
+        geometry_revision=envelope.geometry_revision,
+        transform_revision=envelope.transform_revision,
+        attachment_revision=envelope.attachment_revision,
+        catalog=update.catalog,
+        state=update.state,
+    )
+
+
 def _validate_delta_capture(
     captured: _PlanningSceneDeltaCapture,
     delta: Any,
@@ -1182,6 +2339,47 @@ def _validate_delta_capture(
         or (native_tick.step_index, native_tick.sim_time_seconds) != (runtime.tick, runtime.sim_time_seconds)
     ):
         raise RuntimeInvariantError("planning delta identity or continuity is invalid")
+    if delta.kind is api.PlanningSceneDeltaKind.RESYNC:
+        return
+    if (
+        delta.previous_world_revision != previous.world_revision
+        or delta.previous_catalog_revision != previous.catalog_revision
+        or delta.previous_catalog_content_sha256 != previous.catalog_content_sha256
+        or delta.previous_geometry_revision != previous.geometry_revision
+        or delta.previous_transform_revision != previous.transform_revision
+        or delta.previous_attachment_revision != previous.attachment_revision
+    ):
+        raise RuntimeInvariantError("planning delta revision continuity is invalid")
+
+
+def _apply_attested_delta(
+    delta: Any,
+    previous: _RawPlanningSnapshot,
+    api: Any,
+) -> tuple[object, object] | None:
+    """Apply an exact in-process Uni delta without revalidating the whole graph."""
+
+    if delta.kind is api.PlanningSceneDeltaKind.RESYNC:
+        return None
+    if delta.kind is api.PlanningSceneDeltaKind.STRUCTURAL:
+        # PlanningSceneDelta validated this new static revision at construction.
+        return delta.catalog, delta.state
+    if delta.kind is api.PlanningSceneDeltaKind.STATE:
+        # The catalog attestation is unchanged and the exact state carries the
+        # already checked revision envelope.
+        return previous.catalog, delta.state
+    return previous.catalog, replace(
+        cast(Any, previous.state),
+        tick=delta.tick,
+        sequence=delta.sequence,
+        world_revision=delta.world_revision,
+        catalog_revision=delta.catalog_revision,
+        geometry_revision=delta.geometry_revision,
+        catalog_content_sha256=delta.catalog_content_sha256,
+        transform_revision=delta.transform_revision,
+        attachment_revision=delta.attachment_revision,
+        attachments=delta.attachments,
+    )
 
 
 def _publication_update(snapshot: _RawPlanningSnapshot) -> _RawPlanningUpdate:

@@ -23,6 +23,7 @@ from .geometry import (
     GeometryRepresentation,
     GeometryTransformSnapshot,
     ResolvedGeometryResource,
+    ResolvedGeometryResourceBatch,
 )
 from .scene import SceneCatalogSnapshot, SceneStateSnapshot
 from .services import ControlTargetDescriptor
@@ -382,6 +383,18 @@ class PlanningRevalidationLease(Protocol):
 
 
 @runtime_checkable
+class PlanningGeometryBatchRevalidationLease(PlanningRevalidationLease, Protocol):
+    """Optional additive batch-resource extension for revalidation leases."""
+
+    async def resolve_many(
+        self,
+        refs: tuple[PlanningGeometryResourceRef, ...] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> ResolvedGeometryResourceBatch: ...
+
+
+@runtime_checkable
 class PlanningCaptureLease(Protocol):
     @property
     def view(self) -> PlanningCaptureView: ...
@@ -409,6 +422,18 @@ class PlanningCaptureLease(Protocol):
 
 
 @runtime_checkable
+class PlanningGeometryBatchCaptureLease(PlanningCaptureLease, Protocol):
+    """Optional additive batch-resource extension for coherent captures."""
+
+    async def resolve_many(
+        self,
+        refs: tuple[PlanningGeometryResourceRef, ...] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> ResolvedGeometryResourceBatch: ...
+
+
+@runtime_checkable
 class PlanningCaptureService(Protocol):
     @property
     def service_id(self) -> str: ...
@@ -429,6 +454,8 @@ __all__ = (
     "PlanningCaptureLease",
     "PlanningCaptureService",
     "PlanningCaptureView",
+    "PlanningGeometryBatchCaptureLease",
+    "PlanningGeometryBatchRevalidationLease",
     "PlanningGeometryResourceRef",
     "PlanningPublicationIdentity",
     "PlanningRevalidation",

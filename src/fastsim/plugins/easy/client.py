@@ -14,7 +14,7 @@ from types import TracebackType
 from typing import cast
 
 from fastsim.api.frames import FrameKind
-from fastsim.api.geometry import ResolvedGeometryResource
+from fastsim.api.geometry import ResolvedGeometryResource, ResolvedGeometryResourceBatch
 from fastsim.api.planning import (
     PLANNING_CAPTURE_SERVICE_KEY,
     PlanningCaptureError,
@@ -207,6 +207,24 @@ class _PluginCapture:
                 raise PluginClientError("CAPTURE_IN_USE", "capture is being consumed by control") from None
         try:
             return await self._lease.resolve_resource(ref, timeout=normalized)
+        except PlanningCaptureError as error:
+            code = "RESOLVE_TIMEOUT" if error.code == "CAPTURE_TIMEOUT" else error.code
+            raise PluginClientError(code, error.message) from None
+
+    async def resolve_many(
+        self,
+        refs: tuple[PlanningGeometryResourceRef, ...] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> ResolvedGeometryResourceBatch:
+        normalized = _timeout(timeout)
+        with self._lock:
+            if self._state == "CLOSED":
+                raise PluginClientError("CAPTURE_CLOSED", "capture is closed") from None
+            if self._state == "IN_USE":
+                raise PluginClientError("CAPTURE_IN_USE", "capture is being consumed by control") from None
+        try:
+            return await self._lease.resolve_many(refs, timeout=normalized)
         except PlanningCaptureError as error:
             code = "RESOLVE_TIMEOUT" if error.code == "CAPTURE_TIMEOUT" else error.code
             raise PluginClientError(code, error.message) from None

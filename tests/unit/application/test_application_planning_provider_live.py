@@ -24,8 +24,10 @@ from tests.unit.application.test_service_broker import (
     _roots,
 )
 
+import fastsim.application._planning_provider as planning_provider_module
 from fastsim.api.frames import FrameKind, FrameQuery, FrameQueryError, FrameQueryErrorCode
 from fastsim.api.geometry import (
+    GEOMETRY_RESOURCE_BATCH_READ_LIMIT_BYTES,
     GEOMETRY_RESOURCE_READ_LIMIT_BYTES,
     GeometryAxisConvention,
     GeometryContentProfile,
@@ -35,6 +37,8 @@ from fastsim.api.geometry import (
     GeometryQuery,
     GeometryRepresentation,
     GeometryResourceLeaseDescriptor,
+    GeometryResourceReadRequest,
+    GeometryResourceReadResult,
     GeometryStorageKind,
     MeshResourceSchema,
     SceneGeometryError,
@@ -83,12 +87,18 @@ from fastsim.control._planning_submission import (
 )
 from fastsim.control.errors import ControlValidationError
 from fastsim.integrations.unirobosim._planning_raw import (
+    _RawPlanningChangedUpdate,
     _RawPlanningResource,
+    _RawPlanningResourceBatch,
     _RawPlanningResourceError,
+    _RawPlanningResourceRequest,
+    _RawPlanningResourceSpan,
     _RawPlanningSnapshot,
+    _RawPlanningStatePatch,
     _RawPlanningSubscriptionClosedError,
     _RawPlanningUnavailableError,
     _RawPlanningUpdate,
+    _RawPlanningUpdateEnvelope,
 )
 from fastsim.plan import content_digest, freeze
 from fastsim.plugins import PluginBinding, PluginRuntimeContext
@@ -622,6 +632,53 @@ def _box_removed(publication: _RawPlanningSnapshot) -> _RawPlanningSnapshot:
     )
 
 
+def _with_second_mesh_resource(publication: _RawPlanningSnapshot) -> _RawPlanningSnapshot:
+    """Turn the arm collision primitive into a second streamed mesh resource."""
+
+    import unirobosim.api as api
+
+    source_catalog = publication.catalog
+    mesh = next(item for item in source_catalog.geometries if item.geometry_id == "geometry.box.mesh")
+    geometries = tuple(
+        replace(
+            item,
+            representation=api.PlanningGeometryRepresentation.TRIANGLE_MESH,
+            inline=None,
+            resource_id="resource.arm.hand",
+            sha256=hashlib.sha256(_MESH_BYTES).hexdigest(),
+            content_profile=api.PlanningGeometryContentProfile.MESH_TRIANGLES_RAW_LE_V1,
+            resource_layout=mesh.resource_layout,
+        )
+        if item.geometry_id == "geometry.arm.hand"
+        else item
+        for item in source_catalog.geometries
+    )
+    catalog = api.PlanningSceneCatalog.build(
+        source_catalog.provider_id,
+        source_catalog.world_id,
+        source_catalog.generation,
+        source_catalog.environment_index,
+        source_catalog.catalog_revision,
+        source_catalog.geometry_revision,
+        source_catalog.entities,
+        source_catalog.links,
+        source_catalog.joints,
+        source_catalog.frames,
+        geometries,
+    )
+    state = replace(
+        publication.state,
+        catalog_content_sha256=catalog.content_sha256,
+    )
+    state.validate_against(catalog)
+    return replace(
+        publication,
+        catalog_content_sha256=catalog.content_sha256,
+        catalog=catalog,
+        state=state,
+    )
+
+
 def _at_runtime_snapshot(
     publication: _RawPlanningSnapshot,
     runtime_snapshot,
@@ -722,6 +779,10 @@ class _LiveRawRoot:
         self._lock = threading.Lock()
         self.subscriptions: list[_LiveRawSubscription] = []
         self.capture_calls = 0
+        self.batch_open_calls = 0
+        self.batch_close_calls = 0
+        self.open_calls = 0
+        self.batch_read_calls = 0
         self.opened: dict[str, _RawPlanningResource] = {}
         self.read_spans: list[tuple[int, int]] = []
         self.closed_tokens: list[str] = []
@@ -786,6 +847,7 @@ class _LiveRawRoot:
         del timeout
         import unirobosim.api as api
 
+        self.open_calls += 1
         publication = self.snapshot(generation=generation)
         geometry = next(item for item in publication.catalog.geometries if item.geometry_id == geometry_id)
         assert catalog_revision == publication.catalog_revision
@@ -845,6 +907,63 @@ class _LiveRawRoot:
             payload = bytes((payload[0] ^ 1,)) + payload[1:]
         return payload
 
+    def read_resources(self, spans, *, generation, timeout=None) -> tuple[bytes, ...]:
+        self.batch_read_calls += 1
+        assert type(spans) is tuple
+        assert all(type(span) is _RawPlanningResourceSpan for span in spans)
+        unique: dict[tuple[str, int, int | None], bytes] = {}
+        ordered: list[bytes] = []
+        for span in spans:
+            token = span.resource.token if type(span.resource) is _RawPlanningResource else span.resource
+            key = (token, span.offset, span.length)
+            payload = unique.get(key)
+            if payload is None:
+                payload = self.read_resource(
+                    span.resource,
+                    span.offset,
+                    span.length,
+                    generation=generation,
+                    timeout=timeout,
+                )
+                unique[key] = payload
+            ordered.append(payload)
+        return tuple(ordered)
+
+    def open_resources(
+        self,
+        requests: tuple[_RawPlanningResourceRequest, ...],
+        *,
+        generation: int,
+        catalog_revision: int,
+        timeout=None,
+    ) -> _RawPlanningResourceBatch:
+        self.batch_open_calls += 1
+        opened: list[_RawPlanningResource] = []
+        try:
+            for request in requests:
+                opened.append(
+                    self.open_resource(
+                        request.geometry_id,
+                        request.representation,
+                        generation=generation,
+                        catalog_revision=catalog_revision,
+                        sha256=request.sha256,
+                        timeout=timeout,
+                    )
+                )
+        except BaseException:
+            if opened:
+                self.close_resources(tuple(opened), generation=generation, timeout=timeout)
+            raise
+        publication = self.snapshot(generation=generation)
+        return _RawPlanningResourceBatch(
+            generation,
+            catalog_revision,
+            publication.catalog_content_sha256,
+            publication.geometry_revision,
+            tuple(opened),
+        )
+
     def close_resource(self, resource, *, generation, timeout=None) -> None:
         del timeout
         token = resource.token if type(resource) is _RawPlanningResource else resource
@@ -853,6 +972,13 @@ class _LiveRawRoot:
             raise _RawPlanningResourceError("stale_generation", "private raw details")
         self.opened.pop(token, None)
         self.closed_tokens.append(token)
+
+    def close_resources(self, resources, *, generation, timeout=None) -> None:
+        if not resources:
+            return
+        self.batch_close_calls += 1
+        for resource in resources:
+            self.close_resource(resource, generation=generation, timeout=timeout)
 
 
 def _wait_until(predicate, timeout: float = 2.0) -> None:
@@ -946,6 +1072,81 @@ def test_multi_entity_mapping_query_closure_and_same_publication_stamp() -> None
         assert unknown_frame.value.code == FrameQueryErrorCode.FRAME_NOT_FOUND.value
     finally:
         provider.close()
+
+
+def test_dynamic_publication_reuses_static_catalogs_and_geometry_index() -> None:
+    plan = _planning_plan()
+    raw = _LiveRawRoot(_multi_entity_publication(plan_digest=plan.digest))
+    provider = create_planning_read_provider(plan, raw)
+    try:
+        first = provider.capture_composite()
+        raw.publish(
+            _multi_entity_publication(
+                plan_digest=plan.digest,
+                sequence=2,
+                moving_x=0.1,
+            )
+        )
+        second = provider.capture_composite()
+
+        assert second.scene_state.sequence == 2
+        assert second.scene_catalog is first.scene_catalog
+        assert second.frame_catalog is first.frame_catalog
+        assert second.geometry_catalog is first.geometry_catalog
+        assert second.raw_entity_ids is first.raw_entity_ids
+        assert second.geometry_by_id is first.geometry_by_id
+        assert second.geometry_transforms is not first.geometry_transforms
+        assert second.geometry_transform_by_id is not first.geometry_transform_by_id
+    finally:
+        provider.close()
+
+
+def test_point_resource_resolve_uses_index_and_never_builds_scoped_catalog(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        plan = _planning_plan()
+        raw = _LiveRawRoot(
+            _multi_entity_publication(
+                plan_digest=plan.digest,
+                attached=False,
+                isolated_collision=True,
+            )
+        )
+        provider = create_planning_read_provider(plan, raw)
+        try:
+            binding_validations = 0
+            original_validation = planning_provider_module.validate_geometry_resource_binding
+
+            def count_binding_validation(*args, **kwargs):
+                nonlocal binding_validations
+                binding_validations += 1
+                return original_validation(*args, **kwargs)
+
+            monkeypatch.setattr(
+                planning_provider_module,
+                "_filter_geometry",
+                lambda *args, **kwargs: (_ for _ in ()).throw(
+                    AssertionError((args, kwargs))
+                ),
+            )
+            monkeypatch.setattr(
+                planning_provider_module,
+                "validate_geometry_resource_binding",
+                count_binding_validation,
+            )
+            query = GeometryQuery(entity_ids=("objects.box",))
+            resource = await provider.resolve_geometry("geometry.box.mesh", query=query)
+            assert raw.read_spans == []
+            resource.close()
+            replacement = await provider.resolve_geometry("geometry.box.mesh", query=query)
+            assert raw.read_spans == []
+            assert binding_validations == 1
+            replacement.close()
+        finally:
+            provider.close()
+
+    asyncio.run(scenario())
 
 
 def test_live_scene_frame_geometry_deltas_and_public_overflow_resync() -> None:
@@ -1112,7 +1313,7 @@ def test_concurrent_readers_see_one_complete_immutable_publication() -> None:
         provider.close()
 
 
-def test_provider_stream_resource_maps_opaque_token_and_verifies_digest() -> None:
+def test_provider_stream_resource_uses_attested_digest_and_reads_on_demand() -> None:
     async def scenario() -> None:
         plan = _planning_plan()
         raw = _LiveRawRoot(
@@ -1132,10 +1333,15 @@ def test_provider_stream_resource_maps_opaque_token_and_verifies_digest() -> Non
             assert descriptor.sha256 == hashlib.sha256(_MESH_BYTES).hexdigest()
             assert "native-private" not in descriptor.lease_token
             assert "native-private" not in descriptor.locator.opaque_id
-            assert raw.read_spans == [(0, len(_MESH_BYTES))]
+            assert raw.read_spans == []
             assert resource.read(0, 0) == b""
             assert resource.read(len(_MESH_BYTES), 0) == b""
             assert resource.read() == _MESH_BYTES
+            assert raw.read_spans == [
+                (0, 0),
+                (len(_MESH_BYTES), 0),
+                (0, len(_MESH_BYTES)),
+            ]
             with pytest.raises(ValueError):
                 resource.read(0, GEOMETRY_RESOURCE_READ_LIMIT_BYTES + 1)
             resource.close()
@@ -1143,12 +1349,326 @@ def test_provider_stream_resource_maps_opaque_token_and_verifies_digest() -> Non
             with pytest.raises(SceneGeometryError) as revoked:
                 resource.read(0, 0)
             assert revoked.value.code == SceneGeometryErrorCode.RESOURCE_LEASE_REVOKED.value
+        finally:
+            provider.close()
 
-            raw.corrupt_reads = True
-            with pytest.raises(SceneGeometryError) as mismatch:
-                await provider.resolve_geometry("geometry.box.mesh")
-            assert mismatch.value.code == SceneGeometryErrorCode.GEOMETRY_HASH_MISMATCH.value
-            assert mismatch.value.__cause__ is None
+    asyncio.run(scenario())
+
+
+def test_resource_batch_reuses_descriptors_and_native_handles_until_revision_change() -> None:
+    async def scenario() -> None:
+        plan = _planning_plan()
+        initial = _multi_entity_publication(
+            plan_digest=plan.digest,
+            attached=False,
+            isolated_collision=True,
+        )
+        raw = _LiveRawRoot(initial)
+        provider = create_planning_read_provider(plan, raw)
+        try:
+            first = await provider.resolve_geometry_many()
+            first_descriptors = first.descriptors
+            assert tuple(item.geometry_id for item in first_descriptors) == ("geometry.box.mesh",)
+            assert raw.open_calls == 1
+            assert raw.batch_open_calls == 1
+            assert raw.read_spans == []
+
+            second = await provider.resolve_geometry_many()
+            assert second.descriptors is first_descriptors
+            assert raw.open_calls == 1
+            assert raw.batch_open_calls == 1
+            assert raw.read_spans == []
+
+            first.close()
+            assert first.closed is True
+            assert second.closed is False
+            assert len(raw.opened) == 1
+            assert second.read("geometry.box.mesh") == _MESH_BYTES
+            assert raw.read_spans == [(0, len(_MESH_BYTES))]
+
+            raw.publish(_box_removed(initial))
+            assert provider.geometry_catalog().catalog_revision == 2
+            assert second.closed is True
+            with pytest.raises(SceneGeometryError) as revoked:
+                _ = second.descriptors
+            assert revoked.value.code == SceneGeometryErrorCode.RESOURCE_LEASE_REVOKED.value
+            assert raw.opened == {}
+            assert raw.batch_close_calls == 1
+        finally:
+            provider.close()
+
+    asyncio.run(scenario())
+
+
+def test_resource_batch_read_many_is_one_bounded_ordered_raw_operation() -> None:
+    async def scenario() -> None:
+        plan = _planning_plan()
+        raw = _LiveRawRoot(_multi_entity_publication(plan_digest=plan.digest))
+        provider = create_planning_read_provider(plan, raw)
+        batch = None
+        try:
+            batch = await provider.resolve_geometry_many()
+            duplicate = GeometryResourceReadRequest("geometry.box.mesh", 0, 4)
+            tail = GeometryResourceReadRequest("geometry.box.mesh", 4, 4)
+            requests = (duplicate, duplicate, tail)
+
+            results = batch.read_many(requests)
+
+            assert all(type(result) is GeometryResourceReadResult for result in results)
+            assert tuple(result.request for result in results) == requests
+            assert tuple(result.data for result in results) == (
+                _MESH_BYTES[:4],
+                _MESH_BYTES[:4],
+                _MESH_BYTES[4:8],
+            )
+            assert raw.batch_read_calls == 1
+            assert raw.read_spans == [(0, 4), (4, 4)]
+
+            repeated = batch.read_many(requests)
+            assert repeated is results
+            assert raw.batch_read_calls == 1
+
+            with pytest.raises(ValueError, match="max_total_bytes"):
+                batch.read_many(requests, max_total_bytes=11)
+            with pytest.raises(TypeError, match="non-empty"):
+                batch.read_many(())
+            with pytest.raises(SceneGeometryError) as missing:
+                batch.read_many((GeometryResourceReadRequest("geometry.missing", 0, 1),))
+            assert missing.value.code == SceneGeometryErrorCode.GEOMETRY_NOT_FOUND.value
+            assert raw.batch_read_calls == 1
+            assert GEOMETRY_RESOURCE_BATCH_READ_LIMIT_BYTES == GEOMETRY_RESOURCE_READ_LIMIT_BYTES
+            batch.close()
+            with pytest.raises(SceneGeometryError) as revoked:
+                batch.read_many((duplicate,))
+            assert revoked.value.code == SceneGeometryErrorCode.RESOURCE_LEASE_REVOKED.value
+        finally:
+            if batch is not None:
+                batch.close()
+            provider.close()
+
+    asyncio.run(scenario())
+
+
+def test_resource_batch_read_many_rejects_partial_raw_results_atomically() -> None:
+    class PartialReadRoot(_LiveRawRoot):
+        def read_resources(self, spans, *, generation, timeout=None):
+            payloads = super().read_resources(
+                spans,
+                generation=generation,
+                timeout=timeout,
+            )
+            return payloads[:-1]
+
+    async def scenario() -> None:
+        plan = _planning_plan()
+        raw = PartialReadRoot(_multi_entity_publication(plan_digest=plan.digest))
+        provider = create_planning_read_provider(plan, raw)
+        batch = None
+        try:
+            batch = await provider.resolve_geometry_many()
+            requests = (
+                GeometryResourceReadRequest("geometry.box.mesh", 0, 4),
+                GeometryResourceReadRequest("geometry.box.mesh", 4, 4),
+            )
+
+            with pytest.raises(SceneGeometryError) as invalid:
+                batch.read_many(requests)
+
+            assert invalid.value.code == SceneGeometryErrorCode.GEOMETRY_HASH_MISMATCH.value
+            assert raw.batch_read_calls == 1
+            assert batch.closed is False
+        finally:
+            if batch is not None:
+                batch.close()
+            provider.close()
+
+    asyncio.run(scenario())
+
+
+def test_resource_batch_reuses_compiled_raw_spans_when_result_is_not_cached(monkeypatch) -> None:
+    class SpanIdentityRoot(_LiveRawRoot):
+        def __init__(self, publication):
+            super().__init__(publication)
+            self.raw_span_tuples = []
+
+        def read_resources(self, spans, *, generation, timeout=None):
+            self.raw_span_tuples.append(spans)
+            return super().read_resources(spans, generation=generation, timeout=timeout)
+
+    async def scenario() -> None:
+        plan = _planning_plan()
+        raw = SpanIdentityRoot(_multi_entity_publication(plan_digest=plan.digest))
+        provider = create_planning_read_provider(plan, raw)
+        batch = None
+        try:
+            monkeypatch.setattr(
+                planning_provider_module,
+                "_GEOMETRY_BATCH_RESULT_CACHE_LIMIT_BYTES",
+                1,
+            )
+            batch = await provider.resolve_geometry_many(("geometry.box.mesh",))
+            requests = (GeometryResourceReadRequest("geometry.box.mesh", 0, 4),)
+            first = batch.read_many(requests)
+            second = batch.read_many(requests)
+
+            assert first == second
+            assert first is not second
+            assert raw.batch_read_calls == 2
+            assert raw.raw_span_tuples[0] is raw.raw_span_tuples[1]
+        finally:
+            if batch is not None:
+                batch.close()
+            provider.close()
+
+    asyncio.run(scenario())
+
+
+def test_canonical_resource_batch_caches_result_above_one_mib(monkeypatch) -> None:
+    async def scenario() -> None:
+        plan = _planning_plan()
+        raw = _LiveRawRoot(_multi_entity_publication(plan_digest=plan.digest))
+        provider = create_planning_read_provider(plan, raw)
+        batch = None
+        try:
+            # Query/subset batches keep the small default budget.  The one
+            # canonical all-catalog batch has an independent public-limit
+            # budget because it is unique per static catalog revision.
+            monkeypatch.setattr(
+                planning_provider_module,
+                "_GEOMETRY_BATCH_RESULT_CACHE_LIMIT_BYTES",
+                1,
+            )
+            batch = await provider.resolve_geometry_many()
+            request = GeometryResourceReadRequest("geometry.box.mesh")
+            count = 1024 * 1024 // len(_MESH_BYTES) + 1
+            requests = (request,) * count
+            assert count * len(_MESH_BYTES) > 1024 * 1024
+
+            first = batch.read_many(requests)
+            second = batch.read_many(requests)
+
+            assert second is first
+            assert len(second) == count
+            assert raw.batch_read_calls == 1
+        finally:
+            if batch is not None:
+                batch.close()
+            provider.close()
+
+    asyncio.run(scenario())
+
+
+def test_resource_batch_explicit_subset_is_not_cached_and_rejects_duplicate_ids() -> None:
+    async def scenario() -> None:
+        plan = _planning_plan()
+        raw = _LiveRawRoot(_multi_entity_publication(plan_digest=plan.digest))
+        provider = create_planning_read_provider(plan, raw)
+        try:
+            requested = ("geometry.box.mesh",)
+            first = await provider.resolve_geometry_many(requested)
+            assert raw.open_calls == 1
+            assert raw.batch_open_calls == 1
+            first.close()
+            assert raw.opened == {}
+
+            second = await provider.resolve_geometry_many(requested)
+            assert raw.open_calls == 2
+            assert raw.batch_open_calls == 2
+            second.close()
+            assert raw.opened == {}
+
+            with pytest.raises(ValueError, match="unique"):
+                await provider.resolve_geometry_many(requested + requested)
+            assert raw.open_calls == 2
+            assert raw.batch_open_calls == 2
+            with pytest.raises(SceneGeometryError) as missing:
+                await provider.resolve_geometry_many(("geometry.missing",))
+            assert missing.value.code == SceneGeometryErrorCode.GEOMETRY_NOT_FOUND.value
+            assert raw.open_calls == 2
+            assert raw.batch_open_calls == 2
+        finally:
+            provider.close()
+
+    asyncio.run(scenario())
+
+
+def test_resource_batch_cold_failure_closes_every_previously_opened_handle() -> None:
+    class FailSecondOpen(_LiveRawRoot):
+        def open_resource(self, *args, **kwargs):
+            if self.open_calls == 1:
+                self.open_calls += 1
+                raise _RawPlanningResourceError("representation_unavailable", "private raw details")
+            return super().open_resource(*args, **kwargs)
+
+    async def scenario() -> None:
+        plan = _planning_plan()
+        publication = _with_second_mesh_resource(
+            _multi_entity_publication(plan_digest=plan.digest)
+        )
+        raw = FailSecondOpen(publication)
+        provider = create_planning_read_provider(plan, raw)
+        try:
+            with pytest.raises(SceneGeometryError):
+                await provider.resolve_geometry_many()
+            assert raw.open_calls == 2
+            assert raw.batch_open_calls == 1
+            assert raw.opened == {}
+            assert raw.batch_close_calls == 1
+            assert len(raw.closed_tokens) == 1
+            assert raw.read_spans == []
+        finally:
+            provider.close()
+
+    asyncio.run(scenario())
+
+
+def test_resource_batch_rejects_invalid_raw_batch_and_closes_it_atomically() -> None:
+    class InvalidBatchRoot(_LiveRawRoot):
+        def open_resources(self, *args, **kwargs):
+            batch = super().open_resources(*args, **kwargs)
+            return replace(batch, catalog_content_sha256="0" * 64)
+
+    async def scenario() -> None:
+        plan = _planning_plan()
+        raw = InvalidBatchRoot(_multi_entity_publication(plan_digest=plan.digest))
+        provider = create_planning_read_provider(plan, raw)
+        try:
+            with pytest.raises(SceneGeometryError) as invalid:
+                await provider.resolve_geometry_many()
+            assert invalid.value.code == SceneGeometryErrorCode.REPRESENTATION_UNAVAILABLE.value
+            assert raw.batch_open_calls == 1
+            assert raw.open_calls == 1
+            assert raw.batch_close_calls == 1
+            assert raw.opened == {}
+        finally:
+            provider.close()
+
+    asyncio.run(scenario())
+
+
+def test_resource_batch_reset_revokes_old_alias_and_reprime_opens_new_generation() -> None:
+    async def scenario() -> None:
+        plan = _planning_plan()
+        raw = _LiveRawRoot(_multi_entity_publication(plan_digest=plan.digest))
+        provider = create_planning_read_provider(plan, raw)
+        try:
+            old = await provider.resolve_geometry_many()
+            raw.reset_to(
+                _multi_entity_publication(
+                    plan_digest=plan.digest,
+                    generation=2,
+                    sequence=1,
+                )
+            )
+            provider.synchronize_generation(2, 2.0)
+            assert old.closed is True
+            with pytest.raises(SceneGeometryError) as revoked:
+                old.read("geometry.box.mesh", 0, 0)
+            assert revoked.value.code == SceneGeometryErrorCode.RESOURCE_LEASE_REVOKED.value
+
+            replacement = await provider.resolve_geometry_many()
+            assert replacement.descriptors[0].generation == 2
+            assert replacement.read("geometry.box.mesh", 0, 0) == b""
         finally:
             provider.close()
 
@@ -1168,9 +1688,11 @@ def test_resource_resolution_survives_dynamic_publication_with_same_catalog() ->
         raw.read_entered = threading.Event()
         raw.read_release = threading.Event()
         provider = create_planning_read_provider(plan, raw)
-        task: asyncio.Task[_ProviderStreamGeometryResource] | None = None
+        task: asyncio.Task[bytes] | None = None
         try:
-            task = asyncio.create_task(provider.resolve_geometry("geometry.box.mesh"))
+            resource = await provider.resolve_geometry("geometry.box.mesh")
+            assert raw.read_spans == []
+            task = asyncio.create_task(asyncio.to_thread(resource.read))
             assert await asyncio.to_thread(raw.read_entered.wait, 2.0)
             raw.publish(
                 _multi_entity_publication(
@@ -1183,9 +1705,9 @@ def test_resource_resolution_survives_dynamic_publication_with_same_catalog() ->
             )
             _wait_until(lambda: provider.scene_state().sequence == 2)
             raw.read_release.set()
-            resource = await asyncio.wait_for(task, 2.0)
+            payload = await asyncio.wait_for(task, 2.0)
             assert resource.descriptor.geometry_id == "geometry.box.mesh"
-            assert resource.read() == _MESH_BYTES
+            assert payload == _MESH_BYTES
             resource.close()
         finally:
             raw.read_release.set()
@@ -1196,7 +1718,7 @@ def test_resource_resolution_survives_dynamic_publication_with_same_catalog() ->
     asyncio.run(scenario())
 
 
-def test_resource_resolution_rejects_real_catalog_change_during_read() -> None:
+def test_resource_read_keeps_its_immutable_revision_during_catalog_change() -> None:
     async def scenario() -> None:
         plan = _planning_plan()
         initial = _multi_entity_publication(
@@ -1208,16 +1730,18 @@ def test_resource_resolution_rejects_real_catalog_change_during_read() -> None:
         raw.read_entered = threading.Event()
         raw.read_release = threading.Event()
         provider = create_planning_read_provider(plan, raw)
-        task: asyncio.Task[_ProviderStreamGeometryResource] | None = None
+        task: asyncio.Task[bytes] | None = None
         try:
-            task = asyncio.create_task(provider.resolve_geometry("geometry.box.mesh"))
+            resource = await provider.resolve_geometry("geometry.box.mesh")
+            assert resource.descriptor.catalog_revision == 1
+            task = asyncio.create_task(asyncio.to_thread(resource.read))
             assert await asyncio.to_thread(raw.read_entered.wait, 2.0)
             raw.publish(_box_removed(initial))
             _wait_until(lambda: provider.geometry_catalog().catalog_revision == 2)
             raw.read_release.set()
-            with pytest.raises(SceneGeometryError) as stale:
-                await asyncio.wait_for(task, 2.0)
-            assert stale.value.code == SceneGeometryErrorCode.PLANNING_INPUT_STALE.value
+            assert await asyncio.wait_for(task, 2.0) == _MESH_BYTES
+            assert resource.descriptor.catalog_revision == 1
+            resource.close()
             assert raw.opened == {}
         finally:
             raw.read_release.set()
@@ -1309,6 +1833,10 @@ def test_broker_generation_sync_invalidates_old_grant_children_and_reuses_grant(
             geometry = services.require("scene.geometry")
             stream = scene.subscribe(capacity=4)
             resource = await geometry.resolve("geometry.box.mesh")
+            batch = await geometry.resolve_many()
+            assert tuple(item.geometry_id for item in batch.descriptors) == (
+                "geometry.box.mesh",
+            )
             raw.reset_to(
                 _multi_entity_publication(
                     plan_digest=plan.digest,
@@ -1319,9 +1847,12 @@ def test_broker_generation_sync_invalidates_old_grant_children_and_reuses_grant(
             broker.synchronize_planning_generation(2, 2.0)
             assert stream.closed is True
             assert resource.closed is True
+            assert batch.closed is True
             assert scene.state().generation == 2
             replacement = await geometry.resolve("geometry.box.mesh")
             assert replacement.descriptor.generation == 2
+            replacement_batch = await geometry.resolve_many()
+            assert replacement_batch.descriptors[0].generation == 2
         finally:
             await broker.close("reset test cleanup")
             runtime.close()
@@ -1926,6 +2457,7 @@ def test_collision_aware_grant_can_downgrade_one_capture_to_static() -> None:
         vertical = _easy_vertical()
         client = vertical["client"]
         collision_capture = None
+        collision_peer = None
         static_capture = None
         revalidation = None
         try:
@@ -1946,6 +2478,27 @@ def test_collision_aware_grant_can_downgrade_one_capture_to_static() -> None:
             assert collision_view.geometry_transforms is not None
             assert collision_view.geometry_resources
             assert collision_view.dependency_scope_universe
+            collision_batch = await collision_capture.resolve_many(timeout=0.5)
+            assert tuple(item.geometry_id for item in collision_batch.descriptors) == (
+                "geometry.box.mesh",
+            )
+            assert collision_batch.read("geometry.box.mesh", 0, 0) == b""
+            collision_peer = await asyncio.wait_for(
+                client.capture(
+                    "robot",
+                    "arm",
+                    ee="ee",
+                    geometry=True,
+                    timeout=0.5,
+                ),
+                1.0,
+            )
+            assert (
+                collision_peer.view.planning.geometry_resources
+                is collision_view.geometry_resources
+            )
+            await collision_peer.close()
+            collision_peer = None
             await collision_capture.close()
             collision_capture = None
 
@@ -1965,6 +2518,8 @@ def test_collision_aware_grant_can_downgrade_one_capture_to_static() -> None:
             assert static_view.geometry_catalog is None
             assert static_view.geometry_transforms is None
             assert static_view.geometry_resources == ()
+            static_batch = await static_capture.resolve_many(timeout=0.5)
+            assert static_batch.descriptors == ()
             assert static_view.dependency_scope_universe == ()
             assert static_view.dependency.collision_revision == "collision.static"
             assert (target.actor, target.entity_id, target.group) == (
@@ -1995,6 +2550,8 @@ def test_collision_aware_grant_can_downgrade_one_capture_to_static() -> None:
                 await static_capture.close()
             if collision_capture is not None:
                 await collision_capture.close()
+            if collision_peer is not None:
+                await collision_peer.close()
             await _close_easy_vertical(vertical)
         assert planning_submission_record_count() == 0
         assert vertical["runtime"].authority_thread_alive is False
@@ -2063,6 +2620,19 @@ def test_rulebased_easy_client_real_broker_multitrack_blocking_vertical() -> Non
             )
             mesh = await asyncio.wait_for(capture.resolve(mesh_ref, timeout=0.5), 1.0)
             assert mesh.read() == _MESH_BYTES
+            mesh_batch = await asyncio.wait_for(capture.resolve_many(timeout=0.5), 1.0)
+            assert tuple(item.geometry_id for item in mesh_batch.descriptors) == (
+                "geometry.box.mesh",
+            )
+            assert mesh_batch.read("geometry.box.mesh") == _MESH_BYTES
+            reads = mesh_batch.read_many(
+                (
+                    GeometryResourceReadRequest("geometry.box.mesh", 0, 8),
+                    GeometryResourceReadRequest("geometry.box.mesh", 0, 8),
+                )
+            )
+            assert tuple(item.data for item in reads) == (_MESH_BYTES[:8], _MESH_BYTES[:8])
+            assert vertical["raw"].batch_read_calls == 1
 
             tick_before_planning = runtime.snapshot.tick
             await asyncio.sleep(0.02)
@@ -2108,7 +2678,8 @@ def test_rulebased_easy_client_real_broker_multitrack_blocking_vertical() -> Non
             assert all(len(frame.commands) == 2 for frame in vertical["actuation"].frames)
             assert vertical["actuation"].convergence_checks == 0
             assert mesh.closed is True
-            assert vertical["raw"].opened == {}
+            assert mesh_batch.closed is True
+            assert len(vertical["raw"].opened) == 1
         finally:
             await _close_easy_vertical(vertical)
         assert vertical["backend"].closed is True
@@ -2789,3 +3360,298 @@ def test_plugin_client_reconcile_failure_is_consumed_and_reported_by_close(monke
         assert planning_submission_record_count() == 0
 
     asyncio.run(asyncio.wait_for(scenario(), 3.0))
+
+
+def test_native_changed_update_keeps_batch_resource_path_lazy(monkeypatch) -> None:
+    import unirobosim.api as api
+
+    plan = _planning_plan()
+    initial = _multi_entity_publication(plan_digest=plan.digest)
+    changed_transform = replace(
+        next(item for item in initial.state.geometry_transforms if item.geometry_id == "geometry.box.mesh"),
+        world_pose=_pose(api, initial.state.world_frame_id, 0.25),
+    )
+    update = _RawPlanningChangedUpdate(
+        _RawPlanningUpdateEnvelope(
+            initial.run_id,
+            initial.plan_digest,
+            initial.provider_id,
+            initial.world_id,
+            initial.environment_index,
+            initial.generation,
+            1,
+            1.0 / 60.0,
+            initial.sequence,
+            initial.sequence + 1,
+            initial.world_revision,
+            initial.world_revision + 1,
+            initial.catalog_revision,
+            initial.catalog_revision,
+            initial.catalog_content_sha256,
+            initial.catalog_content_sha256,
+            initial.geometry_revision,
+            initial.geometry_revision,
+            initial.transform_revision,
+            initial.transform_revision + 1,
+            initial.attachment_revision,
+            initial.attachment_revision,
+        ),
+        "state_patch",
+        state_patch=_RawPlanningStatePatch(geometry_transforms=(changed_transform,)),
+        native_change_only=True,
+    )
+
+    class ChangedRoot(_LiveRawRoot):
+        def __init__(self, publication):
+            super().__init__(publication)
+            self.update_calls = 0
+
+        def capture_update(self, base_sequence, *, generation=None, timeout=None):
+            del timeout
+            self.update_calls += 1
+            assert generation == initial.generation
+            if base_sequence == initial.sequence:
+                return update
+            assert base_sequence == initial.sequence + 1
+            current = update.envelope
+            return _RawPlanningChangedUpdate(
+                replace(
+                    current,
+                    base_sequence=current.sequence,
+                    previous_world_revision=current.world_revision,
+                    previous_catalog_revision=current.catalog_revision,
+                    previous_geometry_revision=current.geometry_revision,
+                    previous_transform_revision=current.transform_revision,
+                    previous_attachment_revision=current.attachment_revision,
+                ),
+                "unchanged",
+                native_change_only=True,
+            )
+
+    raw = ChangedRoot(initial)
+    provider = create_planning_read_provider(plan, raw)
+    materialize_calls = 0
+    original = planning_provider_module._PersistentRecordVector.materialize
+
+    def counted_materialize(*args, **kwargs):
+        nonlocal materialize_calls
+        materialize_calls += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(planning_provider_module._PersistentRecordVector, "materialize", counted_materialize)
+
+    async def scenario() -> None:
+        batch = await provider.resolve_geometry_many()
+        try:
+            assert tuple(item.geometry_id for item in batch.descriptors) == ("geometry.box.mesh",)
+            values = batch.read_many((GeometryResourceReadRequest("geometry.box.mesh"),))
+            assert values[0].data == _MESH_BYTES
+        finally:
+            batch.close()
+        assert provider.geometry_catalog() is provider._current.geometry_catalog
+        assert provider.scene_catalog() is provider._current.scene_catalog
+        transform = provider.frame_lookup(initial.state.world_frame_id, "frame.box")
+        assert transform.source_frame == "frame.box"
+        resource = await provider.resolve_geometry("geometry.box.mesh")
+        try:
+            assert resource.read() == _MESH_BYTES
+        finally:
+            resource.close()
+
+    try:
+        asyncio.run(scenario())
+        assert raw.update_calls == 5
+        assert raw.capture_calls == 0
+        assert raw.batch_open_calls == 1
+        assert raw.batch_read_calls == 1
+        assert materialize_calls == 0
+        full = provider.geometry_transforms()
+        assert next(
+            item for item in full.transforms if item.geometry_id == "geometry.box.mesh"
+        ).world_pose.xyz_m == (0.25, 0.0, 0.0)
+        assert materialize_calls == 1
+    finally:
+        provider.close()
+
+
+def test_native_changed_subscription_is_preferred_and_delivers_k_without_full_capture(monkeypatch) -> None:
+    import unirobosim.api as api
+
+    plan = _planning_plan()
+    initial = _multi_entity_publication(plan_digest=plan.digest)
+    changed_transform = replace(
+        next(item for item in initial.state.geometry_transforms if item.geometry_id == "geometry.box.mesh"),
+        world_pose=_pose(api, initial.state.world_frame_id, 0.5),
+    )
+    update = _RawPlanningChangedUpdate(
+        _RawPlanningUpdateEnvelope(
+            initial.run_id,
+            initial.plan_digest,
+            initial.provider_id,
+            initial.world_id,
+            initial.environment_index,
+            initial.generation,
+            1,
+            1.0 / 60.0,
+            initial.sequence,
+            initial.sequence + 1,
+            initial.world_revision,
+            initial.world_revision + 1,
+            initial.catalog_revision,
+            initial.catalog_revision,
+            initial.catalog_content_sha256,
+            initial.catalog_content_sha256,
+            initial.geometry_revision,
+            initial.geometry_revision,
+            initial.transform_revision,
+            initial.transform_revision + 1,
+            initial.attachment_revision,
+            initial.attachment_revision,
+        ),
+        "state_patch",
+        state_patch=_RawPlanningStatePatch(geometry_transforms=(changed_transform,)),
+        native_change_only=True,
+    )
+
+    class ChangedSubscription:
+        def __init__(self) -> None:
+            self._condition = threading.Condition()
+            self._items = deque((update,))
+            self._closed = False
+
+        def next(self, timeout=None):
+            deadline = None if timeout is None else time.monotonic() + timeout
+            with self._condition:
+                while not self._items:
+                    if self._closed:
+                        raise _RawPlanningSubscriptionClosedError("closed")
+                    remaining = None if deadline is None else deadline - time.monotonic()
+                    if remaining is not None and remaining <= 0.0:
+                        raise TimeoutError("timed out")
+                    self._condition.wait(remaining)
+                return self._items.popleft()
+
+        def close(self) -> None:
+            with self._condition:
+                self._closed = True
+                self._items.clear()
+                self._condition.notify_all()
+
+    class ChangedStreamRoot(_LiveRawRoot):
+        def __init__(self, publication):
+            super().__init__(publication)
+            self.changed_subscribe_calls = 0
+            self.legacy_subscribe_calls = 0
+
+        def subscribe_updates(self, *, capacity):
+            assert capacity > 0
+            self.changed_subscribe_calls += 1
+            return ChangedSubscription()
+
+        def subscribe(self, *, capacity):
+            self.legacy_subscribe_calls += 1
+            return super().subscribe(capacity=capacity)
+
+    raw = ChangedStreamRoot(initial)
+    provider = create_planning_read_provider(plan, raw)
+    materialize_calls = 0
+    original = planning_provider_module._PersistentRecordVector.materialize
+
+    def counted_materialize(*args, **kwargs):
+        nonlocal materialize_calls
+        materialize_calls += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(planning_provider_module._PersistentRecordVector, "materialize", counted_materialize)
+    subscription = provider.subscribe_geometry(capacity=4)
+    try:
+        delta = subscription._get(1.0)
+        assert delta.kind is GeometryDeltaKind.TRANSFORM
+        assert len(delta.transforms) == 1
+        assert delta.transforms[0].world_pose.xyz_m == (0.5, 0.0, 0.0)
+        assert raw.changed_subscribe_calls == 1
+        assert raw.legacy_subscribe_calls == 0
+        assert materialize_calls == 0
+    finally:
+        subscription.close()
+        provider.close()
+
+
+def test_legacy_changed_subscription_resync_falls_back_once_without_reprobe() -> None:
+    plan = _planning_plan()
+    initial = _multi_entity_publication(plan_digest=plan.digest)
+    resync = _RawPlanningChangedUpdate(
+        _RawPlanningUpdateEnvelope(
+            initial.run_id,
+            initial.plan_digest,
+            initial.provider_id,
+            initial.world_id,
+            initial.environment_index,
+            initial.generation,
+            initial.sim_tick,
+            initial.sim_time_s,
+            initial.sequence,
+            initial.sequence,
+            initial.world_revision,
+            initial.world_revision,
+            initial.catalog_revision,
+            initial.catalog_revision,
+            initial.catalog_content_sha256,
+            initial.catalog_content_sha256,
+            initial.geometry_revision,
+            initial.geometry_revision,
+            initial.transform_revision,
+            initial.transform_revision,
+            initial.attachment_revision,
+            initial.attachment_revision,
+        ),
+        "resync",
+        resync_required=True,
+        native_change_only=False,
+    )
+
+    class ChangedSubscription:
+        def __init__(self) -> None:
+            self._items = deque((resync,))
+            self._closed = False
+
+        def next(self, timeout=None):
+            del timeout
+            if self._closed:
+                raise _RawPlanningSubscriptionClosedError("closed")
+            if self._items:
+                return self._items.popleft()
+            raise TimeoutError("timed out")
+
+        def close(self) -> None:
+            self._closed = True
+            self._items.clear()
+
+    class LegacyChangedStreamRoot(_LiveRawRoot):
+        def __init__(self, publication):
+            super().__init__(publication)
+            self.changed_subscribe_calls = 0
+            self.legacy_subscribe_calls = 0
+
+        def subscribe_updates(self, *, capacity):
+            assert capacity > 0
+            self.changed_subscribe_calls += 1
+            return ChangedSubscription()
+
+        def subscribe(self, *, capacity):
+            self.legacy_subscribe_calls += 1
+            return super().subscribe(capacity=capacity)
+
+    raw = LegacyChangedStreamRoot(initial)
+    provider = create_planning_read_provider(plan, raw)
+    subscription = provider.subscribe_geometry(capacity=4)
+    try:
+        _wait_until(lambda: raw.legacy_subscribe_calls == 1)
+        time.sleep(0.03)
+        assert raw.changed_subscribe_calls == 1
+        assert raw.legacy_subscribe_calls == 1
+        assert provider._capture_update is None
+        assert provider._subscribe_updates is None
+    finally:
+        subscription.close()
+        provider.close()

@@ -151,7 +151,10 @@ def test_live_subscription_applies_state_delta_and_strictly_advances(plan_factor
         assert deltas[0].base_sequence == initial.sequence
         assert deltas[0].sequence == settled.sequence
         assert world.delta_calls == delta_calls_before_resync + 1
-        assert (world.catalog_captures, world.state_captures) == tuple(count + 1 for count in captures_before_resync)
+        assert (world.catalog_captures, world.state_captures) == (
+            captures_before_resync[0],
+            captures_before_resync[1] + 1,
+        )
 
         settled_captures = (world.catalog_captures, world.state_captures)
         settled_delta_calls = world.delta_calls
@@ -222,10 +225,16 @@ def test_idle_root_does_no_native_delta_and_capture_refreshes_one_committed_tick
         )
         assert refreshed.sequence > initial.sequence
         assert world.delta_calls == initial_delta_calls
-        assert (world.catalog_captures, world.state_captures) == tuple(value + 1 for value in initial_captures)
+        assert (world.catalog_captures, world.state_captures) == (
+            initial_captures[0],
+            initial_captures[1] + 1,
+        )
 
         assert root.capture(timeout=1) is refreshed
-        assert (world.catalog_captures, world.state_captures) == tuple(value + 1 for value in initial_captures)
+        assert (world.catalog_captures, world.state_captures) == (
+            initial_captures[0],
+            initial_captures[1] + 1,
+        )
 
         subscription = root.subscribe(capacity=4)
         assert subscription.next(timeout=0).publication is refreshed
@@ -258,7 +267,7 @@ def test_unirobosim_resync_delta_triggers_one_full_recapture(plan_factory) -> No
         assert update.publication is not None
         assert update.publication.sim_tick == stepped.tick
         assert world.delta_calls == 1
-        assert world.catalog_captures == world.state_captures == 2
+        assert (world.catalog_captures, world.state_captures) == (1, 2)
         assert world.resource_calls == 0
     finally:
         bundle.close(timeout=2)
@@ -287,7 +296,7 @@ def test_delta_continuity_error_triggers_one_full_recapture(plan_factory) -> Non
         assert update.sequence > initial.sequence
         assert update.publication is not None
         assert update.publication.sim_tick == stepped.tick
-        assert world.catalog_captures == world.state_captures == 2
+        assert (world.catalog_captures, world.state_captures) == (1, 2)
     finally:
         bundle.close(timeout=2)
 
