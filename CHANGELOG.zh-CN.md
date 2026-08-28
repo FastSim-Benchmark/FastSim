@@ -2,6 +2,20 @@
 
 [English](CHANGELOG.md) | 简体中文
 
+## 0.1.0a18
+
+- 新增可选、只求解不执行的 `fastsim.kinematics.solve@1` Application 服务与初学者
+  `simulation.kinematics.solve(...)` API。它会原子取得当前有序关节状态，在 Owner
+  Loop 外运行显式选择的 Provider，并且绝不发送控制命令。
+- 通过精确的 Entry Point 与 Distribution 来源校验，复用独立发行的
+  `fastsim-kinematics-solver-spi` 和 Portable URDF Provider。后端仿真 USD 可以同时
+  携带一份 `role: kinematics` URDF；公开请求不能传入主机路径。
+- 在 Provider 工作前后检查 Generation，Reset 会取消旧 Generation 请求；Active/
+  Orphan 与幂等历史均有上限，并传播超时与取消。URDF 使用前会校验锁定大小、文件身份、
+  SHA-256 与 UTF-8 内容。
+- 保持可选且按需付费：基础安装与普通 Run 不导入 Solver 包、不发现 Provider、不创建
+  Executor，也不注册 Tick Hook。
+
 ## 0.1.0a17
 
 - 将 `run.output` 的默认完整性模式改为结构校验。在不计算全 Payload SHA-256 的

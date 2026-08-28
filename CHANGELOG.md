@@ -2,6 +2,23 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a18
+
+- Add the optional, solve-only `fastsim.kinematics.solve@1` Application service
+  and beginner `simulation.kinematics.solve(...)` API. It atomically captures the
+  current ordered joint state, runs a selected provider outside the owner loop, and
+  never sends a control command.
+- Reuse the independently distributed `fastsim-kinematics-solver-spi` and portable
+  URDF provider through exact entry-point and distribution provenance checks. A
+  compiled `role: kinematics` URDF may accompany a backend simulation USD; public
+  requests cannot supply host paths.
+- Fence results before and after provider work, cancel old-generation requests on
+  reset, bound active/orphan work and idempotency history, propagate timeout and
+  cancellation, and verify locked URDF size, identity, SHA-256, and UTF-8 content.
+- Keep the feature strictly optional and pay-for-play. Base installation and
+  ordinary Runs do not import a solver package, discover providers, create an
+  executor, or register a tick hook.
+
 ## 0.1.0a17
 
 - Make `run.output` structural integrity the default. It preserves closed readback

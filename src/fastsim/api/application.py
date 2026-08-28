@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import math
+import re
 import threading
 import time
 import uuid
@@ -14,11 +15,12 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from fastsim.api.authority import ApplicationAuthority, normalize_application_authority
 from fastsim.api.frames import FrameQuery, FrameQueryError
 from fastsim.api.geometry import GeometryQuery, GeometryRepresentation, SceneGeometryError
+from fastsim.api.kinematics import DEFAULT_KINEMATICS_SOLVER_ID, KinematicsSolveError
 from fastsim.api.output import RunOutputPolicy
 from fastsim.api.recording import ScopedControlAuditSubscription
 from fastsim.api.scene import SceneQuery, SceneQueryError
@@ -46,6 +48,7 @@ from fastsim.application.camera_stream import (
 )
 from fastsim.application.composition import CompositionRoot, RuntimeBundleFactory
 from fastsim.application.event_loop import ApplicationEventLoop
+from fastsim.application.kinematics import KinematicsSolveValues
 from fastsim.application.services import ApplicationServiceGrant
 from fastsim.config import load_project
 from fastsim.control import (
@@ -72,12 +75,17 @@ from fastsim.runtime._validation import normalize_timeout
 
 from ._path_compilation import reject_locked_launch_profile_override
 
+if TYPE_CHECKING:
+    from fastsim_kinematics_solver_spi import IKRequest, IKSolveResponse, KinematicsSolverDescriptor
+
 _MAX_PATH_FRAMES = 4096
 _MAX_TRACKS = 64
 _MAX_TOTAL_FRAMES = 16384
 _HEARTBEAT_PERIOD_SECONDS = 0.25
 _CLEANUP_TIMEOUT_SECONDS = 5.0
 _MAX_RETAINED_OPERATIONS = 1024
+_KINEMATICS_IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,255}$")
+_KINEMATICS_COLLISION_MODES = frozenset({"none", "self", "world", "self_and_world"})
 
 
 class _OpenCancellationState:
@@ -226,6 +234,22 @@ class _PublicSceneCommandFailure:
 class _PublicSceneCommandOutcome:
     value: SceneCommandResult | None = None
     failure: _PublicSceneCommandFailure | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _PublicKinematicsFailure:
+    code: str
+    message: str
+    request_id: str | None
+    run_id: str | None
+    generation: int | None
+    entity_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _PublicKinematicsOutcome:
+    value: object | None = None
+    failure: _PublicKinematicsFailure | None = None
 
 
 @dataclass(slots=True)
@@ -1156,6 +1180,111 @@ class CameraRgbSubscription:
         ) from None
 
 
+class ApplicationKinematicsClient:
+    """Beginner-first, solve-only kinematics client for one Application."""
+
+    __slots__ = ("_application",)
+
+    def __init__(self, application: FastSimApplication) -> None:
+        self._application = application
+
+    async def descriptor(self) -> KinematicsSolverDescriptor:
+        """Return the explicitly selected solver's validated descriptor."""
+
+        await self._application._ensure_prepared()
+        return cast(
+            "KinematicsSolverDescriptor",
+            await self._application._invoke_kinematics(
+                self._application._root_required().kinematics_descriptor_async()
+            ),
+        )
+
+    async def solve(
+        self,
+        robot: str,
+        base_frame: str,
+        tip_frame: str,
+        *,
+        xyz_m: Sequence[float],
+        quat_xyzw: Sequence[float],
+        reference_frame: str | None = None,
+        request_id: str | None = None,
+        group: str | None = None,
+        start: object | None = None,
+        locked_joints: Sequence[object] = (),
+        position_tolerance_m: float = 1e-4,
+        orientation_tolerance_rad: float = 1e-3,
+        max_iterations: int = 256,
+        timeout_s: float = 1.0,
+        collision_mode: str = "none",
+        seed: int | None = None,
+        max_solutions: int = 1,
+    ) -> IKSolveResponse:
+        """Solve an EE pose without sending any control command.
+
+        ``robot`` accepts either a canonical entity ID such as ``robots.arm``
+        or its Scenario alias such as ``arm``.  Omitting ``start`` captures the
+        current joint state atomically.  Multi-group robots may pass ``group``
+        to select the exact ordered chain state.
+        """
+
+        target_quaternion = cast(
+            tuple[float, float, float, float],
+            _finite_vector(quat_xyzw, "quat_xyzw", 4),
+        )
+        if math.sqrt(sum(value * value for value in target_quaternion)) < 1.0e-12:
+            raise ValueError("kinematics quat_xyzw must have non-zero norm")
+        canonical_locks = _bounded_objects(locked_joints, "locked_joints", 512)
+        _validate_optional_kinematics_values(start, canonical_locks)
+        values = KinematicsSolveValues(
+            robot=_non_empty_text(robot, "robot"),
+            base_frame=_kinematics_identifier(base_frame, "base_frame"),
+            tip_frame=_kinematics_identifier(tip_frame, "tip_frame"),
+            xyz_m=cast(tuple[float, float, float], _finite_vector(xyz_m, "xyz_m", 3)),
+            quat_xyzw=target_quaternion,
+            reference_frame=(
+                None if reference_frame is None else _kinematics_identifier(reference_frame, "reference_frame")
+            ),
+            request_id=uuid.uuid4().hex if request_id is None else _kinematics_identifier(request_id, "request_id"),
+            group=None if group is None else _non_empty_text(group, "group"),
+            start=start,
+            locked_joints=canonical_locks,
+            position_tolerance_m=_bounded_positive_number(
+                position_tolerance_m,
+                "position_tolerance_m",
+                maximum=1_000.0,
+            ),
+            orientation_tolerance_rad=_bounded_positive_number(
+                orientation_tolerance_rad,
+                "orientation_tolerance_rad",
+                maximum=math.pi,
+            ),
+            max_iterations=_bounded_integer(max_iterations, "max_iterations", minimum=1, maximum=100_000),
+            timeout_s=_bounded_positive_number(timeout_s, "timeout_s", maximum=300.0),
+            collision_mode=_kinematics_collision_mode(collision_mode),
+            seed=_kinematics_seed(seed),
+            max_solutions=_bounded_integer(max_solutions, "max_solutions", minimum=1, maximum=64),
+        )
+        await self._application._ensure_prepared()
+        return cast(
+            "IKSolveResponse",
+            await self._application._invoke_kinematics(
+                self._application._root_required().kinematics_solve_values_async(values)
+            ),
+        )
+
+    async def solve_request(self, request: IKRequest) -> IKSolveResponse:
+        """Solve one advanced canonical SPI request exactly as supplied."""
+
+        await self._application._ensure_prepared()
+        return cast(
+            "IKSolveResponse",
+            await self._application._invoke_kinematics(
+                self._application._root_required().kinematics_solve_async(request)
+            ),
+        )
+
+
 class FastSimApplication:
     """Asynchronous facade for one immutable direct-development Run."""
 
@@ -1167,6 +1296,7 @@ class FastSimApplication:
         "_factory_options",
         "_frames",
         "_geometry",
+        "_kinematics",
         "_loop",
         "_manager_init_lock",
         "_manager_value",
@@ -1185,6 +1315,8 @@ class FastSimApplication:
         authority: ApplicationAuthority | str = ApplicationAuthority.EXCLUSIVE,
         timeout: float | None = None,
         planning_reads: bool = False,
+        kinematics_solver: str = DEFAULT_KINEMATICS_SOLVER_ID,
+        kinematics_config: Mapping[str, object] | None = None,
         output_policy: RunOutputPolicy | None = None,
         _factory_options: Mapping[str, object] | None = None,
     ) -> None:
@@ -1198,6 +1330,12 @@ class FastSimApplication:
         self._planning_reads = planning_reads
         self._authority = normalize_application_authority(authority)
         self._factory_options = dict(_factory_options or {})
+        if "application_kinematics_solver" in self._factory_options:
+            raise ValueError("kinematics_solver was supplied through two application factory seams")
+        if "application_kinematics_config" in self._factory_options:
+            raise ValueError("kinematics_config was supplied through two application factory seams")
+        self._factory_options["application_kinematics_solver"] = kinematics_solver
+        self._factory_options["application_kinematics_config"] = kinematics_config
         if output_policy is not None:
             if "output_policy" in self._factory_options:
                 raise ValueError("output_policy was supplied through two application factory seams")
@@ -1214,6 +1352,7 @@ class FastSimApplication:
         self._scene = ApplicationSceneClient(self)
         self._frames = ApplicationFrameClient(self)
         self._geometry = ApplicationGeometryClient(self)
+        self._kinematics = ApplicationKinematicsClient(self)
 
     @property
     def run_id(self) -> str:
@@ -1242,6 +1381,12 @@ class FastSimApplication:
     @property
     def geometry(self) -> ApplicationGeometryClient:
         return self._geometry
+
+    @property
+    def kinematics(self) -> ApplicationKinematicsClient:
+        """Access the lazy solve-only kinematics service."""
+
+        return self._kinematics
 
     @property
     def scenario(self) -> ApplicationScenarioView:
@@ -1792,6 +1937,41 @@ class FastSimApplication:
             generation=failure.generation,
         ) from None
 
+    async def _invoke_kinematics(self, coroutine) -> object:
+        """Detach stable solve failures from the private owner loop."""
+
+        if self._loop is None:
+            coroutine.close()
+            raise RuntimeError("FastSimApplication is not open")
+
+        async def capture() -> _PublicKinematicsOutcome:
+            try:
+                return _PublicKinematicsOutcome(value=await coroutine)
+            except KinematicsSolveError as error:
+                return _PublicKinematicsOutcome(
+                    failure=_PublicKinematicsFailure(
+                        error.code.value,
+                        error.message,
+                        error.request_id,
+                        error.run_id,
+                        error.generation,
+                        error.entity_id,
+                    )
+                )
+
+        outcome = cast(_PublicKinematicsOutcome, await self._invoke(capture()))
+        if outcome.failure is None:
+            return outcome.value
+        failure = outcome.failure
+        raise KinematicsSolveError(
+            failure.code,
+            failure.message,
+            request_id=failure.request_id,
+            run_id=failure.run_id,
+            generation=failure.generation,
+            entity_id=failure.entity_id,
+        ) from None
+
     async def _invoke(self, coroutine):
         loop = self._loop
         if loop is None:
@@ -1877,6 +2057,8 @@ def application_plan(
     authority: ApplicationAuthority | str = ApplicationAuthority.EXCLUSIVE,
     timeout: float | None = None,
     planning_reads: bool = False,
+    kinematics_solver: str = DEFAULT_KINEMATICS_SOLVER_ID,
+    kinematics_config: Mapping[str, object] | None = None,
 ) -> FastSimApplication:
     """Create a lazy asynchronous application from one compiled Plan.
 
@@ -1892,6 +2074,8 @@ def application_plan(
         authority=authority,
         timeout=timeout,
         planning_reads=planning_reads,
+        kinematics_solver=kinematics_solver,
+        kinematics_config=kinematics_config,
     )
 
 
@@ -1901,11 +2085,14 @@ def _application_plan(
     authority: ApplicationAuthority | str = ApplicationAuthority.EXCLUSIVE,
     timeout: float | None = None,
     planning_reads: bool = False,
+    kinematics_solver: str = DEFAULT_KINEMATICS_SOLVER_ID,
+    kinematics_config: Mapping[str, object] | None = None,
     runtime_bundle_factory: RuntimeBundleFactory | None = None,
     registry_factory=None,
     broker_factory=None,
     host_factory=None,
     host_options=None,
+    kinematics_entry_points=None,
 ) -> FastSimApplication:
     """Private factory-injection seam for isolated application tests."""
 
@@ -1920,11 +2107,15 @@ def _application_plan(
         options["host_factory"] = host_factory
     if host_options is not None:
         options["host_options"] = host_options
+    if kinematics_entry_points is not None:
+        options["application_kinematics_entry_points"] = kinematics_entry_points
     return FastSimApplication(
         plan,
         authority=authority,
         timeout=timeout,
         planning_reads=planning_reads,
+        kinematics_solver=kinematics_solver,
+        kinematics_config=kinematics_config,
         _factory_options=options,
     )
 
@@ -1937,6 +2128,8 @@ def application(
     launch_profile: str | None = None,
     timeout: float | None = None,
     planning_reads: bool = False,
+    kinematics_solver: str = DEFAULT_KINEMATICS_SOLVER_ID,
+    kinematics_config: Mapping[str, object] | None = None,
 ) -> FastSimApplication:
     """Compile a project Run and return its lazy asynchronous application.
 
@@ -1961,6 +2154,8 @@ def application(
         authority=authority,
         timeout=timeout,
         planning_reads=planning_reads,
+        kinematics_solver=kinematics_solver,
+        kinematics_config=kinematics_config,
     )
 
 
@@ -2123,6 +2318,103 @@ def _tracks(value: Sequence[ControlTrack]) -> tuple[ControlTrack, ...]:
     return tracks
 
 
+def _non_empty_text(value: object, label: str) -> str:
+    if type(value) is not str or not value:
+        raise TypeError(f"kinematics {label} must be a bounded non-empty exact string")
+    try:
+        encoded = value.encode("utf-8", "strict")
+    except UnicodeError:
+        raise TypeError(f"kinematics {label} must be valid UTF-8 text") from None
+    if len(encoded) > 256:
+        raise TypeError(f"kinematics {label} must be a bounded non-empty exact string")
+    return value
+
+
+def _kinematics_identifier(value: object, label: str) -> str:
+    if type(value) is not str or _KINEMATICS_IDENTIFIER.fullmatch(value) is None:
+        raise TypeError(f"kinematics {label} must be a stable bounded identifier")
+    return value
+
+
+def _finite_vector(value: Sequence[float], label: str, length: int) -> tuple[float, ...]:
+    if isinstance(value, (str, bytes, bytearray)):
+        raise TypeError(f"kinematics {label} must be a numeric sequence")
+    try:
+        items = tuple(value)
+    except TypeError:
+        raise TypeError(f"kinematics {label} must be a numeric sequence") from None
+    if len(items) != length:
+        raise ValueError(f"kinematics {label} must contain exactly {length} values")
+    return tuple(_finite_number(item, label) for item in items)
+
+
+def _finite_number(value: object, label: str) -> float:
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(float(value)):
+        raise TypeError(f"kinematics {label} must be finite numeric")
+    return float(value)
+
+
+def _exact_integer(value: object, label: str) -> int:
+    if type(value) is not int:
+        raise TypeError(f"kinematics {label} must be an exact integer")
+    return value
+
+
+def _bounded_integer(value: object, label: str, *, minimum: int, maximum: int) -> int:
+    result = _exact_integer(value, label)
+    if not minimum <= result <= maximum:
+        raise ValueError(f"kinematics {label} must be in [{minimum}, {maximum}]")
+    return result
+
+
+def _bounded_positive_number(value: object, label: str, *, maximum: float) -> float:
+    result = _finite_number(value, label)
+    if result <= 0.0 or result > maximum:
+        raise ValueError(f"kinematics {label} must be positive and at most {maximum}")
+    return result
+
+
+def _kinematics_seed(value: object | None) -> int | None:
+    if value is None:
+        return None
+    return _bounded_integer(value, "seed", minimum=0, maximum=2**63 - 1)
+
+
+def _kinematics_collision_mode(value: object) -> str:
+    if type(value) is not str or value not in _KINEMATICS_COLLISION_MODES:
+        raise ValueError("kinematics collision_mode must be none, self, world, or self_and_world")
+    return value
+
+
+def _validate_optional_kinematics_values(start: object | None, locks: tuple[object, ...]) -> None:
+    if start is None and not locks:
+        return
+    try:
+        from fastsim_kinematics_solver_spi import JointLock, JointState
+    except ModuleNotFoundError as error:
+        raise ModuleNotFoundError(
+            "custom kinematics start/locked_joints require the optional 'kinematics' extra"
+        ) from error
+    if start is not None and not isinstance(start, JointState):
+        raise TypeError("kinematics start must be a canonical JointState or None")
+    if any(not isinstance(lock, JointLock) for lock in locks):
+        raise TypeError("kinematics locked_joints must contain canonical JointLock values")
+    if len({lock.joint_id for lock in locks}) != len(locks):
+        raise ValueError("kinematics locked_joints contains duplicate joint IDs")
+
+
+def _bounded_objects(value: Sequence[object], label: str, maximum: int) -> tuple[object, ...]:
+    if isinstance(value, (str, bytes, bytearray)):
+        raise TypeError(f"kinematics {label} must be a sequence")
+    try:
+        items = tuple(value)
+    except TypeError:
+        raise TypeError(f"kinematics {label} must be a sequence") from None
+    if len(items) > maximum:
+        raise ValueError(f"kinematics {label} must contain at most {maximum} items")
+    return items
+
+
 def _positive_seconds(value: object, label: str) -> float:
     if type(value) not in {int, float} or not math.isfinite(float(value)) or float(value) <= 0.0:
         raise ApplicationControlError("INVALID_TIMING", f"{label} must be finite and positive") from None
@@ -2146,6 +2438,7 @@ __all__ = (
     "ApplicationFrameClient",
     "ApplicationGeometryClient",
     "ApplicationGeometryResource",
+    "ApplicationKinematicsClient",
     "ApplicationScenarioView",
     "ApplicationSceneClient",
     "ApplicationStateSnapshot",

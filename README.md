@@ -8,7 +8,7 @@ starts one simulator through UniRoboSim, and gives independently installed plugi
 scoped access to observations, scene queries, planning geometry, and asynchronous
 control.
 
-FastSim `0.1.0a17` is an alpha release. This repository is the clean vNext
+FastSim `0.1.0a18` is an alpha release. This repository is the clean vNext
 implementation: it intentionally does not accept legacy FastSim configuration or
 provide legacy import aliases.
 
@@ -53,13 +53,15 @@ backend provider.
 
 | Package | Current compatible version | Python | Notes |
 | --- | ---: | ---: | --- |
-| `fastsim` | `0.1.0a17` | 3.11, 3.12 | Pins `unirobosim==0.10.0` |
+| `fastsim` | `0.1.0a18` | 3.11, 3.12 | Pins `unirobosim==0.10.0`; kinematics remains optional |
 | `unirobosim` | `0.10.0` | 3.11, 3.12 | Portable core; no simulator is bundled |
 | `unirobosim-isaaclab` | `0.10.6` | 3.12 | Requires a compatible Isaac Lab 3.0 / Isaac Sim 6.0 installation |
 | `unirobosim-mujoco` | `0.9.3` | 3.12 | Provider currently pins MuJoCo 3.11.0 |
 | `unirobosim-pybullet` | `0.9.3` | 3.11 | Provider currently pins PyBullet 3.2.7 |
+| `fastsim-kinematics-solver-spi` | `0.1.0` | 3.11, 3.12 | Optional provider contract |
+| `fastsim-kinematics-solver-portable` | `0.1.0` | 3.11, 3.12 | Optional deterministic URDF provider |
 
-FastSim `0.1.0a17` retains the opt-in, independently stamped observation-channel
+FastSim `0.1.0a18` retains the opt-in, independently stamped observation-channel
 stream introduced in `0.1.0a12` and used by Record `0.3.3`. The existing snapshot query and subscription API
 is preserved, while direct application state reads now return the WorldState and
 Observation pair atomically from one committed tick. Live channel delivery and
@@ -246,6 +248,12 @@ packed RGB and particle-fluid queries,
 control-target discovery, joint paths, generic multi-resource physical tracks, and
 explicit operation status/result/cancel/release. It exposes no simulator-native
 handle and does not add task semantics such as pick, place, or planning.
+
+The optional solve-only `simulation.kinematics` client resolves an end-effector pose
+to ordered joints without executing them. It loads a verified URDF from the compiled
+robot component, captures current joint state in the active generation, and runs an
+installed provider off the Application loop. See the bilingual
+[Application kinematics guide](docs/application-kinematics.md).
 
 Planning publication can be expensive and requires a complete collision scene. Use
 `fastsim.app("run.yaml", planning_reads=True)` only when scene, frame, or planning

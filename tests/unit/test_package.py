@@ -6,7 +6,7 @@ import fastsim
 
 
 def test_public_version_and_typing_marker() -> None:
-    assert fastsim.__version__ == "0.1.0a17"
+    assert fastsim.__version__ == "0.1.0a18"
     assert files("fastsim").joinpath("py.typed").is_file()
 
 
@@ -15,6 +15,8 @@ def test_public_exports_are_explicit() -> None:
         "ApplicationAuthority",
         "FastSimApplication",
         "FastSimRun",
+        "KinematicsSolveError",
+        "KinematicsSolveErrorCode",
         "RunOutputPolicy",
         "__version__",
         "app",

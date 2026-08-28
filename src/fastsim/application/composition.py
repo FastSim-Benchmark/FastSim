@@ -11,13 +11,14 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol
 
 from fastsim.api.authority import ApplicationAuthority, normalize_application_authority
+from fastsim.api.kinematics import DEFAULT_KINEMATICS_SOLVER_ID
 from fastsim.api.output import RUN_OUTPUT_SERVICE_KEY, RunOutputPolicy
 from fastsim.api.recording import (
     RUN_LIFECYCLE_SERVICE_KEY,
@@ -68,6 +69,7 @@ from .camera_stream import (
     _CameraRgbBrokerMetrics,
     _CameraRgbRegistration,
 )
+from .kinematics import ApplicationKinematicsService, KinematicsSolveValues
 from .output import RunOutputManager
 from .ownership import (
     ApplicationLifecycleError,
@@ -255,6 +257,7 @@ class CompositionRoot:
         "_host_factory",
         "_host_options",
         "_internal_state",
+        "_kinematics",
         "_ledger",
         "_lifecycle_lock",
         "_loop",
@@ -295,6 +298,9 @@ class CompositionRoot:
         application_enabled: bool,
         application_planning_reads: bool,
         application_authority: ApplicationAuthority | None,
+        application_kinematics_solver: str,
+        application_kinematics_config: Mapping[str, object] | None,
+        application_kinematics_entry_points: Callable[[], Iterable[object]] | None,
         output_manager: RunOutputManager | None,
         recording_capture: RecordingCaptureContext | None,
         terminal_policy: RunTerminalPolicy,
@@ -317,6 +323,25 @@ class CompositionRoot:
         self._runtime_monitor_task: asyncio.Task[None] | None = None
         self._bundle = bundle
         self._ledger = ledger
+        self._kinematics = (
+            ApplicationKinematicsService(
+                plan,
+                bundle.runtime,
+                run_id=run_id,
+                solver_id=application_kinematics_solver,
+                solver_config=application_kinematics_config,
+                entry_points=application_kinematics_entry_points,
+            )
+            if application_enabled
+            else None
+        )
+        if self._kinematics is not None:
+            self._ledger.register(
+                "application_kinematics.close",
+                CleanupOrder.APPLICATION_KINEMATICS_CLOSE,
+                self._kinematics.close,
+                deadline_aware=True,
+            )
         self._camera_rgb_broker = (
             _CameraRgbBroker(
                 run_id=run_id,
@@ -365,6 +390,9 @@ class CompositionRoot:
         application_enabled: bool = False,
         application_planning_reads: bool = False,
         application_authority: ApplicationAuthority | str | None = None,
+        application_kinematics_solver: str = DEFAULT_KINEMATICS_SOLVER_ID,
+        application_kinematics_config: Mapping[str, object] | None = None,
+        application_kinematics_entry_points: Callable[[], Iterable[object]] | None = None,
         output_policy: RunOutputPolicy | None = None,
         terminal_policy: RunTerminalPolicy | None = None,
     ) -> CompositionRoot:
@@ -512,6 +540,9 @@ class CompositionRoot:
                 application_enabled=application_enabled,
                 application_planning_reads=application_planning_reads,
                 application_authority=canonical_application_authority,
+                application_kinematics_solver=application_kinematics_solver,
+                application_kinematics_config=application_kinematics_config,
+                application_kinematics_entry_points=application_kinematics_entry_points,
                 output_manager=output_manager,
                 recording_capture=recording_capture,
                 terminal_policy=selected_terminal_policy,
@@ -660,6 +691,33 @@ class CompositionRoot:
         if broker is None:
             return _CameraRgbBrokerMetrics(0, 0, 0, 0, 0, 0, 0, 0)
         return broker.metrics
+
+    async def kinematics_descriptor_async(self) -> object:
+        """Return the selected optional kinematics provider descriptor."""
+
+        self._require_owner_loop()
+        service = self._kinematics
+        if service is None:
+            raise CompositionStateError("kinematics solving requires a direct application Run")
+        return await service.descriptor()
+
+    async def kinematics_solve_values_async(self, values: KinematicsSolveValues) -> object:
+        """Resolve one beginner solve request against authoritative Run state."""
+
+        self._require_owner_loop()
+        service = self._kinematics
+        if service is None:
+            raise CompositionStateError("kinematics solving requires a direct application Run")
+        return await service.solve_values(values)
+
+    async def kinematics_solve_async(self, request: object) -> object:
+        """Execute one canonical optional-SPI solve request."""
+
+        self._require_owner_loop()
+        service = self._kinematics
+        if service is None:
+            raise CompositionStateError("kinematics solving requires a direct application Run")
+        return await service.solve(request)
 
     async def prepare(self, timeout: float | None = None) -> ApplicationSnapshot:
         self._require_owner_loop()
@@ -974,6 +1032,8 @@ class CompositionRoot:
             lifecycle_error: BaseException | None = None
             try:
                 getattr(self._bundle.runtime, operation)(timeout=normalized_timeout)
+                if operation == "reset" and self._kinematics is not None:
+                    self._kinematics.fence_generation(self._bundle.runtime.snapshot.generation)
                 if operation == "reset" and self._camera_rgb_broker is not None:
                     self._camera_rgb_broker.fence_generation(self._bundle.runtime.snapshot.generation)
                 if operation == "reset" and (self._application_enabled or planning_read_demand(self._plan)):
