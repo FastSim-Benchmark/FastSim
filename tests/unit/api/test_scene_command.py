@@ -118,6 +118,17 @@ def test_attachment_convenience_api_is_pose_preserving_by_default() -> None:
     assert attached.attachment_id == attach.attachment_id
     assert attach.attachment_id is not None
 
+    service.attach(
+        "articulations.refrigerator",
+        child_link_name="door",
+        parent_entity_id="robots.franka",
+        parent_link_name="panda_hand",
+        command_id="hold-door",
+    )
+    articulated = captured[-1]
+    assert articulated.entity_id == "articulations.refrigerator"
+    assert articulated.child_link_name == "door"
+
     service.detach("objects.cup", attach.attachment_id, command_id="release-cup")
     detach = captured[-1]
     assert detach.kind is SceneCommandKind.DETACH

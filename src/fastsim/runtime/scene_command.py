@@ -327,7 +327,7 @@ class SceneCommandService:
         attachment_id: str | None = None,
         deadline_s: float | None = None,
     ) -> SceneCommandResult:
-        """Create a fixed physical relationship, preserving the current pose by default."""
+        """Create a fixed relationship between rigid-body or articulation-link endpoints."""
 
         effective_command_id = _new_id("scene") if command_id is None else command_id
         command = SceneCommand(

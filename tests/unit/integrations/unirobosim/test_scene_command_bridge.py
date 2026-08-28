@@ -155,6 +155,22 @@ def test_scene_command_service_applies_deduplicates_rejects_and_drags(plan_facto
         assert detached.status is SceneCommandStatus.APPLIED
         assert detached.attachment_id == "held-cube"
 
+        held_door = service.attach(
+            "articulations.microwave",
+            child_link_name="door",
+            parent_entity_id="objects.cube",
+            attachment_id="held-door",
+            command_id="attach-door",
+            deadline_s=2,
+        )
+        assert held_door.status is SceneCommandStatus.APPLIED
+        assert service.detach(
+            "articulations.microwave",
+            "held-door",
+            command_id="detach-door",
+            deadline_s=2,
+        ).status is SceneCommandStatus.APPLIED
+
         begun = service.begin_drag(
             "objects.cube",
             grab_point_world_m=(0.8, -0.1, 0.7),

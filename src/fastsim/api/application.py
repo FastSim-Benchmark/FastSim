@@ -805,7 +805,7 @@ class ApplicationSceneClient(_ApplicationReadClient):
         attachment_id: str | None = None,
         deadline_s: float | None = None,
     ) -> SceneCommandResult:
-        """Fix a rigid child to a parent entity or link, preserving its current pose by default."""
+        """Fix a rigid body or articulation link to another physical endpoint."""
 
         return await self._command(
             "attach",
