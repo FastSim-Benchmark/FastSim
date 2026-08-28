@@ -5,6 +5,7 @@ import math
 import pytest
 
 from fastsim.api import (
+    SCENE_ATTACHMENT_COMMAND_CAPABILITY,
     SCENE_COMMAND_SERVICE_ID,
     SCENE_COMMAND_SERVICE_KEY,
     SceneCommand,
@@ -33,6 +34,7 @@ def _command(**updates: object) -> SceneCommand:
 def test_scene_command_public_exports_and_service_identity() -> None:
     assert SCENE_COMMAND_SERVICE_KEY == "scene.command"
     assert SCENE_COMMAND_SERVICE_ID == "fastsim.scene.command@1"
+    assert SCENE_ATTACHMENT_COMMAND_CAPABILITY == "scene.command.attachment@1"
     result = SceneCommandResult(
         "command-1",
         "objects.cube",
@@ -73,6 +75,53 @@ def test_scene_command_kind_fields_are_exact() -> None:
         _command(kind=SceneCommandKind.DRAG_BEGIN, target_pose=None, drag_id="drag-1")
     with pytest.raises(ValueError, match="cannot contain target_pose"):
         _command(kind=SceneCommandKind.DRAG_END, drag_id="drag-1")
+    with pytest.raises(ValueError, match="parent_entity_id"):
+        _command(kind=SceneCommandKind.ATTACH, target_pose=None, attachment_id="held")
+    with pytest.raises(ValueError, match="accepts only"):
+        _command(
+            kind=SceneCommandKind.DETACH,
+            target_pose=None,
+            attachment_id="held",
+            parent_entity_id="robots.franka",
+        )
+
+
+def test_attachment_convenience_api_is_pose_preserving_by_default() -> None:
+    captured: list[SceneCommand] = []
+
+    def execute(command: SceneCommand, deadline: float | None) -> SceneCommandResult:
+        del deadline
+        captured.append(command)
+        return SceneCommandResult(
+            command.command_id,
+            command.entity_id,
+            command.kind,
+            SceneCommandStatus.APPLIED,
+            "run-1",
+            1,
+            1,
+            0,
+            0.0,
+            attachment_id=command.attachment_id,
+        )
+
+    service = SceneCommandService(execute)
+    attached = service.attach(
+        "objects.cup",
+        parent_entity_id="robots.franka",
+        parent_link_name="panda_hand",
+        command_id="hold-cup",
+    )
+    attach = captured[-1]
+    assert attach.kind is SceneCommandKind.ATTACH
+    assert attach.parent_T_child is None
+    assert attached.attachment_id == attach.attachment_id
+    assert attach.attachment_id is not None
+
+    service.detach("objects.cup", attach.attachment_id, command_id="release-cup")
+    detach = captured[-1]
+    assert detach.kind is SceneCommandKind.DETACH
+    assert detach.attachment_id == attach.attachment_id
 
 
 @pytest.mark.parametrize(

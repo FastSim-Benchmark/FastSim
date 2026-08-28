@@ -13,7 +13,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Protocol, cast
+from typing import Any, Protocol, cast
 
 from fastsim.api.artifacts import ARTIFACT_READ_SERVICE_ID
 from fastsim.api.authority import ApplicationAuthority, normalize_application_authority
@@ -76,6 +76,8 @@ from fastsim.plugins.spi import PLUGIN_PUBLIC_SERVICE_KEYS, PluginBinding, Plugi
 from fastsim.runtime import (
     FLUID_EMITTER_SERVICE_ID,
     FLUID_EMITTER_SERVICE_KEY,
+    SCENE_COMMAND_SERVICE_ID,
+    SCENE_COMMAND_SERVICE_KEY,
     EntityId,
     FluidEmitterRequest,
     FluidEmitterService,
@@ -97,6 +99,9 @@ from fastsim.runtime import (
     RecordingHistoryUnavailableError,
     RecordingSource,
     RuntimeService,
+    SceneCommand,
+    SceneCommandResult,
+    SceneCommandService,
     SubscriptionOverflowPolicy,
 )
 
@@ -225,6 +230,52 @@ class _FluidEmitterGrant:
     def set_reservoir_volume(self, reservoir_id: str, volume_ml: float) -> FluidReservoirStatus:
         self._token.require_active(self.service_id)
         return self._root.set_reservoir_volume(reservoir_id, volume_ml)
+
+    async def _revoke(self, deadline: float) -> None:
+        return None
+
+
+class _SceneCommandGrant:
+    """Revocable plugin view of Runtime's scene-mutation authority port."""
+
+    __slots__ = ("_root", "_token")
+    service_id = SCENE_COMMAND_SERVICE_ID
+
+    def __init__(self, root: SceneCommandService, token: _RevocationToken) -> None:
+        self._root = root
+        self._token = token
+
+    def execute(self, command: SceneCommand, deadline_s: float | None = None) -> SceneCommandResult:
+        self._token.require_active(self.service_id)
+        return self._root.execute(command, deadline_s)
+
+    def attach(self, child_entity_id: str, **kwargs: Any) -> SceneCommandResult:
+        self._token.require_active(self.service_id)
+        return self._root.attach(child_entity_id, **kwargs)
+
+    def detach(self, child_entity_id: str, attachment_id: str, **kwargs: Any) -> SceneCommandResult:
+        self._token.require_active(self.service_id)
+        return self._root.detach(child_entity_id, attachment_id, **kwargs)
+
+    def set_pose(self, entity_id: str, **kwargs: Any) -> SceneCommandResult:
+        self._token.require_active(self.service_id)
+        return self._root.set_pose(entity_id, **kwargs)
+
+    def begin_drag(self, entity_id: str, **kwargs: Any) -> SceneCommandResult:
+        self._token.require_active(self.service_id)
+        return self._root.begin_drag(entity_id, **kwargs)
+
+    def update_drag(self, entity_id: str, drag_id: str, **kwargs: Any) -> SceneCommandResult:
+        self._token.require_active(self.service_id)
+        return self._root.update_drag(entity_id, drag_id, **kwargs)
+
+    def end_drag(self, entity_id: str, drag_id: str, **kwargs: Any) -> SceneCommandResult:
+        self._token.require_active(self.service_id)
+        return self._root.end_drag(entity_id, drag_id, **kwargs)
+
+    def cancel_drag(self, entity_id: str, drag_id: str, **kwargs: Any) -> SceneCommandResult:
+        self._token.require_active(self.service_id)
+        return self._root.cancel_drag(entity_id, drag_id, **kwargs)
 
     async def _revoke(self, deadline: float) -> None:
         return None
@@ -1288,6 +1339,7 @@ class ServiceBroker:
         "_revoke_timeout_seconds",
         "_run_info",
         "_runtime",
+        "_scene_command",
         "_terminal_coordinator",
     )
 
@@ -1305,6 +1357,7 @@ class ServiceBroker:
         terminal_coordinator: RunTerminalCoordinator | None = None,
         application_state: Callable[[], str] | None = None,
         fluid_emitters: FluidEmitterService | None = None,
+        scene_command: SceneCommandService | None = None,
         event_history_capacity: int = 1024,
         revoke_timeout_seconds: float = 5.0,
     ) -> None:
@@ -1332,6 +1385,8 @@ class ServiceBroker:
             raise TypeError("application_state must be callable or None")
         if fluid_emitters is not None and type(fluid_emitters) is not FluidEmitterService:
             raise TypeError("fluid_emitters must be an exact FluidEmitterService or None")
+        if scene_command is not None and type(scene_command) is not SceneCommandService:
+            raise TypeError("scene_command must be an exact SceneCommandService or None")
         revoke_timeout = _positive_seconds(revoke_timeout_seconds, "revoke_timeout_seconds")
         run_id = runtime.snapshot.run_id
         if control.run_id != run_id:
@@ -1359,6 +1414,7 @@ class ServiceBroker:
         self._planning_reads = planning_reads
         self._control = control
         self._fluid_emitters = fluid_emitters
+        self._scene_command = scene_command
         self._policy_factory = ControlPolicyFactory(plan)
         self._revoke_timeout_seconds = revoke_timeout
         self._run_info = RunInfoSnapshot(
@@ -1451,6 +1507,7 @@ class ServiceBroker:
                 has_scenario_inputs=any(mode != "none" for mode in scenario_inputs.values()),
                 requires_scenario_inputs=any(mode == "required" for mode in scenario_inputs.values()),
                 has_fluid_emitters=self._fluid_emitters is not None,
+                has_scene_command=self._scene_command is not None,
             )
 
             token = _RevocationToken(binding.instance)
@@ -1468,6 +1525,18 @@ class ServiceBroker:
                 fluid_grant = _FluidEmitterGrant(root, token)
                 catalog[FLUID_EMITTER_SERVICE_KEY] = fluid_grant
                 resources.append(fluid_grant)
+
+            if SCENE_COMMAND_SERVICE_KEY in requested:
+                root = self._scene_command
+                if root is None:
+                    raise PluginServiceAccessError(
+                        service_id=SCENE_COMMAND_SERVICE_ID,
+                        instance=binding.instance,
+                        reason="the active Runtime has no scene command service",
+                    ) from None
+                scene_command_grant = _SceneCommandGrant(root, token)
+                catalog[SCENE_COMMAND_SERVICE_KEY] = scene_command_grant
+                resources.append(scene_command_grant)
 
             if SCENARIO_READ_SERVICE_KEY in requested:
                 scenario_grant = _scenario_read_grant(
@@ -2360,6 +2429,7 @@ def _validate_requested_services(
     has_scenario_inputs: bool,
     requires_scenario_inputs: bool,
     has_fluid_emitters: bool,
+    has_scene_command: bool,
 ) -> None:
     unknown = sorted(set(requested) - _SUPPORTED_EXPLICIT_SERVICES)
     if unknown:
@@ -2373,6 +2443,12 @@ def _validate_requested_services(
             service_id=FLUID_EMITTER_SERVICE_ID,
             instance=instance,
             reason="fluid.emitters requires at least one particle-fluid scene entity",
+        ) from None
+    if SCENE_COMMAND_SERVICE_KEY in requested and not has_scene_command:
+        raise PluginServiceAccessError(
+            service_id=SCENE_COMMAND_SERVICE_ID,
+            instance=instance,
+            reason="scene.command requires an active Runtime scene command service",
         ) from None
     restricted_record_services = {CONTROL_AUDIT_SERVICE_KEY, EVENT_SUBSCRIBE_SERVICE_KEY}
     disallowed = (

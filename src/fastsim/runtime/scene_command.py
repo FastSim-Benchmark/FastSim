@@ -17,6 +17,7 @@ SCENE_COMMAND_SERVICE_KEY = "scene.command"
 SCENE_COMMAND_SERVICE_ID = "fastsim.scene.command@1"
 SCENE_POSE_COMMAND_CAPABILITY = "scene.command.pose@1"
 SCENE_DRAG_COMMAND_CAPABILITY = "scene.command.drag@1"
+SCENE_ATTACHMENT_COMMAND_CAPABILITY = "scene.command.attachment@1"
 
 _COMMAND_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$")
 _ENTITY_ID = re.compile(
@@ -32,6 +33,8 @@ class SceneCommandKind(StrEnum):
     """Supported mutations of an already-loaded scene entity."""
 
     SET_POSE = "set_pose"
+    ATTACH = "attach"
+    DETACH = "detach"
     DRAG_BEGIN = "drag_begin"
     DRAG_UPDATE = "drag_update"
     DRAG_END = "drag_end"
@@ -118,6 +121,11 @@ class SceneCommand:
     target_pose: SceneCommandPose | None = None
     drag_id: str | None = None
     grab_point_world_m: tuple[float, float, float] | None = None
+    attachment_id: str | None = None
+    parent_entity_id: str | None = None
+    parent_link_name: str | None = None
+    child_link_name: str | None = None
+    parent_T_child: SceneCommandPose | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "command_id", _identifier(self.command_id, "command_id"))
@@ -128,7 +136,12 @@ class SceneCommand:
             object.__setattr__(self, "expected_generation", _generation(self.expected_generation))
         if self.target_pose is not None and type(self.target_pose) is not SceneCommandPose:
             raise TypeError("scene command target_pose must be an exact SceneCommandPose or None")
-        drag_command = self.kind is not SceneCommandKind.SET_POSE
+        drag_command = self.kind in {
+            SceneCommandKind.DRAG_BEGIN,
+            SceneCommandKind.DRAG_UPDATE,
+            SceneCommandKind.DRAG_END,
+            SceneCommandKind.DRAG_CANCEL,
+        }
         if drag_command:
             if self.drag_id is None:
                 raise ValueError("drag commands require drag_id")
@@ -150,6 +163,42 @@ class SceneCommand:
             )
         elif self.grab_point_world_m is not None:
             raise ValueError("only drag_begin may contain grab_point_world_m")
+        attachment_command = self.kind in {SceneCommandKind.ATTACH, SceneCommandKind.DETACH}
+        attachment_fields = (
+            self.attachment_id,
+            self.parent_entity_id,
+            self.parent_link_name,
+            self.child_link_name,
+            self.parent_T_child,
+        )
+        if not attachment_command and any(value is not None for value in attachment_fields):
+            raise ValueError("non-attachment commands cannot contain attachment fields")
+        if attachment_command:
+            if self.attachment_id is None:
+                raise ValueError("attachment commands require attachment_id")
+            object.__setattr__(self, "attachment_id", _identifier(self.attachment_id, "attachment_id"))
+        if self.kind is SceneCommandKind.ATTACH:
+            if self.parent_entity_id is None:
+                raise ValueError("attach requires parent_entity_id")
+            object.__setattr__(self, "parent_entity_id", _entity_id(self.parent_entity_id))
+            if self.parent_entity_id == self.entity_id:
+                raise ValueError("an attachment must connect two different entities")
+            for name in ("parent_link_name", "child_link_name"):
+                value = getattr(self, name)
+                if value is not None:
+                    object.__setattr__(self, name, _identifier(value, name))
+            if self.parent_T_child is not None and type(self.parent_T_child) is not SceneCommandPose:
+                raise TypeError("parent_T_child must be an exact SceneCommandPose or None")
+        elif self.kind is SceneCommandKind.DETACH and any(
+            value is not None
+            for value in (
+                self.parent_entity_id,
+                self.parent_link_name,
+                self.child_link_name,
+                self.parent_T_child,
+            )
+        ):
+            raise ValueError("detach accepts only entity_id and attachment_id")
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,6 +217,7 @@ class SceneCommandResult:
     drag_id: str | None = None
     error_code: str | None = None
     message: str | None = None
+    attachment_id: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "command_id", _identifier(self.command_id, "command_id"))
@@ -188,6 +238,8 @@ class SceneCommandResult:
         object.__setattr__(self, "sim_time_s", float(self.sim_time_s))
         if self.drag_id is not None:
             object.__setattr__(self, "drag_id", _identifier(self.drag_id, "drag_id"))
+        if self.attachment_id is not None:
+            object.__setattr__(self, "attachment_id", _identifier(self.attachment_id, "attachment_id"))
         rejected = self.status is SceneCommandStatus.REJECTED
         if rejected != (self.error_code is not None):
             raise ValueError("only rejected scene command results require error_code")
@@ -260,6 +312,66 @@ class SceneCommandService:
             grab_point_world_m=_vector3(grab_point_world_m, "grab_point_world_m"),
         )
         return self.execute(command, deadline_s)
+
+    def attach(
+        self,
+        child_entity_id: str,
+        *,
+        parent_entity_id: str,
+        parent_link_name: str | None = None,
+        child_link_name: str | None = None,
+        parent_T_child_xyz_m: Sequence[float] | None = None,
+        parent_T_child_quat_xyzw: Sequence[float] = (0.0, 0.0, 0.0, 1.0),
+        generation: int | None = None,
+        command_id: str | None = None,
+        attachment_id: str | None = None,
+        deadline_s: float | None = None,
+    ) -> SceneCommandResult:
+        """Create a fixed physical relationship, preserving the current pose by default."""
+
+        effective_command_id = _new_id("scene") if command_id is None else command_id
+        command = SceneCommand(
+            command_id=effective_command_id,
+            entity_id=child_entity_id,
+            kind=SceneCommandKind.ATTACH,
+            expected_generation=generation,
+            attachment_id=(
+                _derived_id("attachment", effective_command_id)
+                if attachment_id is None
+                else attachment_id
+            ),
+            parent_entity_id=parent_entity_id,
+            parent_link_name=parent_link_name,
+            child_link_name=child_link_name,
+            parent_T_child=(
+                None
+                if parent_T_child_xyz_m is None
+                else _pose(parent_T_child_xyz_m, parent_T_child_quat_xyzw)
+            ),
+        )
+        return self.execute(command, deadline_s)
+
+    def detach(
+        self,
+        child_entity_id: str,
+        attachment_id: str,
+        *,
+        generation: int | None = None,
+        command_id: str | None = None,
+        deadline_s: float | None = None,
+    ) -> SceneCommandResult:
+        """Remove one active physical relationship without teleporting the child."""
+
+        return self.execute(
+            SceneCommand(
+                command_id=_new_id("scene") if command_id is None else command_id,
+                entity_id=child_entity_id,
+                kind=SceneCommandKind.DETACH,
+                expected_generation=generation,
+                attachment_id=attachment_id,
+            ),
+            deadline_s,
+        )
 
     def update_drag(
         self,
@@ -387,6 +499,7 @@ def _derived_id(prefix: str, source: str) -> str:
 
 
 __all__ = (
+    "SCENE_ATTACHMENT_COMMAND_CAPABILITY",
     "SCENE_COMMAND_SERVICE_ID",
     "SCENE_COMMAND_SERVICE_KEY",
     "SCENE_DRAG_COMMAND_CAPABILITY",

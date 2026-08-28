@@ -98,6 +98,7 @@ def test_config_public_service_catalog_is_the_exact_v2_product_target() -> None:
             "run.output",
             "scenario.read",
             "scene.geometry",
+            "scene.command",
             "scene.query",
         }
     )

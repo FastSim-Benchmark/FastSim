@@ -26,6 +26,9 @@ from fastsim.api import (
     ScenarioReadErrorCode,
     ScenarioReadService,
     ScenarioSection,
+    SceneCommandResult,
+    SceneCommandService,
+    SceneCommandStatus,
     ScopedArtifactReadService,
     ScopedControlService,
     ScopedControlSession,
@@ -452,6 +455,38 @@ def test_direct_application_policy_tolerates_the_observe_submit_tick_race(monkey
     # when a rendered backend runs below realtime.
     assert policy.lease_timeout_wall_s is None
     assert policy.heartbeat_timeout_wall_s == pytest.approx(1.0)
+
+
+def test_plugin_scene_command_grant_exposes_attach_and_detach() -> None:
+    plugin = _plugin("plugin://example/mission", services=["scene.command"])
+    plan = _plan({"mission": plugin})
+
+    def execute(command, deadline):
+        del deadline
+        return SceneCommandResult(
+            command.command_id,
+            command.entity_id,
+            command.kind,
+            SceneCommandStatus.APPLIED,
+            "run-1",
+            1,
+            1,
+            0,
+            0.0,
+            attachment_id=command.attachment_id,
+        )
+
+    broker, _kernel, _executor = _broker(plan, scene_command=SceneCommandService(execute))
+    services = broker.grant(PluginBinding.from_plan(plan, "mission"))
+    scene = services.require("scene.command")
+    attached = scene.attach(
+        "objects.cup",
+        parent_entity_id="robots.franka",
+        parent_link_name="panda_hand",
+        attachment_id="held-cup",
+    )
+    detached = scene.detach("objects.cup", "held-cup")
+    assert attached.attachment_id == detached.attachment_id == "held-cup"
 
 
 def test_application_applied_frame_grant_is_lazy_filtered_bounded_and_revoked(monkeypatch) -> None:

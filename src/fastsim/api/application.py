@@ -791,6 +791,56 @@ class ApplicationSceneClient(_ApplicationReadClient):
             deadline_s=deadline_s,
         )
 
+    async def attach(
+        self,
+        child_entity_id: str,
+        *,
+        parent_entity_id: str,
+        parent_link_name: str | None = None,
+        child_link_name: str | None = None,
+        parent_T_child_xyz_m: Sequence[float] | None = None,
+        parent_T_child_quat_xyzw: Sequence[float] = (0.0, 0.0, 0.0, 1.0),
+        generation: int | None = None,
+        command_id: str | None = None,
+        attachment_id: str | None = None,
+        deadline_s: float | None = None,
+    ) -> SceneCommandResult:
+        """Fix a rigid child to a parent entity or link, preserving its current pose by default."""
+
+        return await self._command(
+            "attach",
+            child_entity_id,
+            parent_entity_id=parent_entity_id,
+            parent_link_name=parent_link_name,
+            child_link_name=child_link_name,
+            parent_T_child_xyz_m=parent_T_child_xyz_m,
+            parent_T_child_quat_xyzw=parent_T_child_quat_xyzw,
+            generation=generation,
+            command_id=command_id,
+            attachment_id=attachment_id,
+            deadline_s=deadline_s,
+        )
+
+    async def detach(
+        self,
+        child_entity_id: str,
+        attachment_id: str,
+        *,
+        generation: int | None = None,
+        command_id: str | None = None,
+        deadline_s: float | None = None,
+    ) -> SceneCommandResult:
+        """Remove one active attachment and leave the child at its committed pose."""
+
+        return await self._command(
+            "detach",
+            child_entity_id,
+            attachment_id,
+            generation=generation,
+            command_id=command_id,
+            deadline_s=deadline_s,
+        )
+
     async def update_drag(
         self,
         entity_id: str,

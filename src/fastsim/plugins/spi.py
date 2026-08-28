@@ -18,8 +18,9 @@ from fastsim.api.planning import (
 )
 from fastsim.api.recording import RECORD_SERVICE_IDS
 from fastsim.api.scene import SCENE_QUERY_SERVICE_ID, SCENE_QUERY_SERVICE_KEY
-from fastsim.runtime.fluid_emitter import FLUID_EMITTER_SERVICE_ID, FLUID_EMITTER_SERVICE_KEY
 from fastsim.plan import ExecutionPlan, FrozenDict, ImmutableValue, ResolvedComponent, ResourceRecord, freeze, thaw
+from fastsim.runtime.fluid_emitter import FLUID_EMITTER_SERVICE_ID, FLUID_EMITTER_SERVICE_KEY
+from fastsim.runtime.scene_command import SCENE_COMMAND_SERVICE_ID, SCENE_COMMAND_SERVICE_KEY
 
 PLUGIN_API_VERSION = "fastsim-plugin-runtime/1"
 _PLUGIN_ID = re.compile(r"^plugin://[a-z][a-z0-9_-]*(?:/[a-z][a-z0-9_-]*)+$")
@@ -56,6 +57,7 @@ _PUBLIC_SERVICE_IDS = {
     PLANNING_CAPTURE_SERVICE_KEY: PLANNING_CAPTURE_SERVICE_ID,
     "run.info": "fastsim.run.info@1",
     SCENE_GEOMETRY_SERVICE_KEY: SCENE_GEOMETRY_SERVICE_ID,
+    SCENE_COMMAND_SERVICE_KEY: SCENE_COMMAND_SERVICE_ID,
     SCENE_QUERY_SERVICE_KEY: SCENE_QUERY_SERVICE_ID,
     "scenario.read": "fastsim.scenario.read@1",
     **RECORD_SERVICE_IDS,

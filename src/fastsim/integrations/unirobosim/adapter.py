@@ -51,6 +51,7 @@ from fastsim.runtime._validation import (
     canonical_string,
 )
 from fastsim.runtime.scene_command import (
+    SCENE_ATTACHMENT_COMMAND_CAPABILITY,
     SCENE_DRAG_COMMAND_CAPABILITY,
     SCENE_POSE_COMMAND_CAPABILITY,
     SceneCommand,
@@ -2551,6 +2552,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                 sim_tick=context.tick,
                 sim_time_s=context.sim_time_seconds,
                 drag_id=command.drag_id,
+                attachment_id=command.attachment_id,
                 error_code="stale_generation",
                 message="command generation does not match the live FastSim Run",
             )
@@ -2570,6 +2572,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                     sim_tick=context.tick,
                     sim_time_s=context.sim_time_seconds,
                     drag_id=command.drag_id,
+                    attachment_id=command.attachment_id,
                     error_code="command_id_conflict",
                     message="command_id is already bound to a different scene command",
                 )
@@ -2583,6 +2586,8 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         capability = (
             SCENE_POSE_COMMAND_CAPABILITY
             if command.kind is SceneCommandKind.SET_POSE
+            else SCENE_ATTACHMENT_COMMAND_CAPABILITY
+            if command.kind in {SceneCommandKind.ATTACH, SceneCommandKind.DETACH}
             else SCENE_DRAG_COMMAND_CAPABILITY
         )
         if capability not in self._declared_capabilities:
@@ -2597,10 +2602,16 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                 sim_tick=context.tick,
                 sim_time_s=context.sim_time_seconds,
                 drag_id=command.drag_id,
+                attachment_id=command.attachment_id,
                 error_code="unsupported_capability",
                 message=f"backend does not declare {capability}",
             )
-        if command.kind is not SceneCommandKind.SET_POSE and not self._scene_drag_kinematic_rigid_supported:
+        if command.kind in {
+            SceneCommandKind.DRAG_BEGIN,
+            SceneCommandKind.DRAG_UPDATE,
+            SceneCommandKind.DRAG_END,
+            SceneCommandKind.DRAG_CANCEL,
+        } and not self._scene_drag_kinematic_rigid_supported:
             return SceneCommandResult(
                 command_id=command.command_id,
                 entity_id=command.entity_id,
@@ -2612,6 +2623,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                 sim_tick=context.tick,
                 sim_time_s=context.sim_time_seconds,
                 drag_id=command.drag_id,
+                attachment_id=command.attachment_id,
                 error_code="unsupported_capability",
                 message="backend does not declare kinematic rigid-body drag support",
             )
@@ -2626,6 +2638,11 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                 f"backend declares {capability} without implementing SceneControlWorld",
             )
         entity_path = self._scene_command_entity_path(command.entity_id, api)
+        parent_entity_path = (
+            None
+            if command.parent_entity_id is None
+            else self._scene_command_entity_path(command.parent_entity_id, api)
+        )
         native_generation = world.generation
         if type(native_generation) is not int or native_generation <= 0:
             raise _runtime_error(
@@ -2640,6 +2657,12 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         target_pose = None
         if command.target_pose is not None:
             target_pose = api.Pose(command.target_pose.xyz_m, command.target_pose.quat_xyzw)
+        parent_T_child = None
+        if command.parent_T_child is not None:
+            parent_T_child = api.Pose(
+                command.parent_T_child.xyz_m,
+                command.parent_T_child.quat_xyzw,
+            )
         native_kind = api.SceneCommandKind(command.kind.value)
         native = api.SceneCommand(
             command_id=native_command_id,
@@ -2653,6 +2676,11 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             drag_id=native_drag_id,
             drag_mode=(api.SceneDragMode.KINEMATIC if native_kind is api.SceneCommandKind.DRAG_BEGIN else None),
             grab_point_world_m=command.grab_point_world_m,
+            attachment_id=command.attachment_id,
+            parent_entity_path=parent_entity_path,
+            parent_link_name=command.parent_link_name,
+            child_link_name=command.child_link_name,
+            parent_T_child=parent_T_child,
         )
         before = self._simulation_query_native_tick("scene.command")
         native_result = world.apply_scene_command(native)
@@ -2663,6 +2691,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             or native_result.tick != after
             or native_result.command_id != native_command_id
             or native_result.generation != native_generation
+            or native_result.attachment_id != command.attachment_id
         ):
             raise _runtime_error(
                 "scene.command",
@@ -2689,6 +2718,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                 sim_tick=context.tick,
                 sim_time_s=context.sim_time_seconds,
                 drag_id=command.drag_id,
+                attachment_id=command.attachment_id,
                 error_code="idempotency_history_unavailable",
                 message="native duplicate settlement has no matching FastSim history",
             )
@@ -2703,6 +2733,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             sim_tick=context.tick,
             sim_time_s=context.sim_time_seconds,
             drag_id=command.drag_id,
+            attachment_id=command.attachment_id,
             error_code=native_result.error_code,
             message=native_result.message,
         )

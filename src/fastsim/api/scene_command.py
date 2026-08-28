@@ -1,6 +1,7 @@
 """Public re-exports for backend-neutral runtime scene mutations."""
 
 from fastsim.runtime.scene_command import (
+    SCENE_ATTACHMENT_COMMAND_CAPABILITY,
     SCENE_COMMAND_SERVICE_ID,
     SCENE_COMMAND_SERVICE_KEY,
     SCENE_DRAG_COMMAND_CAPABILITY,
@@ -16,6 +17,7 @@ from fastsim.runtime.scene_command import (
 )
 
 __all__ = (
+    "SCENE_ATTACHMENT_COMMAND_CAPABILITY",
     "SCENE_COMMAND_SERVICE_ID",
     "SCENE_COMMAND_SERVICE_KEY",
     "SCENE_DRAG_COMMAND_CAPABILITY",

@@ -104,6 +104,7 @@ PLUGIN_PUBLIC_SERVICE_KEYS = frozenset(
         "planning.capture",
         "run.info",
         "scenario.read",
+        "scene.command",
         "scene.geometry",
         "scene.query",
         "control.audit",

@@ -895,6 +895,7 @@ class CompositionRoot:
                 demanded=demanded,
             )
             fluid_emitters = getattr(self._bundle, "fluid_emitters", None)
+            scene_command = getattr(self._bundle, "scene_command", None)
             if self._application_enabled:
                 broker_options: dict[str, object] = {
                     "planning_reads": planning_reads,
@@ -903,6 +904,8 @@ class CompositionRoot:
                 }
                 if _accepts_keyword(self._broker_factory, "fluid_emitters"):
                     broker_options["fluid_emitters"] = fluid_emitters
+                if _accepts_keyword(self._broker_factory, "scene_command"):
+                    broker_options["scene_command"] = scene_command
                 if self._output_manager is not None:
                     broker_options["output_manager"] = self._output_manager
                 if self._recording_capture is not None:
@@ -923,6 +926,8 @@ class CompositionRoot:
                 broker_options = {"planning_reads": planning_reads}
                 if _accepts_keyword(self._broker_factory, "fluid_emitters"):
                     broker_options["fluid_emitters"] = fluid_emitters
+                if _accepts_keyword(self._broker_factory, "scene_command"):
+                    broker_options["scene_command"] = scene_command
                 if self._output_manager is not None:
                     broker_options["output_manager"] = self._output_manager
                 if self._recording_capture is not None:

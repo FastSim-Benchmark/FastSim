@@ -136,6 +136,25 @@ def test_scene_command_service_applies_deduplicates_rejects_and_drags(plan_facto
             "unsupported_entity_kind",
         )
 
+        attachment = service.attach(
+            "objects.cube",
+            parent_entity_id="articulations.microwave",
+            attachment_id="held-cube",
+            command_id="attach-cube",
+            deadline_s=2,
+        )
+        assert attachment.status is SceneCommandStatus.APPLIED
+        assert attachment.attachment_id == "held-cube"
+        assert attachment.sim_tick == applied.sim_tick
+        detached = service.detach(
+            "objects.cube",
+            "held-cube",
+            command_id="detach-cube",
+            deadline_s=2,
+        )
+        assert detached.status is SceneCommandStatus.APPLIED
+        assert detached.attachment_id == "held-cube"
+
         begun = service.begin_drag(
             "objects.cube",
             grab_point_world_m=(0.8, -0.1, 0.7),
@@ -266,6 +285,29 @@ def test_application_scene_command_is_immediately_visible_to_same_tick_scene_que
             assert before.entity_states[0].pose.xyz_m == pytest.approx((0.5, -0.2, 0.3))
             assert after.entity_states[0].pose.xyz_m == pytest.approx((1.25, -0.75, 0.6))
             assert after.sequence > before.sequence
+
+            attached = await app.scene.attach(
+                "objects.cube",
+                parent_entity_id="articulations.microwave",
+                attachment_id="application-held-cube",
+                command_id="application-attach",
+            )
+            with_attachment = await app.scene.state()
+            assert attached.attachment_id == "application-held-cube"
+            assert any(
+                item.attachment_id == "application-held-cube"
+                for item in with_attachment.attachments
+            )
+            await app.scene.detach(
+                "objects.cube",
+                "application-held-cube",
+                command_id="application-detach",
+            )
+            without_attachment = await app.scene.state()
+            assert all(
+                item.attachment_id != "application-held-cube"
+                for item in without_attachment.attachments
+            )
         finally:
             await app.close()
 

@@ -1597,6 +1597,7 @@ def test_known_grantable_service_keys_are_the_exact_r2_set() -> None:
         "run.manifest",
         "run.output",
         "scenario.read",
+        "scene.command",
         "scene.geometry",
         "scene.query",
     )
@@ -1615,6 +1616,7 @@ def test_known_grantable_service_keys_are_the_exact_r2_set() -> None:
         ("planning.capture", "fastsim.planning.capture@1"),
         ("run.info", "fastsim.run.info@1"),
         ("scenario.read", "fastsim.scenario.read@1"),
+        ("scene.command", "fastsim.scene.command@1"),
     ),
 )
 def test_all_known_denied_services_raise_exact_portable_errors(
