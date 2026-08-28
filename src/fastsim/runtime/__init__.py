@@ -99,6 +99,20 @@ from .recording import (
     RecordingSequencer,
     RecordingSource,
 )
+from .scene_command import (
+    SCENE_COMMAND_SERVICE_ID,
+    SCENE_COMMAND_SERVICE_KEY,
+    SCENE_DRAG_COMMAND_CAPABILITY,
+    SCENE_POSE_COMMAND_CAPABILITY,
+    SceneCommand,
+    SceneCommandError,
+    SceneCommandErrorCode,
+    SceneCommandKind,
+    SceneCommandPose,
+    SceneCommandResult,
+    SceneCommandService,
+    SceneCommandStatus,
+)
 from .service import (
     ObservationService,
     RuntimeFailureCause,
@@ -129,6 +143,10 @@ from .world_state import (
 
 __all__ = [
     "COMMITTED_TICK_SCHEMA",
+    "SCENE_COMMAND_SERVICE_ID",
+    "SCENE_COMMAND_SERVICE_KEY",
+    "SCENE_DRAG_COMMAND_CAPABILITY",
+    "SCENE_POSE_COMMAND_CAPABILITY",
     "SIMULATION_QUERY_PAYLOAD_LIMIT_BYTES",
     "SIMULATION_QUERY_SERVICE_ID",
     "SIMULATION_QUERY_SERVICE_KEY",
@@ -216,6 +234,14 @@ __all__ = [
     "RuntimeSnapshot",
     "RuntimeState",
     "RuntimeTicket",
+    "SceneCommand",
+    "SceneCommandError",
+    "SceneCommandErrorCode",
+    "SceneCommandKind",
+    "SceneCommandPose",
+    "SceneCommandResult",
+    "SceneCommandService",
+    "SceneCommandStatus",
     "SimulationQueryError",
     "SimulationQueryErrorCode",
     "SimulationQueryService",

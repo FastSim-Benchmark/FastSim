@@ -10,6 +10,7 @@ from collections import deque
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
+from hashlib import blake2s
 from importlib import import_module, metadata
 from types import MappingProxyType
 from typing import Any, cast
@@ -47,6 +48,14 @@ from fastsim.runtime._validation import (
     canonical_int,
     canonical_string,
 )
+from fastsim.runtime.scene_command import (
+    SCENE_DRAG_COMMAND_CAPABILITY,
+    SCENE_POSE_COMMAND_CAPABILITY,
+    SceneCommand,
+    SceneCommandKind,
+    SceneCommandResult,
+    SceneCommandStatus,
+)
 
 from .asset_validation import LocalArticulationAssetError, validate_local_articulation_asset
 from .discovery import PROVIDER_ENTRY_POINT_GROUP, ProviderEntryPoint, ProviderEntryPointSource
@@ -62,6 +71,7 @@ _AUTHORITY_REJECTION_CAPACITY = 64
 _RUNTIME_DIAGNOSTICS_TRACE_CAPACITY = 64
 _RUNTIME_DIAGNOSTICS_CAPABILITY = "runtime.diagnostics@1"
 _PLANNING_BATCH_READ_LIMIT_BYTES = 512 * 1024 * 1024
+_SCENE_COMMAND_SETTLEMENT_LIMIT = 4096
 # Controller-done is deliberately based on observed position changes instead
 # of backend-reported joint velocities.  Some PhysX/TGS articulations can hold
 # an exactly constant position while continuing to report a non-zero velocity.
@@ -275,6 +285,12 @@ class _SimulationQueryFault(RuntimeError):
         super().__init__(message)
 
 
+@dataclass(frozen=True, slots=True)
+class _SceneCommandSettlement:
+    command: SceneCommand
+    result: SceneCommandResult
+
+
 class _UniRoboSimAdapter(AuthorityActuationPort):
     """Own exactly one Provider, Session and World on one authority thread."""
 
@@ -332,6 +348,10 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._planning_world_attested = False
         self._planning_native_batch_supported: bool | None = None
         self._planning_native_update_supported: bool | None = None
+        self._declared_capabilities: frozenset[str] = frozenset()
+        self._scene_drag_kinematic_rigid_supported = False
+        self._scene_command_paths: dict[str, object] | None = None
+        self._scene_command_settlements: dict[tuple[int, str], _SceneCommandSettlement] = {}
 
     @property
     def generation(self) -> int:
@@ -1495,6 +1515,21 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                     "provider.probe", self._projection.backend.alias, "probe and Provider descriptors differ"
                 )
             self._provider_descriptor = _portable_provider_descriptor(descriptor)
+            self._declared_capabilities = frozenset(
+                declaration.capability.value for declaration in descriptor.capabilities
+            )
+            drag_declaration = next(
+                (
+                    declaration
+                    for declaration in descriptor.capabilities
+                    if declaration.capability.value == SCENE_DRAG_COMMAND_CAPABILITY
+                ),
+                None,
+            )
+            drag_properties = {} if drag_declaration is None else drag_declaration.properties.to_dict()
+            self._scene_drag_kinematic_rigid_supported = "kinematic" in drag_properties.get(
+                "modes", ()
+            ) and "rigid_body" in drag_properties.get("entity_kinds", ())
             self._probe_report = _portable_diagnostics_mapping(
                 {
                     "available": report.available,
@@ -1651,6 +1686,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             self._resolve_all()
             self._native_origin_step, self._native_origin_time = _portable_tick_fields(current, "reset")
             self._generation += 1
+            self._scene_command_settlements.clear()
             self._local_tick = 0
             self._record("world.reset")
             expected_clients = self._projection.backend.native_clients_per_environment
@@ -2040,6 +2076,232 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         except BaseException as error:
             _scrub_exception(error)
             raise _SimulationQueryFault("unavailable", "native query tick is unavailable") from None
+
+    def _apply_scene_command(
+        self,
+        command: SceneCommand,
+        context: RuntimeSnapshot,
+    ) -> SceneCommandResult:
+        """Apply one validated scene mutation on simulation authority."""
+
+        self._require_prepared("scene.command")
+        if type(command) is not SceneCommand or type(context) is not RuntimeSnapshot:
+            raise _runtime_error("scene.command", self._projection.backend.alias, "command envelope is invalid")
+        if context.generation != self._generation:
+            raise _runtime_error("scene.command", self._projection.backend.alias, "Runtime generation is stale")
+        expected_time = self._local_tick * self._projection.physics_dt_seconds
+        if context.tick != self._local_tick or not math.isclose(
+            context.sim_time_seconds,
+            expected_time,
+            rel_tol=1e-12,
+            abs_tol=1e-12,
+        ):
+            raise _runtime_error("scene.command", self._projection.backend.alias, "Runtime tick is inconsistent")
+
+        expected_generation = command.expected_generation
+        if type(expected_generation) is not int:
+            raise _runtime_error(
+                "scene.command",
+                self._projection.backend.alias,
+                "scene command generation was not pinned before authority execution",
+            )
+        if expected_generation != self._generation:
+            return SceneCommandResult(
+                command_id=command.command_id,
+                entity_id=command.entity_id,
+                kind=command.kind,
+                status=SceneCommandStatus.REJECTED,
+                run_id=context.run_id,
+                generation=context.generation,
+                scene_sequence=0,
+                sim_tick=context.tick,
+                sim_time_s=context.sim_time_seconds,
+                drag_id=command.drag_id,
+                error_code="stale_generation",
+                message="command generation does not match the live FastSim Run",
+            )
+
+        settlement_key = (expected_generation, command.command_id)
+        previous = self._scene_command_settlements.get(settlement_key)
+        if previous is not None:
+            if command != previous.command:
+                return SceneCommandResult(
+                    command_id=command.command_id,
+                    entity_id=command.entity_id,
+                    kind=command.kind,
+                    status=SceneCommandStatus.REJECTED,
+                    run_id=context.run_id,
+                    generation=context.generation,
+                    scene_sequence=previous.result.scene_sequence,
+                    sim_tick=context.tick,
+                    sim_time_s=context.sim_time_seconds,
+                    drag_id=command.drag_id,
+                    error_code="command_id_conflict",
+                    message="command_id is already bound to a different scene command",
+                )
+            return replace(
+                previous.result,
+                status=SceneCommandStatus.DUPLICATE,
+                error_code=None,
+                message="original scene command settlement already recorded",
+            )
+
+        capability = (
+            SCENE_POSE_COMMAND_CAPABILITY
+            if command.kind is SceneCommandKind.SET_POSE
+            else SCENE_DRAG_COMMAND_CAPABILITY
+        )
+        if capability not in self._declared_capabilities:
+            return SceneCommandResult(
+                command_id=command.command_id,
+                entity_id=command.entity_id,
+                kind=command.kind,
+                status=SceneCommandStatus.REJECTED,
+                run_id=context.run_id,
+                generation=context.generation,
+                scene_sequence=0,
+                sim_tick=context.tick,
+                sim_time_s=context.sim_time_seconds,
+                drag_id=command.drag_id,
+                error_code="unsupported_capability",
+                message=f"backend does not declare {capability}",
+            )
+        if command.kind is not SceneCommandKind.SET_POSE and not self._scene_drag_kinematic_rigid_supported:
+            return SceneCommandResult(
+                command_id=command.command_id,
+                entity_id=command.entity_id,
+                kind=command.kind,
+                status=SceneCommandStatus.REJECTED,
+                run_id=context.run_id,
+                generation=context.generation,
+                scene_sequence=0,
+                sim_tick=context.tick,
+                sim_time_s=context.sim_time_seconds,
+                drag_id=command.drag_id,
+                error_code="unsupported_capability",
+                message="backend does not declare kinematic rigid-body drag support",
+            )
+
+        api = _api()
+        world = cast(Any, self._required_world())
+        protocol = getattr(api, "SceneControlWorld", None)
+        if not isinstance(protocol, type) or not isinstance(world, protocol):
+            raise _runtime_error(
+                "scene.command",
+                self._projection.backend.alias,
+                f"backend declares {capability} without implementing SceneControlWorld",
+            )
+        entity_path = self._scene_command_entity_path(command.entity_id, api)
+        native_generation = world.generation
+        if type(native_generation) is not int or native_generation <= 0:
+            raise _runtime_error(
+                "scene.command",
+                self._projection.backend.alias,
+                "backend returned an invalid native World generation",
+            )
+        native_command_id = _native_scene_identifier("command", expected_generation, command.command_id)
+        native_drag_id = (
+            None if command.drag_id is None else _native_scene_identifier("drag", expected_generation, command.drag_id)
+        )
+        target_pose = None
+        if command.target_pose is not None:
+            target_pose = api.Pose(command.target_pose.xyz_m, command.target_pose.quat_xyzw)
+        native_kind = api.SceneCommandKind(command.kind.value)
+        native = api.SceneCommand(
+            command_id=native_command_id,
+            client_id="fastsim.scene-command",
+            lease_id="fastsim.scene-command",
+            expected_generation=native_generation,
+            kind=native_kind,
+            entity_path=entity_path,
+            environment_index=0,
+            target_pose=target_pose,
+            drag_id=native_drag_id,
+            drag_mode=(api.SceneDragMode.KINEMATIC if native_kind is api.SceneCommandKind.DRAG_BEGIN else None),
+            grab_point_world_m=command.grab_point_world_m,
+        )
+        before = self._simulation_query_native_tick("scene.command")
+        native_result = world.apply_scene_command(native)
+        after = self._simulation_query_native_tick("scene.command")
+        if (
+            type(native_result) is not api.SceneCommandResult
+            or after != before
+            or native_result.tick != after
+            or native_result.command_id != native_command_id
+            or native_result.generation != native_generation
+        ):
+            raise _runtime_error(
+                "scene.command",
+                self._projection.backend.alias,
+                "backend returned an invalid scene command settlement",
+            )
+        try:
+            status = SceneCommandStatus(native_result.status.value)
+        except (AttributeError, ValueError):
+            raise _runtime_error(
+                "scene.command",
+                self._projection.backend.alias,
+                "backend returned an unknown scene command status",
+            ) from None
+        if status is SceneCommandStatus.DUPLICATE:
+            return SceneCommandResult(
+                command_id=command.command_id,
+                entity_id=command.entity_id,
+                kind=command.kind,
+                status=SceneCommandStatus.REJECTED,
+                run_id=context.run_id,
+                generation=context.generation,
+                scene_sequence=native_result.scene_sequence,
+                sim_tick=context.tick,
+                sim_time_s=context.sim_time_seconds,
+                drag_id=command.drag_id,
+                error_code="idempotency_history_unavailable",
+                message="native duplicate settlement has no matching FastSim history",
+            )
+        result = SceneCommandResult(
+            command_id=command.command_id,
+            entity_id=command.entity_id,
+            kind=command.kind,
+            status=status,
+            run_id=context.run_id,
+            generation=context.generation,
+            scene_sequence=native_result.scene_sequence,
+            sim_tick=context.tick,
+            sim_time_s=context.sim_time_seconds,
+            drag_id=command.drag_id,
+            error_code=native_result.error_code,
+            message=native_result.message,
+        )
+        self._scene_command_settlements[settlement_key] = _SceneCommandSettlement(command, result)
+        if len(self._scene_command_settlements) > _SCENE_COMMAND_SETTLEMENT_LIMIT:
+            del self._scene_command_settlements[next(iter(self._scene_command_settlements))]
+        if status is SceneCommandStatus.APPLIED:
+            self._invalidate_caches()
+            self._record("scene.command.applied")
+        return result
+
+    def _scene_command_entity_path(self, entity_id: str, api: Any) -> object:
+        paths = self._scene_command_paths
+        if paths is None:
+            paths = {projected.entity_id: projected.path for projected in self._projection.entities}
+            self._scene_command_paths = paths
+        projected_path = paths.get(entity_id)
+        if projected_path is not None:
+            return projected_path
+        if entity_id == "environment":
+            path = "/environment"
+        else:
+            group, name = entity_id.split(".", maxsplit=1)
+            path = f"/{group}/{name}"
+        try:
+            return api.EntityPath(path)
+        except BaseException as error:
+            _scrub_exception(error)
+            raise _runtime_error(
+                "scene.command",
+                self._projection.backend.alias,
+                "entity identifier cannot map to a native path",
+            ) from None
 
     def apply_control(self, frame: AppliedControlFrame) -> None:
         self._require_control_ready("apply_control")
@@ -2823,6 +3085,10 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._planning_world_attested = False
         self._planning_native_batch_supported = None
         self._planning_native_update_supported = None
+        self._declared_capabilities = frozenset()
+        self._scene_drag_kinematic_rigid_supported = False
+        self._scene_command_paths = None
+        self._scene_command_settlements.clear()
         self._persistent_targets.clear()
         self._position_convergence_samples.clear()
         return tuple(errors)
@@ -3115,6 +3381,18 @@ def _invoke_provider_factory(alias: str, factory: Callable[..., Any], *, launch_
 
 def _runtime_error(stage: str, alias: str, message: str) -> RuntimeInvariantError:
     return RuntimeInvariantError(f"unirobosim.{stage}: backend={alias}: {message}")
+
+
+def _native_scene_identifier(kind: str, generation: int, public_id: str) -> str:
+    """Namespace native idempotence keys, hashing only overlong identifiers."""
+
+    prefix = f"fastsim-{kind}-g{generation}-"
+    candidate = f"{prefix}{public_id}"
+    if len(candidate) <= 128:
+        return candidate
+    digest = blake2s(public_id.encode("ascii"), digest_size=16).hexdigest()
+    retained = 128 - len(prefix) - len(digest) - 1
+    return f"{prefix}{public_id[:retained]}-{digest}"
 
 
 def _control_error(alias: str, message: str) -> ControlBackendError:

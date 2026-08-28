@@ -22,6 +22,11 @@ from fastsim.api.geometry import GeometryQuery, GeometryRepresentation, SceneGeo
 from fastsim.api.output import RunOutputPolicy
 from fastsim.api.recording import ScopedControlAuditSubscription
 from fastsim.api.scene import SceneQuery, SceneQueryError
+from fastsim.api.scene_command import (
+    SceneCommandError,
+    SceneCommandErrorCode,
+    SceneCommandResult,
+)
 from fastsim.api.services import (
     ControlCommandSpaceDescriptor,
     ControlTargetDescriptor,
@@ -206,6 +211,21 @@ class _PublicControlOutcome:
     value: object | None = None
     failure: _PublicControlFailure | None = None
     timed_out: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _PublicSceneCommandFailure:
+    code: SceneCommandErrorCode
+    message: str
+    command_id: str | None
+    entity_id: str | None
+    generation: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class _PublicSceneCommandOutcome:
+    value: SceneCommandResult | None = None
+    failure: _PublicSceneCommandFailure | None = None
 
 
 @dataclass(slots=True)
@@ -694,6 +714,120 @@ class ApplicationSceneClient(_ApplicationReadClient):
 
     async def state(self, query: SceneQuery | None = None):
         return await self._call("state", query)
+
+    async def set_pose(
+        self,
+        entity_id: str,
+        *,
+        xyz_m: Sequence[float],
+        quat_xyzw: Sequence[float] = (0.0, 0.0, 0.0, 1.0),
+        generation: int | None = None,
+        command_id: str | None = None,
+        deadline_s: float | None = None,
+    ) -> SceneCommandResult:
+        """Move one existing rigid entity in world coordinates."""
+
+        return await self._command(
+            "set_pose",
+            entity_id,
+            xyz_m=xyz_m,
+            quat_xyzw=quat_xyzw,
+            generation=generation,
+            command_id=command_id,
+            deadline_s=deadline_s,
+        )
+
+    async def begin_drag(
+        self,
+        entity_id: str,
+        *,
+        grab_point_world_m: Sequence[float],
+        generation: int | None = None,
+        command_id: str | None = None,
+        drag_id: str | None = None,
+        deadline_s: float | None = None,
+    ) -> SceneCommandResult:
+        """Begin one explicit backend-neutral kinematic drag transaction."""
+
+        return await self._command(
+            "begin_drag",
+            entity_id,
+            grab_point_world_m=grab_point_world_m,
+            generation=generation,
+            command_id=command_id,
+            drag_id=drag_id,
+            deadline_s=deadline_s,
+        )
+
+    async def update_drag(
+        self,
+        entity_id: str,
+        drag_id: str,
+        *,
+        xyz_m: Sequence[float],
+        quat_xyzw: Sequence[float] = (0.0, 0.0, 0.0, 1.0),
+        generation: int | None = None,
+        command_id: str | None = None,
+        deadline_s: float | None = None,
+    ) -> SceneCommandResult:
+        return await self._command(
+            "update_drag",
+            entity_id,
+            drag_id,
+            xyz_m=xyz_m,
+            quat_xyzw=quat_xyzw,
+            generation=generation,
+            command_id=command_id,
+            deadline_s=deadline_s,
+        )
+
+    async def end_drag(
+        self,
+        entity_id: str,
+        drag_id: str,
+        *,
+        generation: int | None = None,
+        command_id: str | None = None,
+        deadline_s: float | None = None,
+    ) -> SceneCommandResult:
+        return await self._command(
+            "end_drag",
+            entity_id,
+            drag_id,
+            generation=generation,
+            command_id=command_id,
+            deadline_s=deadline_s,
+        )
+
+    async def cancel_drag(
+        self,
+        entity_id: str,
+        drag_id: str,
+        *,
+        generation: int | None = None,
+        command_id: str | None = None,
+        deadline_s: float | None = None,
+    ) -> SceneCommandResult:
+        return await self._command(
+            "cancel_drag",
+            entity_id,
+            drag_id,
+            generation=generation,
+            command_id=command_id,
+            deadline_s=deadline_s,
+        )
+
+    async def _command(self, method: str, *args: object, **kwargs: object) -> SceneCommandResult:
+        await self._application._ensure_prepared()
+        supplied_deadline = kwargs.get("deadline_s")
+        if supplied_deadline is None:
+            kwargs["deadline_s"] = self._application._effective_timeout(None)
+
+        async def invoke() -> SceneCommandResult:
+            service = await self._application._root_required().scene_command_async()
+            return getattr(service, method)(*args, **kwargs)
+
+        return cast(SceneCommandResult, await self._application._invoke_scene_command(invoke()))
 
 
 class ApplicationFrameClient(_ApplicationReadClient):
@@ -1624,6 +1758,39 @@ class FastSimApplication:
                 entity_id=failure.entity_id,
             ) from None
         raise RuntimeError("application query returned an invalid failure envelope") from None
+
+    async def _invoke_scene_command(self, coroutine) -> object:
+        """Detach typed scene-command failures from the owner event loop."""
+
+        if self._loop is None:
+            coroutine.close()
+            raise RuntimeError("FastSimApplication is not open")
+
+        async def capture() -> _PublicSceneCommandOutcome:
+            try:
+                return _PublicSceneCommandOutcome(value=await coroutine)
+            except SceneCommandError as error:
+                return _PublicSceneCommandOutcome(
+                    failure=_PublicSceneCommandFailure(
+                        error.code,
+                        error.message,
+                        error.command_id,
+                        error.entity_id,
+                        error.generation,
+                    )
+                )
+
+        outcome = cast(_PublicSceneCommandOutcome, await self._invoke(capture()))
+        if outcome.failure is None:
+            return outcome.value
+        failure = outcome.failure
+        raise SceneCommandError(
+            failure.code,
+            failure.message,
+            command_id=failure.command_id,
+            entity_id=failure.entity_id,
+            generation=failure.generation,
+        ) from None
 
     async def _invoke(self, coroutine):
         loop = self._loop

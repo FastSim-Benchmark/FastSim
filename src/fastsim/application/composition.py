@@ -121,6 +121,7 @@ class RuntimeBundle(Protocol):
     runtime: RuntimeService
     control: ControlService
     simulation: object
+    scene_command: object
 
     @property
     def planning_raw(self) -> object | None: ...
@@ -605,6 +606,20 @@ class CompositionRoot:
 
         if not isinstance(service, SimulationQueryService):
             raise RuntimeError("simulation query capability is unavailable")
+        return service
+
+    async def scene_command_async(self) -> object:
+        """Return only the portable SceneCommandService held by the bundle."""
+
+        self._require_owner_loop()
+        try:
+            service = self._bundle.scene_command
+        except BaseException as error:
+            raise RuntimeError("scene command capability is unavailable") from error
+        from fastsim.runtime.scene_command import SceneCommandService
+
+        if type(service) is not SceneCommandService:
+            raise RuntimeError("scene command capability is unavailable")
         return service
 
     async def subscribe_camera_rgb_async(

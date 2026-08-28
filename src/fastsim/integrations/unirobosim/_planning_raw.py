@@ -444,6 +444,7 @@ class _RawPlanningRoot:
         "__resources",
         "__run_id",
         "__runtime_snapshot",
+        "__same_tick_dirty",
         "__submit_read",
         "__subscriptions",
     )
@@ -462,6 +463,7 @@ class _RawPlanningRoot:
             tuple[tuple[_RawPlanningResourceSpan, ...], int, tuple[bytes, ...]] | None
         ) = None
         self.__native_change_only_supported: bool | None = None
+        self.__same_tick_dirty = False
         self.__subscriptions: set[_RawPlanningSubscription] = set()
         self.__resources: dict[str, _RawPlanningResource] = {}
         self.__submit_read: Callable[..., object] | None = None
@@ -514,6 +516,7 @@ class _RawPlanningRoot:
             current = self.__current
             runtime_snapshot = self.__runtime_snapshot
             closed = self.__closed
+            same_tick_dirty = self.__same_tick_dirty
         if (
             closed
             or current is None
@@ -532,6 +535,7 @@ class _RawPlanningRoot:
             and runtime.generation == current.generation
             and runtime.tick == current.sim_tick
             and runtime.sim_time_seconds == current.sim_time_s
+            and not same_tick_dirty
         ):
             return current
         request = _CapturePlanningSnapshotRequest(
@@ -548,6 +552,16 @@ class _RawPlanningRoot:
         if generation is not None and captured.generation != generation:
             raise _RawPlanningUnavailableError("raw planning snapshot generation is stale") from None
         return captured
+
+    def _mark_scene_mutated(self, generation: int) -> None:
+        """Force the next on-demand capture after a same-tick scene mutation."""
+
+        if type(generation) is not int or generation <= 0:
+            raise TypeError("scene mutation generation must be a positive integer")
+        with self.__lock:
+            current = self.__current
+            if not self.__closed and current is not None and current.generation == generation:
+                self.__same_tick_dirty = True
 
     def capture_update(
         self,
@@ -569,6 +583,7 @@ class _RawPlanningRoot:
             native_supported = self.__native_change_only_supported
             runtime_snapshot = self.__runtime_snapshot
             closed = self.__closed
+            same_tick_dirty = self.__same_tick_dirty
         if (
             closed
             or current is None
@@ -601,6 +616,7 @@ class _RawPlanningRoot:
             and runtime.sim_time_seconds == cursor.sim_time_s
             and base_sequence == cursor.sequence
             and native_supported is True
+            and not same_tick_dirty
         ):
             return _raw_unchanged_update(cursor, native_change_only=True)
         request = _CapturePlanningChangedRequest(
@@ -1077,6 +1093,7 @@ class _RawPlanningRoot:
         with self.__lock:
             current = self.__current
             closed = self.__closed
+            same_tick_dirty = self.__same_tick_dirty
         if (
             closed
             or current is None
@@ -1087,7 +1104,11 @@ class _RawPlanningRoot:
             or current.world_id != world_id
         ):
             _raise_read_failure("stale_generation", "planning capture generation is stale")
-        if context.tick == current.sim_tick and context.sim_time_seconds == current.sim_time_s:
+        if (
+            context.tick == current.sim_tick
+            and context.sim_time_seconds == current.sim_time_s
+            and not same_tick_dirty
+        ):
             return current
         adapter = _authority_adapter(backend)
         try:
@@ -1191,6 +1212,7 @@ class _RawPlanningRoot:
             self.__current = snapshot
             self.__changed_cursor = _raw_update_envelope_from_snapshot(snapshot)
             self.__last_generation = snapshot.generation
+            self.__same_tick_dirty = False
             subscriptions = tuple(self.__subscriptions)
         inactive = tuple(subscription for subscription in subscriptions if not subscription._offer(snapshot))
         if inactive:
@@ -1264,6 +1286,7 @@ class _RawPlanningRoot:
             self.__current = None
             self.__changed_cursor = None
             self.__native_change_only_supported = None
+            self.__same_tick_dirty = False
             subscriptions = tuple(self.__subscriptions)
             changed_subscriptions = tuple(self.__changed_subscriptions)
             self.__subscriptions.clear()
@@ -1289,6 +1312,7 @@ class _RawPlanningRoot:
             self.__current = None
             self.__changed_cursor = None
             self.__native_change_only_supported = None
+            self.__same_tick_dirty = False
             subscriptions = tuple(self.__subscriptions)
             changed_subscriptions = tuple(self.__changed_subscriptions)
             self.__subscriptions.clear()

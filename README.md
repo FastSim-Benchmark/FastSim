@@ -8,7 +8,7 @@ starts one simulator through UniRoboSim, and gives independently installed plugi
 scoped access to observations, scene queries, planning geometry, and asynchronous
 control.
 
-FastSim `0.1.0a15` is an alpha release. This repository is the clean vNext
+FastSim `0.1.0a16` is an alpha release. This repository is the clean vNext
 implementation: it intentionally does not accept legacy FastSim configuration or
 provide legacy import aliases.
 
@@ -53,13 +53,13 @@ backend provider.
 
 | Package | Current compatible version | Python | Notes |
 | --- | ---: | ---: | --- |
-| `fastsim` | `0.1.0a15` | 3.11, 3.12 | Pins `unirobosim==0.10.0` |
+| `fastsim` | `0.1.0a16` | 3.11, 3.12 | Pins `unirobosim==0.10.0` |
 | `unirobosim` | `0.10.0` | 3.11, 3.12 | Portable core; no simulator is bundled |
 | `unirobosim-isaaclab` | `0.10.6` | 3.12 | Requires a compatible Isaac Lab 3.0 / Isaac Sim 6.0 installation |
 | `unirobosim-mujoco` | `0.9.3` | 3.12 | Provider currently pins MuJoCo 3.11.0 |
 | `unirobosim-pybullet` | `0.9.3` | 3.11 | Provider currently pins PyBullet 3.2.7 |
 
-FastSim `0.1.0a15` retains the opt-in, independently stamped observation-channel
+FastSim `0.1.0a16` retains the opt-in, independently stamped observation-channel
 stream introduced in `0.1.0a12` and used by Record `0.3.3`. The existing snapshot query and subscription API
 is preserved, while direct application state reads now return the WorldState and
 Observation pair atomically from one committed tick. Live channel delivery and
@@ -224,12 +224,19 @@ async def main() -> None:
         await operation.release()
         print(result.status)
 
+        moved = await simulation.scene.set_pose(
+            "objects.red_cube",
+            xyz_m=(0.55, -0.15, 0.72),
+        )
+        print(moved.status)
+
 
 asyncio.run(main())
 ```
 
 The facade provides async lifecycle operations, coherent world and observation
-state, opt-in scene/frame/planning-geometry reads, packed RGB and particle-fluid queries,
+state, opt-in scene/frame/planning-geometry reads, rigid-object pose and drag commands,
+packed RGB and particle-fluid queries,
 control-target discovery, joint paths, generic multi-resource physical tracks, and
 explicit operation status/result/cancel/release. It exposes no simulator-native
 handle and does not add task semantics such as pick, place, or planning.

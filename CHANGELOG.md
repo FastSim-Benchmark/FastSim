@@ -2,6 +2,20 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a16
+
+- Add backend-neutral rigid-object pose and explicit kinematic-drag commands to
+  `FastSimApplication.scene`. Every mutation is serialized through Runtime
+  authority and is available to direct applications without simulator handles.
+- Fence commands by Run generation, preserve deterministic command/drag identity
+  across retries, reject conflicting command-ID reuse, and invalidate same-tick
+  planning reads at the authority linearization point.
+- Keep the feature pay-for-play: no tick participant or polling is installed when
+  unused. Entity paths are indexed lazily, and ordinary native idempotence IDs avoid
+  hashing; only overlong portable IDs use bounded deterministic compaction.
+- Existing Run configuration and control APIs remain compatible. Backends that do
+  not declare the required scene-command capability return an explicit rejection.
+
 ## 0.1.0a15
 
 - Add the public planning-geometry batch capture and changed-scene update

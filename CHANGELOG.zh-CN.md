@@ -2,6 +2,17 @@
 
 [English](CHANGELOG.md) | 简体中文
 
+## 0.1.0a16
+
+- 在 `FastSimApplication.scene` 新增后端无关的刚体位姿设置与显式运动学拖动命令。
+  所有场景变更均通过 Runtime Authority 串行执行，直接开发应用时不需要接触仿真器句柄。
+- 命令按 Run Generation 隔离；重试时保持确定的 Command/Drag 身份，拒绝冲突的
+  Command ID 复用，并在 Authority 线性化点使同 Tick Planning 读取缓存失效。
+- 保持按需付费：未使用时不注册 Tick Participant，也不轮询。实体路径索引首次调用时
+  才建立；普通原生幂等 ID 不做 Hash，仅超长可移植 ID 执行有界确定性压缩。
+- 现有 Run 配置和控制 API 保持兼容。未声明对应 Scene Command Capability 的后端会
+  返回明确拒绝，不会静默降级。
+
 ## 0.1.0a15
 
 - 新增公开的规划几何批量捕获与场景增量更新契约，同时加入 UniRoboSim 批量桥接和
