@@ -102,7 +102,7 @@ def test_quickstart_compiles_to_documented_plan() -> None:
 
 def test_readmes_name_current_version_and_language_switch() -> None:
     english, chinese = (path.read_text(encoding="utf-8") for path in READMES)
-    assert "0.1.0a18" in english and "0.1.0a18" in chinese
+    assert "0.1.0a19" in english and "0.1.0a19" in chinese
     assert "[简体中文](README.zh-CN.md)" in english
     assert "[English](README.md)" in chinese
     assert "fastsim config compile" in english and "fastsim config compile" in chinese

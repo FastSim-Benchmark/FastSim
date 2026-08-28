@@ -1598,9 +1598,10 @@ def test_known_grantable_service_keys_are_the_exact_r2_set() -> None:
         "run.output",
         "scenario.read",
         "scene.command",
-        "scene.geometry",
-        "scene.query",
-    )
+            "scene.geometry",
+            "scene.query",
+            "visualization",
+        )
     assert tuple(sorted(spi_module._PUBLIC_SERVICE_IDS)) == expected
     assert tuple(sorted(PLUGIN_PUBLIC_SERVICE_KEYS)) == expected
 

@@ -47,7 +47,7 @@ components:
     releases:
       1.0.0:
         manifest: two_joint_arm.yaml
-        sha256: 2f3dcde2e10427af63c5688aa54a7649922f4a4e3541d212eed444053b1c8314
+        sha256: a3316b3b0627b935341e0e5ad4c44eaaf79f31e830ac9f099d20e888977c00b7
   articulation://fastsim/demo-door:
     stable: 1.0.0
     releases:

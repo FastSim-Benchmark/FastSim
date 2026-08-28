@@ -630,7 +630,11 @@ def project_execution_plan(
             build_resource_manifest_sha256=(None if build_input is None else build_input.manifest.sha256),
         )
     except Exception as error:
-        raise _lowering_error("UniRoboSim WorldSpec construction rejected the validated Plan") from error
+        detail = str(error).replace("\x00", "")[:2048]
+        raise _lowering_error(
+            "UniRoboSim WorldSpec construction rejected the validated Plan: "
+            f"{type(error).__name__}: {detail or 'no provider detail'}"
+        ) from error
     observation_once_channels = tuple(
         sorted(
             f"{camera.entity_id}.{channel.key}"
@@ -2338,7 +2342,21 @@ def _physical_build_input(api: Any, entities: tuple[ProjectedPhysicalEntity, ...
     entries: list[object] = []
     sources: list[object] = []
     for entity in sorted(entities, key=lambda item: item.entity_id):
-        for resource in sorted(entity.resources, key=lambda item: item.name):
+        physical_resources = tuple(
+            resource
+            for resource in sorted(entity.resources, key=lambda item: item.name)
+            if resource.name == entity.simulation_resource_name or resource.role != "kinematics"
+        )
+        physical_resource_names = {resource.name for resource in physical_resources}
+        for resource in physical_resources:
+            unavailable_dependencies = tuple(
+                dependency for dependency in resource.dependencies if dependency not in physical_resource_names
+            )
+            if unavailable_dependencies:
+                raise _lowering_error(
+                    f"entity {entity.entity_id!r} physical resource {resource.name!r} depends on "
+                    f"non-physical resource(s): {', '.join(unavailable_dependencies)}"
+                )
             path = Path(resource.local_path)
             identity = path.stat()
             resource_id = f"{entity.entity_id}/{resource.name}"

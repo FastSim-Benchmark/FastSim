@@ -107,6 +107,7 @@ PLUGIN_PUBLIC_SERVICE_KEYS = frozenset(
         "scene.command",
         "scene.geometry",
         "scene.query",
+        "visualization",
         "control.audit",
         "event.subscribe",
         "run.lifecycle",
@@ -2930,6 +2931,7 @@ def materialize_plugin_requirements(
         "run.info",
         "scene.geometry",
         "scene.query",
+        "visualization",
     }
     if any(mode != "none" and section in scenario_sections for section, mode in scenario_inputs.items()):
         available_services.add(_SCENARIO_READ_SERVICE_KEY)

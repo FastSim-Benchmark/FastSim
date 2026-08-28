@@ -124,6 +124,7 @@ class RuntimeBundle(Protocol):
     control: ControlService
     simulation: object
     scene_command: object
+    visualization: object
     fluid_emitters: object
 
     @property
@@ -655,6 +656,20 @@ class CompositionRoot:
             raise RuntimeError("scene command capability is unavailable")
         return service
 
+    async def visualization_async(self) -> object:
+        """Return only the portable VisualizationService held by the bundle."""
+
+        self._require_owner_loop()
+        try:
+            service = self._bundle.visualization
+        except BaseException as error:
+            raise RuntimeError("visualization capability is unavailable") from error
+        from fastsim._visualization_contract import VisualizationService
+
+        if type(service) is not VisualizationService:
+            raise RuntimeError("visualization capability is unavailable")
+        return service
+
     async def fluid_emitter_async(self) -> object:
         """Return only the portable FluidEmitterService held by the bundle."""
 
@@ -896,6 +911,7 @@ class CompositionRoot:
             )
             fluid_emitters = getattr(self._bundle, "fluid_emitters", None)
             scene_command = getattr(self._bundle, "scene_command", None)
+            visualization = getattr(self._bundle, "visualization", None)
             if self._application_enabled:
                 broker_options: dict[str, object] = {
                     "planning_reads": planning_reads,
@@ -906,6 +922,8 @@ class CompositionRoot:
                     broker_options["fluid_emitters"] = fluid_emitters
                 if _accepts_keyword(self._broker_factory, "scene_command"):
                     broker_options["scene_command"] = scene_command
+                if _accepts_keyword(self._broker_factory, "visualization"):
+                    broker_options["visualization"] = visualization
                 if self._output_manager is not None:
                     broker_options["output_manager"] = self._output_manager
                 if self._recording_capture is not None:
@@ -928,6 +946,8 @@ class CompositionRoot:
                     broker_options["fluid_emitters"] = fluid_emitters
                 if _accepts_keyword(self._broker_factory, "scene_command"):
                     broker_options["scene_command"] = scene_command
+                if _accepts_keyword(self._broker_factory, "visualization"):
+                    broker_options["visualization"] = visualization
                 if self._output_manager is not None:
                     broker_options["output_manager"] = self._output_manager
                 if self._recording_capture is not None:

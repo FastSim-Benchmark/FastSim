@@ -17,7 +17,15 @@ from types import MappingProxyType
 from typing import Any, cast
 
 import numpy as np
+from unirobosim.api.frozen import FrozenMap
+from unirobosim.api.values import ArrayValue
 
+from fastsim._visualization_contract import (
+    VisualizationClearResult,
+    VisualizationPrimitive,
+    VisualizationPrimitiveKind,
+    VisualizationPublishResult,
+)
 from fastsim.control import (
     ActuatorResource,
     AppliedControlFrame,
@@ -1707,6 +1715,13 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             result = _invoke("reset", self._projection.backend.alias, lambda: world.reset(None))
             if not isinstance(result, api.ResetResult) or result.environment_indices != (0,):
                 raise _runtime_error("reset", self._projection.backend.alias, "World reset result is invalid")
+            cleared_debug = _invoke("reset.debug", self._projection.backend.alias, lambda: world.clear_debug())
+            if type(cleared_debug) is not int or cleared_debug < 0:
+                raise _runtime_error(
+                    "reset.debug",
+                    self._projection.backend.alias,
+                    "World debug reset result is invalid",
+                )
             current = self._native_tick("reset")
             if result.tick != current:
                 raise _runtime_error(
@@ -2745,6 +2760,140 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             self._record("scene.command.applied")
         return result
 
+    def _publish_visualization(
+        self,
+        primitives: tuple[VisualizationPrimitive, ...],
+        event_id: str | None,
+        expected_generation: int,
+        context: RuntimeSnapshot,
+    ) -> VisualizationPublishResult:
+        """Publish one portable overlay batch on simulation authority."""
+
+        self._require_prepared("visualization.publish")
+        self._validate_visualization_context(expected_generation, context, "visualization.publish")
+        api = _api()
+        world = cast(Any, self._required_world())
+        if not isinstance(world, api.World):
+            raise _runtime_error(
+                "visualization.publish",
+                self._projection.backend.alias,
+                "provider World does not implement the public debug sink",
+            )
+        resolved = self._resolve_visualization_frames(primitives, api)
+        batch = api.DebugBatch(
+            resolved,
+            step_index=context.tick,
+            sim_time_s=context.sim_time_seconds,
+            world_generation=context.generation,
+            event_id=event_id,
+        )
+        report = _invoke(
+            "visualization.publish",
+            self._projection.backend.alias,
+            lambda: world.publish_debug(batch),
+        )
+        if not isinstance(report, api.DebugPublishReport):
+            raise _runtime_error(
+                "visualization.publish",
+                self._projection.backend.alias,
+                "provider returned an invalid DebugPublishReport",
+            )
+        return VisualizationPublishResult(
+            run_id=context.run_id,
+            generation=context.generation,
+            sim_tick=context.tick,
+            sim_time_s=context.sim_time_seconds,
+            accepted_count=report.accepted_count,
+            dropped_count=report.dropped_count,
+            active_count=report.active_count,
+            filtered_count=report.filtered_count,
+            elapsed_ms=report.elapsed_ms,
+            budget_exceeded=report.budget_exceeded,
+            sink_failures=report.sink_failures,
+        )
+
+    def _clear_visualization(
+        self,
+        layer: str | None,
+        group: str | None,
+        primitive_id: str | None,
+        expected_generation: int,
+        context: RuntimeSnapshot,
+    ) -> VisualizationClearResult:
+        """Clear selected portable overlays on simulation authority."""
+
+        self._require_prepared("visualization.clear")
+        self._validate_visualization_context(expected_generation, context, "visualization.clear")
+        api = _api()
+        world = cast(Any, self._required_world())
+        if not isinstance(world, api.World):
+            raise _runtime_error(
+                "visualization.clear",
+                self._projection.backend.alias,
+                "provider World does not implement the public debug sink",
+            )
+        cleared = _invoke(
+            "visualization.clear",
+            self._projection.backend.alias,
+            lambda: world.clear_debug(layer=layer, group=group, primitive_id=primitive_id),
+        )
+        if type(cleared) is not int or cleared < 0:
+            raise _runtime_error(
+                "visualization.clear",
+                self._projection.backend.alias,
+                "provider returned an invalid clear count",
+            )
+        return VisualizationClearResult(
+            run_id=context.run_id,
+            generation=context.generation,
+            sim_tick=context.tick,
+            sim_time_s=context.sim_time_seconds,
+            cleared_count=cleared,
+        )
+
+    def _validate_visualization_context(
+        self,
+        expected_generation: int,
+        context: RuntimeSnapshot,
+        operation: str,
+    ) -> None:
+        if type(context) is not RuntimeSnapshot or type(expected_generation) is not int:
+            raise _runtime_error(operation, self._projection.backend.alias, "visualization envelope is invalid")
+        expected_time = self._local_tick * self._projection.physics_dt_seconds
+        if (
+            context.generation != self._generation
+            or expected_generation != self._generation
+            or context.tick != self._local_tick
+            or not math.isclose(context.sim_time_seconds, expected_time, rel_tol=1e-12, abs_tol=1e-12)
+        ):
+            raise _runtime_error(operation, self._projection.backend.alias, "visualization Runtime context is stale")
+
+    def _resolve_visualization_frames(
+        self,
+        primitives: tuple[VisualizationPrimitive, ...],
+        api: Any,
+    ) -> tuple[VisualizationPrimitive, ...]:
+        frame_ids = tuple(str(item.metadata.get("fastsim.frame_id", "world")) for item in primitives)
+        if all(frame_id == "world" for frame_id in frame_ids):
+            return primitives
+        capture = self._planning_capture()
+        world_frame_id = capture.state.world_frame_id
+        states = {item.frame_id: item.world_pose for item in capture.state.frames}
+        result: list[VisualizationPrimitive] = []
+        for primitive, frame_id in zip(primitives, frame_ids, strict=True):
+            if frame_id in {"world", world_frame_id}:
+                result.append(primitive)
+                continue
+            pose = states.get(frame_id)
+            if pose is None:
+                raise _runtime_error(
+                    "visualization.publish",
+                    self._projection.backend.alias,
+                    f"visualization source frame {frame_id!r} is absent from the committed frame graph",
+                )
+            result.append(_transform_visualization_primitive(primitive, pose, api, world_frame_id))
+        return tuple(result)
+
     def _scene_command_entity_path(self, entity_id: str, api: Any) -> object:
         paths = self._scene_command_paths
         if paths is None:
@@ -3666,6 +3815,122 @@ def _api() -> Any:
     return import_module("unirobosim.api")
 
 
+def _transform_visualization_primitive(
+    primitive: VisualizationPrimitive,
+    world_T_frame: object,
+    api: Any,
+    world_frame_id: str,
+) -> VisualizationPrimitive:
+    position = tuple(float(value) for value in cast(Any, world_T_frame).position_m)
+    orientation = tuple(float(value) for value in cast(Any, world_T_frame).orientation_xyzw)
+    source_frame_id = str(primitive.metadata.get("fastsim.frame_id", "world"))
+    values = primitive.geometry_m.values
+    transformed: tuple[float, ...]
+    if primitive.kind in {
+        VisualizationPrimitiveKind.POINT_SET,
+        VisualizationPrimitiveKind.TEXT,
+        VisualizationPrimitiveKind.TRAJECTORY,
+        VisualizationPrimitiveKind.LINE_LIST,
+    }:
+        transformed = tuple(
+            coordinate
+            for offset in range(0, len(values), 3)
+            for coordinate in _transform_point(
+                position,
+                orientation,
+                cast(tuple[float, float, float], values[offset : offset + 3]),
+            )
+        )
+    elif primitive.kind is VisualizationPrimitiveKind.COORDINATE_AXES:
+        rows: list[float] = []
+        for offset in range(0, len(values), 7):
+            rows.extend(
+                _transform_point(
+                    position,
+                    orientation,
+                    cast(tuple[float, float, float], values[offset : offset + 3]),
+                )
+            )
+            rows.extend(
+                _quaternion_multiply(
+                    orientation,
+                    cast(tuple[float, float, float, float], values[offset + 3 : offset + 7]),
+                )
+            )
+        transformed = tuple(rows)
+    elif primitive.kind is VisualizationPrimitiveKind.BOUNDING_BOX:
+        rows = []
+        for offset in range(0, len(values), 10):
+            rows.extend(
+                _transform_point(
+                    position,
+                    orientation,
+                    cast(tuple[float, float, float], values[offset : offset + 3]),
+                )
+            )
+            rows.extend(float(value) for value in values[offset + 3 : offset + 6])
+            rows.extend(
+                _quaternion_multiply(
+                    orientation,
+                    cast(tuple[float, float, float, float], values[offset + 6 : offset + 10]),
+                )
+            )
+        transformed = tuple(rows)
+    else:  # pragma: no cover - the public enum is closed and validated upstream
+        raise _runtime_error("visualization.publish", "unirobosim", "visualization primitive kind is unknown")
+    metadata = primitive.metadata.to_dict()
+    metadata["fastsim.source_frame_id"] = source_frame_id
+    metadata["fastsim.frame_id"] = world_frame_id
+    return replace(
+        primitive,
+        geometry_m=ArrayValue(primitive.geometry_m.shape, transformed, dtype=primitive.geometry_m.dtype),
+        metadata=FrozenMap(metadata),
+    )
+
+
+def _transform_point(
+    translation: tuple[float, ...],
+    orientation: tuple[float, ...],
+    point: tuple[float, float, float],
+) -> tuple[float, float, float]:
+    rotated = _rotate_vector(orientation, point)
+    return cast(tuple[float, float, float], tuple(rotated[index] + translation[index] for index in range(3)))
+
+
+def _rotate_vector(
+    orientation: tuple[float, ...],
+    vector: tuple[float, float, float],
+) -> tuple[float, float, float]:
+    qx, qy, qz, qw = orientation
+    vx, vy, vz = vector
+    tx = 2.0 * (qy * vz - qz * vy)
+    ty = 2.0 * (qz * vx - qx * vz)
+    tz = 2.0 * (qx * vy - qy * vx)
+    return (
+        vx + qw * tx + qy * tz - qz * ty,
+        vy + qw * ty + qz * tx - qx * tz,
+        vz + qw * tz + qx * ty - qy * tx,
+    )
+
+
+def _quaternion_multiply(
+    left: tuple[float, ...],
+    right: tuple[float, float, float, float],
+) -> tuple[float, float, float, float]:
+    lx, ly, lz, lw = left
+    rx, ry, rz, rw = right
+    value = (
+        lw * rx + lx * rw + ly * rz - lz * ry,
+        lw * ry - lx * rz + ly * rw + lz * rx,
+        lw * rz + lx * ry - ly * rx + lz * rw,
+        lw * rw - lx * rx - ly * ry - lz * rz,
+    )
+    norm = math.sqrt(sum(item * item for item in value))
+    if norm <= 0.0 or not math.isfinite(norm):
+        raise _runtime_error("visualization.publish", "unirobosim", "visualization orientation is invalid")
+    return cast(tuple[float, float, float, float], tuple(item / norm for item in value))
+
+
 def _planning_resource_fault(error: BaseException) -> _PlanningResourceFault:
     """Detach an upstream resource error into one bounded stable category."""
 
@@ -3840,7 +4105,22 @@ def _invoke(stage: str, alias: str, function: Callable[[], Any]) -> Any:
     except RuntimeInvariantError:
         raise
     except BaseException as error:
-        raise _runtime_error(stage, alias, f"{stage} failed") from error
+        raise _runtime_error(stage, alias, f"{stage} failed: {_exception_detail(error)}") from error
+
+
+def _exception_detail(error: BaseException) -> str:
+    """Keep backend diagnostics actionable without leaking tracebacks or unbounded text."""
+
+    parts: list[str] = []
+    current: BaseException | None = error
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen and len(parts) < 4:
+        seen.add(id(current))
+        message = str(current).replace("\x00", " ").replace("\r", " ").replace("\n", " ").strip()
+        parts.append(f"{type(current).__name__}: {message or 'no detail'}")
+        cause = current.__cause__
+        current = cause if isinstance(cause, BaseException) else None
+    return " <- ".join(parts)[:2048]
 
 
 def _invoke_provider_factory(alias: str, factory: Callable[..., Any], *, launch_profile: str) -> Any:

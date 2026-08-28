@@ -2,6 +2,20 @@
 
 [English](CHANGELOG.md) | 简体中文
 
+## 0.1.0a19
+
+- 新增可选的 `fastsim.visualization@1` 服务和 Application 直接调用接口，支持在
+  仿真器原生视图中绘制点、线、坐标系、路径、标签、包围盒，并发布指标与事件；
+  图层显隐、有界生命周期、更新、清除、Reset 和 Generation 隔离均属于公共契约。
+- 通过 UniRoboSim 桥接可移植可视化 API，不向插件暴露仿真器句柄。Mission、模型、
+  遥操作、MCP 与用户插件可以在 Isaac Lab、MuJoCo 和 PyBullet 上发布相同图元。
+- 新增公共可视化快照以及 Server/MCP 路由，浏览器工作台和 Agent 可检查、编辑、
+  截图与清除同一份实时调试状态。
+- 保持按需付费：未选择可视化插件或未请求服务时，不安装查询、订阅、回调、轮询或
+  几何采集；规划几何依旧需要单独显式开启。
+- 增加可见模式 Isaac Lab 验收案例，覆盖原生叠加层、规划几何、图层控制、指标、
+  事件、多相机、生命周期操作、交互调试、MCP 工作流与可视化预算。
+
 ## 0.1.0a18
 
 - 将程序化表面网格柔性体 Lower 到 UniRoboSim，并通过 Runtime 与 Application API

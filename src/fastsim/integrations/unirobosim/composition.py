@@ -37,6 +37,7 @@ from fastsim.runtime import (
 from ._fluid_emitter import _FluidEmitterRoot
 from ._scene_command import _SceneCommandRoot
 from ._simulation_query import _SimulationQueryRoot
+from ._visualization import _VisualizationRoot
 from .adapter import _UniRoboSimAdapter
 from .discovery import ProviderEntryPointSource
 from .projection import UniRoboSimProjection, observation_providers, project_execution_plan
@@ -57,11 +58,13 @@ class UniRoboSimRuntimeBundle:
         "__recording_capture",
         "__scene_command_root",
         "__simulation_root",
+        "__visualization_root",
         "control",
         "fluid_emitters",
         "runtime",
         "scene_command",
         "simulation",
+        "visualization",
     )
 
     def __init__(
@@ -76,6 +79,7 @@ class UniRoboSimRuntimeBundle:
         planning_raw: object | None,
         scene_command_root: _SceneCommandRoot,
         simulation_root: _SimulationQueryRoot,
+        visualization_root: _VisualizationRoot,
         recording_capture: RecordingCaptureContext | None,
     ) -> None:
         self.__kernel = runtime
@@ -87,9 +91,11 @@ class UniRoboSimRuntimeBundle:
         self.__planning_raw = planning_raw
         self.__scene_command_root = scene_command_root
         self.__simulation_root = simulation_root
+        self.__visualization_root = visualization_root
         self.__recording_capture = recording_capture
         self.simulation: SimulationQueryService = simulation_root.service
         self.scene_command = scene_command_root.service
+        self.visualization = visualization_root.service
         self.fluid_emitters = fluid_emitter_root.service if projection.fluids else None
         self.__projection_evidence = _portable_projection_evidence(projection)
         self.__close_lock = threading.Lock()
@@ -141,6 +147,9 @@ class UniRoboSimRuntimeBundle:
             scene_command_root = getattr(self, "_UniRoboSimRuntimeBundle__scene_command_root", None)
             if scene_command_root is not None:
                 scene_command_root._close()
+            visualization_root = getattr(self, "_UniRoboSimRuntimeBundle__visualization_root", None)
+            if visualization_root is not None:
+                visualization_root._close()
             try:
                 self.runtime.close(timeout=timeout)
             except BaseException as error:
@@ -293,6 +302,7 @@ def _compose_unirobosim_runtime(
         run_id=run_id,
         mark_scene_mutated=(None if planning_raw is None else cast(Any, planning_raw)._mark_scene_mutated),
     )
+    visualization_root = _VisualizationRoot(run_id)
     recording_observation_demand = (
         _recording_observation_demand(plan)
         if recording_capture is not None and recording_capture.is_selected(RecordingSource.OBSERVATION)
@@ -323,6 +333,7 @@ def _compose_unirobosim_runtime(
         cast(Any, planning_raw)._bind_authority_reads(runtime.submit_authority_read, lambda: runtime.snapshot)
     simulation_root._bind_authority_reads(runtime.submit_authority_read, lambda: runtime.snapshot)
     scene_command_root._bind_authority(runtime.submit_authority, lambda: runtime.snapshot)
+    visualization_root._bind_authority(runtime.submit_authority, lambda: runtime.snapshot)
     executor.bind_authority_submitter(runtime.submit_authority)
     for provider in observation_providers(projection):
         runtime.observations.register(provider)
@@ -336,6 +347,7 @@ def _compose_unirobosim_runtime(
         planning_raw=planning_raw,
         scene_command_root=scene_command_root,
         simulation_root=simulation_root,
+        visualization_root=visualization_root,
         recording_capture=recording_capture,
     )
 

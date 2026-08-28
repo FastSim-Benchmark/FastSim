@@ -43,6 +43,17 @@ from fastsim.api.simulation import (
     SimulationQueryErrorCode,
 )
 from fastsim.api.snapshots import ApplicationSnapshot
+from fastsim.api.visualization import (
+    VisualizationClearResult,
+    VisualizationError,
+    VisualizationErrorCode,
+    VisualizationEventRecord,
+    VisualizationMetricRecord,
+    VisualizationPrimitive,
+    VisualizationPublishResult,
+    VisualizationSeverity,
+    VisualizationSnapshot,
+)
 from fastsim.application.camera_stream import (
     _CameraRgbRegistration,
     _CameraRgbStreamEnd,
@@ -242,6 +253,20 @@ class _PublicSceneCommandFailure:
 class _PublicSceneCommandOutcome:
     value: SceneCommandResult | None = None
     failure: _PublicSceneCommandFailure | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _PublicVisualizationFailure:
+    code: VisualizationErrorCode
+    message: str
+    run_id: str | None
+    generation: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class _PublicVisualizationOutcome:
+    value: object | None = None
+    failure: _PublicVisualizationFailure | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -912,6 +937,110 @@ class ApplicationSceneClient(_ApplicationReadClient):
         return cast(SceneCommandResult, await self._application._invoke_scene_command(invoke()))
 
 
+class ApplicationVisualizationClient:
+    """Asynchronous application facade for native and portable debug overlays."""
+
+    __slots__ = ("_application",)
+
+    def __init__(self, application: FastSimApplication) -> None:
+        self._application = application
+
+    async def publish(
+        self,
+        primitives: Sequence[VisualizationPrimitive],
+        *,
+        event_id: str | None = None,
+        generation: int | None = None,
+        timeout: float | None = None,
+    ) -> VisualizationPublishResult:
+        await self._application._ensure_prepared()
+        effective_timeout = self._application._effective_timeout(timeout)
+
+        async def invoke() -> VisualizationPublishResult:
+            service = await self._application._root_required().visualization_async()
+            return service.publish(
+                tuple(primitives),
+                event_id=event_id,
+                expected_generation=generation,
+                deadline_s=effective_timeout,
+            )
+
+        return cast(VisualizationPublishResult, await self._application._invoke_visualization(invoke()))
+
+    async def clear(
+        self,
+        *,
+        layer: str | None = None,
+        group: str | None = None,
+        primitive_id: str | None = None,
+        generation: int | None = None,
+        timeout: float | None = None,
+    ) -> VisualizationClearResult:
+        await self._application._ensure_prepared()
+        effective_timeout = self._application._effective_timeout(timeout)
+
+        async def invoke() -> VisualizationClearResult:
+            service = await self._application._root_required().visualization_async()
+            return service.clear(
+                layer=layer,
+                group=group,
+                primitive_id=primitive_id,
+                expected_generation=generation,
+                deadline_s=effective_timeout,
+            )
+
+        return cast(VisualizationClearResult, await self._application._invoke_visualization(invoke()))
+
+    async def metric(
+        self,
+        series_id: str,
+        value: float | Mapping[str, float],
+        *,
+        unit: str = "1",
+        units: Mapping[str, str] | None = None,
+        metadata: Mapping[str, object] | None = None,
+    ) -> VisualizationMetricRecord:
+        await self._application._ensure_prepared()
+
+        async def invoke() -> VisualizationMetricRecord:
+            service = await self._application._root_required().visualization_async()
+            return service.metric(series_id, value, unit=unit, units=units, metadata=metadata)
+
+        return cast(VisualizationMetricRecord, await self._application._invoke_visualization(invoke()))
+
+    async def event(
+        self,
+        event_id: str,
+        message: str,
+        *,
+        category: str = "application",
+        severity: VisualizationSeverity | str = VisualizationSeverity.INFO,
+        metadata: Mapping[str, object] | None = None,
+    ) -> VisualizationEventRecord:
+        await self._application._ensure_prepared()
+
+        async def invoke() -> VisualizationEventRecord:
+            service = await self._application._root_required().visualization_async()
+            return service.event(
+                event_id,
+                message,
+                category=category,
+                severity=severity,
+                metadata=metadata,
+            )
+
+        return cast(VisualizationEventRecord, await self._application._invoke_visualization(invoke()))
+
+    async def snapshot(self) -> VisualizationSnapshot:
+        await self._application._ensure_prepared()
+
+        async def invoke() -> VisualizationSnapshot:
+            service = await self._application._root_required().visualization_async()
+            return service.snapshot()
+
+        return cast(VisualizationSnapshot, await self._application._invoke_visualization(invoke()))
+
+
 class ApplicationFrameClient(_ApplicationReadClient):
     def __init__(self, application: FastSimApplication) -> None:
         super().__init__(application, "frames")
@@ -1364,6 +1493,7 @@ class FastSimApplication:
         "_root",
         "_scene",
         "_snapshot_cache",
+        "_visualization",
     )
 
     def __init__(
@@ -1411,6 +1541,7 @@ class FastSimApplication:
         self._frames = ApplicationFrameClient(self)
         self._geometry = ApplicationGeometryClient(self)
         self._kinematics = ApplicationKinematicsClient(self)
+        self._visualization = ApplicationVisualizationClient(self)
 
     @property
     def run_id(self) -> str:
@@ -1445,6 +1576,12 @@ class FastSimApplication:
         """Access the lazy solve-only kinematics service."""
 
         return self._kinematics
+
+    @property
+    def visualization(self) -> ApplicationVisualizationClient:
+        """Access portable debug drawing without a backend SDK."""
+
+        return self._visualization
 
     @property
     def scenario(self) -> ApplicationScenarioView:
@@ -2088,6 +2225,37 @@ class FastSimApplication:
             generation=failure.generation,
         ) from None
 
+    async def _invoke_visualization(self, coroutine) -> object:
+        """Detach typed visualization failures from the owner event loop."""
+
+        if self._loop is None:
+            coroutine.close()
+            raise RuntimeError("FastSimApplication is not open")
+
+        async def capture() -> _PublicVisualizationOutcome:
+            try:
+                return _PublicVisualizationOutcome(value=await coroutine)
+            except VisualizationError as error:
+                return _PublicVisualizationOutcome(
+                    failure=_PublicVisualizationFailure(
+                        error.code,
+                        error.message,
+                        error.run_id,
+                        error.generation,
+                    )
+                )
+
+        outcome = cast(_PublicVisualizationOutcome, await self._invoke(capture()))
+        if outcome.failure is None:
+            return outcome.value
+        failure = outcome.failure
+        raise VisualizationError(
+            failure.code,
+            failure.message,
+            run_id=failure.run_id,
+            generation=failure.generation,
+        ) from None
+
     async def _invoke_kinematics(self, coroutine) -> object:
         """Detach stable solve failures from the private owner loop."""
 
@@ -2593,6 +2761,7 @@ __all__ = (
     "ApplicationScenarioView",
     "ApplicationSceneClient",
     "ApplicationStateSnapshot",
+    "ApplicationVisualizationClient",
     "CameraRgbSubscription",
     "FastSimApplication",
     "application",

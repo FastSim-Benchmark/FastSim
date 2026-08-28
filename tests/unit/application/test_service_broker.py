@@ -35,6 +35,10 @@ from fastsim.api import (
     ScopedObservationChannelSubscription,
     ScopedObservationService,
     ScopedObservationSubscription,
+    VisualizationClearResult,
+    VisualizationPublishResult,
+    VisualizationService,
+    points,
 )
 from fastsim.api.services import ScopedControlTargetService
 from fastsim.application.output import RunOutputManager
@@ -487,6 +491,28 @@ def test_plugin_scene_command_grant_exposes_attach_and_detach() -> None:
     )
     detached = scene.detach("objects.cup", "held-cup")
     assert attached.attachment_id == detached.attachment_id == "held-cup"
+
+
+def test_plugin_visualization_grant_is_explicit_and_revocable() -> None:
+    plugin = _plugin("plugin://example/visualizer", role="interface", services=["visualization"])
+    plan = _plan({"visualizer": plugin})
+
+    def publish(primitives, event_id, expected_generation, deadline):
+        del event_id, expected_generation, deadline
+        return VisualizationPublishResult("run-1", 1, 0, 0.0, len(primitives), 0, len(primitives))
+
+    def clear(layer, group, primitive_id, expected_generation, deadline):
+        del layer, group, primitive_id, expected_generation, deadline
+        return VisualizationClearResult("run-1", 1, 0, 0.0, 1)
+
+    broker, _kernel, _executor = _broker(plan, visualization=VisualizationService(publish, clear))
+    services = broker.grant(PluginBinding.from_plan(plan, "visualizer"))
+    visualization = services.require("visualization")
+    result = visualization.publish((points("origin", ((0.0, 0.0, 0.0),)),))
+    assert result.accepted_count == 1
+    asyncio.run(broker.revoke("visualizer"))
+    with pytest.raises(PluginServiceRevokedError):
+        visualization.clear()
 
 
 def test_application_applied_frame_grant_is_lazy_filtered_bounded_and_revoked(monkeypatch) -> None:

@@ -2,6 +2,24 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a19
+
+- Add the optional `fastsim.visualization@1` service and direct Application
+  visualization client for simulator-native points, lines, frames, paths, labels,
+  boxes, metrics, and events. Layer visibility, bounded lifetimes, upsert, clear,
+  reset, and generation fences are part of the public contract.
+- Bridge the portable API to UniRoboSim without exposing simulator handles. Mission,
+  model, teleoperation, MCP, and user plugins can publish the same primitives on
+  Isaac Lab, MuJoCo, and PyBullet when the selected provider accepts them.
+- Add public visualization snapshots and Server/MCP routes so browser workstations
+  and Agents can inspect, edit, capture, and clear the same live debug state.
+- Keep the feature pay-for-play: no service lookup, subscription, callback, polling,
+  or geometry capture is installed unless a selected plugin or application requests
+  visualization. Planning geometry remains a separate opt-in read.
+- Add a visible Isaac Lab acceptance demo covering native overlays, planning
+  geometry, layer control, metrics, events, cameras, lifecycle operation, interactive
+  debugging, MCP workflows, and visualization budgets.
+
 ## 0.1.0a18
 
 - Lower procedural surface-grid deformables into UniRoboSim, expose immutable

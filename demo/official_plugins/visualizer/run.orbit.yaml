@@ -1,0 +1,39 @@
+schema: fastsim/2
+name: visualizer-planning-geometry-orbit
+backend: isaaclab
+
+runtime:
+  launch_profile: visible
+  physics_hz: 60
+  control_hz: 60
+  seed: 20260829
+
+scenario:
+  scene:
+    robots:
+      arm:
+        use: robot://fastsim/demo-two-joint-arm
+        pose:
+          xyz_m: [0.0, 0.0, 0.0]
+          quat_xyzw: [0.0, 0.0, 0.0, 1.0]
+        initial_state:
+          joints:
+            joint_1: -1.1
+            joint_2: 0.0
+    objects:
+      red_cube:
+        use: object://fastsim/demo-cube
+        pose:
+          xyz_m: [0.55, 0.20, 0.125]
+          quat_xyzw: [0.0, 0.0, 0.0, 1.0]
+    sensors:
+      orbit:
+        use: sensor://fastsim/demo-rgb-camera
+        mount: arm.links.link_1
+        pose:
+          xyz_m: [1.25, 0.0, 0.52]
+          quat_xyzw: [0.3923994, 0.3923994, 0.5882370, 0.5882370]
+        params:
+          width_px: 1280
+          height_px: 720
+          modalities: [rgb]

@@ -1,0 +1,53 @@
+schema: fastsim/2
+name: visualizer-budget-acceptance
+backend: isaaclab
+
+runtime:
+  launch_profile: visible
+  physics_hz: 60
+  control_hz: 30
+  seed: 20260829
+
+scenario:
+  scene:
+    robots:
+      arm:
+        use: robot://fastsim/demo-two-joint-arm
+        pose:
+          xyz_m: [0.0, 0.0, 0.0]
+          quat_xyzw: [0.0, 0.0, 0.0, 1.0]
+        initial_state:
+          joints:
+            joint_1: 0.0
+            joint_2: 0.0
+    objects:
+      red_cube:
+        use: object://fastsim/demo-cube
+        pose:
+          xyz_m: [0.55, 0.20, 0.125]
+          quat_xyzw: [0.0, 0.0, 0.0, 1.0]
+
+plugins:
+  visualizer:
+    use: plugin://fastsim/visualizer
+    config:
+      enabled: true
+      native:
+        enabled: true
+        planning_geometry: true
+        geometry_update_hz: 2.0
+        max_geometry_items: 2
+        geometry_color_rgba: [0.12, 0.72, 1.0, 0.35]
+      telemetry:
+        enabled: true
+        sample_hz: 10.0
+        history_seconds: 10.0
+        max_series: 8
+      web:
+        enabled: true
+        host: 127.0.0.1
+        port: 8031
+        update_hz: 10.0
+        cameras: {}
+        camera_mode: explicit
+        jpeg_quality: 88

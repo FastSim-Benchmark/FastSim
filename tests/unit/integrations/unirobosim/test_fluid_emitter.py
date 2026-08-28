@@ -8,10 +8,10 @@ from tests.unit.integrations.unirobosim.test_unirobosim_composition import _bund
 from tests.unit.integrations.unirobosim.test_unirobosim_projection import _multi_entity_plan
 
 from fastsim.integrations.unirobosim._fluid_emitter import (
-    _Emitter,
-    _OutletState,
     _batch_values,
+    _Emitter,
     _outlet_state,
+    _OutletState,
 )
 from fastsim.runtime import (
     FluidAttachment,

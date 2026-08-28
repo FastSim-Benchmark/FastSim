@@ -15,6 +15,17 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Any, Protocol, cast
 
+from fastsim._visualization_contract import (
+    VISUALIZATION_SERVICE_ID,
+    VISUALIZATION_SERVICE_KEY,
+    VisualizationClearResult,
+    VisualizationEventRecord,
+    VisualizationMetricRecord,
+    VisualizationPrimitive,
+    VisualizationPublishResult,
+    VisualizationService,
+    VisualizationSnapshot,
+)
 from fastsim.api.artifacts import ARTIFACT_READ_SERVICE_ID
 from fastsim.api.authority import ApplicationAuthority, normalize_application_authority
 from fastsim.api.output import RUN_OUTPUT_SERVICE_ID, RUN_OUTPUT_SERVICE_KEY
@@ -276,6 +287,44 @@ class _SceneCommandGrant:
     def cancel_drag(self, entity_id: str, drag_id: str, **kwargs: Any) -> SceneCommandResult:
         self._token.require_active(self.service_id)
         return self._root.cancel_drag(entity_id, drag_id, **kwargs)
+
+    async def _revoke(self, deadline: float) -> None:
+        return None
+
+
+class _VisualizationGrant:
+    """Revocable plugin view of Runtime's portable visualization service."""
+
+    __slots__ = ("_root", "_token")
+    service_id = VISUALIZATION_SERVICE_ID
+
+    def __init__(self, root: VisualizationService, token: _RevocationToken) -> None:
+        self._root = root
+        self._token = token
+
+    def publish(
+        self,
+        primitives: tuple[VisualizationPrimitive, ...],
+        **kwargs: Any,
+    ) -> VisualizationPublishResult:
+        self._token.require_active(self.service_id)
+        return self._root.publish(primitives, **kwargs)
+
+    def clear(self, **kwargs: Any) -> VisualizationClearResult:
+        self._token.require_active(self.service_id)
+        return self._root.clear(**kwargs)
+
+    def metric(self, series_id: str, value: object, **kwargs: Any) -> VisualizationMetricRecord:
+        self._token.require_active(self.service_id)
+        return self._root.metric(series_id, value, **kwargs)
+
+    def event(self, event_id: str, message: str, **kwargs: Any) -> VisualizationEventRecord:
+        self._token.require_active(self.service_id)
+        return self._root.event(event_id, message, **kwargs)
+
+    def snapshot(self) -> VisualizationSnapshot:
+        self._token.require_active(self.service_id)
+        return self._root.snapshot()
 
     async def _revoke(self, deadline: float) -> None:
         return None
@@ -1341,6 +1390,7 @@ class ServiceBroker:
         "_runtime",
         "_scene_command",
         "_terminal_coordinator",
+        "_visualization",
     )
 
     def __init__(
@@ -1358,6 +1408,7 @@ class ServiceBroker:
         application_state: Callable[[], str] | None = None,
         fluid_emitters: FluidEmitterService | None = None,
         scene_command: SceneCommandService | None = None,
+        visualization: VisualizationService | None = None,
         event_history_capacity: int = 1024,
         revoke_timeout_seconds: float = 5.0,
     ) -> None:
@@ -1387,6 +1438,8 @@ class ServiceBroker:
             raise TypeError("fluid_emitters must be an exact FluidEmitterService or None")
         if scene_command is not None and type(scene_command) is not SceneCommandService:
             raise TypeError("scene_command must be an exact SceneCommandService or None")
+        if visualization is not None and type(visualization) is not VisualizationService:
+            raise TypeError("visualization must be an exact VisualizationService or None")
         revoke_timeout = _positive_seconds(revoke_timeout_seconds, "revoke_timeout_seconds")
         run_id = runtime.snapshot.run_id
         if control.run_id != run_id:
@@ -1415,6 +1468,7 @@ class ServiceBroker:
         self._control = control
         self._fluid_emitters = fluid_emitters
         self._scene_command = scene_command
+        self._visualization = visualization
         self._policy_factory = ControlPolicyFactory(plan)
         self._revoke_timeout_seconds = revoke_timeout
         self._run_info = RunInfoSnapshot(
@@ -1508,6 +1562,7 @@ class ServiceBroker:
                 requires_scenario_inputs=any(mode == "required" for mode in scenario_inputs.values()),
                 has_fluid_emitters=self._fluid_emitters is not None,
                 has_scene_command=self._scene_command is not None,
+                has_visualization=self._visualization is not None,
             )
 
             token = _RevocationToken(binding.instance)
@@ -1537,6 +1592,18 @@ class ServiceBroker:
                 scene_command_grant = _SceneCommandGrant(root, token)
                 catalog[SCENE_COMMAND_SERVICE_KEY] = scene_command_grant
                 resources.append(scene_command_grant)
+
+            if VISUALIZATION_SERVICE_KEY in requested:
+                root = self._visualization
+                if root is None:
+                    raise PluginServiceAccessError(
+                        service_id=VISUALIZATION_SERVICE_ID,
+                        instance=binding.instance,
+                        reason="the active Runtime has no visualization service",
+                    ) from None
+                visualization_grant = _VisualizationGrant(root, token)
+                catalog[VISUALIZATION_SERVICE_KEY] = visualization_grant
+                resources.append(visualization_grant)
 
             if SCENARIO_READ_SERVICE_KEY in requested:
                 scenario_grant = _scenario_read_grant(
@@ -2430,6 +2497,7 @@ def _validate_requested_services(
     requires_scenario_inputs: bool,
     has_fluid_emitters: bool,
     has_scene_command: bool,
+    has_visualization: bool,
 ) -> None:
     unknown = sorted(set(requested) - _SUPPORTED_EXPLICIT_SERVICES)
     if unknown:
@@ -2449,6 +2517,12 @@ def _validate_requested_services(
             service_id=SCENE_COMMAND_SERVICE_ID,
             instance=instance,
             reason="scene.command requires an active Runtime scene command service",
+        ) from None
+    if VISUALIZATION_SERVICE_KEY in requested and not has_visualization:
+        raise PluginServiceAccessError(
+            service_id=VISUALIZATION_SERVICE_ID,
+            instance=instance,
+            reason="visualization requires an active Runtime visualization service",
         ) from None
     restricted_record_services = {CONTROL_AUDIT_SERVICE_KEY, EVENT_SUBSCRIBE_SERVICE_KEY}
     disallowed = (

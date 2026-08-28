@@ -100,6 +100,7 @@ def test_config_public_service_catalog_is_the_exact_v2_product_target() -> None:
             "scene.geometry",
             "scene.command",
             "scene.query",
+            "visualization",
         }
     )
     assert expected == PLUGIN_PUBLIC_SERVICE_KEYS

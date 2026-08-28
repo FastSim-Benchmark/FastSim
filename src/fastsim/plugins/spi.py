@@ -10,6 +10,7 @@ from types import MappingProxyType
 from typing import Protocol, runtime_checkable
 
 import fastsim.plan.immutable as _portable
+from fastsim._visualization_contract import VISUALIZATION_SERVICE_ID, VISUALIZATION_SERVICE_KEY
 from fastsim.api.frames import FRAME_QUERY_SERVICE_ID, FRAME_QUERY_SERVICE_KEY
 from fastsim.api.geometry import SCENE_GEOMETRY_SERVICE_ID, SCENE_GEOMETRY_SERVICE_KEY
 from fastsim.api.planning import (
@@ -59,6 +60,7 @@ _PUBLIC_SERVICE_IDS = {
     SCENE_GEOMETRY_SERVICE_KEY: SCENE_GEOMETRY_SERVICE_ID,
     SCENE_COMMAND_SERVICE_KEY: SCENE_COMMAND_SERVICE_ID,
     SCENE_QUERY_SERVICE_KEY: SCENE_QUERY_SERVICE_ID,
+    VISUALIZATION_SERVICE_KEY: VISUALIZATION_SERVICE_ID,
     "scenario.read": "fastsim.scenario.read@1",
     **RECORD_SERVICE_IDS,
 }

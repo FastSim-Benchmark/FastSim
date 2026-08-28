@@ -237,6 +237,36 @@ def _with_three_resources(plan: ExecutionPlan, entity_id: str, tmp_path: Path) -
     return _with_component_resources(plan, entity_id, _three_resources(plan, entity_id, tmp_path))
 
 
+def _with_kinematics_resource(
+    plan: ExecutionPlan,
+    entity_id: str,
+    tmp_path: Path,
+    *,
+    simulation_depends_on_kinematics: bool = False,
+) -> ExecutionPlan:
+    simulation = _component_for_entity(plan, entity_id).resources[0]
+    if simulation_depends_on_kinematics:
+        simulation = replace(simulation, dependencies=("kinematics",))
+    kinematics_path = (tmp_path / "kinematics.urdf").resolve()
+    kinematics_content = b"<robot name='planning-only'/>"
+    kinematics_path.write_bytes(kinematics_content)
+    kinematics = ResourceRecord(
+        name="kinematics",
+        role="kinematics",
+        format="model/vnd.urdf+xml",
+        requested_uri=str(kinematics_path),
+        resolved_uri=kinematics_path.as_uri(),
+        local_path=str(kinematics_path),
+        sha256=hashlib.sha256(kinematics_content).hexdigest(),
+        cache_hit=True,
+    )
+    return _with_component_resources(
+        plan,
+        entity_id,
+        tuple(sorted((kinematics, simulation), key=lambda item: item.name)),
+    )
+
+
 def _with_runtime(plan: ExecutionPlan, **updates: object) -> ExecutionPlan:
     runtime = thaw(plan.runtime)
     runtime.update(updates)
@@ -1414,6 +1444,30 @@ def test_thirteen_axis_virtual_base_robot_and_multi_resources_preserve_per_axis_
         "robots.franka/visual_collision",
     )
     assert len(projection.build_input.sources) == 3
+
+
+def test_planning_only_kinematics_resource_is_not_sent_to_physical_builder(plan_factory, tmp_path: Path) -> None:
+    plan = _with_kinematics_resource(plan_factory(scale=(1.1, 1.1, 1.1)), "robots.franka", tmp_path)
+
+    projection = project_execution_plan(plan)
+    robot = projection.articulation("robots.franka")
+
+    assert tuple(resource.name for resource in robot.resources) == ("kinematics", "model")
+    assert projection.build_input is not None
+    assert tuple(entry.resource_id for entry in projection.build_input.manifest.entries) == ("robots.franka/model",)
+    assert tuple(source.resource_id for source in projection.build_input.sources) == ("robots.franka/model",)
+
+
+def test_physical_resource_cannot_depend_on_excluded_kinematics_resource(plan_factory, tmp_path: Path) -> None:
+    plan = _with_kinematics_resource(
+        plan_factory(scale=(1.1, 1.1, 1.1)),
+        "robots.franka",
+        tmp_path,
+        simulation_depends_on_kinematics=True,
+    )
+
+    with pytest.raises(RuntimeInvariantError, match=r"depends on non-physical resource.*kinematics"):
+        project_execution_plan(plan)
 
 
 def test_embedded_base_manifest_projects_into_only_its_exact_control_group(plan_factory) -> None:

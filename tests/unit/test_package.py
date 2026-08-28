@@ -6,7 +6,7 @@ import fastsim
 
 
 def test_public_version_and_typing_marker() -> None:
-    assert fastsim.__version__ == "0.1.0a18"
+    assert fastsim.__version__ == "0.1.0a19"
     assert files("fastsim").joinpath("py.typed").is_file()
 
 
