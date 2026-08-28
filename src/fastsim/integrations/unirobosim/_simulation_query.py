@@ -9,6 +9,7 @@ from typing import Any, ClassVar, NoReturn, cast
 
 from fastsim.runtime import (
     CameraRgbFrame,
+    DeformableSnapshot,
     ParticleFluidSnapshot,
     RuntimeBackend,
     RuntimeSnapshot,
@@ -39,6 +40,7 @@ class _SimulationQueryRoot:
     __slots__ = (
         "__camera_ids",
         "__closed",
+        "__deformable_ids",
         "__fluid_ids",
         "__lock",
         "__run_id",
@@ -54,6 +56,7 @@ class _SimulationQueryRoot:
             raise TypeError("simulation query root requires UniRoboSimProjection")
         self.__run_id = run_id
         self.__camera_ids = frozenset(camera.entity_id for camera in projection.cameras if "rgb" in camera.modalities)
+        self.__deformable_ids = frozenset(deformable.entity_id for deformable in projection.deformables)
         self.__fluid_ids = frozenset(fluid.entity_id for fluid in projection.fluids)
         self.__submit_read: Callable[[object], object] | None = None
         self.__runtime_snapshot: Callable[[], RuntimeSnapshot] | None = None
@@ -62,6 +65,7 @@ class _SimulationQueryRoot:
         self.service = SimulationQueryService(
             camera_rgb=self._camera_rgb,
             particle_fluid=self._particle_fluid,
+            deformable=self._deformable,
         )
 
     def _bind_authority_reads(
@@ -112,6 +116,23 @@ class _SimulationQueryRoot:
             timeout=timeout,
         )
         if type(value) is not ParticleFluidSnapshot:
+            self._raise(SimulationQueryErrorCode.INTEGRITY, _QUERY_FAILURE, entity_id, snapshot.generation)
+        return value
+
+    def _deformable(self, entity_id: str, timeout: float | None) -> DeformableSnapshot:
+        if entity_id not in self.__deformable_ids:
+            self._raise(
+                SimulationQueryErrorCode.NOT_FOUND,
+                "deformable entity is not present in the active Plan",
+                entity_id,
+            )
+        snapshot = self._current_snapshot(entity_id)
+        value = self._authority_call(
+            _DeformableRequest(entity_id=entity_id, generation=snapshot.generation),
+            entity_id=entity_id,
+            timeout=timeout,
+        )
+        if type(value) is not DeformableSnapshot:
             self._raise(SimulationQueryErrorCode.INTEGRITY, _QUERY_FAILURE, entity_id, snapshot.generation)
         return value
 
@@ -220,6 +241,22 @@ class _ParticleFluidRequest:
             _raise_read_failure("stale_generation", "simulation query generation is stale")
         try:
             return adapter._simulation_particle_fluid(self.entity_id, context)
+        except _SimulationQueryFault as error:
+            _raise_adapter_failure(error)
+
+
+@dataclass(frozen=True, slots=True)
+class _DeformableRequest:
+    operation: ClassVar[str] = "simulation.deformable"
+    entity_id: str
+    generation: int
+
+    def execute(self, backend: RuntimeBackend, context: RuntimeSnapshot) -> DeformableSnapshot:
+        adapter = _authority_adapter(backend)
+        if context.generation != self.generation:
+            _raise_read_failure("stale_generation", "simulation query generation is stale")
+        try:
+            return adapter._simulation_deformable(self.entity_id, context)
         except _SimulationQueryFault as error:
             _raise_adapter_failure(error)
 

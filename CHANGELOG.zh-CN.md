@@ -4,6 +4,13 @@
 
 ## 0.1.0a18
 
+- 将程序化表面网格柔性体 Lower 到 UniRoboSim，并通过 Runtime 与 Application API
+  提供不可变、按需的节点位置/速度快照；柔性节点不会进入刚体规划几何。
+- 保持按需付费：调用方未请求时不会复制柔性体状态；不支持的体积形式和后端混合软物质
+  限制会明确 Fail Closed。
+- 新增 `ChunkTicket.wait_for_applied_frames(...)` 及其异步版本。达到指定帧数或进入任意
+  终态都会唤醒等待者，不会改变执行状态；只有真实等待者存在时才发送通知，当前 Model Host
+  因而不再需要以 1 ms 周期轮询 receding-horizon 进度。
 - 新增可选、只求解不执行的 `fastsim.kinematics.solve@1` Application 服务与初学者
   `simulation.kinematics.solve(...)` API。它会原子取得当前有序关节状态，在 Owner
   Loop 外运行显式选择的 Provider，并且绝不发送控制命令。

@@ -198,6 +198,7 @@ class ChunkTicket:
         self._applied_batches = 0
         self._result: ChunkResult | None = None
         self._condition = threading.Condition()
+        self._progress_waiters = 0
         self._callbacks: list[Callable[[ChunkTicket], None]] = []
         self._completion_sink = completion_sink
         self._dispatch_scheduled = False
@@ -215,19 +216,7 @@ class ChunkTicket:
     @property
     def progress(self) -> ChunkProgress:
         with self._condition:
-            return ChunkProgress(
-                chunk_id=self.chunk_id,
-                session_id=self.session_id,
-                status=self._status,
-                accepted_sequence=self._accepted_sequence,
-                accepted_tick=self._accepted_tick,
-                scheduled_tick=self._scheduled_tick,
-                started_tick=self._started_tick,
-                latest_applied_tick=self._latest_applied_tick,
-                planned_frames=self._planned_frames,
-                applied_frames=self._applied_frames,
-                applied_batches=self._applied_batches,
-            )
+            return self._progress_locked()
 
     def add_done_callback(self, callback: Callable[[ChunkTicket], None]) -> None:
         if not callable(callback):
@@ -250,6 +239,52 @@ class ChunkTicket:
 
     async def async_result(self, timeout: float | None = None) -> ChunkResult:
         return await asyncio.to_thread(self.result, timeout)
+
+    def wait_for_applied_frames(
+        self,
+        minimum_applied_frames: int,
+        timeout: float | None = None,
+    ) -> ChunkProgress:
+        """Wait until a frame threshold is reached or execution becomes terminal.
+
+        A terminal result may contain fewer frames than the requested threshold;
+        callers receive that terminal progress immediately and decide whether it is
+        an expected early completion. Waiting never mutates or cancels execution.
+        """
+
+        if (
+            not isinstance(minimum_applied_frames, int)
+            or isinstance(minimum_applied_frames, bool)
+            or minimum_applied_frames <= 0
+            or minimum_applied_frames > self._planned_frames
+        ):
+            raise ControlValidationError(
+                "minimum_applied_frames must be a positive integer within the planned frame count"
+            )
+        timeout = _normalize_timeout(timeout)
+        with self._condition:
+            self._progress_waiters += 1
+            try:
+                if not self._condition.wait_for(
+                    lambda: self._applied_frames >= minimum_applied_frames or self._result is not None,
+                    timeout,
+                ):
+                    raise ControlTicketTimeoutError(
+                        f"chunk {self.chunk_id!r} did not reach {minimum_applied_frames} applied frames "
+                        "before caller timeout"
+                    )
+                return self._progress_locked()
+            finally:
+                self._progress_waiters -= 1
+
+    async def wait_for_applied_frames_async(
+        self,
+        minimum_applied_frames: int,
+        timeout: float | None = None,
+    ) -> ChunkProgress:
+        """Asynchronously wait for an applied-frame threshold or terminal state."""
+
+        return await asyncio.to_thread(self.wait_for_applied_frames, minimum_applied_frames, timeout)
 
     def _mark_queued(self, *, accepted_sequence: int, accepted_tick: int) -> None:
         if not isinstance(accepted_sequence, int) or isinstance(accepted_sequence, bool) or accepted_sequence <= 0:
@@ -298,6 +333,8 @@ class ChunkTicket:
             self._applied_batches += 1
             if self._applied_frames > self._planned_frames:
                 raise RuntimeError("chunk ticket applied frame count exceeded its plan")
+            if newly_applied_frames > 0 and self._progress_waiters:
+                self._condition.notify_all()
 
     def _finish(self, result: ChunkResult) -> bool:
         if not isinstance(result, ChunkResult):
@@ -317,6 +354,21 @@ class ChunkTicket:
         if schedule:
             self._publish_completion()
         return True
+
+    def _progress_locked(self) -> ChunkProgress:
+        return ChunkProgress(
+            chunk_id=self.chunk_id,
+            session_id=self.session_id,
+            status=self._status,
+            accepted_sequence=self._accepted_sequence,
+            accepted_tick=self._accepted_tick,
+            scheduled_tick=self._scheduled_tick,
+            started_tick=self._started_tick,
+            latest_applied_tick=self._latest_applied_tick,
+            planned_frames=self._planned_frames,
+            applied_frames=self._applied_frames,
+            applied_batches=self._applied_batches,
+        )
 
     def _publish_completion(self) -> None:
         sink = self._completion_sink

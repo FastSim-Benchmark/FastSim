@@ -7,6 +7,7 @@ import pytest
 from tests.unit.integrations.unirobosim.test_procedural_projection import (
     _with_camera_observation_demand,
     _with_procedural_entities,
+    _with_surface_deformable,
 )
 from tests.unit.integrations.unirobosim.test_unirobosim_composition import (
     _bundle,
@@ -18,6 +19,7 @@ from fastsim.integrations.unirobosim import compose_unirobosim_runtime
 from fastsim.plan import content_digest, freeze, thaw
 from fastsim.runtime import (
     CameraRgbFrame,
+    DeformableSnapshot,
     ObservationChannelGenerationBarrier,
     ParticleFluidSnapshot,
     RecordingCaptureContext,
@@ -29,18 +31,21 @@ from fastsim.runtime import (
 )
 
 
-def test_simulation_query_is_on_demand_and_returns_detached_camera_and_fluid(plan_factory) -> None:
+def test_simulation_query_is_on_demand_and_returns_detached_camera_fluid_and_deformable(plan_factory) -> None:
     provider = _Provider()
-    bundle = _bundle(_with_procedural_entities(plan_factory()), provider, run_id="simulation-query")
+    plan = _with_surface_deformable(_with_procedural_entities(plan_factory()), self_collision=False)
+    bundle = _bundle(plan, provider, run_id="simulation-query")
     assert type(bundle.simulation) is SimulationQueryService
     try:
         prepared = bundle.runtime.prepare(timeout=2)
         diagnostics = bundle.diagnostics["adapter"]
         assert diagnostics["native_camera_reads"] == 0
         assert diagnostics["native_fluid_reads"] == 0
+        assert diagnostics["native_deformable_reads"] == 0
 
         camera = bundle.simulation.camera_rgb("sensors.scene_camera", timeout=2)
         fluid = bundle.simulation.particle_fluid("fluids.water", timeout=2)
+        deformable = bundle.simulation.deformable("deformables.cloth", timeout=2)
 
         assert type(camera) is CameraRgbFrame
         assert camera.run_id == prepared.run_id
@@ -58,6 +63,16 @@ def test_simulation_query_is_on_demand_and_returns_detached_camera_and_fluid(pla
         assert fluid.positions_m.dtype == np.dtype("float64")
         assert fluid.positions_m.flags.writeable is False
         assert fluid.velocities_m_s.flags.writeable is False
+        assert type(deformable) is DeformableSnapshot
+        assert deformable.run_id == prepared.run_id
+        assert deformable.generation == prepared.generation
+        assert deformable.sim_tick == prepared.tick
+        assert deformable.node_count == 6
+        assert deformable.positions_m.shape == (6, 3)
+        assert deformable.velocities_m_s.shape == (6, 3)
+        assert deformable.positions_m.dtype == np.dtype("float64")
+        assert deformable.positions_m.flags.writeable is False
+        assert deformable.velocities_m_s.flags.writeable is False
         current = bundle.runtime.snapshot
         assert (current.generation, current.tick, current.sim_time_seconds, current.state) == (
             prepared.generation,
@@ -69,6 +84,7 @@ def test_simulation_query_is_on_demand_and_returns_detached_camera_and_fluid(pla
         diagnostics = bundle.diagnostics["adapter"]
         assert diagnostics["native_camera_reads"] == 1
         assert diagnostics["native_fluid_reads"] == 1
+        assert diagnostics["native_deformable_reads"] == 1
     finally:
         bundle.close(timeout=2)
 

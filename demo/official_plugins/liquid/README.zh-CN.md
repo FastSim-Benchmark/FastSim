@@ -6,7 +6,16 @@
 `objects.kettle`，出水口会跟随物体的世界位姿。物体初始就是倾斜状态，因此重力倾倒触发器
 会自动打开，并在储液池耗尽时停止。
 
+把 FastSim 与官方插件源码安装到同一个 Python 环境：
+
 ```bash
+python -m pip install /path/to/FastSim
+python -m pip install /path/to/FastSim-Plugins/packages/fastsim-plugin-liquid
+```
+
+```bash
+cd demo/official_plugins/liquid
+fastsim config validate run.yaml
 fastsim run run.yaml
 ```
 

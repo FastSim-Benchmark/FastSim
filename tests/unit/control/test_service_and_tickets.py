@@ -353,6 +353,82 @@ def test_chunk_ticket_callbacks_are_dispatched_outside_terminal_writer_and_isola
     assert len(failures) == 1 and isinstance(failures[0], RuntimeError)
 
 
+def test_chunk_ticket_waits_for_applied_frame_threshold_without_polling() -> None:
+    ticket = ChunkTicket(
+        chunk_id="chunk-progress",
+        session_id="session-1",
+        generation=1,
+        planned_frames=4,
+    )
+    ticket._mark_queued(accepted_sequence=1, accepted_tick=0)
+    ticket._mark_scheduled(scheduled_tick=1)
+    ticket._mark_running(started_tick=1)
+
+    async def wait_then_apply() -> None:
+        waiter = asyncio.create_task(ticket.wait_for_applied_frames_async(2, 0.5))
+        for _ in range(100):
+            if ticket._progress_waiters == 1:
+                break
+            await asyncio.sleep(0)
+        assert ticket._progress_waiters == 1
+        ticket._record_applied(tick=2, newly_applied_frames=2)
+        progress = await waiter
+        assert progress.status is ChunkStatus.RUNNING
+        assert progress.applied_frames == 2
+        assert progress.applied_batches == 1
+        assert ticket._progress_waiters == 0
+
+    asyncio.run(wait_then_apply())
+
+
+def test_chunk_ticket_frame_wait_returns_terminal_progress_before_threshold() -> None:
+    ticket = ChunkTicket(
+        chunk_id="chunk-terminal-progress",
+        session_id="session-1",
+        generation=1,
+        planned_frames=4,
+    )
+    ticket._mark_queued(accepted_sequence=1, accepted_tick=0)
+    ticket._mark_scheduled(scheduled_tick=1)
+    ticket._mark_running(started_tick=1)
+    ticket._record_applied(tick=2, newly_applied_frames=1)
+    result = ChunkResult(
+        chunk_id=ticket.chunk_id,
+        session_id=ticket.session_id,
+        status=ChunkStatus.PREEMPTED,
+        accepted_sequence=1,
+        accepted_tick=0,
+        started_tick=1,
+        finished_tick=2,
+        planned_frames=4,
+        applied_batches=1,
+        applied_frames=1,
+        track_results=(TrackResult("arm", 4, 1, 1, 0),),
+        final_observation=ControlObservationRef("run-1", 1, 2, 2 / 120, 2, 100, "fastsim-observation/1"),
+    )
+    assert ticket._finish(result)
+
+    progress = ticket.wait_for_applied_frames(3, 0.0)
+    assert progress.status is ChunkStatus.PREEMPTED
+    assert progress.applied_frames == 1
+
+
+def test_chunk_ticket_frame_wait_validates_threshold_and_keeps_timeout_retryable() -> None:
+    ticket = ChunkTicket(
+        chunk_id="chunk-progress-timeout",
+        session_id="session-1",
+        generation=1,
+        planned_frames=4,
+    )
+    for invalid in (False, 0, -1, 5):
+        with pytest.raises(ControlValidationError, match="minimum_applied_frames"):
+            ticket.wait_for_applied_frames(invalid, 0.0)
+    with pytest.raises(ControlTicketTimeoutError, match="did not reach 2 applied frames"):
+        ticket.wait_for_applied_frames(2, 0.0)
+    assert not ticket.done
+    assert ticket._progress_waiters == 0
+
+
 def test_session_close_timeout_is_retryable_and_success_is_idempotent() -> None:
     executor = FakeExecutor()
     session = ControlService(executor).bind_session_factory(policy()).open_session()

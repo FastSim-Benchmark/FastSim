@@ -1,5 +1,7 @@
 """Stable FastSim App/Run facade and capability-scoped plugin services."""
 
+from fastsim.runtime import FluidAttachment, FluidEmitterRequest, FluidReservoirSpec, FluidTrigger
+
 from .application import (
     ApplicationControlClient,
     ApplicationControlError,
@@ -169,7 +171,6 @@ from .recording import (
     TerminalSemanticCut,
 )
 from .run import FastSimRun, open, open_plan
-from fastsim.runtime import FluidAttachment, FluidEmitterRequest, FluidReservoirSpec, FluidTrigger
 from .scenario import (
     SCENARIO_PROJECTION_SCHEMA,
     SCENARIO_READ_SERVICE_ID,
@@ -257,6 +258,7 @@ from .simulation import (
     SIMULATION_QUERY_SERVICE_ID,
     SIMULATION_QUERY_SERVICE_KEY,
     CameraRgbFrame,
+    DeformableSnapshot,
     ParticleFluidSnapshot,
     SimulationQueryError,
     SimulationQueryErrorCode,
@@ -349,16 +351,13 @@ __all__ = (
     "ControlControllerExecutionDescriptor",
     "ControlEmbeddedBaseJointDescriptor",
     "ControlTargetDescriptor",
+    "DeformableSnapshot",
     "EntityDescriptor",
     "EntityState",
     "EventPublishService",
     "EventSubscribeService",
     "FastSimApplication",
     "FastSimRun",
-    "FluidAttachment",
-    "FluidEmitterRequest",
-    "FluidReservoirSpec",
-    "FluidTrigger",
     "FinalizerCompletionReceipt",
     "FinalizerRegistrationError",
     "FinalizerRegistrationRequest",
@@ -366,6 +365,10 @@ __all__ = (
     "FinalizerResultError",
     "FinalizerSnapshot",
     "FinalizerStatus",
+    "FluidAttachment",
+    "FluidEmitterRequest",
+    "FluidReservoirSpec",
+    "FluidTrigger",
     "FrameCatalogSnapshot",
     "FrameDelta",
     "FrameDeltaSubscription",

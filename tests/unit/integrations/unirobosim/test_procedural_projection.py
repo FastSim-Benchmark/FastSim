@@ -146,6 +146,7 @@ def _component(
     digest_character: str,
     params: dict[str, object],
     semantics: dict[str, object],
+    capabilities: tuple[str, ...] = (),
 ) -> ResolvedComponent:
     return ResolvedComponent(
         requested=identity,
@@ -155,7 +156,7 @@ def _component(
         manifest_sha256=digest_character * 64,
         manifest_source=f"/components/{kind}.yaml",
         variant=plan.backend,
-        capabilities=(),
+        capabilities=capabilities,
         requires=(),
         semantics=freeze(semantics),
         defaults=freeze({"params": params}),
@@ -173,7 +174,7 @@ def _entity(
     xyz_m: tuple[float, float, float],
 ) -> dict[str, object]:
     return {
-        "capabilities": [],
+        "capabilities": list(component.capabilities),
         "component": {
             "identity": component.identity,
             "manifest_sha256": component.manifest_sha256,
@@ -250,6 +251,62 @@ def _with_procedural_entities(plan: ExecutionPlan) -> ExecutionPlan:
             scenario=scenario,
             entities=freeze(entities),
             components=(*plan.components, fluid_component, camera_component),
+        )
+    )
+
+
+def _with_surface_deformable(plan: ExecutionPlan, *, self_collision: bool = True) -> ExecutionPlan:
+    params: dict[str, object] = {
+        "source": {
+            "type": "surface_grid",
+            "size_xy_m": [0.4, 0.2],
+            "resolution_xy": [3, 2],
+        },
+        "material": {
+            "density_kg_m3": 200.0,
+            "thickness_m": 0.01,
+            "linear_damping_per_s": 0.25,
+            "self_collision": self_collision,
+        },
+    }
+    semantics = {"model": "surface_deformable"}
+    component = _component(
+        plan,
+        identity="deformable://fastsim/cloth-grid",
+        kind="deformable",
+        digest_character="f",
+        params=params,
+        semantics=semantics,
+        capabilities=("soft_body",),
+    )
+    entities = thaw(plan.entities)
+    entities["deformables.cloth"] = _entity(
+        component,
+        entity_id="deformables.cloth",
+        params=params,
+        semantics=semantics,
+        xyz_m=(0.0, 0.0, 1.2),
+    )
+    scene = thaw(plan.scenario.scene)
+    scene["deformables"] = {"cloth": entities["deformables.cloth"]}
+    scenario = replace(
+        plan.scenario,
+        scene=freeze(scene),
+        digest=content_digest(
+            {
+                "behavior": None,
+                "evaluation": None,
+                "scene": scene,
+                "schema": plan.scenario.schema,
+            }
+        ),
+    )
+    return _seal(
+        replace(
+            plan,
+            scenario=scenario,
+            entities=freeze(entities),
+            components=(*plan.components, component),
         )
     )
 
@@ -391,6 +448,58 @@ def test_fluid_and_camera_lower_to_zero_asset_world_entities_without_polluting_a
     requirements = {item.capability.value for item in projection.world_spec.requirements}
     assert {"state.fluid.particles@1", "sensor.camera@1", "sensor.camera.rgb@1"} <= requirements
     assert "planning.scene@2" not in requirements
+
+
+def test_surface_grid_deformable_lowers_to_deterministic_core_topology(plan_factory) -> None:
+    first = project_execution_plan(_with_surface_deformable(plan_factory()))
+    second = project_execution_plan(_with_surface_deformable(plan_factory()))
+    cloth = first.deformable("deformables.cloth")
+
+    assert tuple(item.entity_id for item in first.deformables) == ("deformables.cloth",)
+    assert cloth.path.value == "/deformables/cloth"
+    assert cloth.node_count == 6
+    assert cloth.rest_positions_m.nested() == (
+        (-0.2, -0.1, 0.0),
+        (0.0, -0.1, 0.0),
+        (0.2, -0.1, 0.0),
+        (-0.2, 0.1, 0.0),
+        (0.0, 0.1, 0.0),
+        (0.2, 0.1, 0.0),
+    )
+    assert cloth.surface_triangles.nested() == (
+        (0, 1, 3),
+        (1, 4, 3),
+        (1, 2, 4),
+        (2, 5, 4),
+    )
+    assert cloth.node_mass_kg == pytest.approx(200.0 * 0.4 * 0.2 * 0.01 / 6)
+    assert cloth.linear_damping_per_s == 0.25
+    assert cloth.self_collision is True
+    spec = next(item for item in first.world_spec.entities if item.path.value == "/deformables/cloth")
+    assert spec.kind.value == "surface_deformable"
+    assert spec.deformable is not None
+    assert spec.deformable.rest_positions_m == cloth.rest_positions_m
+    assert {item.capability.value for item in first.world_spec.requirements} >= {"state.deformable.surface@1"}
+    assert first.world_spec.canonical_json == second.world_spec.canonical_json
+    with pytest.raises(KeyError):
+        first.entity("deformables.cloth")
+
+
+@pytest.mark.parametrize(
+    ("path", "value", "message"),
+    [
+        ("resolution_xy", [1, 2], "must contain two integers of at least 2"),
+        ("resolution_xy", [501, 500], "node count exceeds"),
+        ("size_xy_m", [0.0, 0.2], "values must be positive"),
+    ],
+)
+def test_surface_grid_deformable_rejects_invalid_grid(plan_factory, path: str, value: object, message: str) -> None:
+    plan = _with_surface_deformable(plan_factory())
+    entities = thaw(plan.entities)
+    entities["deformables.cloth"]["params"]["source"][path] = value
+    plan = _seal(replace(plan, entities=freeze(entities)))
+    with pytest.raises(RuntimeInvariantError, match=message):
+        project_execution_plan(plan)
 
 
 def test_box_grid_order_radius_mass_and_zero_velocity_are_exact_and_repeatable(plan_factory) -> None:

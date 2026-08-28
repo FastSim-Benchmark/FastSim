@@ -16,7 +16,7 @@ from ._validation import normalize_timeout
 SIMULATION_QUERY_SERVICE_KEY = "simulation.query"
 SIMULATION_QUERY_SERVICE_ID = "fastsim.simulation-query@1"
 SIMULATION_QUERY_PAYLOAD_LIMIT_BYTES = 64 * 1024 * 1024
-_ENTITY_ID = re.compile(r"^(?:fluids|sensors)\.[A-Za-z][A-Za-z0-9_-]{0,127}$")
+_ENTITY_ID = re.compile(r"^(?:deformables|fluids|sensors)\.[A-Za-z][A-Za-z0-9_-]{0,127}$")
 _TEXT_LIMIT = 1024
 
 
@@ -128,11 +128,47 @@ class ParticleFluidSnapshot:
         object.__setattr__(self, "velocities_m_s", sealed[1])
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class DeformableSnapshot:
+    """One detached world-frame deformable-node state."""
+
+    run_id: str
+    generation: int
+    sim_tick: int
+    sim_time_s: float
+    entity_id: str
+    node_count: int
+    positions_m: np.ndarray
+    velocities_m_s: np.ndarray
+
+    def __post_init__(self) -> None:
+        _validate_envelope(self.run_id, self.generation, self.sim_tick, self.sim_time_s, self.entity_id)
+        if type(self.node_count) is not int or self.node_count <= 0:
+            raise ValueError("node_count must be a positive exact integer")
+        expected_shape = (self.node_count, 3)
+        sealed: list[np.ndarray] = []
+        for name, value in (("positions_m", self.positions_m), ("velocities_m_s", self.velocities_m_s)):
+            if type(value) is not np.ndarray or value.shape != expected_shape or value.dtype != np.dtype("float64"):
+                raise TypeError(f"{name} must be an exact float64 [node, xyz] ndarray")
+            if value.nbytes > SIMULATION_QUERY_PAYLOAD_LIMIT_BYTES:
+                raise ValueError(f"{name} exceeds the simulation query payload limit")
+            if not bool(np.isfinite(value).all()):
+                raise ValueError(f"{name} must contain only finite values")
+            payload = np.ascontiguousarray(value, dtype=np.float64).tobytes(order="C")
+            detached = np.frombuffer(payload, dtype=np.float64).reshape(expected_shape)
+            detached.flags.writeable = False
+            sealed.append(detached)
+        if sealed[0].nbytes + sealed[1].nbytes > SIMULATION_QUERY_PAYLOAD_LIMIT_BYTES:
+            raise ValueError("deformable snapshot exceeds the simulation query payload limit")
+        object.__setattr__(self, "positions_m", sealed[0])
+        object.__setattr__(self, "velocities_m_s", sealed[1])
+
+
 @final
 class SimulationQueryService:
     """Synchronous on-demand reads that never advance simulation physics."""
 
-    __slots__ = ("__camera_rgb", "__particle_fluid")
+    __slots__ = ("__camera_rgb", "__deformable", "__particle_fluid")
 
     service_id = SIMULATION_QUERY_SERVICE_ID
 
@@ -141,11 +177,15 @@ class SimulationQueryService:
         *,
         camera_rgb: Callable[[str, float | None], CameraRgbFrame],
         particle_fluid: Callable[[str, float | None], ParticleFluidSnapshot],
+        deformable: Callable[[str, float | None], DeformableSnapshot] | None = None,
     ) -> None:
         if not callable(camera_rgb) or not callable(particle_fluid):
             raise TypeError("simulation query service requires callable read ports")
+        if deformable is not None and not callable(deformable):
+            raise TypeError("simulation deformable query port must be callable or null")
         self.__camera_rgb = camera_rgb
         self.__particle_fluid = particle_fluid
+        self.__deformable = deformable
 
     def camera_rgb(self, entity_id: str, timeout: float | None = None) -> CameraRgbFrame:
         entity_id = _query_entity_id(entity_id, "sensors")
@@ -156,6 +196,18 @@ class SimulationQueryService:
         entity_id = _query_entity_id(entity_id, "fluids")
         timeout = normalize_timeout(timeout, "simulation particle-fluid query timeout")
         return self.__particle_fluid(entity_id, timeout)
+
+    def deformable(self, entity_id: str, timeout: float | None = None) -> DeformableSnapshot:
+        entity_id = _query_entity_id(entity_id, "deformables")
+        timeout = normalize_timeout(timeout, "simulation deformable query timeout")
+        read = self.__deformable
+        if read is None:
+            raise SimulationQueryError(
+                SimulationQueryErrorCode.UNSUPPORTED,
+                "deformable state queries are unavailable",
+                entity_id=entity_id,
+            ) from None
+        return read(entity_id, timeout)
 
 
 def _query_entity_id(value: object, group: str) -> str:
@@ -185,6 +237,7 @@ __all__ = (
     "SIMULATION_QUERY_SERVICE_ID",
     "SIMULATION_QUERY_SERVICE_KEY",
     "CameraRgbFrame",
+    "DeformableSnapshot",
     "ParticleFluidSnapshot",
     "SimulationQueryError",
     "SimulationQueryErrorCode",

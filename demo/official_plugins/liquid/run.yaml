@@ -52,6 +52,7 @@ plugins:
             rate_ml_s: 15.0
             speed_m_s: 0.3
             spread_radius_m: 0.008
+            spray_half_angle_deg: 40.0
           trigger:
             mode: gravity_pour
             start_angle_deg: 20.0

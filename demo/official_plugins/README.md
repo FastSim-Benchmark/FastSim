@@ -2,10 +2,13 @@
 
 [简体中文](README.zh-CN.md)
 
-Official plugin examples will live here after the corresponding packages are
-released. The directory is intentionally a placeholder; the current runnable
-examples use FastSim Core only.
+These applications use separately installed official plugins and prefer declarative
+Run configuration over custom Python.
 
-Future cases in this section will prefer configuration over Python and will be
-added only after the selected plugin package has its own public installation and
-native acceptance evidence.
+| Application | Package | What it demonstrates | Evidence |
+| --- | --- | --- | --- |
+| [Declarative bound liquid](liquid/README.md) | `fastsim-plugin-liquid==0.1.0` | A finite reservoir, gravity trigger, object-bound outlet, and planning-geometry exclusion | Real visible Isaac liquid vertical |
+
+Install the package and run the selected application from its own directory. Other
+official packages keep runnable package-local guides; this directory adds an example
+only when composing plugins creates a distinct end-to-end application.

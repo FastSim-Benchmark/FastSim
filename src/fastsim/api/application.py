@@ -37,6 +37,7 @@ from fastsim.api.services import (
 )
 from fastsim.api.simulation import (
     CameraRgbFrame,
+    DeformableSnapshot,
     ParticleFluidSnapshot,
     SimulationQueryError,
     SimulationQueryErrorCode,
@@ -1711,6 +1712,22 @@ class FastSimApplication:
             return service.particle_fluid(entity_id, effective_timeout)
 
         return cast(ParticleFluidSnapshot, await self._invoke_query(query()))
+
+    async def deformable(
+        self,
+        entity_id: str,
+        timeout: float | None = None,
+    ) -> DeformableSnapshot:
+        """Read one deformable's current world-frame node state."""
+
+        await self._ensure_prepared()
+        effective_timeout = self._effective_timeout(timeout)
+
+        async def query() -> DeformableSnapshot:
+            service = await self._root_required().simulation_query_async()
+            return service.deformable(entity_id, effective_timeout)
+
+        return cast(DeformableSnapshot, await self._invoke_query(query()))
 
     async def close(self, timeout: float | None = None) -> ApplicationSnapshot | None:
         effective_timeout = self._effective_timeout(timeout)

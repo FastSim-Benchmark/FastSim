@@ -13,13 +13,14 @@ scenario:
     deformables:
       cloth:
         use: deformable://fastsim/component-demo-cloth
-        enabled: false
+        enabled: true
         pose:
           xyz_m: [0.0, 0.0, 1.2]
           quat_xyzw: [0.0, 0.0, 0.0, 1.0]
     fluids:
       water:
         use: fluid://fastsim/component-demo-water
+        enabled: false
         pose:
           xyz_m: [0.0, 0.0, 0.8]
           quat_xyzw: [0.0, 0.0, 0.0, 1.0]

@@ -55,11 +55,12 @@ Python 版本。
 | `fastsim-kinematics-solver-portable` | `0.1.0` | 3.11、3.12 | 可选的确定性 URDF Provider |
 
 FastSim `0.1.0a18` 保留了 `0.1.0a12` 引入的按需启用、逐通道独立时间戳与序号的观测流，
-供 Record `0.3.3` 使用；原有快照查询与订阅 API 保持不变，直接应用读取状态时则会从同一个已
+供 Record `0.3.7` 使用；原有快照查询与订阅 API 保持不变，直接应用读取状态时则会从同一个已
 提交 Tick 原子取得 WorldState 与 Observation。实时分发和有序录制使用两套序号：
 `channel_sequence` 对所有到期的实时观测项排序，可选的 `capture_sequence` 只对实际
-录制项排序。Record `0.2.3` 对应 FastSim `0.1.0a8`；当前 Record `0.3.3` 与托管
-Replay `0.2.10` 对应 FastSim `0.1.0a12`，不同发布列的包不得混装。启用有序录制时，
+录制项排序。Record `0.2.3` 对应 FastSim `0.1.0a8`；当前 Record `0.3.7` 与托管
+Replay `0.2.14` 支持兼容的 FastSim `>=0.1.0a17,<0.2` 版本线，不同发布列的包不得混装。
+启用有序录制时，
 一次 Run 只会选择一条
 观测录制通道。`data_consumer` 仅仅读取观测并不会自动成为 Recorder；安装包 Manifest
 必须显式声明 `semantics.plugin.recording_sources`，并且 Core 最多接受一个启用的捕获
@@ -327,8 +328,8 @@ scenario:
 
 配置 Schema 为环境、刚体、普通铰接体、机器人、柔性体、流体、传感器和灯光都保留
 了分组。当前 UniRoboSim Runtime Lowering 可以运行启用的 Environment、Object、
-Articulation、Robot、Fluid 和受支持的 Sensor。启用柔性体或灯光时，在相应 Lowering
-契约实现前会在 Runtime Composition 阶段 Fail Closed；仅有 Provider 支持还不够。
+Articulation、Robot、程序化表面柔性体、Fluid 和受支持的 Sensor。启用灯光或不受支持的
+柔性体形式时会在 Runtime Composition 阶段 Fail Closed；仅有 Provider 支持还不够。
 
 场景布局必须是物理数据。不能用 `inside: refrigerator` 这样的语义关系代替位姿；
 食物和冰箱都需要确定的变换。任务插件可以自行解释 `behavior` 中的语义标注，但
@@ -733,8 +734,8 @@ fastsim config validate examples/quickstart/run.yaml --json
 - 后端选择已统一，但资产支持、物理精度、渲染、传感器、流体、柔性体与性能仍属于
   Provider 能力。
 - 当前 Runtime Lowering 可以接收 Environment、Rigid Object、Articulation、Robot、
-  Particle Fluid 和受支持的 Camera Sensor。FastSim Composition 尚未实现 Deformable、
-  Light Lowering 和命名 Sensor Rate；具体缩放限制取决于实体类型、资产形式和 Provider
+  程序化表面柔性体、Particle Fluid 和受支持的 Camera Sensor。FastSim Composition 尚未实现
+  体积柔性体、Light Lowering 和命名 Sensor Rate；具体缩放限制取决于实体类型、资产形式和 Provider
   能力。
 - `fastsim doctor` 尚未检查原生后端健康状态。
 - License 元数据当前为 `LicenseRef-Pending`；源码公开可读不代表已经声明开源许可证。

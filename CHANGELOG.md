@@ -4,6 +4,15 @@ English | [简体中文](CHANGELOG.zh-CN.md)
 
 ## 0.1.0a18
 
+- Lower procedural surface-grid deformables into UniRoboSim, expose immutable
+  on-demand node position/velocity snapshots through Runtime and Application APIs,
+  and keep soft nodes out of rigid planning geometry.
+- Preserve pay-for-play behavior: no deformable state is copied until a caller asks,
+  while unsupported volume forms and backend mixed-matter constraints fail closed.
+- Add `ChunkTicket.wait_for_applied_frames(...)` and its async counterpart. The
+  event wakes at the requested threshold or any terminal result, does not mutate
+  execution, and only notifies while a real waiter exists; current Model Host can
+  schedule receding-horizon inference without a one-millisecond polling loop.
 - Add the optional, solve-only `fastsim.kinematics.solve@1` Application service
   and beginner `simulation.kinematics.solve(...)` API. It atomically captures the
   current ordered joint state, runs a selected provider outside the owner loop, and

@@ -16,9 +16,9 @@ Fundamentals cases 01, 11, and 16 and the default `main.py` path in Components c
 do not start a native simulator. Components case 07 additionally offers an explicit
 visible Isaac Particle Fluid run. Native Isaac cases use this current stack:
 
-- FastSim `0.1.0a6`;
+- FastSim `0.1.0a18`;
 - UniRoboSim Core `0.10.0`;
-- UniRoboSim Isaac Lab Adapter `0.10.1`;
+- UniRoboSim Isaac Lab Adapter `0.10.6`;
 - Isaac Lab 3.0 / Isaac Sim 6.0 in their compatible Python 3.12 environment;
 - an NVIDIA GPU and a working display.
 
@@ -67,8 +67,8 @@ depending on those behaviors.
 the Project, Registry index, component manifest, backend variant, trusted resources,
 instance overrides, and immutable ExecutionPlan. The configuration-first cases cover
 environment, object, articulation, robot, sensor, light, deformable, fluid, and
-Scenario authoring. Case 07 also demonstrates a real visible Isaac Particle Fluid
-while keeping its compile-only Deformable declaration disabled.
+Scenario authoring. Case 07 runs separate visible Isaac surface-deformable and
+Particle Fluid variants and reads the cloth through the public Application API.
 
 ## Server
 
@@ -88,6 +88,7 @@ process.
 
 ## Official plugin applications
 
-`official_plugins/` is intentionally a placeholder until official plugin packages
-are released. Future examples there will favor configuration over Python so complete
-data-production and evaluation applications stay easy to reproduce.
+[`official_plugins/`](official_plugins/README.md) contains configuration-first
+applications built from separately installed official packages. The first released
+case is the declarative Liquid plugin; other packages keep their package-specific
+runnable guides until a cross-plugin application adds distinct end-to-end evidence.

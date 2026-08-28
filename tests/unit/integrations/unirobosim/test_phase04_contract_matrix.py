@@ -572,7 +572,7 @@ def test_plan_006_pose_is_not_reordered_or_rescaled_and_nonuniform_articulation_
         ("articulation", "articulations.microwave", "component kind 'robot' differs"),
         ("object", "objects.cube", "component kind 'robot' differs"),
         ("environment", "environment", "component kind 'robot' differs"),
-        ("deformable", "deformables.cloth", "kind is not supported by the physical projection"),
+        ("deformable", "deformables.cloth", "component kind 'robot' differs"),
         ("light", "lights.key", "kind is not supported by the physical projection"),
         ("unknown", "unknowns.future", "kind is not supported by the physical projection"),
     ],

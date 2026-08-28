@@ -1,4 +1,4 @@
-"""Inspect a disabled deformable declaration and one Runtime-enabled fluid."""
+"""Inspect one Runtime-enabled deformable and a separately available fluid."""
 
 from pathlib import Path
 
@@ -14,11 +14,11 @@ def main() -> None:
     water = plan.entities["fluids.water"]
 
     assert cloth["component"]["identity"] == "deformable://fastsim/component-demo-cloth"
-    assert cloth["enabled"] is False
+    assert cloth["enabled"] is True
     assert cloth["params"]["source"]["type"] == "surface_grid"
     assert "soft_body" in cloth["capabilities"]
     assert water["component"]["identity"] == "fluid://fastsim/component-demo-water"
-    assert water["enabled"] is True
+    assert water["enabled"] is False
     assert water["params"]["source"]["type"] == "box_grid"
     assert water["capabilities"] == ()
 

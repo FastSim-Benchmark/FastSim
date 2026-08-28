@@ -41,7 +41,7 @@ meaning and backend variants; the Run describes this particular instance.
 | `robot://` | `robot` | A controllable robot with declared groups and frames | Runtime projection implemented |
 | `sensor://` | `sensor` | A typed sensor and its output channels | Runtime projection implemented for supported sensor types |
 | `fluid://` | `fluid` | A particle-fluid source and material | Runtime projection implemented; backend capability is still required |
-| `deformable://` | `deformable` | Cloth or another deformable body | Authoring and compilation only in the current FastSim lowering |
+| `deformable://` | `deformable` | Cloth or another surface deformable | Procedural surface-grid lowering and on-demand node state |
 | `light://` | `light` | Scene illumination | Authoring and compilation only in the current FastSim lowering |
 | `scenario://` | `scenario` | Reusable scene plus optional behavior/evaluation data | Compiled and materialized; not a physical entity |
 | `plugin://` | `plugin` | Installed runtime code | Uses `fastsim-component/2`; learn it under `official_plugins/` and the Plugin guides |
@@ -65,7 +65,7 @@ requirements automatically.
 | [04 — Write a robot component](04_robot_component/README.md) | Declare robot joints, groups, links, and frames | Configuration only |
 | [05 — Write an environment component](05_environment_component/README.md) | Map `scene://` to `kind: environment` and a USD scene | Configuration only |
 | [06 — Write sensor and light components](06_sensor_and_light_components/README.md) | Describe camera channels and scene lighting | Configuration only |
-| [07 — Write deformable and fluid components](07_deformable_and_fluid_components/README.md) | Keep a compile-only cloth disabled while running native Particle Fluid | Configuration + visible Isaac Fluid |
+| [07 — Write deformable and fluid components](07_deformable_and_fluid_components/README.md) | Run separate native surface-cloth and Particle Fluid variants | Configuration + visible Isaac state checks |
 | [08 — Write a Scenario component](08_scenario_component/README.md) | Reuse concrete scene layout with optional opaque payloads | Configuration only |
 | [09 — Defaults and typed parameters](09_defaults_and_parameters/README.md) | Merge instance overrides and validate `params` | Configuration only |
 | [10 — Versions and stable releases](10_versions_and_stable/README.md) | Compare an unversioned selection with an exact `@` release | Configuration only |

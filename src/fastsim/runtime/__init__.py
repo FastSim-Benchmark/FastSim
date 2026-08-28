@@ -53,7 +53,6 @@ from .errors import (
     WorldStateSchemaError,
     WorldStateStaleError,
 )
-from .kernel import RuntimeEventSubscription, RuntimeKernel
 from .fluid_emitter import (
     FLUID_EMITTER_SERVICE_ID,
     FLUID_EMITTER_SERVICE_KEY,
@@ -67,6 +66,7 @@ from .fluid_emitter import (
     FluidTrigger,
     FluidTriggerMode,
 )
+from .kernel import RuntimeEventSubscription, RuntimeKernel
 from .observations import (
     BackendObservationProvider,
     CollectionResult,
@@ -139,6 +139,7 @@ from .simulation_query import (
     SIMULATION_QUERY_SERVICE_ID,
     SIMULATION_QUERY_SERVICE_KEY,
     CameraRgbFrame,
+    DeformableSnapshot,
     ParticleFluidSnapshot,
     SimulationQueryError,
     SimulationQueryErrorCode,
@@ -155,9 +156,9 @@ from .world_state import (
 )
 
 __all__ = [
+    "COMMITTED_TICK_SCHEMA",
     "FLUID_EMITTER_SERVICE_ID",
     "FLUID_EMITTER_SERVICE_KEY",
-    "COMMITTED_TICK_SCHEMA",
     "SCENE_COMMAND_SERVICE_ID",
     "SCENE_COMMAND_SERVICE_KEY",
     "SCENE_DRAG_COMMAND_CAPABILITY",
@@ -195,8 +196,8 @@ __all__ = [
     "CommittedTickEnvelope",
     "CooperativeAuthorityCommand",
     "CooperativeExecutionContext",
+    "DeformableSnapshot",
     "EntityId",
-    "Freshness",
     "FluidAttachment",
     "FluidEmitterRequest",
     "FluidEmitterService",
@@ -206,6 +207,7 @@ __all__ = [
     "FluidReservoirStatus",
     "FluidTrigger",
     "FluidTriggerMode",
+    "Freshness",
     "InvalidRuntimeStateError",
     "MailboxFullError",
     "MailboxOverflowPolicy",

@@ -13,9 +13,9 @@
 基础案例 01、11、16 以及组件案例默认的 `main.py` 路径都不启动原生仿真器；组件案例
 07 另外提供显式的可见 Isaac 粒子流体运行。需要原生 Isaac 的案例使用以下当前技术栈：
 
-- FastSim `0.1.0a6`；
+- FastSim `0.1.0a18`；
 - UniRoboSim Core `0.10.0`；
-- UniRoboSim Isaac Lab Adapter `0.10.1`；
+- UniRoboSim Isaac Lab Adapter `0.10.6`；
 - Isaac Lab 3.0 / Isaac Sim 6.0 对应的 Python 3.12 环境；
 - NVIDIA GPU 和可用的显示环境。
 
@@ -62,7 +62,7 @@ fastsim doctor --json
 Project、Registry index、组件 manifest、后端 variant、可信资源、实例覆盖和不可变
 ExecutionPlan 的解析链路。配置优先的案例覆盖 environment、object、articulation、
 robot、sensor、light、deformable、fluid 和 Scenario。案例 07 还会运行真实可见 Isaac
-粒子流体，同时保持只能编译的 Deformable 声明处于关闭状态。
+表面柔性体与粒子流体变体，并通过公开 Application API 读取布料节点。
 
 ## Server
 
@@ -79,5 +79,6 @@ Client，直接连接另行启动的 `fastsim-server`，可以要求 Server 从�
 
 ## 官方插件应用
 
-在官方插件包发布前，`official_plugins/` 只保留占位。后续这里的完整数据生产和
-评测案例会尽量只使用配置，不要求用户编写 Python。
+[`official_plugins/`](official_plugins/README.zh-CN.md) 收录由独立安装的官方插件组成的
+配置优先应用。当前已经提供纯配置 Liquid 案例；其他插件在出现能够提供新增证据的跨插件
+应用前，继续以各自包内的可运行指南为准。

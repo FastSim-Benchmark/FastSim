@@ -35,8 +35,8 @@ fastsim-server --help
 python -m pip install "fastsim-plugin-server==0.4.0"
 ```
 
-原生 Isaac 案例使用 FastSim `0.1.0a6`、UniRoboSim Core `0.10.0`、UniRoboSim
-Isaac Lab Adapter `0.10.1`，以及处于兼容 Python 3.12 环境中的 Isaac Lab 3.0 /
+原生 Isaac 案例使用 FastSim `0.1.0a18`、UniRoboSim Core `0.10.0`、UniRoboSim
+Isaac Lab Adapter `0.10.6`，以及处于兼容 Python 3.12 环境中的 Isaac Lab 3.0 /
 Isaac Sim 6.0。
 
 ## 两个终端的工作方式

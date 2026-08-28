@@ -68,10 +68,14 @@ _CONTROL_FIELDS = frozenset({"default_robot", "precedence"})
 _ARTICULATION_REQUIRED_SEMANTIC_FIELDS = frozenset({"groups", "joint_units", "joints"})
 _ARTICULATION_OPTIONAL_SEMANTIC_FIELDS = frozenset({"embedded_base_joints", "embedded_binding"})
 _PHYSICAL_DECLARATION_SEMANTIC_FIELDS = frozenset({"frames", "links", "planning_frames"})
+_NO_CAPABILITIES: frozenset[str] = frozenset()
 _BASE_KINEMATIC_MODELS = frozenset({"ackermann", "differential_drive", "holonomic"})
-_SUPPORTED_PHYSICAL_KINDS = frozenset({"articulation", "environment", "fluid", "object", "robot", "sensor"})
+_SUPPORTED_PHYSICAL_KINDS = frozenset(
+    {"articulation", "deformable", "environment", "fluid", "object", "robot", "sensor"}
+)
 _ENTITY_GROUP_BY_KIND = {
     "articulation": "articulations",
+    "deformable": "deformables",
     "fluid": "fluids",
     "object": "objects",
     "robot": "robots",
@@ -90,6 +94,7 @@ _JOINT_POSITION_UNITS = frozenset({"m", "rad"})
 _MAX_RESOURCE_PATH_CHARACTERS = 4_096
 _MAX_RESOURCE_URI_CHARACTERS = 2_048
 _MAX_PARTICLE_FLUID_PARTICLES = 250_000
+_MAX_DEFORMABLE_NODES = 250_000
 _MAX_CAMERA_PAYLOAD_BYTES = 64 * 1024 * 1024
 _CAMERA_MODALITY_BYTES_PER_PIXEL = MappingProxyType({"depth": 4, "normals": 12, "rgb": 3})
 _PLANNING_FRAMES_SCHEMA = "fastsim-planning-frames/2"
@@ -180,6 +185,38 @@ class ProjectedParticleFluid:
     dynamic_viscosity_pa_s: float
     surface_tension_n_m: float
     color_rgba: tuple[float, float, float, float] | None
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectedDeformable:
+    """One procedural surface deformable retained for state validation."""
+
+    entity_id: str
+    path: EntityPath
+    component_requested: str
+    component_identity: str
+    component_version: str
+    component_variant: str
+    component_digest: str
+    component_manifest_source: str
+    pose: Pose
+    node_count: int
+    rest_positions_m: ArrayValue
+    surface_triangles: ArrayValue
+    node_mass_kg: float
+    linear_damping_per_s: float
+    self_collision: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _SurfaceDeformableValues:
+    position: tuple[float, float, float]
+    orientation: tuple[float, float, float, float]
+    size_xy_m: tuple[float, float]
+    resolution_xy: tuple[int, int]
+    node_mass_kg: float
+    linear_damping_per_s: float
+    self_collision: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -284,6 +321,7 @@ class UniRoboSimProjection:
     build_input: object | None
     entities: tuple[ProjectedPhysicalEntity, ...]
     articulations: tuple[ProjectedArticulation, ...]
+    deformables: tuple[ProjectedDeformable, ...]
     fluids: tuple[ProjectedParticleFluid, ...]
     cameras: tuple[ProjectedCamera, ...]
     default_entity_id: str | None
@@ -314,6 +352,12 @@ class UniRoboSimProjection:
         for fluid in self.fluids:
             if fluid.entity_id == entity_id:
                 return fluid
+        raise KeyError(entity_id)
+
+    def deformable(self, entity_id: str) -> ProjectedDeformable:
+        for deformable in self.deformables:
+            if deformable.entity_id == entity_id:
+                return deformable
         raise KeyError(entity_id)
 
     def camera(self, entity_id: str) -> ProjectedCamera:
@@ -418,10 +462,22 @@ def project_execution_plan(
     entity_specs: list[object] = []
     physical_entities: list[ProjectedPhysicalEntity] = []
     articulations: list[ProjectedArticulation] = []
+    deformables: list[ProjectedDeformable] = []
     fluids: list[ProjectedParticleFluid] = []
     cameras: list[ProjectedCamera] = []
     for entity_id, entity_kind, raw_entity, component in physical_inputs:
         path = paths_by_entity_id[entity_id]
+        if entity_kind == "deformable":
+            deformable, entity_spec = _project_surface_deformable(
+                api,
+                entity_id,
+                path,
+                raw_entity,
+                component,
+            )
+            deformables.append(deformable)
+            entity_specs.append(entity_spec)
+            continue
         if entity_kind == "fluid":
             fluid, entity_spec = _project_particle_fluid(
                 api,
@@ -472,7 +528,7 @@ def project_execution_plan(
         entity_specs.append(entity_spec)
 
     projected_paths = tuple(
-        item.path.value for collection in (physical_entities, fluids, cameras) for item in collection
+        item.path.value for collection in (physical_entities, deformables, fluids, cameras) for item in collection
     )
     if len(projected_paths) != len(entity_specs) or len(set(projected_paths)) != len(projected_paths):
         raise _lowering_error("projected EntityPath values must be globally unique and complete")
@@ -537,6 +593,8 @@ def project_execution_plan(
         required_capabilities.append("control.articulation.position.axis-units@1")
     if planning_reads_demanded:
         required_capabilities.append(_PLANNING_SCENE_CAPABILITY)
+    if deformables:
+        required_capabilities.append("state.deformable.surface@1")
     if fluids:
         required_capabilities.append("state.fluid.particles@1")
     if cameras:
@@ -589,6 +647,7 @@ def project_execution_plan(
         build_input=build_input,
         entities=tuple(physical_entities),
         articulations=tuple(articulations),
+        deformables=tuple(deformables),
         fluids=tuple(fluids),
         cameras=tuple(cameras),
         default_entity_id=default_entity_id,
@@ -644,7 +703,9 @@ def _preflight_physical_entities(
         for index, resource in enumerate(component.resources):
             _validate_resource_descriptor(resource, index=index)
             _validate_local_resource_provenance(resource, index=index)
-        if entity_kind == "fluid":
+        if entity_kind == "deformable":
+            _preflight_surface_deformable(entity_id, raw_entity, component)
+        elif entity_kind == "fluid":
             _preflight_particle_fluid(entity_id, raw_entity, component)
         elif entity_kind == "sensor":
             _preflight_camera(entity_id, raw_entity, component)
@@ -1005,6 +1066,7 @@ def _preflight_procedural_entity(
     component: ResolvedComponent,
     *,
     allow_mount: bool = False,
+    allowed_capabilities: frozenset[str] = _NO_CAPABILITIES,
 ) -> tuple[tuple[float, float, float], tuple[float, float, float, float]]:
     """Validate shared zero-resource intent without importing UniRoboSim."""
 
@@ -1013,7 +1075,12 @@ def _preflight_procedural_entity(
             f"entity {entity_id!r} component kind {component.kind!r} differs from entity kind {entity_kind!r}"
         )
     capabilities = entity["capabilities"]
-    if not isinstance(capabilities, tuple) or capabilities or component.capabilities:
+    if (
+        not isinstance(capabilities, tuple)
+        or any(type(value) is not str for value in capabilities)
+        or frozenset(capabilities) != frozenset(component.capabilities)
+        or frozenset(capabilities) - allowed_capabilities
+    ):
         raise _lowering_error(f"entity {entity_id!r} FastSim capabilities are not mapped by the procedural projection")
     if component.requires:
         raise _lowering_error(
@@ -1045,6 +1112,98 @@ def _preflight_procedural_entity(
         orientation_values[3],
     )
     return position, orientation
+
+
+def _preflight_surface_deformable(
+    entity_id: str,
+    entity: FrozenDict[str, Any],
+    component: ResolvedComponent,
+) -> _SurfaceDeformableValues:
+    position, orientation = _preflight_procedural_entity(
+        entity_id,
+        "deformable",
+        entity,
+        component,
+        allowed_capabilities=frozenset({"soft_body"}),
+    )
+    semantics = entity["semantics"]
+    if not isinstance(semantics, FrozenDict) or set(semantics) != {"model"}:
+        raise _lowering_error(f"entity {entity_id!r} deformable semantics must contain only model")
+    if semantics["model"] != "surface_deformable":
+        raise _lowering_error(f"entity {entity_id!r} semantics.model must be 'surface_deformable'")
+    params = entity["params"]
+    if not isinstance(params, FrozenDict) or set(params) != {"material", "source"}:
+        raise _lowering_error(f"entity {entity_id!r} params must contain exactly source and material")
+    source = params["source"]
+    if not isinstance(source, FrozenDict) or set(source) != {"resolution_xy", "size_xy_m", "type"}:
+        raise _lowering_error(
+            f"entity {entity_id!r} params.source must contain exactly type, size_xy_m, and resolution_xy"
+        )
+    if source["type"] != "surface_grid":
+        raise _lowering_error(f"entity {entity_id!r} params.source.type must be 'surface_grid'")
+    size_values = _finite_vector(source["size_xy_m"], 2, f"entity {entity_id!r} params.source.size_xy_m")
+    if any(value <= 0.0 for value in size_values):
+        raise _lowering_error(f"entity {entity_id!r} params.source.size_xy_m values must be positive")
+    resolution = source["resolution_xy"]
+    if (
+        not isinstance(resolution, tuple)
+        or len(resolution) != 2
+        or any(type(value) is not int or value < 2 for value in resolution)
+    ):
+        raise _lowering_error(
+            f"entity {entity_id!r} params.source.resolution_xy must contain two integers of at least 2"
+        )
+    resolution_xy = (resolution[0], resolution[1])
+    node_count = resolution_xy[0] * resolution_xy[1]
+    if node_count > _MAX_DEFORMABLE_NODES:
+        raise _lowering_error(
+            f"entity {entity_id!r} generated deformable node count exceeds {_MAX_DEFORMABLE_NODES}"
+        )
+
+    material = params["material"]
+    allowed_material = {
+        "density_kg_m3",
+        "linear_damping_per_s",
+        "node_mass_kg",
+        "self_collision",
+        "thickness_m",
+    }
+    if (
+        not isinstance(material, FrozenDict)
+        or "density_kg_m3" not in material
+        or set(material) - allowed_material
+    ):
+        raise _lowering_error(
+            f"entity {entity_id!r} params.material requires density_kg_m3 and supports only thickness_m, "
+            "node_mass_kg, linear_damping_per_s, and self_collision"
+        )
+    density = _positive_float(material["density_kg_m3"], f"entity {entity_id!r} params.material.density_kg_m3")
+    thickness = _positive_float(material.get("thickness_m", 0.002), f"entity {entity_id!r} params.material.thickness_m")
+    if "node_mass_kg" in material:
+        node_mass = _positive_float(material["node_mass_kg"], f"entity {entity_id!r} params.material.node_mass_kg")
+    else:
+        try:
+            node_mass = density * size_values[0] * size_values[1] * thickness / node_count
+        except OverflowError as error:
+            raise _lowering_error(f"entity {entity_id!r} derived node mass cannot be represented") from error
+        if not math.isfinite(node_mass) or node_mass <= 0.0:
+            raise _lowering_error(f"entity {entity_id!r} derived node mass cannot be represented")
+    damping = _nonnegative_float(
+        material.get("linear_damping_per_s", 0.0),
+        f"entity {entity_id!r} params.material.linear_damping_per_s",
+    )
+    self_collision = material.get("self_collision", False)
+    if type(self_collision) is not bool:
+        raise _lowering_error(f"entity {entity_id!r} params.material.self_collision must be boolean")
+    return _SurfaceDeformableValues(
+        position=position,
+        orientation=orientation,
+        size_xy_m=(size_values[0], size_values[1]),
+        resolution_xy=resolution_xy,
+        node_mass_kg=node_mass,
+        linear_damping_per_s=damping,
+        self_collision=self_collision,
+    )
 
 
 def _preflight_particle_fluid(
@@ -1307,6 +1466,82 @@ def _preflight_camera(
         far,
         tuple(projected_channels),
     )
+
+
+def _project_surface_deformable(
+    api: Any,
+    entity_id: str,
+    path: EntityPath,
+    entity: FrozenDict[str, Any],
+    component: ResolvedComponent,
+) -> tuple[ProjectedDeformable, object]:
+    values = _preflight_surface_deformable(entity_id, entity, component)
+    count_x, count_y = values.resolution_xy
+    size_x, size_y = values.size_xy_m
+    rest_values = tuple(
+        coordinate
+        for iy in range(count_y)
+        for ix in range(count_x)
+        for coordinate in (
+            _canonical_zero(-0.5 * size_x + size_x * ix / (count_x - 1)),
+            _canonical_zero(-0.5 * size_y + size_y * iy / (count_y - 1)),
+            0.0,
+        )
+    )
+    triangle_values: list[int] = []
+    for iy in range(count_y - 1):
+        for ix in range(count_x - 1):
+            lower_left = iy * count_x + ix
+            lower_right = lower_left + 1
+            upper_left = lower_left + count_x
+            upper_right = upper_left + 1
+            triangle_values.extend((lower_left, lower_right, upper_left))
+            triangle_values.extend((lower_right, upper_right, upper_left))
+    node_count = count_x * count_y
+    triangle_count = len(triangle_values) // 3
+    try:
+        pose = api.Pose(position=values.position, orientation_xyzw=values.orientation)
+        rest_positions = api.ArrayValue(shape=(node_count, 3), values=rest_values, dtype="float64")
+        surface_triangles = api.ArrayValue(
+            shape=(triangle_count, 3),
+            values=tuple(triangle_values),
+            dtype="int64",
+        )
+        deformable_spec = api.DeformableBodySpec(
+            topology=api.DeformableTopology.SURFACE,
+            rest_positions_m=rest_positions,
+            surface_triangles=surface_triangles,
+            node_mass_kg=values.node_mass_kg,
+            linear_damping_per_s=values.linear_damping_per_s,
+            self_collision=values.self_collision,
+        )
+        spec = api.EntitySpec(
+            path=path,
+            kind=api.EntityKind.SURFACE_DEFORMABLE,
+            pose=pose,
+            deformable=deformable_spec,
+            metadata=api.FrozenMap(_procedural_metadata(entity_id, "deformable", component)),
+        )
+    except Exception as error:
+        raise _lowering_error(f"entity {entity_id!r} UniRoboSim surface-deformable construction failed") from error
+    projected = ProjectedDeformable(
+        entity_id=entity_id,
+        path=path,
+        component_requested=component.requested,
+        component_identity=component.identity,
+        component_version=component.version,
+        component_variant=component.variant,
+        component_digest=component.manifest_sha256,
+        component_manifest_source=component.manifest_source,
+        pose=cast("Pose", pose),
+        node_count=node_count,
+        rest_positions_m=cast("ArrayValue", rest_positions),
+        surface_triangles=cast("ArrayValue", surface_triangles),
+        node_mass_kg=values.node_mass_kg,
+        linear_damping_per_s=values.linear_damping_per_s,
+        self_collision=values.self_collision,
+    )
+    return projected, spec
 
 
 def _project_particle_fluid(
@@ -2507,6 +2742,7 @@ def _lowering_error(message: str) -> RuntimeInvariantError:
 __all__ = (
     "ProjectedArticulation",
     "ProjectedCamera",
+    "ProjectedDeformable",
     "ProjectedEmbeddedBaseJoints",
     "ProjectedParticleFluid",
     "ProjectedPhysicalEntity",

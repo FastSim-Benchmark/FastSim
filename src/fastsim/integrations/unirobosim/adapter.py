@@ -34,6 +34,7 @@ from fastsim.runtime import (
     AuthorityGuard,
     BackendTick,
     CameraRgbFrame,
+    DeformableSnapshot,
     ObservationMissingError,
     ParticleFluidSnapshot,
     RuntimeInvariantError,
@@ -63,6 +64,7 @@ from .discovery import PROVIDER_ENTRY_POINT_GROUP, ProviderEntryPoint, ProviderE
 from .projection import (
     ProjectedArticulation,
     ProjectedCamera,
+    ProjectedDeformable,
     ProjectedParticleFluid,
     ProjectedPhysicalEntity,
     UniRoboSimProjection,
@@ -122,6 +124,12 @@ class _LiveArticulation:
 @dataclass(frozen=True, slots=True)
 class _LiveParticleFluid:
     projected: ProjectedParticleFluid
+    handle: object
+
+
+@dataclass(frozen=True, slots=True)
+class _LiveDeformable:
+    projected: ProjectedDeformable
     handle: object
 
 
@@ -328,6 +336,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._live: dict[str, _LiveArticulation] = {}
         self._live_rigids: dict[str, _LiveRigid] = {}
         self._live_fluids: dict[str, _LiveParticleFluid] = {}
+        self._live_deformables: dict[str, _LiveDeformable] = {}
         self._live_cameras: dict[str, _LiveCamera] = {}
         self._generation = 0
         self._local_tick = 0
@@ -354,6 +363,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._runtime_diagnostics_trace_dropped = 0
         self._native_state_reads = 0
         self._native_fluid_reads = 0
+        self._native_deformable_reads = 0
         self._native_camera_reads = 0
         self._native_commands = 0
         self._world_close_attempts = 0
@@ -1435,10 +1445,12 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                     "native_origin_time_s": self._native_origin_time,
                     "native_state_reads": self._native_state_reads,
                     "native_fluid_reads": self._native_fluid_reads,
+                    "native_deformable_reads": self._native_deformable_reads,
                     "native_camera_reads": self._native_camera_reads,
                     "native_commands": self._native_commands,
                     "live_entity_count": len(self._live),
                     "live_fluid_count": len(self._live_fluids),
+                    "live_deformable_count": len(self._live_deformables),
                     "live_camera_count": len(self._live_cameras),
                     "state_cache_entry_count": len(self._state_cache),
                     "persistent_target_count": len(self._persistent_targets),
@@ -1682,6 +1694,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._live.clear()
         self._live_rigids.clear()
         self._live_fluids.clear()
+        self._live_deformables.clear()
         self._live_cameras.clear()
         self._invalidate_caches()
         self._invalidate_planning_static_view()
@@ -1712,6 +1725,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             self._live.clear()
             self._live_rigids.clear()
             self._live_fluids.clear()
+            self._live_deformables.clear()
             self._live_cameras.clear()
             self._invalidate_caches()
             self._invalidate_planning_static_view()
@@ -2155,6 +2169,70 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         except BaseException as error:
             _scrub_exception(error)
             raise _SimulationQueryFault("integrity", "particle-fluid state validation failed") from None
+
+    def _simulation_deformable(
+        self,
+        entity_id: str,
+        context: RuntimeSnapshot,
+    ) -> DeformableSnapshot:
+        """Read one detached deformable-node snapshot without advancing physics."""
+
+        self._validate_simulation_query_context(entity_id, context, group="deformables")
+        live = self._live_deformables.get(entity_id)
+        if live is None:
+            raise _SimulationQueryFault(
+                "lookup", "deformable entity is not represented by the active Plan"
+            ) from None
+        api = _api()
+        world = cast(Any, self._required_world())
+        before = self._simulation_query_native_tick("simulation.deformable")
+        try:
+            state = world.read_deformable(live.handle)
+        except BaseException as error:
+            _scrub_exception(error)
+            raise _SimulationQueryFault("unavailable", "deformable read failed") from None
+        self._native_deformable_reads += 1
+        after = self._simulation_query_native_tick("simulation.deformable")
+        try:
+            if not isinstance(state, api.DeformableState):
+                raise _SimulationQueryFault("integrity", "deformable state envelope is invalid")
+            node_count = live.projected.node_count
+            expected_shape = (1, node_count, 3)
+            positions = state.node_positions_m
+            velocities = state.node_velocities_m_s
+            if (
+                state.tick != before
+                or after != before
+                or not isinstance(positions, api.ArrayValue)
+                or not isinstance(velocities, api.ArrayValue)
+                or positions.shape != expected_shape
+                or velocities.shape != expected_shape
+                or positions.dtype not in {"float32", "float64"}
+                or velocities.dtype not in {"float32", "float64"}
+                or positions.device != "cpu"
+                or velocities.device != "cpu"
+            ):
+                raise _SimulationQueryFault("integrity", "deformable state envelope is invalid")
+            byte_count = node_count * 3 * 8 * 2
+            if byte_count > SIMULATION_QUERY_PAYLOAD_LIMIT_BYTES:
+                raise _SimulationQueryFault("payload_too_large", "deformable payload exceeds 64 MiB")
+            position_array = np.asarray(positions.values, dtype=np.float64).reshape(expected_shape)[0]
+            velocity_array = np.asarray(velocities.values, dtype=np.float64).reshape(expected_shape)[0]
+            return DeformableSnapshot(
+                run_id=context.run_id,
+                generation=context.generation,
+                sim_tick=context.tick,
+                sim_time_s=context.sim_time_seconds,
+                entity_id=entity_id,
+                node_count=node_count,
+                positions_m=position_array,
+                velocities_m_s=velocity_array,
+            )
+        except _SimulationQueryFault:
+            raise
+        except BaseException as error:
+            _scrub_exception(error)
+            raise _SimulationQueryFault("integrity", "deformable state validation failed") from None
 
     def _emit_particle_fluid(
         self,
@@ -3169,6 +3247,11 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             handle = self._resolve_one(projected.path, api.EntityKind.PARTICLE_FLUID)
             resolved_fluids[projected.entity_id] = _LiveParticleFluid(projected, handle)
             self._record(f"entity.resolved:{projected.entity_id}")
+        resolved_deformables: dict[str, _LiveDeformable] = {}
+        for projected in self._projection.deformables:
+            handle = self._resolve_one(projected.path, api.EntityKind.SURFACE_DEFORMABLE)
+            resolved_deformables[projected.entity_id] = _LiveDeformable(projected, handle)
+            self._record(f"entity.resolved:{projected.entity_id}")
         resolved_cameras: dict[str, _LiveCamera] = {}
         for projected in self._projection.cameras:
             handle = self._resolve_one(projected.path, api.EntityKind.CAMERA_SENSOR)
@@ -3177,6 +3260,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._live = resolved
         self._live_rigids = resolved_rigids
         self._live_fluids = resolved_fluids
+        self._live_deformables = resolved_deformables
         self._live_cameras = resolved_cameras
 
     def _resolve_one(self, path: object, expected_kind: object) -> object:
@@ -3444,6 +3528,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._live.clear()
         self._live_rigids.clear()
         self._live_fluids.clear()
+        self._live_deformables.clear()
         self._live_cameras.clear()
         self._invalidate_caches()
         self._invalidate_planning_static_view()

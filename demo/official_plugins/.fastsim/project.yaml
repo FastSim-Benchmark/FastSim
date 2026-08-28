@@ -1,0 +1,8 @@
+schema: fastsim-project/1
+installed_packages: true
+trusted_roots:
+  - ../_shared
+  - ../../examples/quickstart/assets
+registries:
+  - name: fastsim-demo
+    path: ../_shared/components/index.yaml

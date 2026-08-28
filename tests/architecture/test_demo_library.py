@@ -287,20 +287,27 @@ def test_optional_web_client_is_independent_static_and_direct() -> None:
         assert "--token-file" in document
 
 
-def test_component_fluid_demo_lowers_the_real_catalog_before_native_startup() -> None:
-    run = COMPONENT_CASES / "07_deformable_and_fluid_components" / "run.yaml"
-    plan = load_project(run).compiler().compile_file(run).execution_plan
+def test_component_soft_matter_demos_lower_separate_native_worlds() -> None:
+    case = COMPONENT_CASES / "07_deformable_and_fluid_components"
+    deformable_plan = load_project(case / "run.yaml").compiler().compile_file(case / "run.yaml").execution_plan
+    fluid_plan = load_project(case / "fluid.yaml").compiler().compile_file(case / "fluid.yaml").execution_plan
 
-    assert plan.entities["deformables.cloth"]["enabled"] is False
-    assert plan.entities["fluids.water"]["enabled"] is True
-    assert plan.entities["fluids.water"]["capabilities"] == ()
+    assert deformable_plan.entities["deformables.cloth"]["enabled"] is True
+    assert deformable_plan.entities["fluids.water"]["enabled"] is False
+    deformable_projection = project_execution_plan(deformable_plan)
+    assert tuple(item.entity_id for item in deformable_projection.deformables) == ("deformables.cloth",)
+    assert tuple(item.path.value for item in deformable_projection.world_spec.entities) == ("/deformables/cloth",)
+    deformable_requirements = {item.capability.value for item in deformable_projection.world_spec.requirements}
+    assert "state.deformable.surface@1" in deformable_requirements
 
-    projection = project_execution_plan(plan)
-    assert tuple(item.entity_id for item in projection.entities) == ()
-    assert tuple(item.entity_id for item in projection.fluids) == ("fluids.water",)
-    assert tuple(item.path.value for item in projection.world_spec.entities) == ("/fluids/water",)
-    requirements = {item.capability.value for item in projection.world_spec.requirements}
-    assert "state.fluid.particles@1" in requirements
+    assert fluid_plan.entities["deformables.cloth"]["enabled"] is False
+    assert fluid_plan.entities["fluids.water"]["enabled"] is True
+    assert fluid_plan.entities["fluids.water"]["capabilities"] == ()
+    fluid_projection = project_execution_plan(fluid_plan)
+    assert tuple(item.entity_id for item in fluid_projection.fluids) == ("fluids.water",)
+    assert tuple(item.path.value for item in fluid_projection.world_spec.entities) == ("/fluids/water",)
+    fluid_requirements = {item.capability.value for item in fluid_projection.world_spec.requirements}
+    assert "state.fluid.particles@1" in fluid_requirements
 
 
 def test_web_client_camera_demo_lowers_the_real_catalog_before_native_startup() -> None:

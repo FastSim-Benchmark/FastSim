@@ -38,7 +38,7 @@ Run 中的 `use` URI
 | `robot://` | `robot` | 声明控制组和坐标系的机器人 | 已实现 Runtime 投影 |
 | `sensor://` | `sensor` | 类型化传感器及输出通道 | 已为受支持的传感器类型实现 Runtime 投影 |
 | `fluid://` | `fluid` | 粒子流体源和材质 | 已实现 Runtime 投影，仍要求后端具备相应能力 |
-| `deformable://` | `deformable` | 衣物等柔性物体 | 当前 FastSim 只支持编写和编译 |
+| `deformable://` | `deformable` | 衣物等表面柔性物体 | 程序化表面网格 Lowering 与按需节点状态 |
 | `light://` | `light` | 场景照明 | 当前 FastSim 只支持编写和编译 |
 | `scenario://` | `scenario` | 可复用场景及可选 behavior/evaluation | 可编译和展开，不是物理实体 |
 | `plugin://` | `plugin` | 已安装的运行时代码 | 使用 `fastsim-component/2`，请在 `official_plugins/` 和 Plugin 指南中学习 |
@@ -61,7 +61,7 @@ FastSim 已实现投影不等于每个后端都具备相应能力。纯编译案
 | [04 — 编写机器人组件](04_robot_component/README.zh-CN.md) | 声明机器人关节、控制组、Link 和 Frame | 纯配置 |
 | [05 — 编写环境组件](05_environment_component/README.zh-CN.md) | 将 `scene://` 映射到 `kind: environment` 和 USD 场景 | 纯配置 |
 | [06 — 编写传感器与灯光组件](06_sensor_and_light_components/README.zh-CN.md) | 描述相机通道和场景照明 | 纯配置 |
-| [07 — 编写柔性体与流体组件](07_deformable_and_fluid_components/README.zh-CN.md) | 关闭仅能编译的 Cloth，同时运行原生粒子流体 | 配置 + 可见 Isaac 流体 |
+| [07 — 编写柔性体与流体组件](07_deformable_and_fluid_components/README.zh-CN.md) | 分别运行原生表面 Cloth 与粒子流体变体 | 配置 + 可见 Isaac 状态检查 |
 | [08 — 编写 Scenario 组件](08_scenario_component/README.zh-CN.md) | 复用固定场景布局和可选不透明数据 | 纯配置 |
 | [09 — 默认值与类型化参数](09_defaults_and_parameters/README.zh-CN.md) | 合并实例覆盖并校验 `params` | 纯配置 |
 | [10 — 版本与 stable 发布](10_versions_and_stable/README.zh-CN.md) | 比较无版本选择和精确 `@` 版本 | 纯配置 |

@@ -62,13 +62,14 @@ backend provider.
 | `fastsim-kinematics-solver-portable` | `0.1.0` | 3.11, 3.12 | Optional deterministic URDF provider |
 
 FastSim `0.1.0a18` retains the opt-in, independently stamped observation-channel
-stream introduced in `0.1.0a12` and used by Record `0.3.3`. The existing snapshot query and subscription API
+stream introduced in `0.1.0a12` and used by Record `0.3.7`. The existing snapshot query and subscription API
 is preserved, while direct application state reads now return the WorldState and
 Observation pair atomically from one committed tick. Live channel delivery and
 ordered capture use separate sequences:
 `channel_sequence` orders every due live item, while optional `capture_sequence`
 orders only recorded items. Record `0.2.3` targets FastSim `0.1.0a8`; the current
-Record `0.3.3` and managed Replay `0.2.10` target FastSim `0.1.0a12`. Do not combine
+Record `0.3.7` and managed Replay `0.2.14` support the compatible FastSim
+`>=0.1.0a17,<0.2` release train. Do not combine
 packages from different release trains. In ordered capture, a Run uses exactly
 one observation lane. A `data_consumer` does not become a recorder merely by
 reading observations: the installed Manifest must explicitly declare
@@ -357,8 +358,8 @@ scenario:
 The authoring schema has groups for environments, rigid objects, general
 articulations, robots, deformables, fluids, sensors, and lights. The current
 UniRoboSim runtime lowering runs enabled environment, object, articulation, robot,
-fluid, and supported sensor entities. Enabled deformables and lights fail closed at
-runtime composition until their lowering contracts are implemented; provider support
+procedural surface-deformable, fluid, and supported sensor entities. Enabled lights
+and unsupported deformable forms fail closed at runtime composition; provider support
 alone is not sufficient.
 
 Scene placement is physical data. A semantic relation such as
@@ -809,8 +810,8 @@ Before publishing an alpha revision:
 - Backend selection is unified; asset support, physics fidelity, rendering, sensors,
   fluids, deformables, and performance remain provider capabilities.
 - Current Runtime lowering accepts environment, rigid-object, articulation, robot,
-  particle-fluid, and supported camera-sensor entities. Deformable and light
-  lowering, plus named sensor rates, are not implemented in FastSim composition yet;
+  procedural surface-deformable, particle-fluid, and supported camera-sensor entities.
+  Volume-deformable and light lowering, plus named sensor rates, are not implemented yet;
   scale constraints depend on the entity kind, asset form, and provider capability.
 - `fastsim doctor` does not yet probe native backend health.
 - License metadata is currently `LicenseRef-Pending`; public source availability is
