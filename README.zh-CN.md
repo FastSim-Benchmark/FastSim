@@ -6,7 +6,7 @@ FastSim 是面向可复现机器人仿真的配置驱动应用运行时。它把
 配置编译成不可变执行计划，通过 UniRoboSim 启动一个仿真器，并向独立安装的
 插件授予范围明确的观测、场景查询、规划几何与异步控制接口。
 
-FastSim `0.1.0a16` 目前是 Alpha 版本。本仓库是全新的 vNext 实现：不读取旧版
+FastSim `0.1.0a17` 目前是 Alpha 版本。本仓库是全新的 vNext 实现：不读取旧版
 FastSim 配置，也不提供旧运行时的兼容导入。
 
 ## 为什么需要 FastSim？
@@ -46,13 +46,13 @@ Python 版本。
 
 | 包 | 当前兼容版本 | Python | 说明 |
 | --- | ---: | ---: | --- |
-| `fastsim` | `0.1.0a16` | 3.11、3.12 | 固定依赖 `unirobosim==0.10.0` |
+| `fastsim` | `0.1.0a17` | 3.11、3.12 | 固定依赖 `unirobosim==0.10.0` |
 | `unirobosim` | `0.10.0` | 3.11、3.12 | 可移植核心，不内置任何仿真器 |
 | `unirobosim-isaaclab` | `0.10.6` | 3.12 | 需要兼容的 Isaac Lab 3.0 / Isaac Sim 6.0 环境 |
 | `unirobosim-mujoco` | `0.9.3` | 3.12 | Provider 当前固定 MuJoCo 3.11.0 |
 | `unirobosim-pybullet` | `0.9.3` | 3.11 | Provider 当前固定 PyBullet 3.2.7 |
 
-FastSim `0.1.0a16` 保留了 `0.1.0a12` 引入的按需启用、逐通道独立时间戳与序号的观测流，
+FastSim `0.1.0a17` 保留了 `0.1.0a12` 引入的按需启用、逐通道独立时间戳与序号的观测流，
 供 Record `0.3.3` 使用；原有快照查询与订阅 API 保持不变，直接应用读取状态时则会从同一个已
 提交 Tick 原子取得 WorldState 与 Observation。实时分发和有序录制使用两套序号：
 `channel_sequence` 对所有到期的实时观测项排序，可选的 `capture_sequence` 只对实际
@@ -63,6 +63,11 @@ Replay `0.2.10` 对应 FastSim `0.1.0a12`，不同发布列的包不得混装。
 必须显式声明 `semantics.plugin.recording_sources`，并且 Core 最多接受一个启用的捕获
 所有者。其他数据消费者继续使用普通实时订阅，不会产生全局排序或录制历史开销；选择
 `observations` 作为录制源时，必须存在非空的已编译观测 Demand。
+
+主录制文件发布现在默认使用结构完整性：不再计算 Payload SHA-256，同时继续保留 FSR
+校验、固定文件身份、持久化、原子发布和失败清理。如果部署环境需要发现校验后的同尺寸
+内容修改，可以显式启用严格 SHA-256。详见
+[Run 输出完整性](docs/run-output-integrity.zh-CN.md)。
 
 当前从源码仓库安装，不假定这些包已经发布到 PyPI。以下是 PyBullet 开发环境的
 安装方式：

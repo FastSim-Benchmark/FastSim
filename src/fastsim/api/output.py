@@ -18,6 +18,7 @@ _DEFAULT_TOTAL_BYTES = 1 << 40
 _MIN_FINALIZE_SECONDS = 0.001
 _MAX_FINALIZE_SECONDS = 86_400.0
 _SHA256 = frozenset("0123456789abcdef")
+_INTEGRITY_PROFILES = frozenset({"structural", "sha256"})
 
 
 class RunOutputError(RuntimeError):
@@ -51,6 +52,7 @@ class RunOutputPolicy:
         "allowed_suffixes",
         "durability",
         "file_mode",
+        "integrity",
         "max_derived_bytes",
         "max_primary_bytes",
         "max_total_bytes",
@@ -70,6 +72,7 @@ class RunOutputPolicy:
         per_data_consumer_finalize_cap_s: float = 60.0,
         durability: str = "required",
         preserve_incomplete: bool = False,
+        integrity: str = "structural",
     ) -> None:
         if type(root) is not str and not isinstance(root, Path):
             raise TypeError("output root must be an exact string or pathlib.Path")
@@ -106,6 +109,7 @@ class RunOutputPolicy:
             raise ValueError("run.output v1 supports only required local POSIX durability")
         if type(preserve_incomplete) is not bool:
             raise TypeError("output preserve_incomplete must be boolean")
+        _validate_integrity(integrity, "output policy integrity")
 
         canonical = Path(root).expanduser().resolve(strict=True)
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
@@ -132,6 +136,7 @@ class RunOutputPolicy:
         self.per_data_consumer_finalize_cap_s = float(per_data_consumer_finalize_cap_s)
         self.durability = durability
         self.preserve_incomplete = preserve_incomplete
+        self.integrity = integrity
         self._root_fd = root_fd
         self._identity = (root_stat.st_dev, root_stat.st_ino)
         self._closed = False
@@ -184,7 +189,7 @@ class RunOutputPolicy:
         return (
             "RunOutputPolicy(root=<pinned>, allowed_suffixes=('.fsr',), "
             f"max_primary_bytes={self.max_primary_bytes}, max_total_bytes={self.max_total_bytes}, "
-            f"durability={self.durability!r}, closed={self.closed})"
+            f"durability={self.durability!r}, integrity={self.integrity!r}, closed={self.closed})"
         )
 
 
@@ -196,9 +201,10 @@ class RunOutputCommitReceipt:
     logical_name: str
     format: str
     bytes_written: int
-    sha256: str
+    integrity: str
+    sha256: str | None
     committed_monotonic_ns: int
-    schema: str = field(default="fastsim-run-output-commit/1", init=False)
+    schema: str = field(default="fastsim-run-output-commit/2", init=False)
 
     def __post_init__(self) -> None:
         for label in ("run_id", "plugin_instance", "transaction_id", "logical_name", "format"):
@@ -207,8 +213,8 @@ class RunOutputCommitReceipt:
                 raise TypeError(f"output receipt {label} must be an exact non-empty string")
         if type(self.bytes_written) is not int or self.bytes_written < 0:
             raise TypeError("output receipt bytes_written must be a non-negative exact integer")
-        if type(self.sha256) is not str or len(self.sha256) != 64 or any(item not in _SHA256 for item in self.sha256):
-            raise TypeError("output receipt sha256 must be a lowercase SHA-256 string")
+        _validate_integrity(self.integrity, "output receipt integrity")
+        _validate_optional_sha256(self.sha256, integrity=self.integrity, label="output receipt sha256")
         if type(self.committed_monotonic_ns) is not int or self.committed_monotonic_ns <= 0:
             raise TypeError("output receipt timestamp must be a positive exact integer")
 
@@ -243,10 +249,11 @@ class RunOutputValidationReceipt:
 
     validator_schema: str
     validation_profile: str
+    integrity: str
     validated_bytes: int
-    content_sha256: str
+    content_sha256: str | None
     footer_identity: str
-    schema: str = field(default="fastsim-run-output-validation/1", init=False)
+    schema: str = field(default="fastsim-run-output-validation/2", init=False)
 
     def __post_init__(self) -> None:
         for label in ("validator_schema", "validation_profile", "footer_identity"):
@@ -261,12 +268,12 @@ class RunOutputValidationReceipt:
                 raise TypeError(f"output validation {label} must be a bounded non-empty exact string")
         if type(self.validated_bytes) is not int or self.validated_bytes < 0:
             raise TypeError("output validation validated_bytes must be a non-negative exact integer")
-        if (
-            type(self.content_sha256) is not str
-            or len(self.content_sha256) != 64
-            or any(item not in _SHA256 for item in self.content_sha256)
-        ):
-            raise TypeError("output validation content_sha256 must be a lowercase SHA-256 string")
+        _validate_integrity(self.integrity, "output validation integrity")
+        _validate_optional_sha256(
+            self.content_sha256,
+            integrity=self.integrity,
+            label="output validation content_sha256",
+        )
 
 
 @runtime_checkable
@@ -308,6 +315,9 @@ class RunOutputReadbackLease(Protocol):
 @runtime_checkable
 class RunOutputTransaction(Protocol):
     @property
+    def integrity(self) -> str: ...
+
+    @property
     def transaction_id(self) -> str: ...
 
     @property
@@ -341,6 +351,22 @@ class RunOutputService(Protocol):
         format: str,
         idempotency_key: str,
     ) -> RunOutputTransaction: ...
+
+
+def _validate_integrity(value: object, label: str) -> None:
+    if type(value) is not str:
+        raise TypeError(f"{label} must be an exact string")
+    if value not in _INTEGRITY_PROFILES:
+        raise ValueError(f"{label} must be 'structural' or 'sha256'")
+
+
+def _validate_optional_sha256(value: object, *, integrity: str, label: str) -> None:
+    if integrity == "structural":
+        if value is not None:
+            raise TypeError(f"{label} must be None for structural integrity")
+        return
+    if type(value) is not str or len(value) != 64 or any(item not in _SHA256 for item in value):
+        raise TypeError(f"{label} must be a lowercase SHA-256 string for sha256 integrity")
 
 
 __all__ = (

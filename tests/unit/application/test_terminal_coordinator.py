@@ -158,6 +158,7 @@ def test_finalizer_capability_scope_budget_idempotency_and_outcome_precedence() 
             logical_name="run.fsr",
             format="fastsim-recording/1",
             bytes_written=7,
+            integrity="sha256",
             sha256="b" * 64,
             committed_monotonic_ns=1,
         )

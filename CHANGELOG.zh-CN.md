@@ -2,6 +2,17 @@
 
 [English](CHANGELOG.md) | 简体中文
 
+## 0.1.0a17
+
+- 将 `run.output` 的默认完整性模式改为结构校验。在不计算全 Payload SHA-256 的
+  同时，继续保留关闭后的回读校验、已校验字节数、FSR 结构校验、固定文件身份、
+  必需的同步操作、原子发布与失败清理。
+- 严格内容认证改为显式的
+  `RunOutputPolicy(..., integrity="sha256")` 选项。该模式继续执行写入端、校验端与
+  发布前的摘要比对，并能发现校验后发生的同尺寸内容修改。
+- Validation 与 Commit Receipt 升级到 Schema v2，并明确记录完整性模式。结构模式
+  的摘要字段为 `None`；`sha256` 模式为真实的小写 SHA-256，不使用空字符串充当缺省值。
+
 ## 0.1.0a16
 
 - 在 `FastSimApplication.scene` 新增后端无关的刚体位姿设置与显式运动学拖动命令。

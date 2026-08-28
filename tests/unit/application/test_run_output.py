@@ -12,6 +12,7 @@ import pytest
 
 import fastsim.application.output as output_module
 from fastsim.api.output import (
+    RunOutputCommitReceipt,
     RunOutputError,
     RunOutputPolicy,
     RunOutputValidationReceipt,
@@ -62,14 +63,15 @@ def _readback_validate_and_confirm(transaction, expected: bytes):
         try:
             lease.handoff_to_worker(threading.get_ident())
             assert lease.size_bytes == len(expected)
-            digest = hashlib.sha256()
+            digest = hashlib.sha256() if transaction.integrity == "sha256" else None
             validated = 0
             buffer = bytearray(3)
             while True:
                 count = lease.readinto(memoryview(buffer))
                 if count == 0:
                     break
-                digest.update(buffer[:count])
+                if digest is not None:
+                    digest.update(buffer[:count])
                 validated += count
             assert lease.tell() == len(expected)
             assert lease.seek(0) == 0
@@ -78,9 +80,12 @@ def _readback_validate_and_confirm(transaction, expected: bytes):
             receipts.append(
                 RunOutputValidationReceipt(
                     validator_schema="test-validator/1",
-                    validation_profile="full",
+                    validation_profile=(
+                        "full-file-and-inventory" if transaction.integrity == "sha256" else "structural-container"
+                    ),
+                    integrity=transaction.integrity,
                     validated_bytes=validated,
-                    content_sha256=digest.hexdigest(),
+                    content_sha256=None if digest is None else digest.hexdigest(),
                     footer_identity="test-footer-v1",
                 )
             )
@@ -97,8 +102,14 @@ def _readback_validate_and_confirm(transaction, expected: bytes):
     return lease, receipts[0]
 
 
-def _sealed_output(tmp_path: Path, payload: bytes, *, logical_name: str = "sealed.fsr"):
-    policy, manager, token, grant = _output(tmp_path)
+def _sealed_output(
+    tmp_path: Path,
+    payload: bytes,
+    *,
+    logical_name: str = "sealed.fsr",
+    integrity: str = "structural",
+):
+    policy, manager, token, grant = _output(tmp_path, integrity=integrity)
     transaction = grant.begin_primary(logical_name, "fastsim-recording/1", "sealed-primary")
     writer = transaction.open_stream()
     errors: list[BaseException] = []
@@ -128,7 +139,74 @@ def test_successful_primary_transaction_publishes_exact_bytes(tmp_path: Path) ->
     assert (tmp_path / "records" / "demo.fsr").read_bytes() == b"FSR payload"
     assert receipt.logical_name == "records/demo.fsr"
     assert receipt.bytes_written == len(b"FSR payload")
+    assert receipt.integrity == "structural"
+    assert receipt.sha256 is None
+    assert receipt.schema == "fastsim-run-output-commit/2"
     assert not tuple((tmp_path / "records").glob("*.part"))
+    manager.close()
+    policy.close()
+
+
+def test_structural_default_performs_zero_payload_hashes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    policy, manager, _, grant = _output(tmp_path)
+    transaction = grant.begin_primary("zero-hash.fsr", "fastsim-recording/1", "zero-hash")
+    assert transaction.integrity == "structural"
+
+    def unexpected_sha256(*args, **kwargs):
+        del args, kwargs
+        raise AssertionError("structural output must not construct a SHA-256 digest")
+
+    def unexpected_full_file_hash(file_fd: int) -> str:
+        del file_fd
+        raise AssertionError("structural output must not hash the committed file")
+
+    monkeypatch.setattr(output_module.hashlib, "sha256", unexpected_sha256)
+    monkeypatch.setattr(output_module, "_hash_open_file", unexpected_full_file_hash)
+    writer = transaction.open_stream()
+    worker = threading.Thread(target=_write_and_close, args=(writer, b"structural-payload"))
+    worker.start()
+    worker.join(2.0)
+    assert not worker.is_alive()
+    transaction.seal(writer)
+    _, validation = _readback_validate_and_confirm(transaction, b"structural-payload")
+    receipt = transaction.commit()
+
+    assert validation.integrity == "structural"
+    assert validation.content_sha256 is None
+    assert validation.schema == "fastsim-run-output-validation/2"
+    assert receipt.integrity == "structural"
+    assert receipt.sha256 is None
+    manager.close()
+    policy.close()
+
+
+def test_explicit_sha256_preserves_end_to_end_digest_verification(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = b"strict-payload"
+    policy, manager, _, _, transaction, _ = _sealed_output(tmp_path, payload, integrity="sha256")
+    _, validation = _readback_validate_and_confirm(transaction, payload)
+    full_file_hashes = 0
+    original = output_module._hash_open_file
+
+    def counted_hash(file_fd: int) -> str:
+        nonlocal full_file_hashes
+        full_file_hashes += 1
+        return original(file_fd)
+
+    monkeypatch.setattr(output_module, "_hash_open_file", counted_hash)
+    receipt = transaction.commit()
+    expected = hashlib.sha256(payload).hexdigest()
+
+    assert full_file_hashes == 1
+    assert validation.integrity == "sha256"
+    assert validation.content_sha256 == expected
+    assert receipt.integrity == "sha256"
+    assert receipt.sha256 == expected
     manager.close()
     policy.close()
 
@@ -160,9 +238,10 @@ def test_readback_requires_seal_validation_and_exact_closed_lease(tmp_path: Path
     assert duplicate.value.code == "OUTPUT_READBACK_ALREADY_OPENED"
     receipt = RunOutputValidationReceipt(
         validator_schema="test-validator/1",
-        validation_profile="full",
+        validation_profile="structural-container",
+        integrity="structural",
         validated_bytes=len(b"validated"),
-        content_sha256=hashlib.sha256(b"validated").hexdigest(),
+        content_sha256=None,
         footer_identity="footer-v1",
     )
     with pytest.raises(RunOutputError) as still_open:
@@ -260,9 +339,10 @@ def test_readback_is_opaque_non_picklable_worker_affine_and_bounded(tmp_path: Pa
         readback,
         RunOutputValidationReceipt(
             validator_schema="test-validator/1",
-            validation_profile="full",
+            validation_profile="structural-container",
+            integrity="structural",
             validated_bytes=len(payload),
-            content_sha256=hashlib.sha256(payload).hexdigest(),
+            content_sha256=None,
             footer_identity="footer-v1",
         ),
     )
@@ -277,7 +357,7 @@ def test_validation_receipt_must_match_sealed_bytes(
     mismatch: str,
 ) -> None:
     payload = b"receipt-check"
-    policy, manager, _, _, transaction, _ = _sealed_output(tmp_path, payload)
+    policy, manager, _, _, transaction, _ = _sealed_output(tmp_path, payload, integrity="sha256")
     readback = transaction.open_readback()
 
     def close_readback() -> None:
@@ -289,7 +369,8 @@ def test_validation_receipt_must_match_sealed_bytes(
     worker.join(2.0)
     receipt = RunOutputValidationReceipt(
         validator_schema="test-validator/1",
-        validation_profile="full",
+        validation_profile="full-file-and-inventory",
+        integrity="sha256",
         validated_bytes=len(payload) + (1 if mismatch == "bytes" else 0),
         content_sha256=("0" * 64 if mismatch == "digest" else hashlib.sha256(payload).hexdigest()),
         footer_identity="footer-v1",
@@ -334,9 +415,9 @@ def test_readback_open_fails_closed_when_staging_identity_or_size_changes(
     policy.close()
 
 
-def test_same_size_corruption_after_validation_fails_commit_digest_recheck(tmp_path: Path) -> None:
+def test_same_size_corruption_after_validation_fails_explicit_sha256_commit_recheck(tmp_path: Path) -> None:
     payload = b"valid-footer-v1"
-    policy, manager, _, _, transaction, _ = _sealed_output(tmp_path, payload)
+    policy, manager, _, _, transaction, _ = _sealed_output(tmp_path, payload, integrity="sha256")
     _readback_validate_and_confirm(transaction, payload)
     (part_path,) = tuple(tmp_path.glob("*.part"))
     part_path.write_bytes(b"broken-footer!!")
@@ -349,7 +430,25 @@ def test_same_size_corruption_after_validation_fails_commit_digest_recheck(tmp_p
     policy.close()
 
 
-def test_semantic_validator_rejection_leaves_corrupted_footer_unpublishable(tmp_path: Path) -> None:
+def test_structural_mode_does_not_claim_same_size_post_validation_tamper_detection(tmp_path: Path) -> None:
+    payload = b"valid-footer-v1"
+    replacement = b"other-footer-v1"
+    assert len(replacement) == len(payload)
+    policy, manager, _, _, transaction, _ = _sealed_output(tmp_path, payload)
+    _readback_validate_and_confirm(transaction, payload)
+    (part_path,) = tuple(tmp_path.glob("*.part"))
+    part_path.write_bytes(replacement)
+
+    receipt = transaction.commit()
+
+    assert receipt.integrity == "structural"
+    assert receipt.sha256 is None
+    assert (tmp_path / "sealed.fsr").read_bytes() == replacement
+    manager.close()
+    policy.close()
+
+
+def test_structural_validator_rejection_leaves_damaged_container_unpublishable(tmp_path: Path) -> None:
     payload = b"FSR-body-corrupt-footer"
     policy, manager, _, _, transaction, _ = _sealed_output(tmp_path, payload)
     readback = transaction.open_readback()
@@ -372,6 +471,81 @@ def test_semantic_validator_rejection_leaves_corrupted_footer_unpublishable(tmp_
     assert unconfirmed.value.code == "OUTPUT_VALIDATION_REQUIRED"
     transaction.abort("SEMANTIC_VALIDATION_FAILED")
     assert not (tmp_path / "sealed.fsr").exists()
+    manager.close()
+    policy.close()
+
+
+def test_integrity_profiles_require_explicit_digest_combinations(tmp_path: Path) -> None:
+    with pytest.raises(TypeError, match="must be None"):
+        RunOutputValidationReceipt(
+            validator_schema="test-validator/1",
+            validation_profile="structural-container",
+            integrity="structural",
+            validated_bytes=1,
+            content_sha256="0" * 64,
+            footer_identity="footer-v1",
+        )
+    with pytest.raises(TypeError, match="lowercase SHA-256"):
+        RunOutputValidationReceipt(
+            validator_schema="test-validator/1",
+            validation_profile="full-file-and-inventory",
+            integrity="sha256",
+            validated_bytes=1,
+            content_sha256=None,
+            footer_identity="footer-v1",
+        )
+    with pytest.raises(ValueError, match=r"structural.*sha256"):
+        RunOutputPolicy(tmp_path, integrity="unknown")
+    with pytest.raises(TypeError, match="must be None"):
+        RunOutputCommitReceipt(
+            run_id="run-1",
+            plugin_instance="record",
+            transaction_id="tx-1",
+            logical_name="record.fsr",
+            format="fastsim-recording/1",
+            bytes_written=1,
+            integrity="structural",
+            sha256="",
+            committed_monotonic_ns=1,
+        )
+    with pytest.raises(TypeError, match="lowercase SHA-256"):
+        RunOutputCommitReceipt(
+            run_id="run-1",
+            plugin_instance="record",
+            transaction_id="tx-1",
+            logical_name="record.fsr",
+            format="fastsim-recording/1",
+            bytes_written=1,
+            integrity="sha256",
+            sha256=None,
+            committed_monotonic_ns=1,
+        )
+
+
+def test_validation_integrity_must_match_transaction(tmp_path: Path) -> None:
+    payload = b"profile-mismatch"
+    policy, manager, _, _, transaction, _ = _sealed_output(tmp_path, payload)
+    readback = transaction.open_readback()
+
+    def close_readback() -> None:
+        readback.handoff_to_worker(threading.get_ident())
+        readback.close()
+
+    worker = threading.Thread(target=close_readback)
+    worker.start()
+    worker.join(2.0)
+    receipt = RunOutputValidationReceipt(
+        validator_schema="test-validator/1",
+        validation_profile="full-file-and-inventory",
+        integrity="sha256",
+        validated_bytes=len(payload),
+        content_sha256=hashlib.sha256(payload).hexdigest(),
+        footer_identity="footer-v1",
+    )
+    with pytest.raises(RunOutputError) as mismatch:
+        transaction.confirm_validation(readback, receipt)
+    assert mismatch.value.code == "OUTPUT_VALIDATION_INTEGRITY_MISMATCH"
+    transaction.abort("INTEGRITY_MISMATCH")
     manager.close()
     policy.close()
 

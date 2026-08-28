@@ -2,6 +2,20 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a17
+
+- Make `run.output` structural integrity the default. It preserves closed readback
+  validation, validated byte counts, FSR structural validation, pinned file
+  identity, required synchronization, atomic publication, and failure cleanup
+  without computing a full-payload SHA-256 digest.
+- Keep strict content authentication as an explicit
+  `RunOutputPolicy(..., integrity="sha256")` option. This profile retains the
+  writer, validator, and pre-publication digest checks, including detection of
+  same-size content changes after validation.
+- Publish integrity explicitly in validation and commit receipt schema v2. Digest
+  fields are `None` in structural mode and real lowercase SHA-256 values in
+  `sha256` mode; an empty string is never used as a sentinel.
+
 ## 0.1.0a16
 
 - Add backend-neutral rigid-object pose and explicit kinematic-drag commands to

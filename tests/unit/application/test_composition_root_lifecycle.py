@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import threading
 import time
 from dataclasses import replace
@@ -1944,9 +1943,10 @@ def test_run_output_policy_is_preflighted_and_wired_to_a_real_broker(tmp_path) -
                     validation_receipts.append(
                         RunOutputValidationReceipt(
                             validator_schema="composition-validator/1",
-                            validation_profile="full",
+                            validation_profile="structural-container",
+                            integrity="structural",
                             validated_bytes=count,
-                            content_sha256=hashlib.sha256(buffer).hexdigest(),
+                            content_sha256=None,
                             footer_identity="composition-footer-v1",
                         )
                     )
@@ -1962,6 +1962,8 @@ def test_run_output_policy_is_preflighted_and_wired_to_a_real_broker(tmp_path) -
             receipt = transaction.commit()
             assert receipt.logical_name == "record.fsr"
             assert receipt.bytes_written == len(b"fastsim-recording")
+            assert receipt.integrity == "structural"
+            assert receipt.sha256 is None
             assert (tmp_path / "record.fsr").read_bytes() == b"fastsim-recording"
         finally:
             await root.close(timeout=1.0)

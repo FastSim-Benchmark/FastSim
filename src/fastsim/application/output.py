@@ -266,6 +266,7 @@ class _PrimaryTransaction:
         "_commit_receipt",
         "_core_fd",
         "_digest",
+        "_integrity",
         "_lease",
         "_lock",
         "_manager",
@@ -314,6 +315,7 @@ class _PrimaryTransaction:
         self._parent_fd = parent_fd
         self.format = format
         self.idempotency_key = idempotency_key
+        self._integrity = policy.integrity
         self.transaction_id = secrets.token_hex(16)
         self._part_name = f".{basename}.{self.transaction_id}.part"
         self._core_fd: int | None = None
@@ -322,12 +324,18 @@ class _PrimaryTransaction:
         self._state = _TransactionState.NEW
         self._staging_identity: tuple[int, int] | None = None
         self._written = 0
-        self._digest = hashlib.sha256()
+        self._digest = hashlib.sha256() if self._integrity == "sha256" else None
         self._published = False
         self._commit_receipt: RunOutputCommitReceipt | None = None
         self._abort_receipt: RunOutputAbortReceipt | None = None
         self._validation_receipt: RunOutputValidationReceipt | None = None
         self._lock = threading.RLock()
+
+    @property
+    def integrity(self) -> str:
+        """Integrity work requested for this transaction."""
+
+        return self._integrity
 
     def open_stream(self) -> _RunOutputFileLease:
         self._require_active_owner()
@@ -495,7 +503,14 @@ class _PrimaryTransaction:
                     "OUTPUT_VALIDATION_SIZE_MISMATCH",
                     "validation receipt byte count does not match sealed output",
                 )
-            if validation_receipt.content_sha256 != self._digest.hexdigest():
+            if validation_receipt.integrity != self._integrity:
+                raise RunOutputError(
+                    "OUTPUT_VALIDATION_INTEGRITY_MISMATCH",
+                    "validation receipt integrity does not match the transaction",
+                )
+            if self._integrity == "sha256" and (
+                self._digest is None or validation_receipt.content_sha256 != self._digest.hexdigest()
+            ):
                 raise RunOutputError(
                     "OUTPUT_VALIDATION_DIGEST_MISMATCH",
                     "validation receipt digest does not match sealed output",
@@ -553,12 +568,18 @@ class _PrimaryTransaction:
                 expected_links=1,
                 expected_size=self._written,
             )
-            actual_digest = _hash_open_file(core_fd)
-            if actual_digest != validation_receipt.content_sha256 or actual_digest != self._digest.hexdigest():
-                raise RunOutputError(
-                    "OUTPUT_VALIDATION_DIGEST_MISMATCH",
-                    "staging content changed after validation",
-                )
+            actual_digest: str | None = None
+            if self._integrity == "sha256":
+                actual_digest = _hash_open_file(core_fd)
+                if (
+                    self._digest is None
+                    or actual_digest != validation_receipt.content_sha256
+                    or actual_digest != self._digest.hexdigest()
+                ):
+                    raise RunOutputError(
+                        "OUTPUT_VALIDATION_DIGEST_MISMATCH",
+                        "staging content changed after validation",
+                    )
             _require_staging_identity(
                 parent_fd,
                 self._part_name,
@@ -614,6 +635,7 @@ class _PrimaryTransaction:
                     logical_name=self.logical_name,
                     format=self.format,
                     bytes_written=self._written,
+                    integrity=self._integrity,
                     sha256=actual_digest,
                     committed_monotonic_ns=time.monotonic_ns(),
                 )
@@ -647,7 +669,8 @@ class _PrimaryTransaction:
     def _record_written(self, data: memoryview, count: int) -> None:
         with self._lock:
             self._written += count
-            self._digest.update(data[:count])
+            if self._digest is not None:
+                self._digest.update(data[:count])
 
     def _release_unwritten(self, amount: int) -> None:
         self._manager._release(amount)
