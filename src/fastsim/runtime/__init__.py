@@ -54,6 +54,19 @@ from .errors import (
     WorldStateStaleError,
 )
 from .kernel import RuntimeEventSubscription, RuntimeKernel
+from .fluid_emitter import (
+    FLUID_EMITTER_SERVICE_ID,
+    FLUID_EMITTER_SERVICE_KEY,
+    FluidAttachment,
+    FluidEmitterRequest,
+    FluidEmitterService,
+    FluidEmitterState,
+    FluidEmitterStatus,
+    FluidReservoirSpec,
+    FluidReservoirStatus,
+    FluidTrigger,
+    FluidTriggerMode,
+)
 from .observations import (
     BackendObservationProvider,
     CollectionResult,
@@ -142,6 +155,8 @@ from .world_state import (
 )
 
 __all__ = [
+    "FLUID_EMITTER_SERVICE_ID",
+    "FLUID_EMITTER_SERVICE_KEY",
     "COMMITTED_TICK_SCHEMA",
     "SCENE_COMMAND_SERVICE_ID",
     "SCENE_COMMAND_SERVICE_KEY",
@@ -182,6 +197,15 @@ __all__ = [
     "CooperativeExecutionContext",
     "EntityId",
     "Freshness",
+    "FluidAttachment",
+    "FluidEmitterRequest",
+    "FluidEmitterService",
+    "FluidEmitterState",
+    "FluidEmitterStatus",
+    "FluidReservoirSpec",
+    "FluidReservoirStatus",
+    "FluidTrigger",
+    "FluidTriggerMode",
     "InvalidRuntimeStateError",
     "MailboxFullError",
     "MailboxOverflowPolicy",

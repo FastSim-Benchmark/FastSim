@@ -70,7 +70,14 @@ from fastsim.control import (
 )
 from fastsim.plan import ExecutionPlan, FrozenDict, ScenarioPlan
 from fastsim.plugins.events import PluginHostSnapshot
-from fastsim.runtime import ObservationSnapshot, WorldStateSnapshot
+from fastsim.runtime import (
+    FluidEmitterRequest,
+    FluidEmitterStatus,
+    FluidReservoirSpec,
+    FluidReservoirStatus,
+    ObservationSnapshot,
+    WorldStateSnapshot,
+)
 from fastsim.runtime._validation import normalize_timeout
 
 from ._path_compilation import reject_locked_launch_profile_override
@@ -1529,6 +1536,83 @@ class FastSimApplication:
             return service.camera_rgb(entity_id, effective_timeout)
 
         return cast(CameraRgbFrame, await self._invoke_query(query()))
+
+    async def start_fluid_emitter(self, request: FluidEmitterRequest) -> FluidEmitterStatus:
+        """Start one simulation-time particle emitter after prepare."""
+
+        await self._ensure_prepared()
+
+        async def start() -> FluidEmitterStatus:
+            service = await self._root_required().fluid_emitter_async()
+            return service.start(request)
+
+        return cast(FluidEmitterStatus, await self._invoke(start()))
+
+    async def fluid_emitter_status(self, emitter_id: str) -> FluidEmitterStatus:
+        await self._ensure_prepared()
+
+        async def status() -> FluidEmitterStatus:
+            service = await self._root_required().fluid_emitter_async()
+            return service.status(emitter_id)
+
+        return cast(FluidEmitterStatus, await self._invoke(status()))
+
+    async def stop_fluid_emitter(self, emitter_id: str) -> FluidEmitterStatus:
+        """Permanently stop one liquid emitter."""
+
+        await self._ensure_prepared()
+
+        async def stop() -> FluidEmitterStatus:
+            service = await self._root_required().fluid_emitter_async()
+            return service.stop(emitter_id)
+
+        return cast(FluidEmitterStatus, await self._invoke(stop()))
+
+    async def set_fluid_emitter_enabled(self, emitter_id: str, enabled: bool) -> FluidEmitterStatus:
+        """Pause or resume one non-terminal liquid emitter."""
+
+        await self._ensure_prepared()
+
+        async def update() -> FluidEmitterStatus:
+            service = await self._root_required().fluid_emitter_async()
+            return service.set_enabled(emitter_id, enabled)
+
+        return cast(FluidEmitterStatus, await self._invoke(update()))
+
+    async def create_fluid_reservoir(self, spec: FluidReservoirSpec) -> FluidReservoirStatus:
+        """Create one conserved liquid reservoir for this Run."""
+
+        await self._ensure_prepared()
+
+        async def create() -> FluidReservoirStatus:
+            service = await self._root_required().fluid_emitter_async()
+            return service.create_reservoir(spec)
+
+        return cast(FluidReservoirStatus, await self._invoke(create()))
+
+    async def fluid_reservoir_status(self, reservoir_id: str) -> FluidReservoirStatus:
+        await self._ensure_prepared()
+
+        async def status() -> FluidReservoirStatus:
+            service = await self._root_required().fluid_emitter_async()
+            return service.reservoir_status(reservoir_id)
+
+        return cast(FluidReservoirStatus, await self._invoke(status()))
+
+    async def set_fluid_reservoir_volume(
+        self,
+        reservoir_id: str,
+        volume_ml: float,
+    ) -> FluidReservoirStatus:
+        """Refill or drain a reservoir without recreating the scene."""
+
+        await self._ensure_prepared()
+
+        async def update() -> FluidReservoirStatus:
+            service = await self._root_required().fluid_emitter_async()
+            return service.set_reservoir_volume(reservoir_id, volume_ml)
+
+        return cast(FluidReservoirStatus, await self._invoke(update()))
 
     async def subscribe_camera_rgb(
         self,

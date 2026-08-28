@@ -390,6 +390,7 @@ def test_fluid_and_camera_lower_to_zero_asset_world_entities_without_polluting_a
 
     requirements = {item.capability.value for item in projection.world_spec.requirements}
     assert {"state.fluid.particles@1", "sensor.camera@1", "sensor.camera.rgb@1"} <= requirements
+    assert "planning.scene@2" not in requirements
 
 
 def test_box_grid_order_radius_mass_and_zero_velocity_are_exact_and_repeatable(plan_factory) -> None:
@@ -419,6 +420,19 @@ def test_box_grid_order_radius_mass_and_zero_velocity_are_exact_and_repeatable(p
     assert fluid.particle_mass_kg == 1000.0 * 0.01**3
     assert first.world_spec.canonical_json == second.world_spec.canonical_json
     assert first.fluid("fluids.water").initial_positions_m == second.fluid("fluids.water").initial_positions_m
+
+
+def test_fluid_color_is_optional_and_preserved_by_core_projection(plan_factory) -> None:
+    params = _fluid_params()
+    params["material"] = {**params["material"], "color_rgba": [0.62, 0.30, 0.10, 0.90]}
+    projection = project_execution_plan(
+        _replace_entity_data(_with_procedural_entities(plan_factory()), "fluids.water", params=params)
+    )
+
+    assert projection.fluid("fluids.water").color_rgba == (0.62, 0.30, 0.10, 0.90)
+    spec = next(item for item in projection.world_spec.entities if item.path.value == "/fluids/water")
+    assert spec.particle_fluid is not None
+    assert spec.particle_fluid.color_rgba == (0.62, 0.30, 0.10, 0.90)
 
 
 def test_camera_projection_is_exact_720p_rgb_world_pose(plan_factory) -> None:

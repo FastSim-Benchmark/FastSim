@@ -94,7 +94,7 @@ pressing Ctrl+C.
 The CLI lifecycle run proves native construction, stepping, and clean shutdown. For
 a semantic Fluid test that reads 125 particles, advances exactly 60 physics ticks,
 and verifies centroid motion, continue to
-[`fundamentals/17_particle_fluid_state`](../../fundamentals/17_particle_fluid_state/README.md).
+[`fundamentals/17_liquid`](../../fundamentals/17_liquid/README.md).
 
 ## Common errors
 

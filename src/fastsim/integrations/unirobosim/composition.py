@@ -34,6 +34,7 @@ from fastsim.runtime import (
     SimulationQueryService,
 )
 
+from ._fluid_emitter import _FluidEmitterRoot
 from ._scene_command import _SceneCommandRoot
 from ._simulation_query import _SimulationQueryRoot
 from .adapter import _UniRoboSimAdapter
@@ -49,6 +50,7 @@ class UniRoboSimRuntimeBundle:
         "__adapter",
         "__close_lock",
         "__executor",
+        "__fluid_emitter_root",
         "__kernel",
         "__planning_raw",
         "__projection_evidence",
@@ -56,6 +58,7 @@ class UniRoboSimRuntimeBundle:
         "__scene_command_root",
         "__simulation_root",
         "control",
+        "fluid_emitters",
         "runtime",
         "scene_command",
         "simulation",
@@ -69,6 +72,7 @@ class UniRoboSimRuntimeBundle:
         projection: UniRoboSimProjection,
         adapter: _UniRoboSimAdapter,
         executor: ControlChunkExecutor,
+        fluid_emitter_root: _FluidEmitterRoot,
         planning_raw: object | None,
         scene_command_root: _SceneCommandRoot,
         simulation_root: _SimulationQueryRoot,
@@ -79,12 +83,14 @@ class UniRoboSimRuntimeBundle:
         self.control = control
         self.__adapter = adapter
         self.__executor = executor
+        self.__fluid_emitter_root = fluid_emitter_root
         self.__planning_raw = planning_raw
         self.__scene_command_root = scene_command_root
         self.__simulation_root = simulation_root
         self.__recording_capture = recording_capture
         self.simulation: SimulationQueryService = simulation_root.service
         self.scene_command = scene_command_root.service
+        self.fluid_emitters = fluid_emitter_root.service if projection.fluids else None
         self.__projection_evidence = _portable_projection_evidence(projection)
         self.__close_lock = threading.Lock()
 
@@ -265,8 +271,11 @@ def _compose_unirobosim_runtime(
         audit_hub=audit_hub,
     )
     driver = ControlAuthorityDriver(executor, adapter)
+    fluid_emitter_root = _FluidEmitterRoot(projection, adapter, run_id)
     planning_raw: object | None = None
     participants = [driver.participant_spec()]
+    if projection.fluids:
+        participants.insert(0, fluid_emitter_root.participant_spec())
     if projection.planning_reads_demanded:
         from ._planning_raw import _RawPlanningBridge, _RawPlanningRoot
 
@@ -308,6 +317,8 @@ def _compose_unirobosim_runtime(
         observation_channel_capture_keys=recording_observation_demand,
         observation_once_channels=projection.observation_once_channels,
     )
+    if projection.fluids:
+        fluid_emitter_root.bind_snapshot_provider(lambda: runtime.snapshot)
     if planning_raw is not None:
         cast(Any, planning_raw)._bind_authority_reads(runtime.submit_authority_read, lambda: runtime.snapshot)
     simulation_root._bind_authority_reads(runtime.submit_authority_read, lambda: runtime.snapshot)
@@ -321,6 +332,7 @@ def _compose_unirobosim_runtime(
         projection=projection,
         adapter=adapter,
         executor=executor,
+        fluid_emitter_root=fluid_emitter_root,
         planning_raw=planning_raw,
         scene_command_root=scene_command_root,
         simulation_root=simulation_root,

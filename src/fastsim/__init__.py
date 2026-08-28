@@ -10,11 +10,16 @@ from .api.application import application as app
 from .api.kinematics import KinematicsSolveError, KinematicsSolveErrorCode
 from .api.output import RunOutputPolicy
 from .api.run import FastSimRun, open, open_plan
+from .runtime import FluidAttachment, FluidEmitterRequest, FluidReservoirSpec, FluidTrigger
 
 __all__ = (
     "ApplicationAuthority",
     "FastSimApplication",
     "FastSimRun",
+    "FluidAttachment",
+    "FluidEmitterRequest",
+    "FluidReservoirSpec",
+    "FluidTrigger",
     "KinematicsSolveError",
     "KinematicsSolveErrorCode",
     "RunOutputPolicy",

@@ -92,4 +92,4 @@ PyBullet/MuJoCo `0.9.2` 也与 FastSim 冻结的别名矩阵精确匹配。即�
 - 对锁定 Run 使用 override：lock 会按设计拒绝更换 backend。
 - 把编译成功当成原生兼容：provider 加载属于独立 runtime 门禁。
 
-下一步：[17 · 粒子流体状态](../17_particle_fluid_state/README.zh-CN.md)。
+下一步：[17 · 液体](../17_liquid/README.zh-CN.md)。

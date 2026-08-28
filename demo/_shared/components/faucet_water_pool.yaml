@@ -1,0 +1,19 @@
+schema: fastsim-component/1
+id: fluid://fastsim/faucet-water-pool
+version: 1.0.0
+kind: fluid
+defaults:
+  params:
+    source:
+      type: box_grid
+      min_xyz_m: [-0.02375, -0.02375, -10.0]
+      max_xyz_m: [0.02375, 0.02375, -9.777]
+      spacing_m: 0.0025
+    material:
+      density_kg_m3: 1000.0
+      dynamic_viscosity_pa_s: 0.15
+      surface_tension_n_m: 0.10
+semantics:
+  model: particle_fluid
+variants:
+  '*': {}

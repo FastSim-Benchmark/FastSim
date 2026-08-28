@@ -59,7 +59,7 @@ depending on those behaviors.
 | [14 · Cancel a control operation](fundamentals/14_cancel_control_operation/README.md) | Cancel a partly consumed chunk | Visible Isaac | Real visible Isaac pass |
 | [15 · Multi-resource tracks](fundamentals/15_multi_resource_tracks/README.md) | Submit arm and door tracks in one operation | Visible Isaac | Real visible Isaac pass |
 | [16 · Backend selection](fundamentals/16_backend_selection/README.md) | Compile one Run for three backends | No simulator | Compile-only pass |
-| [17 · Particle-fluid state](fundamentals/17_particle_fluid_state/README.md) | Compare fluid snapshots across 60 steps | Visible Isaac | Real visible Isaac pass |
+| [17 · Liquid](fundamentals/17_liquid/README.md) | Particle pools, continuous streams, link-bound spray, reservoirs, and triggers | Visible Isaac | Real visible Isaac pass |
 
 ## Components
 

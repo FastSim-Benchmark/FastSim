@@ -1,0 +1,20 @@
+schema: fastsim-component/1
+id: robot://fastsim/demo-pour-arm-kettle
+version: 1.0.0
+kind: robot
+semantics:
+  joints: [shoulder_joint, elbow_joint, pour_joint]
+  joint_units:
+    shoulder_joint: rad
+    elbow_joint: rad
+    pour_joint: rad
+  groups:
+    arm: [shoulder_joint, elbow_joint, pour_joint]
+    pour: [pour_joint]
+variants:
+  isaaclab:
+    resources:
+      model:
+        uri: ../assets/pour_arm_kettle.usda
+        format: model/vnd.usd
+        role: simulation

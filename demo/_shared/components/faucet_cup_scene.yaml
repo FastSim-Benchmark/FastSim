@@ -1,0 +1,12 @@
+schema: fastsim-component/1
+id: scene://fastsim/faucet-cup-demo
+version: 1.0.0
+kind: environment
+semantics: {}
+variants:
+  isaaclab:
+    resources:
+      model:
+        uri: ../assets/faucet_cup_scene.usda
+        format: model/vnd.usd
+        role: simulation

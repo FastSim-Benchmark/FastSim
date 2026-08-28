@@ -1,0 +1,58 @@
+schema: fastsim/2
+name: declarative-bound-liquid
+backend: isaaclab
+
+runtime:
+  launch_profile: visible
+  physics_hz: 60
+  control_hz: 30
+  seed: 20260828
+
+scenario:
+  scene:
+    environment:
+      use: scene://fastsim/faucet-cup-demo
+    objects:
+      kettle:
+        use: object://fastsim/demo-cube
+        pose:
+          xyz_m: [0.0, 0.0, 0.72]
+          quat_xyzw: [0.0, 0.7071067811865476, 0.0, 0.7071067811865476]
+    fluids:
+      water:
+        use: fluid://fastsim/faucet-water-pool
+    sensors:
+      overview:
+        use: sensor://fastsim/demo-rgb-camera
+        pose:
+          xyz_m: [0.85, -1.15, 0.8]
+          quat_xyzw: [0.520311, 0.226576, 0.329411, 0.754127]
+        params:
+          width_px: 1280
+          height_px: 720
+          modalities: [rgb]
+
+plugins:
+  liquid:
+    use: plugin://fastsim/liquid
+    config:
+      reservoirs:
+        kettle_water:
+          fluid: water
+          capacity_ml: 100.0
+          initial_volume_ml: 25.0
+      emitters:
+        kettle_spout:
+          fluid: water
+          bind: objects.kettle
+          position_m: [0.16, 0.0, 0.0]
+          direction: [1.0, 0.0, 0.0]
+          reservoir: kettle_water
+          flow:
+            rate_ml_s: 15.0
+            speed_m_s: 0.3
+            spread_radius_m: 0.008
+          trigger:
+            mode: gravity_pour
+            start_angle_deg: 20.0
+            stop_angle_deg: 30.0

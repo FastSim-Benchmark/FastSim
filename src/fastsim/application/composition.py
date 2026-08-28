@@ -124,6 +124,7 @@ class RuntimeBundle(Protocol):
     control: ControlService
     simulation: object
     scene_command: object
+    fluid_emitters: object
 
     @property
     def planning_raw(self) -> object | None: ...
@@ -224,6 +225,7 @@ class _ServiceBrokerFactory(Protocol):
         recording_capture: RecordingCaptureContext | None = None,
         terminal_coordinator: RunTerminalCoordinator | None = None,
         application_state: Callable[[], str] | None = None,
+        fluid_emitters: object | None = None,
     ) -> _ServiceBroker: ...
 
 
@@ -653,6 +655,20 @@ class CompositionRoot:
             raise RuntimeError("scene command capability is unavailable")
         return service
 
+    async def fluid_emitter_async(self) -> object:
+        """Return only the portable FluidEmitterService held by the bundle."""
+
+        self._require_owner_loop()
+        try:
+            service = self._bundle.fluid_emitters
+        except BaseException as error:
+            raise RuntimeError("fluid emitter capability is unavailable") from error
+        from fastsim.runtime import FluidEmitterService
+
+        if type(service) is not FluidEmitterService:
+            raise RuntimeError("fluid emitter capability is unavailable")
+        return service
+
     async def subscribe_camera_rgb_async(
         self,
         *,
@@ -878,12 +894,15 @@ class CompositionRoot:
                 generation=runtime_snapshot.generation,
                 demanded=demanded,
             )
+            fluid_emitters = getattr(self._bundle, "fluid_emitters", None)
             if self._application_enabled:
                 broker_options: dict[str, object] = {
                     "planning_reads": planning_reads,
                     "application_enabled": True,
                     "application_planning_reads": self._application_planning_reads,
                 }
+                if _accepts_keyword(self._broker_factory, "fluid_emitters"):
+                    broker_options["fluid_emitters"] = fluid_emitters
                 if self._output_manager is not None:
                     broker_options["output_manager"] = self._output_manager
                 if self._recording_capture is not None:
@@ -902,6 +921,8 @@ class CompositionRoot:
                 )
             else:
                 broker_options = {"planning_reads": planning_reads}
+                if _accepts_keyword(self._broker_factory, "fluid_emitters"):
+                    broker_options["fluid_emitters"] = fluid_emitters
                 if self._output_manager is not None:
                     broker_options["output_manager"] = self._output_manager
                 if self._recording_capture is not None:

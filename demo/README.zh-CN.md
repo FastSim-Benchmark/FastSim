@@ -54,7 +54,7 @@ fastsim doctor --json
 | [14 · 取消正在执行的控制操作](fundamentals/14_cancel_control_operation/README.zh-CN.md) | 取消未执行完的 chunk | 可见 Isaac | 真实可见 Isaac 通过 |
 | [15 · 多资源 ControlTrack](fundamentals/15_multi_resource_tracks/README.zh-CN.md) | 在同一 operation 提交机械臂和门的 Track | 可见 Isaac | 真实可见 Isaac 已通过 |
 | [16 · 选择后端](fundamentals/16_backend_selection/README.zh-CN.md) | 为三个后端编译同一 Run | 不启动仿真器 | 纯编译通过 |
-| [17 · 粒子流体状态](fundamentals/17_particle_fluid_state/README.zh-CN.md) | 比较推进 60 步前后的流体快照 | 可见 Isaac | 真实可见 Isaac 已通过 |
+| [17 · 液体](fundamentals/17_liquid/README.zh-CN.md) | 粒子池、连续流、Link 绑定喷洒、储液与触发 | 可见 Isaac | 真实可见 Isaac 已通过 |
 
 ## 组件
 

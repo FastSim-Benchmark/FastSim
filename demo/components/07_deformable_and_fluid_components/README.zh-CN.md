@@ -84,7 +84,7 @@ fastsim run run.yaml --duration 5 --json
 
 这个 CLI 生命周期运行证明原生构建、推进和正常关闭。若要进一步读取 125 个粒子、
 精确推进 60 个物理 Tick 并验证质心发生移动，请继续运行
-[`fundamentals/17_particle_fluid_state`](../../fundamentals/17_particle_fluid_state/README.zh-CN.md)。
+[`fundamentals/17_liquid`](../../fundamentals/17_liquid/README.zh-CN.md)。
 
 ## 常见错误
 

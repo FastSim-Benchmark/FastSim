@@ -38,7 +38,7 @@ fastsim doctor --json
 | [14 · 取消正在执行的控制操作](14_cancel_control_operation/README.zh-CN.md) | 在 240 帧中的第 24 帧取消 chunk | 真实可见 Isaac 通过 |
 | [15 · 多资源 ControlTrack](15_multi_resource_tracks/README.zh-CN.md) | 把机械臂和门作为一个 operation 提交 | 真实可见 Isaac 已通过 |
 | [16 · 选择后端](16_backend_selection/README.zh-CN.md) | 为 PyBullet、MuJoCo 和 Isaac 编译同一 Run | 纯编译通过 |
-| [17 · 粒子流体状态](17_particle_fluid_state/README.zh-CN.md) | 比较显式推进 60 步前后的流体快照 | 真实可见 Isaac 已通过 |
+| [17 · 液体](17_liquid/README.zh-CN.md) | 粒子池、连续流、Link 绑定喷洒、储液与触发 | 真实可见 Isaac 已通过 |
 
 ## 如何运行案例
 

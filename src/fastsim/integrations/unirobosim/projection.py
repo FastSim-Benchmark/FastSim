@@ -179,6 +179,7 @@ class ProjectedParticleFluid:
     particle_mass_kg: float
     dynamic_viscosity_pa_s: float
     surface_tension_n_m: float
+    color_rgba: tuple[float, float, float, float] | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -287,9 +288,11 @@ class UniRoboSimProjection:
     cameras: tuple[ProjectedCamera, ...]
     default_entity_id: str | None
     launch_profile: str
+    physics_hz: float
     physics_dt_seconds: float
     control_hz: float
     rate_policy: str
+    sensor_hz: FrozenDict[str, float]
     initial_generation_seed: int
     planning_reads_demanded: bool
     observation_demand: tuple[str, ...]
@@ -361,6 +364,7 @@ def project_execution_plan(
     sensor_hz = plan.runtime["sensor_hz"]
     if not isinstance(sensor_hz, FrozenDict):
         raise _lowering_error("runtime.sensor_hz must be an immutable mapping")
+    canonical_sensor_hz: dict[str, float] = {}
     for channel, raw_rate in sensor_hz.items():
         rate = _positive_float(raw_rate, f"runtime.sensor_hz.{channel}")
         if rate > physics_hz:
@@ -369,6 +373,7 @@ def project_execution_plan(
             raise _lowering_error(
                 f"runtime.physics_hz/runtime.sensor_hz.{channel} must be an integer for rate_policy=exact"
             )
+        canonical_sensor_hz[channel] = rate
     observation_demand = CompiledObservationDemand.from_plan(plan)
     launch_profile = plan.runtime["launch_profile"]
     if not isinstance(launch_profile, str) or launch_profile not in _LAUNCH_PROFILES:
@@ -588,9 +593,11 @@ def project_execution_plan(
         cameras=tuple(cameras),
         default_entity_id=default_entity_id,
         launch_profile=launch_profile,
+        physics_hz=physics_hz,
         physics_dt_seconds=physics_dt,
         control_hz=control_hz,
         rate_policy=rate_policy,
+        sensor_hz=FrozenDict(canonical_sensor_hz),
         initial_generation_seed=initial_generation_seed,
         planning_reads_demanded=planning_reads_demanded,
         observation_demand=observation_demand.channels,
@@ -1053,6 +1060,7 @@ def _preflight_particle_fluid(
     float,
     float,
     float,
+    tuple[float, float, float, float] | None,
 ]:
     position, orientation = _preflight_procedural_entity(entity_id, "fluid", entity, component)
     semantics = entity["semantics"]
@@ -1082,14 +1090,17 @@ def _preflight_particle_fluid(
     counts = _box_grid_counts(entity_id, minimum, maximum, spacing)
 
     material = params["material"]
-    if not isinstance(material, FrozenDict) or set(material) != {
+    required_material_fields = {
         "density_kg_m3",
         "dynamic_viscosity_pa_s",
         "surface_tension_n_m",
-    }:
+    }
+    if not isinstance(material, FrozenDict) or not required_material_fields.issubset(material) or not set(
+        material
+    ).issubset(required_material_fields | {"color_rgba"}):
         raise _lowering_error(
-            f"entity {entity_id!r} params.material must contain exactly density_kg_m3, "
-            "dynamic_viscosity_pa_s, and surface_tension_n_m"
+            f"entity {entity_id!r} params.material must contain density_kg_m3, "
+            "dynamic_viscosity_pa_s, surface_tension_n_m, and optional color_rgba"
         )
     density = _positive_float(material["density_kg_m3"], f"entity {entity_id!r} params.material.density_kg_m3")
     viscosity = _nonnegative_float(
@@ -1100,7 +1111,13 @@ def _preflight_particle_fluid(
         material["surface_tension_n_m"],
         f"entity {entity_id!r} params.material.surface_tension_n_m",
     )
-    return position, orientation, minimum, counts, spacing, density, viscosity, tension
+    color: tuple[float, float, float, float] | None = None
+    if "color_rgba" in material:
+        color_values = _finite_vector(material["color_rgba"], 4, f"entity {entity_id!r} params.material.color_rgba")
+        if any(value < 0.0 or value > 1.0 for value in color_values):
+            raise _lowering_error(f"entity {entity_id!r} params.material.color_rgba values must be in [0, 1]")
+        color = (color_values[0], color_values[1], color_values[2], color_values[3])
+    return position, orientation, minimum, counts, spacing, density, viscosity, tension, color
 
 
 def _box_grid_counts(
@@ -1299,7 +1316,7 @@ def _project_particle_fluid(
     entity: FrozenDict[str, Any],
     component: ResolvedComponent,
 ) -> tuple[ProjectedParticleFluid, object]:
-    position, orientation, minimum, counts, spacing, density, viscosity, tension = _preflight_particle_fluid(
+    position, orientation, minimum, counts, spacing, density, viscosity, tension, color = _preflight_particle_fluid(
         entity_id,
         entity,
         component,
@@ -1345,6 +1362,7 @@ def _project_particle_fluid(
             particle_mass_kg=particle_mass,
             dynamic_viscosity_pa_s=viscosity,
             surface_tension_n_m=tension,
+            color_rgba=color,
         )
         spec = api.EntitySpec(
             path=path,
@@ -1373,6 +1391,7 @@ def _project_particle_fluid(
         particle_mass_kg=particle_mass,
         dynamic_viscosity_pa_s=viscosity,
         surface_tension_n_m=tension,
+        color_rgba=color,
     )
     return projected, spec
 

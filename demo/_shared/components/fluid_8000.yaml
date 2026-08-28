@@ -1,0 +1,20 @@
+schema: fastsim-component/1
+id: fluid://fastsim/demo-fluid-8000
+version: 1.0.0
+kind: fluid
+defaults:
+  params:
+    source:
+      type: box_grid
+      min_xyz_m: [-0.02375, -0.02375, -10.0]
+      max_xyz_m: [0.02375, 0.02375, -9.9525]
+      spacing_m: 0.0025
+    material:
+      density_kg_m3: 1000.0
+      dynamic_viscosity_pa_s: 0.15
+      surface_tension_n_m: 0.10
+      color_rgba: [0.92, 0.98, 1.00, 0.16]
+semantics:
+  model: particle_fluid
+variants:
+  '*': {}

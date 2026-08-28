@@ -1,0 +1,211 @@
+#usda 1.0
+(
+    defaultPrim = "PourArmKettle"
+    metersPerUnit = 1
+    upAxis = "Z"
+)
+
+def Xform "PourArmKettle" (
+    prepend apiSchemas = ["PhysicsArticulationRootAPI", "PhysxArticulationAPI"]
+)
+{
+    bool physxArticulation:enabledSelfCollisions = false
+
+    def Xform "base_link" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+    )
+    {
+        float physics:mass = 12
+        def Cylinder "base_collision" (
+            prepend apiSchemas = ["PhysicsCollisionAPI"]
+        )
+        {
+            token axis = "Z"
+            double radius = 0.16
+            double height = 0.12
+            double3 xformOp:translate = (0, 0, 0.06)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+            color3f[] primvars:displayColor = [(0.10, 0.13, 0.17)]
+        }
+    }
+
+    def Xform "link_1" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+    )
+    {
+        float physics:mass = 1.2
+        double3 xformOp:translate = (0, 0, 0.12)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        def Cube "link_1_collision" (
+            prepend apiSchemas = ["PhysicsCollisionAPI"]
+        )
+        {
+            double size = 1
+            float3 xformOp:scale = (0.10, 0.12, 0.44)
+            double3 xformOp:translate = (0, 0, 0.22)
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+            color3f[] primvars:displayColor = [(0.12, 0.32, 0.58)]
+        }
+    }
+
+    def Xform "link_2" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+    )
+    {
+        float physics:mass = 0.9
+        double3 xformOp:translate = (0, 0, 0.56)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        def Cube "link_2_collision" (
+            prepend apiSchemas = ["PhysicsCollisionAPI"]
+        )
+        {
+            double size = 1
+            float3 xformOp:scale = (0.42, 0.09, 0.09)
+            double3 xformOp:translate = (0.21, 0, 0)
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+            color3f[] primvars:displayColor = [(0.12, 0.42, 0.70)]
+        }
+    }
+
+    def Xform "kettle_link" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+    )
+    {
+        float physics:mass = 1.4
+        double3 xformOp:translate = (0.42, 0, 0.56)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+
+        def Cylinder "kettle_body" (
+            prepend apiSchemas = ["PhysicsCollisionAPI"]
+        )
+        {
+            token axis = "Z"
+            double radius = 0.13
+            double height = 0.22
+            double3 xformOp:translate = (0.08, 0, 0.02)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+            color3f[] primvars:displayColor = [(0.76, 0.80, 0.82)]
+        }
+        def Cylinder "kettle_lid"
+        {
+            token axis = "Z"
+            double radius = 0.105
+            double height = 0.022
+            double3 xformOp:translate = (0.08, 0, 0.141)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+            color3f[] primvars:displayColor = [(0.18, 0.22, 0.25)]
+        }
+        def Cylinder "lid_knob"
+        {
+            token axis = "Z"
+            double radius = 0.025
+            double height = 0.035
+            double3 xformOp:translate = (0.08, 0, 0.168)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+            color3f[] primvars:displayColor = [(0.08, 0.10, 0.12)]
+        }
+        def Cone "spout_collision" (
+            prepend apiSchemas = ["PhysicsCollisionAPI"]
+        )
+        {
+            token axis = "X"
+            double radius = 0.052
+            double height = 0.24
+            double3 xformOp:translate = (0.255, 0, 0.085)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+            color3f[] primvars:displayColor = [(0.70, 0.75, 0.78)]
+        }
+        def Cylinder "spout_rim"
+        {
+            token axis = "X"
+            double radius = 0.038
+            double height = 0.022
+            double3 xformOp:translate = (0.386, 0, 0.085)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+            color3f[] primvars:displayColor = [(0.12, 0.15, 0.18)]
+        }
+        def Cylinder "handle_left"
+        {
+            token axis = "Z"
+            double radius = 0.018
+            double height = 0.22
+            double3 xformOp:translate = (-0.085, 0.105, 0.055)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+            color3f[] primvars:displayColor = [(0.09, 0.12, 0.15)]
+        }
+        def Cylinder "handle_right"
+        {
+            token axis = "Z"
+            double radius = 0.018
+            double height = 0.22
+            double3 xformOp:translate = (-0.085, -0.105, 0.055)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+            color3f[] primvars:displayColor = [(0.09, 0.12, 0.15)]
+        }
+        def Cylinder "handle_bridge"
+        {
+            token axis = "Y"
+            double radius = 0.018
+            double height = 0.21
+            double3 xformOp:translate = (-0.085, 0, 0.165)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+            color3f[] primvars:displayColor = [(0.09, 0.12, 0.15)]
+        }
+    }
+
+    def PhysicsFixedJoint "fixed_base"
+    {
+        rel physics:body1 = </PourArmKettle/base_link>
+    }
+
+    def PhysicsRevoluteJoint "shoulder_joint" (
+        prepend apiSchemas = ["PhysicsDriveAPI:angular"]
+    )
+    {
+        float drive:angular:physics:damping = 55
+        float drive:angular:physics:maxForce = 180
+        float drive:angular:physics:stiffness = 1200
+        uniform token drive:angular:physics:type = "force"
+        uniform token physics:axis = "Z"
+        rel physics:body0 = </PourArmKettle/base_link>
+        rel physics:body1 = </PourArmKettle/link_1>
+        point3f physics:localPos0 = (0, 0, 0.12)
+        point3f physics:localPos1 = (0, 0, 0)
+        float physics:lowerLimit = -45
+        float physics:upperLimit = 45
+    }
+
+    def PhysicsRevoluteJoint "elbow_joint" (
+        prepend apiSchemas = ["PhysicsDriveAPI:angular"]
+    )
+    {
+        float drive:angular:physics:damping = 45
+        float drive:angular:physics:maxForce = 140
+        float drive:angular:physics:stiffness = 1000
+        uniform token drive:angular:physics:type = "force"
+        uniform token physics:axis = "Y"
+        rel physics:body0 = </PourArmKettle/link_1>
+        rel physics:body1 = </PourArmKettle/link_2>
+        point3f physics:localPos0 = (0, 0, 0.44)
+        point3f physics:localPos1 = (0, 0, 0)
+        float physics:lowerLimit = -30
+        float physics:upperLimit = 30
+    }
+
+    def PhysicsRevoluteJoint "pour_joint" (
+        prepend apiSchemas = ["PhysicsDriveAPI:angular"]
+    )
+    {
+        float drive:angular:physics:damping = 35
+        float drive:angular:physics:maxForce = 120
+        float drive:angular:physics:stiffness = 900
+        uniform token drive:angular:physics:type = "force"
+        uniform token physics:axis = "Y"
+        rel physics:body0 = </PourArmKettle/link_2>
+        rel physics:body1 = </PourArmKettle/kettle_link>
+        point3f physics:localPos0 = (0.42, 0, 0)
+        point3f physics:localPos1 = (0, 0, 0)
+        float physics:lowerLimit = -10
+        float physics:upperLimit = 85
+    }
+}

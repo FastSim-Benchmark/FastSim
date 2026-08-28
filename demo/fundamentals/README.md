@@ -39,7 +39,7 @@ fastsim doctor --json
 | [14 · Cancel a control operation](14_cancel_control_operation/README.md) | Cancel a chunk after 24 of 240 frames | Real visible Isaac pass |
 | [15 · Multi-resource tracks](15_multi_resource_tracks/README.md) | Submit arm and door tracks as one operation | Real visible Isaac pass |
 | [16 · Backend selection](16_backend_selection/README.md) | Compile one Run for PyBullet, MuJoCo, and Isaac Lab | Compile-only pass |
-| [17 · Particle-fluid state](17_particle_fluid_state/README.md) | Compare fluid snapshots across 60 explicit steps | Real visible Isaac pass |
+| [17 · Liquid](17_liquid/README.md) | Particle pools, continuous streams, link-bound spray, reservoirs, and triggers | Real visible Isaac pass |
 
 ## How to run a case
 

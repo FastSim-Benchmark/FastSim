@@ -74,7 +74,14 @@ from fastsim.plan import ExecutionPlan, FrozenDict
 from fastsim.plugins.errors import PluginServiceAccessError, PluginServiceRevokedError
 from fastsim.plugins.spi import PLUGIN_PUBLIC_SERVICE_KEYS, PluginBinding, PluginServices
 from fastsim.runtime import (
+    FLUID_EMITTER_SERVICE_ID,
+    FLUID_EMITTER_SERVICE_KEY,
     EntityId,
+    FluidEmitterRequest,
+    FluidEmitterService,
+    FluidEmitterStatus,
+    FluidReservoirSpec,
+    FluidReservoirStatus,
     ObservationChannelGenerationBarrier,
     ObservationChannelStreamItem,
     ObservationChannelSubscription,
@@ -179,6 +186,48 @@ class _RevocationToken:
 
 class _RevocableGrant(Protocol):
     async def _revoke(self, deadline: float) -> None: ...
+
+
+class _FluidEmitterGrant:
+    """Revocable plugin view of the runtime-owned fluid emitter service."""
+
+    __slots__ = ("_root", "_token")
+    service_id = FLUID_EMITTER_SERVICE_ID
+
+    def __init__(self, root: FluidEmitterService, token: _RevocationToken) -> None:
+        self._root = root
+        self._token = token
+
+    def start(self, request: FluidEmitterRequest) -> FluidEmitterStatus:
+        self._token.require_active(self.service_id)
+        return self._root.start(request)
+
+    def stop(self, emitter_id: str) -> FluidEmitterStatus:
+        self._token.require_active(self.service_id)
+        return self._root.stop(emitter_id)
+
+    def status(self, emitter_id: str) -> FluidEmitterStatus:
+        self._token.require_active(self.service_id)
+        return self._root.status(emitter_id)
+
+    def set_enabled(self, emitter_id: str, enabled: bool) -> FluidEmitterStatus:
+        self._token.require_active(self.service_id)
+        return self._root.set_enabled(emitter_id, enabled)
+
+    def create_reservoir(self, spec: FluidReservoirSpec) -> FluidReservoirStatus:
+        self._token.require_active(self.service_id)
+        return self._root.create_reservoir(spec)
+
+    def reservoir_status(self, reservoir_id: str) -> FluidReservoirStatus:
+        self._token.require_active(self.service_id)
+        return self._root.reservoir_status(reservoir_id)
+
+    def set_reservoir_volume(self, reservoir_id: str, volume_ml: float) -> FluidReservoirStatus:
+        self._token.require_active(self.service_id)
+        return self._root.set_reservoir_volume(reservoir_id, volume_ml)
+
+    async def _revoke(self, deadline: float) -> None:
+        return None
 
 
 class _ScopedControlSession:
@@ -1226,6 +1275,7 @@ class ServiceBroker:
         "_application_state",
         "_closed",
         "_control",
+        "_fluid_emitters",
         "_journal",
         "_lock",
         "_observations",
@@ -1254,6 +1304,7 @@ class ServiceBroker:
         recording_capture: RecordingCaptureContext | None = None,
         terminal_coordinator: RunTerminalCoordinator | None = None,
         application_state: Callable[[], str] | None = None,
+        fluid_emitters: FluidEmitterService | None = None,
         event_history_capacity: int = 1024,
         revoke_timeout_seconds: float = 5.0,
     ) -> None:
@@ -1279,6 +1330,8 @@ class ServiceBroker:
             raise TypeError("terminal_coordinator must be an exact RunTerminalCoordinator or None")
         if application_state is not None and not callable(application_state):
             raise TypeError("application_state must be callable or None")
+        if fluid_emitters is not None and type(fluid_emitters) is not FluidEmitterService:
+            raise TypeError("fluid_emitters must be an exact FluidEmitterService or None")
         revoke_timeout = _positive_seconds(revoke_timeout_seconds, "revoke_timeout_seconds")
         run_id = runtime.snapshot.run_id
         if control.run_id != run_id:
@@ -1305,6 +1358,7 @@ class ServiceBroker:
         self._recording_capture = recording_capture
         self._planning_reads = planning_reads
         self._control = control
+        self._fluid_emitters = fluid_emitters
         self._policy_factory = ControlPolicyFactory(plan)
         self._revoke_timeout_seconds = revoke_timeout
         self._run_info = RunInfoSnapshot(
@@ -1396,11 +1450,24 @@ class ServiceBroker:
                 has_artifacts=bool(compiled_artifacts),
                 has_scenario_inputs=any(mode != "none" for mode in scenario_inputs.values()),
                 requires_scenario_inputs=any(mode == "required" for mode in scenario_inputs.values()),
+                has_fluid_emitters=self._fluid_emitters is not None,
             )
 
             token = _RevocationToken(binding.instance)
             catalog: dict[str, object] = {}
             resources: list[_RevocableGrant] = []
+
+            if FLUID_EMITTER_SERVICE_KEY in requested:
+                root = self._fluid_emitters
+                if root is None:
+                    raise PluginServiceAccessError(
+                        service_id=FLUID_EMITTER_SERVICE_ID,
+                        instance=binding.instance,
+                        reason="the active scene has no particle-fluid emitter service",
+                    ) from None
+                fluid_grant = _FluidEmitterGrant(root, token)
+                catalog[FLUID_EMITTER_SERVICE_KEY] = fluid_grant
+                resources.append(fluid_grant)
 
             if SCENARIO_READ_SERVICE_KEY in requested:
                 scenario_grant = _scenario_read_grant(
@@ -2292,6 +2359,7 @@ def _validate_requested_services(
     has_artifacts: bool,
     has_scenario_inputs: bool,
     requires_scenario_inputs: bool,
+    has_fluid_emitters: bool,
 ) -> None:
     unknown = sorted(set(requested) - _SUPPORTED_EXPLICIT_SERVICES)
     if unknown:
@@ -2299,6 +2367,12 @@ def _validate_requested_services(
             service_id="fastsim.plugin-services@1",
             instance=instance,
             reason=f"unsupported explicit service: {', '.join(unknown)}",
+        ) from None
+    if FLUID_EMITTER_SERVICE_KEY in requested and not has_fluid_emitters:
+        raise PluginServiceAccessError(
+            service_id=FLUID_EMITTER_SERVICE_ID,
+            instance=instance,
+            reason="fluid.emitters requires at least one particle-fluid scene entity",
         ) from None
     restricted_record_services = {CONTROL_AUDIT_SERVICE_KEY, EVENT_SUBSCRIBE_SERVICE_KEY}
     disallowed = (

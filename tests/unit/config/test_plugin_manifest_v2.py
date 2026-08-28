@@ -88,6 +88,7 @@ def test_config_public_service_catalog_is_the_exact_v2_product_target() -> None:
             "control.targets",
             "event.publish",
             "event.subscribe",
+            "fluid.emitters",
             "frame.query",
             "observations",
             "planning.capture",

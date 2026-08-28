@@ -10,6 +10,7 @@ from collections import deque
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
+from fractions import Fraction
 from hashlib import blake2s
 from importlib import import_module, metadata
 from types import MappingProxyType
@@ -59,7 +60,13 @@ from fastsim.runtime.scene_command import (
 
 from .asset_validation import LocalArticulationAssetError, validate_local_articulation_asset
 from .discovery import PROVIDER_ENTRY_POINT_GROUP, ProviderEntryPoint, ProviderEntryPointSource
-from .projection import ProjectedArticulation, ProjectedCamera, ProjectedParticleFluid, UniRoboSimProjection
+from .projection import (
+    ProjectedArticulation,
+    ProjectedCamera,
+    ProjectedParticleFluid,
+    ProjectedPhysicalEntity,
+    UniRoboSimProjection,
+)
 
 _POSITION_CONTROLLER = "joint.passthrough@1"
 _POSITION_SPACE = "joint.position@1"
@@ -115,6 +122,12 @@ class _LiveArticulation:
 @dataclass(frozen=True, slots=True)
 class _LiveParticleFluid:
     projected: ProjectedParticleFluid
+    handle: object
+
+
+@dataclass(frozen=True, slots=True)
+class _LiveRigid:
+    projected: ProjectedPhysicalEntity
     handle: object
 
 
@@ -313,6 +326,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._session: object | None = None
         self._world: object | None = None
         self._live: dict[str, _LiveArticulation] = {}
+        self._live_rigids: dict[str, _LiveRigid] = {}
         self._live_fluids: dict[str, _LiveParticleFluid] = {}
         self._live_cameras: dict[str, _LiveCamera] = {}
         self._generation = 0
@@ -1666,6 +1680,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                 "reset", self._projection.backend.alias, "FastSim reset seed must be an integer"
             ) from error
         self._live.clear()
+        self._live_rigids.clear()
         self._live_fluids.clear()
         self._live_cameras.clear()
         self._invalidate_caches()
@@ -1695,6 +1710,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         except BaseException:
             self._state = "failed"
             self._live.clear()
+            self._live_rigids.clear()
             self._live_fluids.clear()
             self._live_cameras.clear()
             self._invalidate_caches()
@@ -1845,6 +1861,94 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         cached = self._camera_rgb_cache.get(key)
         if cached is not None:
             return cached
+        due = self._due_uncached_rgb_cameras()
+        if live not in due:
+            due = (live,)
+        world = cast(Any, self._required_world())
+        try:
+            batch_reader = world.read_sensors
+        except AttributeError:
+            return self._read_one_camera_rgb(live)
+        if not callable(batch_reader):
+            raise RuntimeInvariantError("camera batch reader is not callable")
+        return self._read_camera_rgb_batch(due, batch_reader=batch_reader)[live.projected.entity_id]
+
+    def _due_uncached_rgb_cameras(self) -> tuple[_LiveCamera, ...]:
+        demanded = frozenset(self._projection.observation_demand)
+        due: list[_LiveCamera] = []
+        for projected in self._projection.cameras:
+            rgb_key = next(
+                (
+                    f"{projected.entity_id}.{channel.key}"
+                    for channel in projected.channels
+                    if channel.key in {"rgb", "camera.rgb"}
+                ),
+                None,
+            )
+            if (
+                rgb_key is None
+                or rgb_key not in demanded
+                or not self._sensor_channel_is_due(rgb_key)
+                or (self._generation, self._local_tick, projected.entity_id) in self._camera_rgb_cache
+            ):
+                continue
+            live = self._live_cameras.get(projected.entity_id)
+            if live is not None:
+                due.append(live)
+        return tuple(due)
+
+    def _sensor_channel_is_due(self, key: str) -> bool:
+        tick = self._local_tick
+        if tick == 0:
+            return True
+        rate = self._projection.sensor_hz.get(key)
+        if rate is None:
+            return True
+        physics_hz = self._projection.physics_hz
+        if self._projection.rate_policy == "exact":
+            divisor = round(physics_hz / rate)
+            return tick % divisor == 0
+        physics = Fraction(str(physics_hz))
+        sensor = Fraction(str(rate))
+        return (tick * sensor) // physics > ((tick - 1) * sensor) // physics
+
+    def _read_camera_rgb_batch(
+        self,
+        lives: tuple[_LiveCamera, ...],
+        *,
+        batch_reader: Callable[[Iterable[object]], object],
+    ) -> Mapping[str, np.ndarray[Any, Any]]:
+        api = _api()
+        before = self._native_tick("camera.observation")
+        try:
+            samples = batch_reader(tuple(live.handle for live in lives))
+        except BaseException as error:
+            raise _runtime_error(
+                "camera.observation",
+                self._projection.backend.alias,
+                "camera batch read failed",
+            ) from error
+        self._native_camera_reads += 1
+        after = self._native_tick("camera.observation")
+        if type(samples) is not tuple or len(samples) != len(lives) or after != before:
+            raise RuntimeInvariantError("camera batch sample envelope is invalid")
+        staged: dict[str, np.ndarray[Any, Any]] = {}
+        for live, sample in zip(lives, samples, strict=True):
+            staged[live.projected.entity_id] = self._validated_camera_rgb_array(
+                live,
+                sample,
+                expected_tick=before,
+                api=api,
+            )
+        self._camera_rgb_cache.update(
+            {
+                (self._generation, self._local_tick, entity_id): array
+                for entity_id, array in staged.items()
+            }
+        )
+        return MappingProxyType(staged)
+
+    def _read_one_camera_rgb(self, live: _LiveCamera) -> np.ndarray[Any, Any]:
         api = _api()
         world = cast(Any, self._required_world())
         before = self._native_tick("camera.observation")
@@ -1858,12 +1962,25 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             ) from error
         self._native_camera_reads += 1
         after = self._native_tick("camera.observation")
+        if after != before:
+            raise RuntimeInvariantError("camera sample envelope is invalid")
+        array = self._validated_camera_rgb_array(live, sample, expected_tick=before, api=api)
+        self._camera_rgb_cache[(self._generation, self._local_tick, live.projected.entity_id)] = array
+        return array
+
+    @staticmethod
+    def _validated_camera_rgb_array(
+        live: _LiveCamera,
+        sample: object,
+        *,
+        expected_tick: object,
+        api: Any,
+    ) -> np.ndarray[Any, Any]:
         expected_modalities = tuple(api.CameraModality(value) for value in live.projected.modalities)
         if (
             not isinstance(sample, api.SensorSample)
             or sample.handle != live.handle
-            or sample.tick != before
-            or after != before
+            or sample.tick != expected_tick
             or tuple(channel.modality for channel in sample.channels) != expected_modalities
         ):
             raise RuntimeInvariantError("camera sample envelope is invalid")
@@ -1893,7 +2010,6 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             3,
         )
         array.setflags(write=False)
-        self._camera_rgb_cache[key] = array
         return array
 
     def _simulation_camera_rgb(self, entity_id: str, context: RuntimeSnapshot) -> CameraRgbFrame:
@@ -2039,6 +2155,246 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         except BaseException as error:
             _scrub_exception(error)
             raise _SimulationQueryFault("integrity", "particle-fluid state validation failed") from None
+
+    def _emit_particle_fluid(
+        self,
+        entity_id: str,
+        particle_indices: tuple[int, ...],
+        positions_m: tuple[tuple[float, float, float], ...],
+        velocities_m_s: tuple[tuple[float, float, float], ...],
+    ) -> None:
+        """Re-seed selected particles on simulation authority before physics."""
+
+        self._require_prepared("fluid.emitters")
+        live = self._live_fluids.get(entity_id)
+        if live is None:
+            raise RuntimeInvariantError(f"fluid emitter entity {entity_id!r} is unavailable")
+        if (
+            not particle_indices
+            or len(positions_m) != len(particle_indices)
+            or len(velocities_m_s) != len(particle_indices)
+        ):
+            raise RuntimeInvariantError("fluid emitter batch shape is invalid")
+        if particle_indices[0] < 0 or particle_indices[-1] >= live.projected.particle_count:
+            raise RuntimeInvariantError("fluid emitter particle selection is out of bounds")
+        api = _api()
+        world = cast(Any, self._required_world())
+
+        def command(mode: object, values: tuple[tuple[float, float, float], ...]) -> object:
+            flattened = tuple(component for vector in values for component in vector)
+            return api.ParticleFluidCommand(
+                handle=live.handle,
+                mode=mode,
+                targets=api.ArrayValue(
+                    shape=(1, len(particle_indices), 3),
+                    values=flattened,
+                    dtype="float64",
+                ),
+                environment_indices=(0,),
+                particle_indices=particle_indices,
+            )
+
+        try:
+            world.apply_particle_fluid_command(command(api.PointCommandMode.POSITION, positions_m))
+            world.apply_particle_fluid_command(command(api.PointCommandMode.VELOCITY, velocities_m_s))
+        except BaseException as error:
+            raise _runtime_error(
+                "fluid.emitters",
+                self._projection.backend.alias,
+                "particle emission failed",
+            ) from error
+        self._native_commands += 2
+
+    def _fluid_attachment_states(
+        self,
+        parent_keys: tuple[tuple[str, str | None], ...],
+    ) -> dict[
+        tuple[str, str | None],
+        tuple[
+            tuple[float, float, float],
+            tuple[float, float, float, float],
+            tuple[float, float, float],
+            tuple[float, float, float],
+        ],
+    ]:
+        """Resolve only selected parents; link reads never open geometry."""
+
+        if (
+            type(parent_keys) is not tuple
+            or any(
+                type(item) is not tuple
+                or len(item) != 2
+                or type(item[0]) is not str
+                or (item[1] is not None and type(item[1]) is not str)
+                for item in parent_keys
+            )
+        ):
+            raise RuntimeInvariantError("fluid attachment parent selection is invalid")
+        if not parent_keys:
+            return {}
+        result = self._fluid_direct_attachment_states(parent_keys)
+        unresolved = tuple(key for key in parent_keys if key not in result)
+        if not unresolved:
+            return result
+        planning_available = any(
+            requirement.capability.value == "planning.scene@2"
+            for requirement in self._projection.world_spec.requirements
+        )
+        if not planning_available:
+            parent_id, link_name = unresolved[0]
+            raise RuntimeInvariantError(
+                f"fluid attachment parent {parent_id!r} link {link_name!r} is unavailable; "
+                "use a scene entity plus authored link_name"
+            )
+        capture = self._planning_capture()
+        catalog = capture.catalog
+        state = capture.state
+        frame_descriptors = {item.frame_id: item for item in catalog.frames}
+        entity_descriptors = {item.entity_id: item for item in catalog.entities}
+        link_descriptors = {item.link_id: item for item in catalog.links}
+        frame_states = {item.frame_id: item.world_pose for item in state.frames}
+        entity_states = {item.entity_id: item for item in state.entities}
+        link_states = {item.link_id: item for item in state.links}
+        for key in unresolved:
+            parent_id, link_name = key
+            if link_name is not None:
+                raise RuntimeInvariantError(
+                    f"fluid attachment entity {parent_id!r} link {link_name!r} is absent from the active Plan"
+                )
+            frame_id = parent_id
+            twist = None
+            frame = frame_descriptors.get(parent_id)
+            if frame is not None:
+                if frame.owner_link_id is not None:
+                    twist = link_states.get(frame.owner_link_id)
+                elif frame.owner_entity_id is not None:
+                    twist = entity_states.get(frame.owner_entity_id)
+            else:
+                entity = entity_descriptors.get(parent_id)
+                if entity is None:
+                    # UniRoboSim providers own raw entity IDs. FastSim public
+                    # entity IDs are closed against their immutable projected
+                    # EntityPath, exactly as the planning mapper does.
+                    projected = next(
+                        (item for item in self._projection.entities if item.entity_id == parent_id),
+                        None,
+                    )
+                    if projected is not None:
+                        matches = tuple(
+                            item for item in catalog.entities if item.path == projected.path.value
+                        )
+                        if len(matches) == 1:
+                            entity = matches[0]
+                if entity is not None:
+                    frame_id = entity.root_frame_id
+                    twist = entity_states.get(entity.entity_id)
+                else:
+                    link = link_descriptors.get(parent_id)
+                    if link is not None:
+                        frame_id = link.frame_id
+                        twist = link_states.get(parent_id)
+            pose = frame_states.get(frame_id)
+            if pose is None:
+                raise RuntimeInvariantError(
+                    f"fluid attachment parent {parent_id!r} is absent from the committed planning scene"
+                )
+            if twist is None:
+                linear = (0.0, 0.0, 0.0)
+                angular = (0.0, 0.0, 0.0)
+            else:
+                linear = tuple(float(value) for value in twist.twist.linear_m_s)
+                angular = tuple(float(value) for value in twist.twist.angular_rad_s)
+            result[key] = (
+                tuple(float(value) for value in pose.position_m),
+                tuple(float(value) for value in pose.orientation_xyzw),
+                linear,
+                angular,
+            )
+        return result
+
+    def _fluid_direct_attachment_states(
+        self,
+        parent_keys: tuple[tuple[str, str | None], ...],
+    ) -> dict[
+        tuple[str, str | None],
+        tuple[
+            tuple[float, float, float],
+            tuple[float, float, float, float],
+            tuple[float, float, float],
+            tuple[float, float, float],
+        ],
+    ]:
+        """Read free-rigid roots and selected articulation links directly."""
+
+        api = _api()
+        world = self._required_world()
+        result: dict[
+            tuple[str, str | None],
+            tuple[
+                tuple[float, float, float],
+                tuple[float, float, float, float],
+                tuple[float, float, float],
+                tuple[float, float, float],
+            ],
+        ] = {}
+        articulation_keys: list[tuple[str, str | None]] = []
+        for key in parent_keys:
+            parent_id, link_name = key
+            live = self._live_rigids.get(parent_id)
+            if live is None or link_name is not None:
+                if parent_id in self._live:
+                    articulation_keys.append(key)
+                continue
+            state = _invoke(
+                "fluid.attachment.read_rigid_body",
+                self._projection.backend.alias,
+                lambda live=live: world.read_rigid_body(live.handle),
+            )
+            if not isinstance(state, api.RigidBodyState) or state.tick != world.tick:
+                raise RuntimeInvariantError("fluid attachment rigid state is invalid or stale")
+            result[key] = (
+                tuple(float(value) for value in state.positions_m.rows()[0]),
+                tuple(float(value) for value in state.orientations_xyzw.rows()[0]),
+                tuple(float(value) for value in state.linear_velocities_m_s.rows()[0]),
+                tuple(float(value) for value in state.angular_velocities_rad_s.rows()[0]),
+            )
+        if not articulation_keys:
+            return result
+        if "state.kinematics.selected@1" not in self._declared_capabilities:
+            raise RuntimeInvariantError(
+                "the selected backend does not declare state.kinematics.selected@1 for bound liquid outlets"
+            )
+        targets = tuple(
+            api.KinematicTarget(
+                f"fluid-attachment-{index}",
+                self._live[parent_id].projected.path,
+                link_name,
+            )
+            for index, (parent_id, link_name) in enumerate(articulation_keys)
+        )
+        states = _invoke(
+            "fluid.attachment.read_selected_kinematics",
+            self._projection.backend.alias,
+            lambda: world.read_selected_kinematics(targets, 0),
+        )
+        if type(states) is not tuple or len(states) != len(targets):
+            raise RuntimeInvariantError("selected fluid attachment state batch is invalid")
+        for key, target, state in zip(articulation_keys, targets, states, strict=True):
+            if (
+                not isinstance(state, api.KinematicState)
+                or state.target_id != target.target_id
+                or state.entity_path != target.entity_path
+                or state.link_name != target.link_name
+                or state.tick != world.tick
+            ):
+                raise RuntimeInvariantError("selected fluid attachment state is invalid or stale")
+            result[key] = (
+                tuple(float(value) for value in state.pose.position),
+                tuple(float(value) for value in state.pose.orientation_xyzw),
+                tuple(float(value) for value in state.linear_velocity_m_s),
+                tuple(float(value) for value in state.angular_velocity_rad_s),
+            )
+        return result
 
     def _validate_simulation_query_context(
         self,
@@ -2801,6 +3157,13 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             handle = self._resolve_one(projected.path, api.EntityKind.ARTICULATION)
             resolved[projected.entity_id] = _LiveArticulation(projected, handle)
             self._record(f"entity.resolved:{projected.entity_id}")
+        resolved_rigids: dict[str, _LiveRigid] = {}
+        for projected in self._projection.entities:
+            if projected.entity_kind != "object":
+                continue
+            handle = self._resolve_one(projected.path, api.EntityKind.RIGID_BODY)
+            resolved_rigids[projected.entity_id] = _LiveRigid(projected, handle)
+            self._record(f"entity.resolved:{projected.entity_id}")
         resolved_fluids: dict[str, _LiveParticleFluid] = {}
         for projected in self._projection.fluids:
             handle = self._resolve_one(projected.path, api.EntityKind.PARTICLE_FLUID)
@@ -2812,6 +3175,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             resolved_cameras[projected.entity_id] = _LiveCamera(projected, handle)
             self._record(f"entity.resolved:{projected.entity_id}")
         self._live = resolved
+        self._live_rigids = resolved_rigids
         self._live_fluids = resolved_fluids
         self._live_cameras = resolved_cameras
 
@@ -3078,6 +3442,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                 if hasattr(self, name):
                     delattr(self, name)
         self._live.clear()
+        self._live_rigids.clear()
         self._live_fluids.clear()
         self._live_cameras.clear()
         self._invalidate_caches()

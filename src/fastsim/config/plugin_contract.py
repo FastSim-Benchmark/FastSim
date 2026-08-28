@@ -98,6 +98,7 @@ PLUGIN_PUBLIC_SERVICE_KEYS = frozenset(
         "control",
         "control.targets",
         "event.publish",
+        "fluid.emitters",
         "frame.query",
         "observations",
         "planning.capture",
@@ -2937,6 +2938,11 @@ def materialize_plugin_requirements(
         available_services.add("observations")
     if artifacts:
         available_services.add("artifact.read")
+    fluids = scene.get("fluids", {})
+    if isinstance(fluids, Mapping) and any(
+        isinstance(entity, Mapping) and entity.get("enabled", True) for entity in fluids.values()
+    ):
+        available_services.add("fluid.emitters")
     available_services &= set(_PUBLIC_PLUGIN_SERVICES)
 
     required = set(service_dependencies.get("required", ()))

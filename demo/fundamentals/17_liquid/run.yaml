@@ -1,0 +1,49 @@
+schema: fastsim/2
+name: demo-liquid-stream-and-spray
+backend: isaaclab
+
+runtime:
+  launch_profile: visible
+  physics_hz: 60
+  control_hz: 60
+  seed: 20260828
+
+scenario:
+  scene:
+    environment:
+      use: scene://fastsim/faucet-cup-demo
+      pose:
+        xyz_m: [0.0, 0.0, 0.0]
+        quat_xyzw: [0.0, 0.0, 0.0, 1.0]
+    robots:
+      pour_arm:
+        use: robot://fastsim/demo-pour-arm-kettle
+        pose:
+          xyz_m: [0.55, 0.0, 0.0]
+          quat_xyzw: [0.0, 0.0, 0.0, 1.0]
+        initial_state:
+          joints:
+            shoulder_joint: 0.0
+            elbow_joint: 0.0
+            pour_joint: 0.0
+    fluids:
+      pipe_coffee:
+        use: fluid://fastsim/demo-fluid-18000
+        pose:
+          xyz_m: [0.0, 0.0, 0.0]
+          quat_xyzw: [0.0, 0.0, 0.0, 1.0]
+      kettle_water:
+        use: fluid://fastsim/demo-fluid-8000
+        pose:
+          xyz_m: [0.0, 0.0, 0.0]
+          quat_xyzw: [0.0, 0.0, 0.0, 1.0]
+    sensors:
+      overview:
+        use: sensor://fastsim/demo-rgb-camera
+        pose:
+          xyz_m: [0.65, -1.75, 0.90]
+          quat_xyzw: [0.60639686, 0.00866105, 0.01135531, 0.79503389]
+        params:
+          width_px: 1280
+          height_px: 720
+          modalities: [rgb]

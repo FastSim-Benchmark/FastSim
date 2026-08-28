@@ -169,6 +169,7 @@ from .recording import (
     TerminalSemanticCut,
 )
 from .run import FastSimRun, open, open_plan
+from fastsim.runtime import FluidAttachment, FluidEmitterRequest, FluidReservoirSpec, FluidTrigger
 from .scenario import (
     SCENARIO_PROJECTION_SCHEMA,
     SCENARIO_READ_SERVICE_ID,
@@ -354,6 +355,10 @@ __all__ = (
     "EventSubscribeService",
     "FastSimApplication",
     "FastSimRun",
+    "FluidAttachment",
+    "FluidEmitterRequest",
+    "FluidReservoirSpec",
+    "FluidTrigger",
     "FinalizerCompletionReceipt",
     "FinalizerRegistrationError",
     "FinalizerRegistrationRequest",

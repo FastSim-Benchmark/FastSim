@@ -1,5 +1,35 @@
 schema: fastsim-registry-index/1
 components:
+  fluid://fastsim/demo-fluid-18000:
+    stable: 1.0.0
+    releases:
+      1.0.0:
+        manifest: fluid_18000.yaml
+        sha256: 4f306e52edf81cbb76bd346a8b2d61bb7f2f95b84a5599245cee63db26086e55
+  fluid://fastsim/demo-fluid-8000:
+    stable: 1.0.0
+    releases:
+      1.0.0:
+        manifest: fluid_8000.yaml
+        sha256: 3fbe9d93ac8b970262593fada919c3bd46f808586a1cfc77bf57af9baedd76c8
+  robot://fastsim/demo-pour-arm-kettle:
+    stable: 1.0.0
+    releases:
+      1.0.0:
+        manifest: pour_arm_kettle.yaml
+        sha256: ae1ffb8c1c9520cb71beba1769baa76f50f00504a3365b7671aa108ee7cc0698
+  scene://fastsim/faucet-cup-demo:
+    stable: 1.0.0
+    releases:
+      1.0.0:
+        manifest: faucet_cup_scene.yaml
+        sha256: fd644d9e3a6b22723add5fc2ac7c0985e7746f47f906c4a75c5e9aa4be7a5c2e
+  fluid://fastsim/faucet-water-pool:
+    stable: 1.0.0
+    releases:
+      1.0.0:
+        manifest: faucet_water_pool.yaml
+        sha256: 5115af6c5d75f4e53bb6897830e90eadeeee3b4fea299e15b2cdc89e5e681ff9
   object://fastsim/demo-cube:
     stable: 1.0.0
     releases:
