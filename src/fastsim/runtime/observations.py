@@ -1696,6 +1696,19 @@ def freeze_observation_value(value: object) -> object:
         import numpy as np
 
         if isinstance(value, np.ndarray):
+            owner: object = value
+            while isinstance(owner, np.ndarray) and owner.base is not None:
+                owner = owner.base
+            if (
+                type(value) is np.ndarray
+                and value.flags.c_contiguous
+                and not value.flags.writeable
+                and type(owner) is bytes
+            ):
+                # Adapter-packed camera frames already have an immutable bytes
+                # owner and a read-only C-contiguous view. Re-copying those
+                # multi-megabyte buffers cannot improve snapshot isolation.
+                return value
             copied = np.array(value, copy=True, subok=False)
             try:
                 normalize_primitive_numpy_dtype(copied.dtype, "observation array dtype")

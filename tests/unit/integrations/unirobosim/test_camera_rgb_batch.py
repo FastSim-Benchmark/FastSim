@@ -55,6 +55,26 @@ class _FallbackWorld(ForwardingWorld):
         return self.inner.read_sensor(handle)
 
 
+class _CombinedStepSensorWorld(_BatchWorld):
+    def __init__(self, inner) -> None:
+        super().__init__(inner)
+        self.combined_calls: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
+
+    def step_and_read_articulations_and_sensors(self, articulation_handles, sensor_handles, count=1):
+        articulations = tuple(articulation_handles)
+        sensors = tuple(sensor_handles)
+        self.combined_calls.append(
+            (
+                tuple(handle.path.value for handle in articulations),
+                tuple(handle.path.value for handle in sensors),
+            )
+        )
+        tick = self.inner.step(count)
+        states = tuple(self.inner.read_articulation(handle) for handle in articulations)
+        samples = tuple(self.inner.read_sensor(handle) for handle in sensors)
+        return tick, states, samples
+
+
 class _WrappedSession(FakeSession):
     def __init__(self, descriptor, world_factory) -> None:
         super().__init__(descriptor)
@@ -258,5 +278,32 @@ def test_world_without_optional_batch_method_keeps_single_sensor_fallback(plan_f
         assert first.shape == second.shape == (720, 1280, 3)
         assert world.single_calls == ["/sensors/scene_camera", "/sensors/rear_camera"]
         assert adapter.diagnostics["native_camera_reads"] == 2
+    finally:
+        adapter.close()
+
+
+def test_due_camera_batch_is_prefetched_by_combined_step_transaction(plan_factory) -> None:
+    rates = {
+        "sensors.scene_camera.camera.rgb": 30.0,
+        "sensors.rear_camera.camera.rgb": 30.0,
+        "sensors.wrist_camera.camera.rgb": 30.0,
+    }
+    provider = _WrappedProvider(_CombinedStepSensorWorld)
+    adapter, world = _prepared_adapter(_three_camera_plan(plan_factory(), sensor_hz=rates), provider)
+    try:
+        adapter.step()
+        assert world.combined_calls == []
+        adapter.step()
+        assert world.combined_calls == [
+            (
+                ("/robots/franka",),
+                ("/sensors/rear_camera", "/sensors/scene_camera", "/sensors/wrist_camera"),
+            )
+        ]
+
+        for entity_id in ("sensors.scene_camera", "sensors.rear_camera", "sensors.wrist_camera"):
+            assert _read_rgb(adapter, entity_id).shape == (720, 1280, 3)
+        assert world.batch_calls == []
+        assert adapter.diagnostics["native_camera_reads"] == 1
     finally:
         adapter.close()

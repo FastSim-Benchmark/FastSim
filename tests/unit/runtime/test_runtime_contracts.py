@@ -288,6 +288,22 @@ def test_nested_freezer_values_are_recursively_immutable() -> None:
     assert custom["labels"] == ("a", "b")
 
 
+def test_camera_freezer_reuses_only_arrays_owned_by_exact_immutable_bytes() -> None:
+    packed = bytes(range(24))
+    camera = np.frombuffer(packed, dtype=np.uint8).reshape(2, 4, 3)
+    assert camera.flags.writeable is False
+
+    frozen_camera = freeze_observation_value(camera)
+
+    assert frozen_camera is camera
+    mutable_owner = np.arange(24, dtype=np.uint8).reshape(2, 4, 3)
+    mutable_owner.setflags(write=False)
+    frozen_mutable_owner = freeze_observation_value(mutable_owner)
+    assert frozen_mutable_owner is not mutable_owner
+    assert frozen_mutable_owner.flags.writeable is False
+    np.testing.assert_array_equal(frozen_mutable_owner, mutable_owner)
+
+
 @pytest.mark.parametrize(
     ("builtin_type", "value"),
     ((str, "value"), (bytes, b"value"), (int, 7), (float, 1.25), (complex, 1 + 2j)),

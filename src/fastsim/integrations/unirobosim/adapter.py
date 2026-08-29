@@ -1756,7 +1756,48 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         expected_before_step = self._native_origin_step + self._local_tick
         if before.step_index != expected_before_step:
             raise _runtime_error("step", self._projection.backend.alias, "native tick changed outside FastSim step")
-        stepped = _invoke("step", self._projection.backend.alias, lambda: world.step(1))
+        live_articulations = tuple(self._live.values())
+        due_cameras = self._due_uncached_rgb_cameras(tick=self._local_tick + 1)
+        step_read_sensors = getattr(world, "step_and_read_articulations_and_sensors", None)
+        step_and_read = getattr(world, "step_and_read_articulations", None)
+        state_reports: tuple[object, ...] | None = None
+        sensor_samples: tuple[object, ...] | None = None
+        if due_cameras and callable(step_read_sensors):
+            combined = _invoke(
+                "step",
+                self._projection.backend.alias,
+                lambda: step_read_sensors(
+                    tuple(live.handle for live in live_articulations),
+                    tuple(live.handle for live in due_cameras),
+                    1,
+                ),
+            )
+            if (
+                type(combined) is not tuple
+                or len(combined) != 3
+                or type(combined[1]) is not tuple
+                or type(combined[2]) is not tuple
+            ):
+                raise _runtime_error(
+                    "step", self._projection.backend.alias, "combined step/state/sensor result is invalid"
+                )
+            stepped = combined[0]
+            state_reports = combined[1]
+            sensor_samples = combined[2]
+        elif live_articulations and callable(step_and_read):
+            combined = _invoke(
+                "step",
+                self._projection.backend.alias,
+                lambda: step_and_read(tuple(live.handle for live in live_articulations), 1),
+            )
+            if type(combined) is not tuple or len(combined) != 2 or type(combined[1]) is not tuple:
+                raise _runtime_error(
+                    "step", self._projection.backend.alias, "combined step/state result is invalid"
+                )
+            stepped = combined[0]
+            state_reports = combined[1]
+        else:
+            stepped = _invoke("step", self._projection.backend.alias, lambda: world.step(1))
         api = _api()
         if not isinstance(stepped, api.Tick):
             raise _runtime_error("step", self._projection.backend.alias, "World.step returned an invalid Tick")
@@ -1768,6 +1809,12 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             raise _runtime_error("step", self._projection.backend.alias, "native time delta differs from Plan dt")
         self._local_tick += 1
         self._invalidate_caches()
+        if state_reports is not None:
+            self._native_state_reads += len(state_reports)
+            self._cache_articulation_state_reports(state_reports, after, api=api)
+        if sensor_samples is not None:
+            self._native_camera_reads += 1
+            self._cache_camera_rgb_samples(due_cameras, sensor_samples, expected_tick=after, api=api)
         return BackendTick(self._local_tick, self._local_tick * self._projection.physics_dt_seconds)
 
     def read_world_state(self) -> Mapping[str, WorldStateValue]:
@@ -1903,7 +1950,8 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             raise RuntimeInvariantError("camera batch reader is not callable")
         return self._read_camera_rgb_batch(due, batch_reader=batch_reader)[live.projected.entity_id]
 
-    def _due_uncached_rgb_cameras(self) -> tuple[_LiveCamera, ...]:
+    def _due_uncached_rgb_cameras(self, *, tick: int | None = None) -> tuple[_LiveCamera, ...]:
+        selected_tick = self._local_tick if tick is None else tick
         demanded = frozenset(self._projection.observation_demand)
         due: list[_LiveCamera] = []
         for projected in self._projection.cameras:
@@ -1918,8 +1966,8 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             if (
                 rgb_key is None
                 or rgb_key not in demanded
-                or not self._sensor_channel_is_due(rgb_key)
-                or (self._generation, self._local_tick, projected.entity_id) in self._camera_rgb_cache
+                or not self._sensor_channel_is_due(rgb_key, tick=selected_tick)
+                or (self._generation, selected_tick, projected.entity_id) in self._camera_rgb_cache
             ):
                 continue
             live = self._live_cameras.get(projected.entity_id)
@@ -1927,8 +1975,8 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                 due.append(live)
         return tuple(due)
 
-    def _sensor_channel_is_due(self, key: str) -> bool:
-        tick = self._local_tick
+    def _sensor_channel_is_due(self, key: str, *, tick: int | None = None) -> bool:
+        tick = self._local_tick if tick is None else tick
         if tick == 0:
             return True
         rate = self._projection.sensor_hz.get(key)
@@ -1962,12 +2010,24 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         after = self._native_tick("camera.observation")
         if type(samples) is not tuple or len(samples) != len(lives) or after != before:
             raise RuntimeInvariantError("camera batch sample envelope is invalid")
+        return self._cache_camera_rgb_samples(lives, samples, expected_tick=before, api=api)
+
+    def _cache_camera_rgb_samples(
+        self,
+        lives: tuple[_LiveCamera, ...],
+        samples: tuple[object, ...],
+        *,
+        expected_tick: object,
+        api: Any,
+    ) -> Mapping[str, np.ndarray[Any, Any]]:
+        if len(samples) != len(lives):
+            raise RuntimeInvariantError("camera batch sample envelope is invalid")
         staged: dict[str, np.ndarray[Any, Any]] = {}
         for live, sample in zip(lives, samples, strict=True):
             staged[live.projected.entity_id] = self._validated_camera_rgb_array(
                 live,
                 sample,
-                expected_tick=before,
+                expected_tick=expected_tick,
                 api=api,
             )
         self._camera_rgb_cache.update(
@@ -3493,14 +3553,29 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             raise _runtime_error(
                 "state", self._projection.backend.alias, "native state tick is outside FastSim envelope"
             )
-        captured: dict[str, _CapturedArticulationState] = {}
-        for entity_id, live in self._live.items():
+        reports: list[object] = []
+        for live in self._live.values():
             state = _invoke(
                 "state",
                 self._projection.backend.alias,
                 lambda live=live: world.read_articulation(live.handle),
             )
             self._native_state_reads += 1
+            reports.append(state)
+        self._cache_articulation_state_reports(tuple(reports), native_tick, api=api)
+
+    def _cache_articulation_state_reports(
+        self,
+        reports: tuple[object, ...],
+        native_tick: object,
+        *,
+        api: Any,
+    ) -> None:
+        lives = tuple(self._live.items())
+        if len(reports) != len(lives):
+            raise _runtime_error("state", self._projection.backend.alias, "articulation state batch size is invalid")
+        captured: dict[str, _CapturedArticulationState] = {}
+        for (entity_id, live), state in zip(lives, reports, strict=True):
             if (
                 not isinstance(state, api.ArticulationState)
                 or state.tick != native_tick
@@ -3535,7 +3610,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                 state.joint_velocity_units,
             )
         self._state_cache = captured
-        self._state_cache_key = key
+        self._state_cache_key = (self._generation, self._local_tick)
 
     def _validate_command(self, command: object) -> tuple[_LiveArticulation, tuple[int, ...]]:
         resource = getattr(command, "resource", None)
