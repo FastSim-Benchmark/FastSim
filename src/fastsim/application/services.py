@@ -87,14 +87,20 @@ from fastsim.plugins.spi import PLUGIN_PUBLIC_SERVICE_KEYS, PluginBinding, Plugi
 from fastsim.runtime import (
     FLUID_EMITTER_SERVICE_ID,
     FLUID_EMITTER_SERVICE_KEY,
+    MEDIA_SERVICE_ID,
+    MEDIA_SERVICE_KEY,
     SCENE_COMMAND_SERVICE_ID,
     SCENE_COMMAND_SERVICE_KEY,
+    EncodedMediaDescriptor,
+    EncodedMediaFrame,
     EntityId,
     FluidEmitterRequest,
     FluidEmitterService,
     FluidEmitterStatus,
     FluidReservoirSpec,
     FluidReservoirStatus,
+    MediaHub,
+    MediaSubscription,
     ObservationChannelGenerationBarrier,
     ObservationChannelStreamItem,
     ObservationChannelSubscription,
@@ -991,6 +997,157 @@ class _ObservationGrant:
             raise ExceptionGroup(f"observation grant {self._instance!r} revocation failed", failures)
 
 
+class _ScopedMediaSubscription:
+    __slots__ = ("_allowed", "_grant", "_lock", "_root", "_token")
+
+    def __init__(
+        self,
+        root: MediaSubscription,
+        token: _RevocationToken,
+        grant: _MediaGrant,
+        allowed: frozenset[str],
+    ) -> None:
+        self._root: MediaSubscription | None = root
+        self._token = token
+        self._grant = grant
+        self._allowed = allowed
+        self._lock = threading.Lock()
+
+    @property
+    def closed(self) -> bool:
+        with self._lock:
+            root = self._root
+        return root is None or root.closed
+
+    @property
+    def dropped(self) -> int:
+        with self._lock:
+            root = self._root
+        return 0 if root is None else root.dropped
+
+    def get(self, timeout: float | None = None) -> EncodedMediaFrame:
+        while True:
+            root = self._active_root()
+            try:
+                item = root.get(timeout)
+            except Exception:
+                self._token.require_active(MEDIA_SERVICE_ID)
+                raise
+            if item.descriptor.source_channel in self._allowed:
+                return item
+
+    async def get_async(self, timeout: float | None = None) -> EncodedMediaFrame:
+        return await asyncio.to_thread(self.get, timeout)
+
+    def close(self) -> None:
+        with self._lock:
+            root = self._root
+        if root is not None:
+            self._release(root)
+
+    def _active_root(self) -> MediaSubscription:
+        self._token.require_active(MEDIA_SERVICE_ID)
+        with self._lock:
+            root = self._root
+        if root is None:
+            raise RuntimeError("scoped media subscription is closed")
+        return root
+
+    def _force_close(self) -> None:
+        with self._lock:
+            root = self._root
+        if root is not None:
+            self._release(root)
+
+    def _release(self, root: MediaSubscription) -> None:
+        with self._lock:
+            if self._root is not root:
+                return
+            self._root = None
+        root.close()
+        self._grant._forget_subscription(self)
+
+
+class _MediaGrant:
+    __slots__ = ("_allowed", "_descriptors", "_instance", "_lock", "_revoked", "_root", "_subscriptions", "_token")
+
+    def __init__(
+        self,
+        root: MediaHub,
+        token: _RevocationToken,
+        instance: str,
+        channels: tuple[str, ...],
+    ) -> None:
+        allowed = frozenset(channels)
+        descriptors = tuple(descriptor for descriptor in root.descriptors if descriptor.source_channel in allowed)
+        if not descriptors or {descriptor.source_channel for descriptor in descriptors} != allowed:
+            raise PluginServiceAccessError(
+                service_id=MEDIA_SERVICE_ID,
+                instance=instance,
+                reason="compiled media demand differs from the active media descriptors",
+            ) from None
+        self._root: MediaHub | None = root
+        self._token = token
+        self._instance = instance
+        self._allowed = allowed
+        self._descriptors = descriptors
+        self._subscriptions: list[_ScopedMediaSubscription] = []
+        self._lock = threading.Lock()
+        self._revoked = False
+
+    @property
+    def service_id(self) -> str:
+        return MEDIA_SERVICE_ID
+
+    @property
+    def descriptors(self) -> tuple[EncodedMediaDescriptor, ...]:
+        self._token.require_active(self.service_id)
+        return self._descriptors
+
+    def subscribe(
+        self,
+        capacity: int = 16,
+        overflow: SubscriptionOverflowPolicy = SubscriptionOverflowPolicy.DROP_OLDEST,
+        *,
+        replay_history: bool = False,
+        from_record_sequence: int | None = None,
+    ) -> _ScopedMediaSubscription:
+        with self._lock:
+            self._token.require_active(self.service_id)
+            root = self._root
+            if root is None:
+                raise self._token.revoked_error(self.service_id) from None
+            subscription = _ScopedMediaSubscription(
+                root.subscribe(
+                    capacity,
+                    overflow,
+                    replay_history=replay_history,
+                    from_record_sequence=from_record_sequence,
+                ),
+                self._token,
+                self,
+                self._allowed,
+            )
+            self._subscriptions.append(subscription)
+            return subscription
+
+    def _forget_subscription(self, subscription: _ScopedMediaSubscription) -> None:
+        with self._lock, suppress(ValueError):
+            self._subscriptions.remove(subscription)
+
+    async def _revoke(self, deadline: float) -> None:
+        del deadline
+        with self._lock:
+            if self._revoked:
+                return
+            self._revoked = True
+            self._root = None
+            subscriptions = tuple(reversed(self._subscriptions))
+            self._subscriptions.clear()
+        for subscription in subscriptions:
+            subscription._force_close()
+
+
 class _ControlTargetsGrant:
     __slots__ = ("_descriptors", "_index", "_instance", "_lock", "_revoked", "_token")
 
@@ -1378,6 +1535,7 @@ class ServiceBroker:
         "_fluid_emitters",
         "_journal",
         "_lock",
+        "_media",
         "_observations",
         "_output",
         "_plan",
@@ -1406,6 +1564,7 @@ class ServiceBroker:
         recording_capture: RecordingCaptureContext | None = None,
         terminal_coordinator: RunTerminalCoordinator | None = None,
         application_state: Callable[[], str] | None = None,
+        media: MediaHub | None = None,
         fluid_emitters: FluidEmitterService | None = None,
         scene_command: SceneCommandService | None = None,
         visualization: VisualizationService | None = None,
@@ -1434,6 +1593,8 @@ class ServiceBroker:
             raise TypeError("terminal_coordinator must be an exact RunTerminalCoordinator or None")
         if application_state is not None and not callable(application_state):
             raise TypeError("application_state must be callable or None")
+        if media is not None and type(media) is not MediaHub:
+            raise TypeError("media must be an exact MediaHub or None")
         if fluid_emitters is not None and type(fluid_emitters) is not FluidEmitterService:
             raise TypeError("fluid_emitters must be an exact FluidEmitterService or None")
         if scene_command is not None and type(scene_command) is not SceneCommandService:
@@ -1462,6 +1623,7 @@ class ServiceBroker:
         self._application_state = application_state
         self._closed = False
         self._observations = runtime.observations
+        self._media = media
         self._output = output_manager
         self._recording_capture = recording_capture
         self._planning_reads = planning_reads
@@ -1535,8 +1697,14 @@ class ServiceBroker:
                     reason="an instance service grant already exists",
                 ) from None
             control_scope, observe_scope, requested = _validated_access(binding)
+            media_channels = (
+                _validated_media_channels(binding) if MEDIA_SERVICE_KEY in requested else ()
+            )
+            observation_channels = tuple(
+                channel for channel in observe_scope if channel not in frozenset(media_channels)
+            )
             has_control = any(bool(groups) for groups in control_scope.values())
-            has_observations = bool(observe_scope)
+            has_observations = bool(observation_channels)
             scenario_inputs = _validated_scenario_inputs(self._plan, binding)
             compiled_artifacts = ()
             if "artifact.read" in requested:
@@ -1557,6 +1725,7 @@ class ServiceBroker:
                 has_output=self._output is not None,
                 has_control=has_control,
                 has_observations=has_observations,
+                has_media=self._media is not None,
                 has_artifacts=bool(compiled_artifacts),
                 has_scenario_inputs=any(mode != "none" for mode in scenario_inputs.values()),
                 requires_scenario_inputs=any(mode == "required" for mode in scenario_inputs.values()),
@@ -1695,10 +1864,22 @@ class ServiceBroker:
                     self._observations,
                     token,
                     binding.instance,
-                    observe_scope,
+                    observation_channels,
                 )
                 catalog["observations"] = observation_grant
                 resources.append(observation_grant)
+
+            if MEDIA_SERVICE_KEY in requested:
+                root = self._media
+                if root is None:
+                    raise PluginServiceAccessError(
+                        service_id=MEDIA_SERVICE_ID,
+                        instance=binding.instance,
+                        reason="the active Runtime has no encoded media service",
+                    ) from None
+                media_grant = _MediaGrant(root, token, binding.instance, media_channels)
+                catalog[MEDIA_SERVICE_KEY] = media_grant
+                resources.append(media_grant)
 
             if compiled_artifacts:
                 artifact_grant = ScopedArtifactReadGrant(
@@ -1758,12 +1939,14 @@ class ServiceBroker:
                 resources.append(lifecycle_grant)
 
             if RUN_MANIFEST_SERVICE_KEY in requested:
+                media_descriptors = () if self._media is None else self._media.descriptors
                 manifest_grant = ScopedRunManifestGrant(
                     self._plan,
                     self._runtime,
                     self._control,
                     token,
                     binding.instance,
+                    media_descriptors=media_descriptors,
                 )
                 catalog[RUN_MANIFEST_SERVICE_KEY] = manifest_grant
                 resources.append(manifest_grant)
@@ -2289,6 +2472,39 @@ def _validated_access(
     return control, observe, services
 
 
+def _validated_media_channels(binding: PluginBinding) -> tuple[str, ...]:
+    raw = binding.requirements.get("media_demand")
+    if not isinstance(raw, tuple) or not raw:
+        raise PluginServiceAccessError(
+            service_id=MEDIA_SERVICE_ID,
+            instance=binding.instance,
+            reason="media access requires a non-empty locked media demand",
+        ) from None
+    channels: list[str] = []
+    for item in raw:
+        if not isinstance(item, FrozenDict):
+            raise PluginServiceAccessError(
+                service_id=MEDIA_SERVICE_ID,
+                instance=binding.instance,
+                reason="locked media demand is invalid",
+            ) from None
+        channel = item.get("source_channel")
+        if type(channel) is not str or _SCOPE_NAME.fullmatch(channel) is None:
+            raise PluginServiceAccessError(
+                service_id=MEDIA_SERVICE_ID,
+                instance=binding.instance,
+                reason="locked media source channel is invalid",
+            ) from None
+        channels.append(channel)
+    if len(set(channels)) != len(channels):
+        raise PluginServiceAccessError(
+            service_id=MEDIA_SERVICE_ID,
+            instance=binding.instance,
+            reason="locked media demand contains duplicate source channels",
+        ) from None
+    return tuple(channels)
+
+
 def _control_target_descriptors(
     binding: PluginBinding,
     control_scope: FrozenDict[str, object],
@@ -2492,6 +2708,7 @@ def _validate_requested_services(
     has_output: bool,
     has_control: bool,
     has_observations: bool,
+    has_media: bool,
     has_artifacts: bool,
     has_scenario_inputs: bool,
     requires_scenario_inputs: bool,
@@ -2571,6 +2788,12 @@ def _validate_requested_services(
             service_id=OBSERVATION_SERVICE_ID,
             instance=instance,
             reason="the explicit observations key cannot create an empty observation grant",
+        ) from None
+    if MEDIA_SERVICE_KEY in requested and not has_media:
+        raise PluginServiceAccessError(
+            service_id=MEDIA_SERVICE_ID,
+            instance=instance,
+            reason="media requires an active encoded media producer",
         ) from None
     if "artifact.read" in requested and not has_artifacts:
         raise PluginServiceAccessError(

@@ -1590,6 +1590,7 @@ def test_known_grantable_service_keys_are_the_exact_r2_set() -> None:
         "event.subscribe",
         "fluid.emitters",
         "frame.query",
+        "media",
         "observations",
         "planning.capture",
         "run.info",

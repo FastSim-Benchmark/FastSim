@@ -33,6 +33,7 @@ _PLUGIN_SEMANTIC_FIELDS = {
     "role",
     "runtime",
     "observation_demand",
+    "media_demand",
     "recording_sources",
     "scenario_inputs",
     "services",
@@ -52,6 +53,15 @@ _CONTROL_DECLARATION_FIELDS = {"target_discovery"}
 _OBSERVATION_DEMAND_FIELDS = {"expansion", "selectors"}
 _OBSERVATION_DEMAND_EXPANSION_FIELDS = {"selector", "values"}
 _OBSERVATION_DEMAND_EXPANSIONS = frozenset({"all_numeric_scene_channels", "none"})
+_MEDIA_DEMAND_FIELDS = {
+    "collection",
+    "source",
+    "encoding",
+    "quality",
+    "required",
+    "default_encoding",
+    "default_quality",
+}
 # Kept private so old helpers remain import-safe while the v1 contract is
 # rejected at the Registry boundary.
 _BINDING_SPEC_FIELDS = {"default", "kinds", "required"}
@@ -101,6 +111,7 @@ PLUGIN_PUBLIC_SERVICE_KEYS = frozenset(
         "fluid.emitters",
         "frame.query",
         "observations",
+        "media",
         "planning.capture",
         "run.info",
         "scenario.read",
@@ -440,6 +451,13 @@ def apply_plugin_access_limit(
         effective_requirements["observation_demand"] = sorted(
             set(effective_requirements["observation_demand"]) & set(effective_allowed["observe"])
         )
+    if "media_demand" in effective_requirements:
+        allowed_media = "media" in effective_allowed["services"]
+        effective_requirements["media_demand"] = [
+            item
+            for item in effective_requirements["media_demand"]
+            if allowed_media and item.get("source_channel") in effective_allowed["observe"]
+        ]
     if "recording_sources" in effective_requirements:
         effective_requirements["recording_sources"] = sorted(
             set(effective_requirements["recording_sources"]) & set(effective_allowed["services"])
@@ -2226,6 +2244,12 @@ def validate_plugin_manifest_v2_semantics(
         path=f"{path}.observation_demand",
         diagnostics=diagnostics,
     )
+    media_demand = _compile_media_demand_declaration(
+        plugin.get("media_demand"),
+        present="media_demand" in plugin,
+        path=f"{path}.media_demand",
+        diagnostics=diagnostics,
+    )
     recording_sources = _compile_recording_sources(
         plugin.get("recording_sources"),
         present="recording_sources" in plugin,
@@ -2293,6 +2317,7 @@ def validate_plugin_manifest_v2_semantics(
         "control": control,
         "configuration": configuration,
         "observation_demand": observation_demand,
+        "media_demand": media_demand,
         "recording_sources": recording_sources,
         "role": role,
         "runtime": runtime,
@@ -2722,6 +2747,92 @@ def _compile_observation_demand_declaration(
     }
 
 
+def _compile_media_demand_declaration(
+    value: Any,
+    *,
+    present: bool,
+    path: str,
+    diagnostics: list[Diagnostic],
+) -> dict[str, Any] | None:
+    """Validate one config-driven encoded-camera demand declaration."""
+
+    if not present:
+        return None
+    if not isinstance(value, Mapping):
+        diagnostics.append(Diagnostic(code="MAPPING_REQUIRED", message="media_demand must be a mapping", path=path))
+        return {}
+    declaration = dict(value)
+    for field in sorted(set(declaration) - _MEDIA_DEMAND_FIELDS, key=str):
+        diagnostics.append(
+            Diagnostic(
+                code="UNKNOWN_PLUGIN_MEDIA_DEMAND_FIELD",
+                message="media_demand contains an unsupported field",
+                path=f"{path}.{field}",
+            )
+        )
+    for field in sorted(_MEDIA_DEMAND_FIELDS - set(declaration)):
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_MEDIA_DEMAND_FIELD_REQUIRED",
+                message="media_demand declaration field is required",
+                path=f"{path}.{field}",
+            )
+        )
+    collection = declaration.get("collection")
+    if not _valid_config_value_path(collection):
+        diagnostics.append(
+            Diagnostic(
+                code="INVALID_PLUGIN_MEDIA_DEMAND_COLLECTION",
+                message="media_demand.collection must be a bounded dotted config path",
+                path=f"{path}.collection",
+                actual=collection,
+            )
+        )
+        collection = ""
+    fields: dict[str, str] = {}
+    for name in ("source", "encoding", "quality", "required"):
+        field = declaration.get(name)
+        if not isinstance(field, str) or _IDENTIFIER_RE.fullmatch(field) is None:
+            diagnostics.append(
+                Diagnostic(
+                    code="INVALID_PLUGIN_MEDIA_DEMAND_ITEM_FIELD",
+                    message="media demand item field names must be identifiers",
+                    path=f"{path}.{name}",
+                    actual=field,
+                )
+            )
+            field = ""
+        fields[name] = field
+    default_encoding = declaration.get("default_encoding")
+    if default_encoding != "jpeg":
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_MEDIA_DEMAND_ENCODING_UNSUPPORTED",
+                message="the accelerated media v1 declaration default_encoding must be jpeg",
+                path=f"{path}.default_encoding",
+                actual=default_encoding,
+            )
+        )
+        default_encoding = "jpeg"
+    default_quality = declaration.get("default_quality")
+    if type(default_quality) is not int or not 1 <= default_quality <= 100:
+        diagnostics.append(
+            Diagnostic(
+                code="INVALID_PLUGIN_MEDIA_DEMAND_QUALITY",
+                message="media_demand.default_quality must be an exact integer in [1, 100]",
+                path=f"{path}.default_quality",
+                actual=default_quality,
+            )
+        )
+        default_quality = 92
+    return {
+        "collection": collection,
+        **fields,
+        "default_encoding": default_encoding,
+        "default_quality": default_quality,
+    }
+
+
 def _compile_control_discovery(
     value: Any,
     *,
@@ -2803,6 +2914,7 @@ def compile_plugin_semantics(
         "control": compiled["control"],
         "configuration": compiled["configuration"],
         "observation_demand": compiled["observation_demand"],
+        "media_demand": compiled["media_demand"],
         "recording_sources": compiled["recording_sources"],
         "role": compiled["role"],
         "scenario_inputs": compiled["scenario_inputs"],
@@ -2885,7 +2997,9 @@ def materialize_plugin_requirements(
     scenario_sections: frozenset[str],
     artifacts: dict[str, dict[str, Any]],
     observation_demand: dict[str, Any] | None,
+    media_demand: dict[str, Any] | None,
     recording_sources: list[str] | None,
+    backend: str,
     config: dict[str, Any],
     path: str,
     diagnostics: list[Diagnostic],
@@ -2915,6 +3029,14 @@ def materialize_plugin_requirements(
         path=path,
         diagnostics=diagnostics,
     )
+    compiled_media_demand = _materialize_plugin_media_demand(
+        config,
+        media_demand,
+        scene=scene,
+        backend=backend,
+        path=path,
+        diagnostics=diagnostics,
+    )
     observation_channels = (
         _discover_plugin_observation_channels(scene, default_robot=default_robot)
         if compiled_observation_demand is None
@@ -2939,6 +3061,8 @@ def materialize_plugin_requirements(
         available_services.update({"control", "control.targets", _planning_capture_service_key()})
     if observation_channels:
         available_services.add("observations")
+    if compiled_media_demand:
+        available_services.add("media")
     if artifacts:
         available_services.add("artifact.read")
     fluids = scene.get("fluids", {})
@@ -2973,12 +3097,116 @@ def materialize_plugin_requirements(
         requirements["artifacts"] = copy.deepcopy(artifacts)
     if compiled_observation_demand is not None:
         requirements["observation_demand"] = list(compiled_observation_demand)
+    if media_demand is not None:
+        requirements["media_demand"] = copy.deepcopy(compiled_media_demand)
     if recording_sources is not None:
         effective_recording_sources = sorted(set(recording_sources) & set(requirements["services"]))
         if "observations" in effective_recording_sources and not compiled_observation_demand:
             effective_recording_sources.remove("observations")
         requirements["recording_sources"] = effective_recording_sources
     return requirements
+
+
+def _materialize_plugin_media_demand(
+    config: dict[str, Any],
+    declaration: dict[str, Any] | None,
+    *,
+    scene: dict[str, Any],
+    backend: str,
+    path: str,
+    diagnostics: list[Diagnostic],
+) -> list[dict[str, Any]]:
+    if declaration is None or backend != "isaaclab":
+        return []
+    collection_path = declaration.get("collection")
+    if not isinstance(collection_path, str) or not collection_path:
+        return []
+    value: Any = config
+    for segment in collection_path.split("."):
+        if not isinstance(value, dict) or segment not in value:
+            diagnostics.append(
+                Diagnostic(
+                    code="PLUGIN_MEDIA_DEMAND_COLLECTION_MISSING",
+                    message="media demand collection is absent from merged plugin config",
+                    path=f"{path}.config.{collection_path}",
+                )
+            )
+            return []
+        value = value[segment]
+    if not isinstance(value, dict):
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_MEDIA_DEMAND_COLLECTION_MAPPING_REQUIRED",
+                message="media demand collection must be a mapping",
+                path=f"{path}.config.{collection_path}",
+            )
+        )
+        return []
+    catalog = _scene_observation_channel_descriptors(scene, default_robot=None)
+    result: list[dict[str, Any]] = []
+    source_field = declaration.get("source")
+    encoding_field = declaration.get("encoding")
+    quality_field = declaration.get("quality")
+    required_field = declaration.get("required")
+    for alias, raw_item in sorted(value.items(), key=lambda item: str(item[0])):
+        item_path = f"{path}.config.{collection_path}.{alias}"
+        if not isinstance(alias, str) or _IDENTIFIER_RE.fullmatch(alias) is None or not isinstance(raw_item, dict):
+            diagnostics.append(
+                Diagnostic(
+                    code="INVALID_PLUGIN_MEDIA_DEMAND_ITEM",
+                    message="media demand entries require stable identifier keys and mapping values",
+                    path=item_path,
+                )
+            )
+            continue
+        source = raw_item.get(source_field) if isinstance(source_field, str) else None
+        encoding = (
+            raw_item.get(encoding_field, declaration.get("default_encoding"))
+            if isinstance(encoding_field, str)
+            else None
+        )
+        quality = (
+            raw_item.get(quality_field, declaration.get("default_quality"))
+            if isinstance(quality_field, str)
+            else None
+        )
+        required = raw_item.get(required_field) if isinstance(required_field, str) else None
+        descriptor = catalog.get(source) if isinstance(source, str) else None
+        if descriptor is None or descriptor.get("schema") != "sensor.camera.rgb@1":
+            diagnostics.append(
+                Diagnostic(
+                    code="PLUGIN_MEDIA_DEMAND_SOURCE_NOT_FOUND",
+                    message="media demand source must select an enabled camera RGB observation channel",
+                    path=f"{item_path}.{source_field}",
+                    actual=source,
+                )
+            )
+            continue
+        if encoding != "jpeg":
+            # PNG remains on the existing lossless CPU path in this vertical slice.
+            continue
+        if type(quality) is not int or not 1 <= quality <= 100 or type(required) is not bool:
+            diagnostics.append(
+                Diagnostic(
+                    code="INVALID_PLUGIN_MEDIA_DEMAND_ITEM",
+                    message="JPEG media demand requires quality [1,100] and a boolean required flag",
+                    path=item_path,
+                )
+            )
+            continue
+        result.append(
+            {
+                "alias": alias,
+                "source_channel": source,
+                "encoding": "jpeg",
+                "media_type": "image/jpeg",
+                "quality": quality,
+                "color_space": "srgb",
+                "chroma_subsampling": "4:4:4",
+                "required": required,
+            }
+        )
+    return result
 
 
 def _materialize_plugin_observation_demand(

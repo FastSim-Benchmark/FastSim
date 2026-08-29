@@ -43,6 +43,7 @@ from fastsim.runtime import (
     BackendTick,
     CameraRgbFrame,
     DeformableSnapshot,
+    EncodedMediaPayload,
     ObservationMissingError,
     ParticleFluidSnapshot,
     RuntimeInvariantError,
@@ -354,6 +355,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._state_cache_key: tuple[int, int] | None = None
         self._state_cache: dict[str, _CapturedArticulationState] = {}
         self._camera_rgb_cache: dict[tuple[int, int, str], np.ndarray[Any, Any]] = {}
+        self._encoded_media_cache: dict[str, object] = {}
         self._persistent_targets: dict[ActuatorResource, _PersistentPositionTarget] = {}
         self._position_convergence_samples: dict[ActuatorResource, _PositionConvergenceSample] = {}
         self._provider_id: str | None = None
@@ -1758,11 +1760,53 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             raise _runtime_error("step", self._projection.backend.alias, "native tick changed outside FastSim step")
         live_articulations = tuple(self._live.values())
         due_cameras = self._due_uncached_rgb_cameras(tick=self._local_tick + 1)
+        due_media = self._due_uncached_encoded_media(tick=self._local_tick + 1)
+        step_read_encoded = getattr(world, "step_and_read_articulations_and_encoded_sensors", None)
         step_read_sensors = getattr(world, "step_and_read_articulations_and_sensors", None)
         step_and_read = getattr(world, "step_and_read_articulations", None)
         state_reports: tuple[object, ...] | None = None
         sensor_samples: tuple[object, ...] | None = None
-        if due_cameras and callable(step_read_sensors):
+        encoded_frames: tuple[object, ...] | None = None
+        if due_media:
+            if not callable(step_read_encoded):
+                raise _runtime_error(
+                    "step",
+                    self._projection.backend.alias,
+                    "encoded media was locked but the UniRoboSim World lacks its optional media port",
+                )
+            api = _api()
+            requests = tuple(
+                api.EncodedSensorRequest(
+                    handle=live.handle,
+                    encoding=descriptor.encoding,
+                    quality=descriptor.quality,
+                    color_space=descriptor.color_space,
+                    chroma_subsampling=descriptor.chroma_subsampling,
+                )
+                for descriptor, live in due_media
+            )
+            combined = _invoke(
+                "step",
+                self._projection.backend.alias,
+                lambda: step_read_encoded(
+                    tuple(live.handle for live in live_articulations),
+                    requests,
+                    1,
+                ),
+            )
+            if (
+                type(combined) is not tuple
+                or len(combined) != 3
+                or type(combined[1]) is not tuple
+                or type(combined[2]) is not tuple
+            ):
+                raise _runtime_error(
+                    "step", self._projection.backend.alias, "combined step/state/media result is invalid"
+                )
+            stepped = combined[0]
+            state_reports = combined[1]
+            encoded_frames = combined[2]
+        elif due_cameras and callable(step_read_sensors):
             combined = _invoke(
                 "step",
                 self._projection.backend.alias,
@@ -1815,6 +1859,9 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         if sensor_samples is not None:
             self._native_camera_reads += 1
             self._cache_camera_rgb_samples(due_cameras, sensor_samples, expected_tick=after, api=api)
+        if encoded_frames is not None:
+            self._native_camera_reads += 1
+            self._cache_encoded_media(due_media, encoded_frames, expected_tick=after, api=api)
         return BackendTick(self._local_tick, self._local_tick * self._projection.physics_dt_seconds)
 
     def read_world_state(self) -> Mapping[str, WorldStateValue]:
@@ -1989,6 +2036,91 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         physics = Fraction(str(physics_hz))
         sensor = Fraction(str(rate))
         return (tick * sensor) // physics > ((tick - 1) * sensor) // physics
+
+    def _due_uncached_encoded_media(
+        self,
+        *,
+        tick: int | None = None,
+    ) -> tuple[tuple[object, _LiveCamera], ...]:
+        selected_tick = self._local_tick if tick is None else tick
+        due: list[tuple[object, _LiveCamera]] = []
+        for descriptor in self._projection.media_demand:
+            if (
+                descriptor.source_channel in self._encoded_media_cache
+                or not self._sensor_channel_is_due(descriptor.source_channel, tick=selected_tick)
+            ):
+                continue
+            live = self._live_cameras.get(descriptor.entity_id)
+            if live is None:
+                raise RuntimeInvariantError("encoded media camera is unresolved")
+            due.append((descriptor, live))
+        return tuple(due)
+
+    def _cache_encoded_media(
+        self,
+        due: tuple[tuple[object, _LiveCamera], ...],
+        frames: tuple[object, ...],
+        *,
+        expected_tick: object,
+        api: Any,
+    ) -> None:
+        if len(due) != len(frames):
+            raise RuntimeInvariantError("encoded media batch size differs from locked demand")
+        for (descriptor, live), frame in zip(due, frames, strict=True):
+            if (
+                not isinstance(frame, api.EncodedSensorFrame)
+                or frame.handle != live.handle
+                or frame.tick != expected_tick
+                or frame.width_px != descriptor.width_px
+                or frame.height_px != descriptor.height_px
+                or frame.encoding != descriptor.encoding
+                or frame.quality != descriptor.quality
+                or frame.color_space != descriptor.color_space
+                or frame.chroma_subsampling != descriptor.chroma_subsampling
+            ):
+                raise RuntimeInvariantError("encoded media frame differs from locked demand")
+            self._encoded_media_cache[descriptor.source_channel] = frame
+
+    def _capture_encoded_media(self) -> tuple[EncodedMediaPayload, ...]:
+        """Return due compressed frames for the current tick on the authority thread."""
+
+        self._require_prepared("media.capture")
+        due = self._due_uncached_encoded_media()
+        if due:
+            api = _api()
+            world = cast(Any, self._required_world())
+            reader = getattr(world, "read_encoded_sensors", None)
+            if not callable(reader):
+                raise RuntimeInvariantError("encoded media reader is unavailable")
+            before = self._native_tick("media.capture")
+            frames = _invoke(
+                "media.capture",
+                self._projection.backend.alias,
+                lambda: reader(
+                    tuple(
+                        api.EncodedSensorRequest(
+                            handle=live.handle,
+                            encoding=descriptor.encoding,
+                            quality=descriptor.quality,
+                            color_space=descriptor.color_space,
+                            chroma_subsampling=descriptor.chroma_subsampling,
+                        )
+                        for descriptor, live in due
+                    )
+                ),
+            )
+            after = self._native_tick("media.capture")
+            if type(frames) is not tuple or after != before:
+                raise RuntimeInvariantError("encoded media read changed the native tick")
+            self._native_camera_reads += 1
+            self._cache_encoded_media(due, frames, expected_tick=before, api=api)
+        result = tuple(
+            EncodedMediaPayload(descriptor, cast(Any, self._encoded_media_cache[descriptor.source_channel]).payload)
+            for descriptor in self._projection.media_demand
+            if descriptor.source_channel in self._encoded_media_cache
+        )
+        self._encoded_media_cache.clear()
+        return result
 
     def _read_camera_rgb_batch(
         self,
@@ -3700,6 +3832,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._state_cache_key = None
         self._state_cache.clear()
         self._camera_rgb_cache.clear()
+        self._encoded_media_cache.clear()
 
     def _invalidate_planning_static_view(self) -> None:
         self._planning_static_view = None

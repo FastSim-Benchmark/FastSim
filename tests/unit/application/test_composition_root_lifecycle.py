@@ -2156,8 +2156,10 @@ def test_completion_request_runs_boundary_cut_finalizer_and_outcome_vertical(
             "last_control_audit_sequence",
             "last_plugin_event_sequence",
             "last_observation_sequence",
+            "last_media_sequence",
         }
         assert cut_event.details["last_observation_sequence"] == 0
+        assert cut_event.details["last_media_sequence"] == 0
         if fail_after_successful_finalizer:
             with pytest.raises(ApplicationLifecycleError):
                 await root.close()

@@ -912,6 +912,7 @@ class CompositionRoot:
             fluid_emitters = getattr(self._bundle, "fluid_emitters", None)
             scene_command = getattr(self._bundle, "scene_command", None)
             visualization = getattr(self._bundle, "visualization", None)
+            media = getattr(self._bundle, "media", None)
             if self._application_enabled:
                 broker_options: dict[str, object] = {
                     "planning_reads": planning_reads,
@@ -924,6 +925,8 @@ class CompositionRoot:
                     broker_options["scene_command"] = scene_command
                 if _accepts_keyword(self._broker_factory, "visualization"):
                     broker_options["visualization"] = visualization
+                if _accepts_keyword(self._broker_factory, "media"):
+                    broker_options["media"] = media
                 if self._output_manager is not None:
                     broker_options["output_manager"] = self._output_manager
                 if self._recording_capture is not None:
@@ -948,6 +951,8 @@ class CompositionRoot:
                     broker_options["scene_command"] = scene_command
                 if _accepts_keyword(self._broker_factory, "visualization"):
                     broker_options["visualization"] = visualization
+                if _accepts_keyword(self._broker_factory, "media"):
+                    broker_options["media"] = media
                 if self._output_manager is not None:
                     broker_options["output_manager"] = self._output_manager
                 if self._recording_capture is not None:
@@ -1417,12 +1422,19 @@ class CompositionRoot:
         )
         control_audit_sequence = self._bundle.control.audit_sequence
         plugin_event_sequence = self._require_broker().event_sequence
+        media = getattr(self._bundle, "media", None)
+        media_sequence = (
+            media.last_sequence
+            if media is not None and capture is not None and capture.is_selected(RecordingSource.MEDIA)
+            else 0
+        )
         details = {
             "last_record_sequence": record_sequence,
             "last_lifecycle_sequence": lifecycle_sequence,
             "last_control_audit_sequence": control_audit_sequence,
             "last_plugin_event_sequence": plugin_event_sequence,
             "last_observation_sequence": observation_sequence,
+            "last_media_sequence": media_sequence,
         }
         event = runtime._publish_application_event(RuntimeEventKind.TERMINAL_SEMANTIC_CUT, details)
         actual_record_sequence = 0 if event.record_sequence is None else event.record_sequence
@@ -1435,6 +1447,7 @@ class CompositionRoot:
             control_audit_sequence=control_audit_sequence,
             plugin_event_sequence=plugin_event_sequence,
             observation_sequence=observation_sequence,
+            media_sequence=media_sequence,
         )
 
     def _publish_finalizer_results(self, coordinator: RunTerminalCoordinator) -> None:

@@ -2014,7 +2014,9 @@ class ConfigCompiler:
                 scenario_sections=scenario_sections,
                 artifacts=artifacts,
                 observation_demand=semantics["observation_demand"],
+                media_demand=semantics["media_demand"],
                 recording_sources=semantics["recording_sources"],
+                backend=backend,
                 config=config,
                 path=path,
                 diagnostics=diagnostics,
@@ -2110,6 +2112,12 @@ class ConfigCompiler:
                     if not effective_demand:
                         recording_sources.remove("observations")
                 requirements["recording_sources"] = recording_sources
+            if "media_demand" in requirements:
+                requirements["media_demand"] = [
+                    item
+                    for item in requirements["media_demand"]
+                    if "media" in access["services"] and item.get("source_channel") in access["observe"]
+                ]
             for service in sorted(
                 (set(semantics["service_dependencies"]["required"]) & set(requirements["services"]))
                 - set(access["services"])
@@ -7369,6 +7377,7 @@ def _validate_plan_plugin_requirements(value: Any, path: str, problems: list[str
         *required_fields,
         "artifacts",
         "observation_demand",
+        "media_demand",
         "recording_sources",
         "scenario_inputs",
     }
@@ -7385,6 +7394,39 @@ def _validate_plan_plugin_requirements(value: Any, path: str, problems: list[str
         if field == "recording_sources" and field not in value:
             continue
         _validate_lock_string_list(value.get(field), f"{path}.{field}", problems)
+    media_demand = value.get("media_demand")
+    if media_demand is not None:
+        if not isinstance(media_demand, list):
+            problems.append(f"{path}.media_demand must be a list")
+        else:
+            required_media_fields = {
+                "alias",
+                "source_channel",
+                "encoding",
+                "media_type",
+                "quality",
+                "color_space",
+                "chroma_subsampling",
+                "required",
+            }
+            for index, item in enumerate(media_demand):
+                item_path = f"{path}.media_demand.{index}"
+                if not isinstance(item, dict) or set(item) != required_media_fields:
+                    problems.append(f"{item_path} must contain the exact encoded media fields")
+                    continue
+                if (
+                    not isinstance(item.get("alias"), str)
+                    or _IDENTIFIER_RE.fullmatch(item["alias"]) is None
+                    or not isinstance(item.get("source_channel"), str)
+                    or item.get("encoding") != "jpeg"
+                    or item.get("media_type") != "image/jpeg"
+                    or type(item.get("quality")) is not int
+                    or not 1 <= item["quality"] <= 100
+                    or item.get("color_space") != "srgb"
+                    or item.get("chroma_subsampling") != "4:4:4"
+                    or type(item.get("required")) is not bool
+                ):
+                    problems.append(f"{item_path} contains an invalid encoded media demand")
     control_groups = value.get("control_groups")
     if isinstance(control_groups, dict):
         for role, groups in control_groups.items():

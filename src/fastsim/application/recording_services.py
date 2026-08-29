@@ -33,6 +33,7 @@ from fastsim.plan import ExecutionPlan, FrozenDict, content_digest, freeze, thaw
 from fastsim.plugins.errors import PluginServiceRevokedError
 from fastsim.runtime import (
     CommittedTickEnvelope,
+    EncodedMediaDescriptor,
     RecordingHistoryUnavailableError,
     RuntimeEvent,
     RuntimeEventSubscription,
@@ -619,7 +620,7 @@ class ScopedEventSubscribeGrant:
 
 
 class ScopedRunManifestGrant:
-    __slots__ = ("_control", "_instance", "_plan", "_runtime", "_token")
+    __slots__ = ("_control", "_instance", "_media_descriptors", "_plan", "_runtime", "_token")
 
     def __init__(
         self,
@@ -628,12 +629,18 @@ class ScopedRunManifestGrant:
         control: ControlService,
         token: _RevocationPort,
         instance: str,
+        media_descriptors: tuple[EncodedMediaDescriptor, ...] = (),
     ) -> None:
+        if type(media_descriptors) is not tuple or any(
+            type(descriptor) is not EncodedMediaDescriptor for descriptor in media_descriptors
+        ):
+            raise TypeError("run manifest media descriptors must be an exact immutable tuple")
         self._plan: ExecutionPlan | None = plan
         self._runtime: RuntimeService | None = runtime
         self._control: ControlService | None = control
         self._token = token
         self._instance = instance
+        self._media_descriptors = media_descriptors
 
     @property
     def service_id(self) -> str:
@@ -646,7 +653,7 @@ class ScopedRunManifestGrant:
             raise self._token.revoked_error(self.service_id) from None
         if runtime.committed_tick is None:
             raise RuntimeError("run manifest is unavailable before Runtime prepare")
-        return build_run_manifest(plan, runtime, control)
+        return build_run_manifest(plan, runtime, control, media_descriptors=self._media_descriptors)
 
     async def _revoke(self, deadline: float) -> None:
         del deadline
@@ -655,7 +662,13 @@ class ScopedRunManifestGrant:
         self._control = None
 
 
-def build_run_manifest(plan: ExecutionPlan, runtime: RuntimeService, control: ControlService) -> RunManifestSnapshot:
+def build_run_manifest(
+    plan: ExecutionPlan,
+    runtime: RuntimeService,
+    control: ControlService,
+    *,
+    media_descriptors: tuple[EncodedMediaDescriptor, ...] = (),
+) -> RunManifestSnapshot:
     runtime_values = thaw(plan.runtime)
     rates = {
         key: value for key, value in sorted(runtime_values.items()) if key.endswith("_hz") or key in {"rate_policy"}
@@ -698,7 +711,7 @@ def build_run_manifest(plan: ExecutionPlan, runtime: RuntimeService, control: Co
         )
         for instance, record in sorted(plugin_records.items())
     )
-    observations = tuple(
+    raw_observations = tuple(
         freeze(
             {
                 "dtype": descriptor.dtype,
@@ -718,6 +731,13 @@ def build_run_manifest(plan: ExecutionPlan, runtime: RuntimeService, control: Co
         )
         for descriptor in runtime.observations.descriptors
     )
+    observations_by_key = {str(item["key"]): item for item in raw_observations}
+    for descriptor in media_descriptors:
+        item = freeze(_encoded_media_observation_contract(descriptor))
+        if descriptor.source_channel in observations_by_key:
+            raise ValueError("run manifest encoded media duplicates an observation descriptor")
+        observations_by_key[descriptor.source_channel] = item
+    observations = tuple(observations_by_key[key] for key in sorted(observations_by_key))
     control_targets = tuple(
         freeze(_portable_control_target(control.describe_target(resource))) for resource in control.target_resources()
     )
@@ -748,6 +768,48 @@ def build_run_manifest(plan: ExecutionPlan, runtime: RuntimeService, control: Co
         package_versions=freeze({"fastsim": package_version}),
         simulation_contract_digest=content_digest(simulation_contract),
     )
+
+
+def _encoded_media_observation_contract(descriptor: EncodedMediaDescriptor) -> dict[str, object]:
+    attributes = descriptor.attributes
+    required = (
+        "projection_model",
+        "distortion_model",
+        "near_plane_m",
+        "far_plane_m",
+        "horizontal_fov_degrees",
+        "pixel_convention",
+        "optical_frame_convention",
+    )
+    if any(name not in attributes for name in required):
+        raise ValueError("encoded media descriptor lacks camera calibration provenance")
+    return {
+        "dtype": "uint8",
+        "entity_id": descriptor.entity_id,
+        "failure_policy": "fail_runtime" if descriptor.required else "isolate",
+        "frame": "sensor",
+        "key": descriptor.source_channel,
+        "max_age_ticks": 0,
+        "provider": "fastsim.media",
+        "provider_version": "1",
+        "provenance": {
+            "calibration_digest": descriptor.calibration_digest,
+            "distortion_model": attributes["distortion_model"],
+            "distortion_parameters": [],
+            "far_plane_m": attributes["far_plane_m"],
+            "height_px": descriptor.height_px,
+            "horizontal_fov_degrees": attributes["horizontal_fov_degrees"],
+            "near_plane_m": attributes["near_plane_m"],
+            "optical_frame_convention": attributes["optical_frame_convention"],
+            "pixel_convention": attributes["pixel_convention"],
+            "projection_model": attributes["projection_model"],
+            "width_px": descriptor.width_px,
+        },
+        "required": descriptor.required,
+        "schema": "sensor.camera.rgb@1",
+        "shape": [descriptor.height_px, descriptor.width_px, 3],
+        "unit": "pixel",
+    }
 
 
 def _portable_control_target(capability: object) -> dict[str, object]:

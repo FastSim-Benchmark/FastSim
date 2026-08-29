@@ -22,6 +22,7 @@ from fastsim.plan import (
 )
 from fastsim.runtime import (
     BackendObservationProvider,
+    EncodedMediaDescriptor,
     EntityId,
     ObservationDescriptor,
     ObservationKey,
@@ -335,6 +336,7 @@ class UniRoboSimProjection:
     planning_reads_demanded: bool
     observation_demand: tuple[str, ...]
     observation_once_channels: tuple[str, ...]
+    media_demand: tuple[EncodedMediaDescriptor, ...] = ()
 
     def articulation(self, entity_id: str) -> ProjectedArticulation:
         for articulation in self.articulations:
@@ -643,6 +645,12 @@ def project_execution_plan(
             if channel.key == "camera.intrinsics"
         )
     )
+    media_demand, effective_observation_demand = _compiled_media_demand(
+        plan,
+        alias=alias.alias,
+        cameras=tuple(cameras),
+        observation_demand=observation_demand.channels,
+    )
     return UniRoboSimProjection(
         plan_digest=plan.digest,
         plan_content_digest=content,
@@ -663,9 +671,106 @@ def project_execution_plan(
         sensor_hz=FrozenDict(canonical_sensor_hz),
         initial_generation_seed=initial_generation_seed,
         planning_reads_demanded=planning_reads_demanded,
-        observation_demand=observation_demand.channels,
+        observation_demand=effective_observation_demand,
+        media_demand=media_demand,
         observation_once_channels=observation_once_channels,
     )
+
+
+def _compiled_media_demand(
+    plan: ExecutionPlan,
+    *,
+    alias: str,
+    cameras: tuple[ProjectedCamera, ...],
+    observation_demand: tuple[str, ...],
+) -> tuple[tuple[EncodedMediaDescriptor, ...], tuple[str, ...]]:
+    """Lower authorized JPEG demand and retain raw RGB for every other consumer."""
+
+    if alias != "isaaclab":
+        return (), observation_demand
+    camera_by_channel = {f"{camera.entity_id}.camera.rgb": camera for camera in cameras}
+    media_by_instance: dict[str, set[str]] = {}
+    descriptors: dict[str, EncodedMediaDescriptor] = {}
+    for instance, plugin in sorted(plan.plugins.items()):
+        if not isinstance(plugin, FrozenDict):
+            raise _lowering_error("compiled plugin record must be immutable")
+        requirements = plugin.get("requirements")
+        if not isinstance(requirements, FrozenDict):
+            raise _lowering_error("compiled plugin requirements must be immutable")
+        raw_items = requirements.get("media_demand")
+        if raw_items is None:
+            continue
+        access = plugin.get("access")
+        if not isinstance(access, FrozenDict):
+            raise _lowering_error("compiled media demand requires immutable requirements and access")
+        services = access.get("services")
+        observe = access.get("observe")
+        if not isinstance(services, tuple) or not isinstance(observe, tuple):
+            raise _lowering_error("compiled media access is malformed")
+        if "media" not in services:
+            continue
+        if not isinstance(raw_items, tuple):
+            raise _lowering_error("compiled media demand must be an immutable tuple")
+        for raw in raw_items:
+            if not isinstance(raw, FrozenDict):
+                raise _lowering_error("compiled media demand item must be immutable")
+            item = thaw(raw)
+            source = item.get("source_channel")
+            camera = camera_by_channel.get(source) if isinstance(source, str) and source in observe else None
+            if camera is None:
+                raise _lowering_error("compiled media demand source is not an authorized projected RGB camera")
+            calibration = _camera_calibration_provenance(camera)
+            descriptor = EncodedMediaDescriptor(
+                alias=str(item.get("alias")),
+                source_channel=source,
+                entity_id=camera.entity_id,
+                width_px=camera.width_px,
+                height_px=camera.height_px,
+                media_type=str(item.get("media_type")),
+                encoding=str(item.get("encoding")),
+                quality=cast(int, item.get("quality")),
+                color_space=str(item.get("color_space")),
+                chroma_subsampling=cast(str, item.get("chroma_subsampling")),
+                calibration_digest=str(calibration["calibration_digest"]),
+                required=cast(bool, item.get("required")),
+                attributes={
+                    "backend_alias": alias,
+                    "distortion_model": str(calibration["distortion_model"]),
+                    "far_plane_m": float(calibration["far_plane_m"]),
+                    "horizontal_fov_degrees": float(calibration["horizontal_fov_degrees"]),
+                    "near_plane_m": float(calibration["near_plane_m"]),
+                    "optical_frame_convention": str(calibration["optical_frame_convention"]),
+                    "pixel_convention": str(calibration["pixel_convention"]),
+                    "projection_model": str(calibration["projection_model"]),
+                },
+            )
+            previous = descriptors.get(source)
+            if previous is not None and previous != descriptor:
+                raise _lowering_error("compiled media consumers request conflicting products for one camera")
+            descriptors[source] = descriptor
+            media_by_instance.setdefault(instance, set()).add(source)
+
+    if not descriptors:
+        return (), observation_demand
+    raw_consumers: dict[str, set[str]] = {}
+    for instance, plugin in sorted(plan.plugins.items()):
+        requirements = plugin.get("requirements")
+        access = plugin.get("access")
+        if not isinstance(requirements, FrozenDict) or not isinstance(access, FrozenDict):
+            continue
+        declared = requirements.get("observation_demand")
+        observe = access.get("observe")
+        if not isinstance(declared, tuple) or not isinstance(observe, tuple):
+            continue
+        for channel in set(declared) & set(observe):
+            if channel not in media_by_instance.get(instance, set()):
+                raw_consumers.setdefault(channel, set()).add(instance)
+    effective = tuple(
+        channel
+        for channel in observation_demand
+        if channel not in descriptors or raw_consumers.get(channel)
+    )
+    return tuple(sorted(descriptors.values(), key=lambda item: item.alias)), effective
 
 
 def _planning_reads_demanded(plugins: FrozenDict[str, Any]) -> bool:

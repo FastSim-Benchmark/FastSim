@@ -67,6 +67,16 @@ from .fluid_emitter import (
     FluidTriggerMode,
 )
 from .kernel import RuntimeEventSubscription, RuntimeKernel
+from .media import (
+    MEDIA_FRAME_SCHEMA,
+    MEDIA_SERVICE_ID,
+    MEDIA_SERVICE_KEY,
+    EncodedMediaDescriptor,
+    EncodedMediaFrame,
+    EncodedMediaPayload,
+    MediaHub,
+    MediaSubscription,
+)
 from .observations import (
     BackendObservationProvider,
     CollectionResult,
@@ -160,6 +170,9 @@ __all__ = [
     "COMMITTED_TICK_SCHEMA",
     "FLUID_EMITTER_SERVICE_ID",
     "FLUID_EMITTER_SERVICE_KEY",
+    "MEDIA_FRAME_SCHEMA",
+    "MEDIA_SERVICE_ID",
+    "MEDIA_SERVICE_KEY",
     "SCENE_ATTACHMENT_COMMAND_CAPABILITY",
     "SCENE_COMMAND_SERVICE_ID",
     "SCENE_COMMAND_SERVICE_KEY",
@@ -199,6 +212,9 @@ __all__ = [
     "CooperativeAuthorityCommand",
     "CooperativeExecutionContext",
     "DeformableSnapshot",
+    "EncodedMediaDescriptor",
+    "EncodedMediaFrame",
+    "EncodedMediaPayload",
     "EntityId",
     "FluidAttachment",
     "FluidEmitterRequest",
@@ -214,6 +230,8 @@ __all__ = [
     "MailboxFullError",
     "MailboxOverflowPolicy",
     "MailboxSubmitTimeoutError",
+    "MediaHub",
+    "MediaSubscription",
     "ObservationChannelEnvelope",
     "ObservationChannelGenerationBarrier",
     "ObservationChannelStreamItem",
