@@ -178,12 +178,14 @@ class RunManifestSnapshot:
     control_targets: tuple[FrozenDict[str, object], ...]
     package_versions: FrozenDict[str, object]
     simulation_contract_digest: str
+    replay_contract_digest: str
     schema: str = field(default="fastsim-run-manifest/1", init=False)
 
     def __post_init__(self) -> None:
         _validate_identity(self.run_id, "manifest run_id")
         _validate_digest(self.plan_digest, "manifest plan_digest")
         _validate_digest(self.simulation_contract_digest, "manifest simulation_contract_digest")
+        _validate_digest(self.replay_contract_digest, "manifest replay_contract_digest")
         _validate_identity(self.name, "manifest name")
         _validate_identity(self.launch_profile, "manifest launch_profile")
         if type(self.seed) is not int:
@@ -749,6 +751,21 @@ def build_run_manifest(
         "runtime": {"rates": rates, "seed": runtime_values.get("seed", 0)},
     }
     _reject_sensitive_or_host_specific(simulation_contract)
+    replay_rates = {
+        key: rates[key]
+        for key in ("control_hz", "physics_hz", "rate_policy")
+        if key in rates
+    }
+    replay_contract = {
+        "control_targets": [thaw(item) for item in control_targets],
+        "entities": {
+            entity_id: value
+            for entity_id, value in entity_contract.items()
+            if not (isinstance(value, Mapping) and value.get("kind") == "sensor")
+        },
+        "runtime": {"rates": replay_rates, "seed": runtime_values.get("seed", 0)},
+    }
+    _reject_sensitive_or_host_specific(replay_contract)
     try:
         package_version = metadata.version("fastsim")
     except metadata.PackageNotFoundError:
@@ -767,6 +784,7 @@ def build_run_manifest(
         control_targets=control_targets,
         package_versions=freeze({"fastsim": package_version}),
         simulation_contract_digest=content_digest(simulation_contract),
+        replay_contract_digest=content_digest(replay_contract),
     )
 
 

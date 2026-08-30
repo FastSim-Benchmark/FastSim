@@ -247,6 +247,7 @@ def test_manifest_is_post_prepare_immutable_sanitized_and_revocable() -> None:
     assert manifest.schema == "fastsim-run-manifest/1"
     assert manifest.plan_digest == plan.digest
     assert manifest.simulation_contract_digest != plan.digest
+    assert manifest.replay_contract_digest != plan.digest
     assert manifest.backend["alias"] == "oracle"
     assert manifest.plugins[0]["config_sha256"]
     assert "must-not-leak" not in repr(manifest)
@@ -288,6 +289,52 @@ def test_manifest_retains_observation_provider_provenance_without_digesting_it()
     assert isaac.observations[0]["provenance"]["calibration_digest"] == "a" * 64
     assert isaac.observations[0]["provenance"]["width_px"] == 1280
     assert isaac.simulation_contract_digest == mujoco.simulation_contract_digest
+    assert isaac.replay_contract_digest == mujoco.replay_contract_digest
+
+
+def test_replay_contract_ignores_render_only_sensor_entities_and_rates() -> None:
+    baseline_plan = _plan({})
+    sensor = {
+        "component": {
+            "identity": "sensor://fastsim/replay-camera",
+            "manifest_sha256": "d" * 64,
+            "variant": "isaaclab",
+            "version": "1.0.0",
+        },
+        "enabled": True,
+        "id": "sensors.replay-camera",
+        "initial_state": {},
+        "kind": "sensor",
+        "mount": None,
+        "params": {"height_px": 720, "width_px": 1280},
+        "pose": {"quat_xyzw": [0.0, 0.0, 0.0, 1.0], "xyz_m": [2.0, -2.0, 1.5]},
+        "resources": [],
+        "scale": [1.0, 1.0, 1.0],
+        "semantics": {"sensor_type": "camera"},
+    }
+    rendered_plan = replace(
+        baseline_plan,
+        entities=freeze({"sensors.replay-camera": sensor}),
+        runtime=freeze({**dict(baseline_plan.runtime), "sensor_hz": {"sensors.replay-camera.camera.rgb": 20}}),
+    )
+
+    baseline = _manifest_for(plan=baseline_plan)
+    rendered = _manifest_for(plan=rendered_plan)
+
+    assert baseline.simulation_contract_digest != rendered.simulation_contract_digest
+    assert baseline.replay_contract_digest == rendered.replay_contract_digest
+
+
+def test_replay_contract_still_rejects_dynamics_rate_changes() -> None:
+    baseline_plan = _plan({})
+    changed_plan = replace(
+        baseline_plan,
+        runtime=freeze({**dict(baseline_plan.runtime), "physics_hz": 120}),
+    )
+
+    assert _manifest_for(plan=baseline_plan).replay_contract_digest != _manifest_for(
+        plan=changed_plan
+    ).replay_contract_digest
 
 
 @pytest.mark.parametrize(
