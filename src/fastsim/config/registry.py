@@ -72,7 +72,7 @@ _MAX_PLANNING_FRAME_NAME_BYTES = 1_024
 _MAX_PLANNING_FRAME_TEXT_BYTES = 4_096
 _COMPOSITE_SCENE_SCHEMA = "fastsim-composite-scene/1"
 _COMPOSITE_SCENE_FIELDS = frozenset({"schema", "unbound_rigid_mode"})
-_COMPOSITE_UNBOUND_RIGID_MODES = frozenset({"authored", "kinematic"})
+_COMPOSITE_UNBOUND_RIGID_MODES = frozenset({"authored", "kinematic", "static"})
 _EMBEDDED_ENTITY_BINDING_SCHEMA = "fastsim-embedded-entity/1"
 _EMBEDDED_LOGICAL_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
 _EMBEDDED_PRIM_SEGMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -1695,7 +1695,7 @@ def _validate_composite_scene_semantics(
                 code="INVALID_COMPOSITE_SCENE_SEMANTICS",
                 message=(
                     f"composite must use schema: {_COMPOSITE_SCENE_SCHEMA} and may set "
-                    "unbound_rigid_mode to authored or kinematic"
+                    "unbound_rigid_mode to authored, kinematic, or static"
                 ),
                 path=path,
             )

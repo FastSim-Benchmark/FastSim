@@ -307,6 +307,7 @@ scenario:
   scene:
     environment:
       use: scene://example/apartment
+      static: true
     robots:
       mobile_manipulator:
         use: robot://example/mobile-manipulator
@@ -325,6 +326,10 @@ scenario:
   evaluation:
     profile: household-success
 ```
+
+`environment.static` 默认是 `true`：Environment 保持为可碰撞的静态支撑世界，未显式
+声明的内部 actor 不参与动态求解。当 Environment 资产内部 authored 机构本身需要交互时，
+设置为 `false`。显式声明的 robot、object 和 articulation 不受该开关影响。
 
 配置 Schema 为环境、刚体、普通铰接体、机器人、柔性体、流体、传感器和灯光都保留
 了分组。当前 UniRoboSim Runtime Lowering 可以运行启用的 Environment、Object、

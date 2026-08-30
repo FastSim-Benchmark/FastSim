@@ -202,6 +202,7 @@ class ObservationProvider(Protocol):
 class _RegisteredProvider:
     provider: ObservationProvider
     descriptor: ObservationDescriptor
+    sample_provenance: Mapping[str, Any]
 
 
 class ObservationReadPort:
@@ -983,7 +984,10 @@ class ObservationHub:
         descriptor = provider.descriptor
         if not isinstance(descriptor, ObservationDescriptor):
             raise TypeError("provider descriptor must be ObservationDescriptor")
-        registration = _RegisteredProvider(provider, descriptor)
+        sample_provenance = dict(descriptor.provenance)
+        sample_provenance.setdefault("provider_key", descriptor.key.value)
+        sample_provenance.setdefault("entity_id", descriptor.entity_id.value)
+        registration = _RegisteredProvider(provider, descriptor, MappingProxyType(sample_provenance))
         with self._lock:
             if self._sealed:
                 raise RuntimeError("observation providers are sealed after runtime prepare")
@@ -1168,8 +1172,15 @@ class ObservationHub:
                 descriptor = registration.descriptor
                 try:
                     value = registration.provider.sample(context)
-                    _validate_value(descriptor, value)
-                    sample = _sample(descriptor, context, value, Freshness.FRESH)
+                    frozen_value = freeze_observation_value(value)
+                    _validate_value(descriptor, frozen_value)
+                    sample = _sample(
+                        descriptor,
+                        context,
+                        frozen_value,
+                        Freshness.FRESH,
+                        provenance=registration.sample_provenance,
+                    )
                 except ObservationMissingError as error:
                     message = _bounded_error_text(error)
                     sample = _sample(
@@ -1177,6 +1188,7 @@ class ObservationHub:
                         context,
                         None,
                         Freshness.MISSING,
+                        provenance=registration.sample_provenance,
                         error_code="missing",
                         error_message=message,
                     )
@@ -1197,6 +1209,7 @@ class ObservationHub:
                         context,
                         None,
                         Freshness.ERROR,
+                        provenance=registration.sample_provenance,
                         error_code=code,
                         error_message=message,
                     )
@@ -1272,7 +1285,7 @@ class ObservationHub:
                     self._channel_capture_sequence += 1
                     capture_sequence = self._channel_capture_sequence
                     channel_record_sequence = self._channel_record_sequence_allocator()
-                envelope = ObservationChannelEnvelope(
+                envelope = _trusted_channel_envelope(
                     run_id=self._run_id,
                     generation=generation,
                     sim_tick=tick,
@@ -1514,35 +1527,76 @@ def _sample(
     value: object | None,
     freshness: Freshness,
     *,
+    provenance: Mapping[str, Any],
     error_code: str | None = None,
     error_message: str | None = None,
 ) -> ObservationSample:
-    provenance = dict(descriptor.provenance)
-    provenance.setdefault("provider_key", descriptor.key.value)
-    provenance.setdefault("entity_id", descriptor.entity_id.value)
-    return ObservationSample(
-        key=descriptor.key,
-        entity_id=descriptor.entity_id,
-        value=value,
-        schema=descriptor.schema,
-        schema_version=descriptor.schema_version or "1",
-        shape=descriptor.shape,
-        dtype=descriptor.dtype,
-        frame=descriptor.frame,
-        unit=descriptor.unit,
-        provider=descriptor.provider or descriptor.key.value,
-        provider_version=descriptor.provider_version or "1",
-        run_id=context.run_id,
-        generation=context.generation,
-        sim_tick=context.sim_tick,
-        sim_time_s=context.sim_time_s,
-        sequence=context.sequence,
-        captured_monotonic_ns=context.captured_monotonic_ns,
-        provenance=provenance,
-        freshness=freshness,
-        error_code=error_code,
-        error_message=error_message,
-    )
+    # Descriptor, context, provenance, and value have already crossed their
+    # validation boundaries.  Constructing the immutable record directly here
+    # avoids re-running the public constructor's string/envelope/value checks
+    # for every provider on every physics tick.
+    sample = object.__new__(ObservationSample)
+    values = {
+        "key": descriptor.key,
+        "entity_id": descriptor.entity_id,
+        "value": value,
+        "schema": descriptor.schema,
+        "schema_version": descriptor.schema_version or "1",
+        "shape": descriptor.shape,
+        "dtype": descriptor.dtype,
+        "frame": descriptor.frame,
+        "unit": descriptor.unit,
+        "provider": descriptor.provider or descriptor.key.value,
+        "provider_version": descriptor.provider_version or "1",
+        "run_id": context.run_id,
+        "generation": context.generation,
+        "sim_tick": context.sim_tick,
+        "sim_time_s": context.sim_time_s,
+        "sequence": context.sequence,
+        "captured_monotonic_ns": context.captured_monotonic_ns,
+        "provenance": provenance,
+        "freshness": freshness,
+        "age_ticks": 0,
+        "error_code": error_code,
+        "error_message": error_message,
+    }
+    for name, field_value in values.items():
+        object.__setattr__(sample, name, field_value)
+    return sample
+
+
+def _trusted_channel_envelope(
+    *,
+    run_id: str,
+    generation: int,
+    sim_tick: int,
+    sim_time_s: float,
+    sequence: int,
+    channel_sequence: int,
+    captured_monotonic_ns: int,
+    sample: ObservationSample,
+    record_sequence: int | None,
+    capture_sequence: int | None,
+) -> ObservationChannelEnvelope:
+    """Build an envelope from one same-tick sample committed by this hub."""
+
+    envelope = object.__new__(ObservationChannelEnvelope)
+    values = {
+        "run_id": run_id,
+        "generation": generation,
+        "sim_tick": sim_tick,
+        "sim_time_s": sim_time_s,
+        "sequence": sequence,
+        "channel_sequence": channel_sequence,
+        "captured_monotonic_ns": captured_monotonic_ns,
+        "sample": sample,
+        "schema_version": OBSERVATION_CHANNEL_SCHEMA_VERSION,
+        "record_sequence": record_sequence,
+        "capture_sequence": capture_sequence,
+    }
+    for name, field_value in values.items():
+        object.__setattr__(envelope, name, field_value)
+    return envelope
 
 
 def _validate_value(descriptor: ObservationDescriptor, value: object) -> None:

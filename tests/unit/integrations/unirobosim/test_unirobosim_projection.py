@@ -1758,6 +1758,19 @@ def test_observation_descriptors_use_only_pinned_alias_metadata(plan_factory) ->
     assert all(item.required and item.max_age_ticks == 0 for item in descriptors)
 
 
+def test_locked_observation_demand_avoids_sampling_unused_articulation_channels(plan_factory) -> None:
+    plugin = _reference_control_plugin()
+    plugin["requirements"] = {"observation_demand": ["robot.joint_position"]}
+    projection = project_execution_plan(
+        plan_factory(plugins={"reference_control": plugin}, precedence=("reference_control",))
+    )
+
+    assert projection.observation_demand == ("robot.joint_position",)
+    assert [provider.descriptor.key.value for provider in observation_providers(projection)] == [
+        "robot.joint_position"
+    ]
+
+
 @pytest.mark.parametrize(
     ("launch_profile", "connection_mode"),
     [

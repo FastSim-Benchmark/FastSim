@@ -36,6 +36,7 @@ def _composite_plan(
     composite: bool = True,
     complete_closure: bool = True,
     unbound_rigid_mode: object | None = None,
+    static: object | None = None,
 ) -> ExecutionPlan:
     layer = (tmp_path / "scene.usda").resolve()
     texture = (tmp_path / "albedo.png").resolve()
@@ -128,6 +129,8 @@ def _composite_plan(
         ),
         "environment": entity("environment", "environment", environment_component, environment_semantics),
     }
+    if static is not None:
+        entities["environment"]["static"] = static
     scene = {"articulations": {"door": entities["articulations.door"]}, "environment": entities["environment"]}
     scenario = ScenarioPlan(
         schema="fastsim-scenario-plan/1",
@@ -202,6 +205,39 @@ def test_composite_default_authored_mode_preserves_existing_metadata_and_require
     assert "composite_unbound_rigid_mode" not in environment.metadata
     capabilities = {item.capability.value for item in projection.world_spec.requirements}
     assert "scene.composite.unbound-rigid-mode@1" not in capabilities
+
+
+def test_environment_static_true_lowers_to_static_unbound_mode_and_capability(tmp_path: Path) -> None:
+    projection = project_execution_plan(_composite_plan(tmp_path, static=True))
+
+    environment = next(item for item in projection.world_spec.entities if item.path.value == "/environment")
+    assert environment.metadata["composite_unbound_rigid_mode"] == "static"
+    capabilities = {item.capability.value for item in projection.world_spec.requirements}
+    assert "scene.composite.unbound-rigid-mode@1" in capabilities
+
+
+def test_environment_static_false_keeps_authored_environment_physics(tmp_path: Path) -> None:
+    projection = project_execution_plan(_composite_plan(tmp_path, static=False))
+
+    environment = next(item for item in projection.world_spec.entities if item.path.value == "/environment")
+    assert "composite_unbound_rigid_mode" not in environment.metadata
+    capabilities = {item.capability.value for item in projection.world_spec.requirements}
+    assert "scene.composite.unbound-rigid-mode@1" not in capabilities
+
+
+def test_environment_static_switch_overrides_legacy_component_mode(tmp_path: Path) -> None:
+    projection = project_execution_plan(
+        _composite_plan(tmp_path, unbound_rigid_mode="kinematic", static=True)
+    )
+
+    environment = next(item for item in projection.world_spec.entities if item.path.value == "/environment")
+    assert environment.metadata["composite_unbound_rigid_mode"] == "static"
+
+
+@pytest.mark.parametrize("static", (0, 1, "true", (), []))
+def test_environment_static_rejects_non_boolean_locked_values(tmp_path: Path, static: object) -> None:
+    with pytest.raises(RuntimeInvariantError, match="static flag must be boolean"):
+        project_execution_plan(_composite_plan(tmp_path, static=static))
 
 
 @pytest.mark.parametrize("mode", ("dynamic", "KINEMATIC", "", 1, True))

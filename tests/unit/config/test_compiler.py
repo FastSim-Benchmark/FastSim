@@ -200,6 +200,49 @@ def test_full_scene_preserves_pose_scale_semantics_control_and_plugins(component
     assert len(compiled.execution_plan.components) == 11
 
 
+@pytest.mark.parametrize("authored, expected", [(None, True), (True, True), (False, False)])
+def test_environment_static_is_defaulted_and_preserved_across_plan_lock_and_materialization(
+    component_world, minimal_run, authored: bool | None, expected: bool
+) -> None:
+    component_world.register("scene://room", "environment", with_resource=True)
+    environment = {"use": "scene://room"}
+    if authored is not None:
+        environment["static"] = authored
+    minimal_run["scenario"]["scene"] = {"environment": environment}
+
+    compiler = component_world.compiler()
+    compiled = compiler.compile_mapping(minimal_run)
+
+    assert compiled.execution_plan.entities["environment"]["static"] is expected
+    assert thaw(compiled.effective)["scenario"]["scene"]["environment"]["static"] is expected
+    assert compiled.lock_dict()["plan"]["entities"]["environment"]["static"] is expected
+    assert compiler.materialize_mapping(minimal_run)["scenario"]["scene"]["environment"]["static"] is expected
+
+
+@pytest.mark.parametrize("value", [None, 0, 1, "true", [], {}])
+def test_environment_static_requires_a_boolean(component_world, minimal_run, value: object) -> None:
+    component_world.register("scene://room", "environment")
+    minimal_run["scenario"]["scene"] = {
+        "environment": {"use": "scene://room", "static": value}
+    }
+
+    with pytest.raises(ConfigCompileError) as caught:
+        component_world.compiler().compile_mapping(minimal_run)
+
+    assert "BOOLEAN_REQUIRED" in _codes(caught.value)
+    assert any(item.path == "scenario.scene.environment.static" for item in caught.value.diagnostics)
+
+
+def test_static_is_rejected_on_non_environment_entities(component_world, minimal_run) -> None:
+    component_world.register("object://cube", "object")
+    minimal_run["scenario"]["scene"]["objects"]["cube"]["static"] = True
+
+    with pytest.raises(ConfigCompileError) as caught:
+        component_world.compiler().compile_mapping(minimal_run)
+
+    assert "ENVIRONMENT_STATIC_ONLY" in _codes(caught.value)
+
+
 def test_quaternion_normalization_has_cross_python_exact_golden(component_world) -> None:
     component_world.register("sensor://camera", "sensor")
     authored_quaternion = [0.4541073171, -0.4477943150, -0.5408150676, 0.5484394758]

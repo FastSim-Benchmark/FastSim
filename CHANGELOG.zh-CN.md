@@ -4,6 +4,16 @@
 
 ## 0.1.0a19
 
+- 新增 `scenario.scene.environment.static`，默认值为 `true`。Composite USD
+  Environment 继续保留地面、墙体、桌面和家具 authored collision，未声明 body
+  转成真正的静态 collider；显式 embedded entity 保持可交互，`static: false` 保留
+  authored 动态语义。
+- 只注册 Lock 中实际需求的 articulation observation，并缓存不可变 WorldState schema、
+  provenance 与已验证内部状态 envelope。真实 Scene005 + G2 Mission/Record 工作负载在
+  无相机、单路 720p、三路 720p 下分别提升 12.28%、15.08%、14.40%，FSR 全部完整且
+  gap 为 0。
+- 调用方取消运动学请求后，即使协作式 Provider 在 Worker 退出前返回规范化的取消结果，
+  也不会再把该结果写入完成缓存。
 - 新增可选的 `fastsim.visualization@1` 服务和 Application 直接调用接口，支持在
   仿真器原生视图中绘制点、线、坐标系、路径、标签、包围盒，并发布指标与事件；
   图层显隐、有界生命周期、更新、清除、Reset 和 Generation 隔离均属于公共契约。

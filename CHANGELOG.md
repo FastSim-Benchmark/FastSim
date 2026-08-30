@@ -4,6 +4,17 @@ English | [简体中文](CHANGELOG.zh-CN.md)
 
 ## 0.1.0a19
 
+- Add `scenario.scene.environment.static`, defaulting to `true`. Composite USD
+  environments keep authored floor, wall, table, and furniture collision while
+  undeclared bodies become true static colliders; explicit embedded entities remain
+  interactive and `static: false` preserves authored dynamics.
+- Register only articulation observations demanded by the locked Plan, cache immutable
+  WorldState schemas/provenance, and reuse already validated internal state envelopes.
+  The real Scene005 + G2 Mission/Record workload improves 12.28% without cameras,
+  15.08% with one 720p camera, and 14.40% with three 720p cameras, with complete FSRs
+  and zero gaps.
+- Do not cache a kinematics result after caller cancellation, even when a cooperative
+  provider returns a canonical cancelled response before its worker exits.
 - Add the optional `fastsim.visualization@1` service and direct Application
   visualization client for simulator-native points, lines, frames, paths, labels,
   boxes, metrics, and events. Layer visibility, bounded lifetimes, upsert, clear,

@@ -948,7 +948,7 @@ class ApplicationKinematicsService:
 
     def _complete(self, key: tuple[int, str], task: asyncio.Future[Any]) -> None:
         record = self._active.pop(key, None)
-        if record is None or task.cancelled():
+        if record is None or task.cancelled() or record.cancellation.is_cancelled():
             return
         try:
             response = task.result()

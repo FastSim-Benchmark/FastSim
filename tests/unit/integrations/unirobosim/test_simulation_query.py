@@ -204,11 +204,7 @@ def test_camera_only_and_numeric_camera_channel_capture_have_no_global_sequence_
         items = [subscription.get(1) for _ in keys]
 
         assert [item.sample.key.value for item in items] == list(keys)
-        live_sequence_by_key = {
-            "robot.joint_position": 1,
-            "sensors.scene_camera.camera.rgb": 3,
-        }
-        assert [item.channel_sequence for item in items] == [live_sequence_by_key[key] for key in keys]
+        assert [item.channel_sequence for item in items] == list(range(1, len(keys) + 1))
         assert [item.capture_sequence for item in items] == list(range(1, len(keys) + 1))
         assert [item.record_sequence for item in items] == list(range(1, len(keys) + 1))
         assert bundle.runtime.observations.latest_snapshot().record_sequence is None
@@ -245,18 +241,13 @@ def test_camera_channel_capture_reset_barrier_and_tick_zero_replay_are_gap_free(
         initial = [subscription.get(1) for _ in keys]
         bundle.runtime.reset(timeout=2)
         barrier = subscription.get(1)
-        reset_live = [subscription.get(1) for _ in range(6)]
-        reset = [item for item in reset_live if item.capture_sequence is not None]
+        reset = [subscription.get(1) for _ in keys]
 
         assert isinstance(barrier, ObservationChannelGenerationBarrier)
         assert (barrier.previous_generation, barrier.generation) == (1, 2)
-        assert [item.sample.key.value for item in reset_live[:2]] == [
-            "robot.joint_position",
-            "robot.joint_velocity",
-        ]
-        assert [item.capture_sequence for item in reset_live[:2]] == [None, None]
+        assert [item.sample.key.value for item in reset] == list(keys)
         all_items = [*initial, barrier, *reset]
-        assert [item.channel_sequence for item in all_items] == [3, 4, 5, 6, 7, 10, 11, 12, 13]
+        assert [item.channel_sequence for item in all_items] == list(range(1, 10))
         assert [item.capture_sequence for item in all_items] == list(range(1, 10))
         assert [item.record_sequence for item in all_items] == list(range(1, 10))
         assert capture.last_sequence == 9

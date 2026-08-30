@@ -64,6 +64,7 @@ scenario:
   scene:
     environment:                          # One singular environment, no alias level.
       use: scene://fastsim/component-demo-room
+      static: true                        # Keep collision support; do not simulate private actors.
       pose:
         xyz_m: [0.0, 0.0, 0.0]          # Environment world origin.
         quat_xyzw: [0.0, 0.0, 0.0, 1.0] # Identity orientation.
@@ -73,6 +74,13 @@ scenario:
 Unlike `objects`, `robots`, or `sensors`, `environment` is a single entity mapping,
 not a mapping of named aliases. Other scene entities can then be composed around it
 without coupling the environment component to a particular task.
+
+`static` defaults to `true`. On composite environments this freezes physical actors
+that were not explicitly exposed as FastSim objects or articulations, while preserving
+floor, wall, table, and furniture collision. A dynamic object placed on a table is
+therefore still supported. Set `static: false` only when authored mechanisms inside
+the environment must remain physically active; explicitly declared robots, objects,
+articulations, and embedded entities are interactive in either mode.
 
 ## What `main.py` proves
 
@@ -119,6 +127,7 @@ Resolved file: minimal_room.usda
 - Asset paths in a manifest are relative to the manifest, not the Run.
 - For composite USD scenes with embedded entities, follow the dedicated composite
   scene contract rather than treating every hierarchy as a flat static environment.
+- Do not use `static: true` as collision removal: support surfaces remain collidable.
 
 ## Next
 

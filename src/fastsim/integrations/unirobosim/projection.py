@@ -60,6 +60,7 @@ _ENTITY_FIELDS = frozenset(
         "semantics",
     }
 )
+_ENVIRONMENT_OPTIONAL_ENTITY_FIELDS = frozenset({"static"})
 _COMPONENT_IDENTITY_FIELDS = frozenset({"identity", "manifest_sha256", "variant", "version"})
 _RESOURCE_SEMANTIC_FIELDS = frozenset({"format", "name", "role", "sha256"})
 _RESOURCE_SEMANTIC_OPTIONAL_FIELDS = frozenset({"dependencies"})
@@ -101,7 +102,7 @@ _CAMERA_MODALITY_BYTES_PER_PIXEL = MappingProxyType({"depth": 4, "normals": 12, 
 _PLANNING_FRAMES_SCHEMA = "fastsim-planning-frames/2"
 _COMPOSITE_SCENE_SCHEMA = "fastsim-composite-scene/1"
 _COMPOSITE_SCENE_FIELDS = frozenset({"schema", "unbound_rigid_mode"})
-_COMPOSITE_UNBOUND_RIGID_MODES = frozenset({"authored", "kinematic"})
+_COMPOSITE_UNBOUND_RIGID_MODES = frozenset({"authored", "kinematic", "static"})
 _COMPOSITE_UNBOUND_RIGID_CAPABILITY = "scene.composite.unbound-rigid-mode@1"
 _EMBEDDED_ENTITY_BINDING_SCHEMA = "fastsim-embedded-entity/1"
 _FASTSIM_ARTICULATION_DRIVE_PROFILE_SCHEMA = "fastsim-articulation-drive-profile/1"
@@ -569,7 +570,9 @@ def project_execution_plan(
         for entity in physical_entities
     )
     uses_composite_unbound_rigid_mode = any(
-        entity_kind == "environment" and _composite_unbound_rigid_mode(raw_entity["semantics"]) == "kinematic"
+        entity_kind == "environment"
+        and _is_composite_semantics(raw_entity["semantics"])
+        and _environment_unbound_rigid_mode(raw_entity) != "authored"
         for _, entity_kind, raw_entity, _ in physical_inputs
     )
     uses_embedded_binding = bool(embedded_containers)
@@ -796,7 +799,10 @@ def _preflight_physical_entities(
     for entity_id, raw_entity in sorted(plan.entities.items()):
         if not isinstance(raw_entity, FrozenDict):
             raise _lowering_error(f"entity {entity_id!r} must be an immutable mapping")
-        if set(raw_entity) != _ENTITY_FIELDS:
+        allowed_fields = _ENTITY_FIELDS | (
+            _ENVIRONMENT_OPTIONAL_ENTITY_FIELDS if raw_entity.get("kind") == "environment" else frozenset()
+        )
+        if not _ENTITY_FIELDS <= set(raw_entity) <= allowed_fields:
             raise _lowering_error(f"entity {entity_id!r} has an unsupported compiled shape")
         enabled = raw_entity["enabled"]
         if not isinstance(enabled, bool):
@@ -806,6 +812,8 @@ def _preflight_physical_entities(
         if raw_entity["id"] != entity_id:
             raise _lowering_error(f"entity key {entity_id!r} differs from its compiled ID")
         entity_kind = raw_entity["kind"]
+        if entity_kind == "environment" and not isinstance(raw_entity.get("static", True), bool):
+            raise _lowering_error(f"entity {entity_id!r} static flag must be boolean")
         if not isinstance(entity_kind, str) or entity_kind not in _SUPPORTED_PHYSICAL_KINDS:
             raise _lowering_error(f"enabled entity {entity_id!r} kind is not supported by the physical projection")
         component = _join_component(plan, raw_entity, entity_id)
@@ -869,7 +877,7 @@ def _is_composite_semantics(value: object) -> bool:
         raise _lowering_error("composite scene semantics contain unsupported fields")
     mode = marker.get("unbound_rigid_mode", "authored")
     if type(mode) is not str or mode not in _COMPOSITE_UNBOUND_RIGID_MODES:
-        raise _lowering_error("composite scene unbound_rigid_mode must be authored or kinematic")
+        raise _lowering_error("composite scene unbound_rigid_mode must be authored, kinematic, or static")
     return True
 
 
@@ -882,6 +890,17 @@ def _composite_unbound_rigid_mode(value: object) -> str:
     mode = marker.get("unbound_rigid_mode", "authored")
     assert isinstance(mode, str)
     return mode
+
+
+def _environment_unbound_rigid_mode(entity: FrozenDict[str, Any]) -> str:
+    """Map the human-facing Environment switch to the composite backend mode."""
+
+    if "static" not in entity:
+        return _composite_unbound_rigid_mode(entity["semantics"])
+    static = entity.get("static", True)
+    if not isinstance(static, bool):
+        raise _lowering_error("compiled environment static flag must be boolean")
+    return "static" if static else "authored"
 
 
 def _preflight_camera_mounts(
@@ -949,9 +968,13 @@ def observation_providers(projection: UniRoboSimProjection) -> tuple[BackendObse
     if not isinstance(projection, UniRoboSimProjection):
         raise TypeError("projection must be UniRoboSimProjection")
     providers: list[BackendObservationProvider] = []
-    if projection.default_entity_id is not None:
-        providers.extend(_articulation_observation_providers(projection))
     demanded = frozenset(projection.observation_demand)
+    if projection.default_entity_id is not None:
+        providers.extend(
+            provider
+            for provider in _articulation_observation_providers(projection)
+            if not demanded or provider.descriptor.key.value in demanded
+        )
     for camera in projection.cameras:
         calibration_provenance = _camera_calibration_provenance(camera)
         for channel in camera.channels:
@@ -1992,8 +2015,10 @@ def _project_physical_entity(
     }
     if articulation_drive_profile is not None:
         metadata[_UNIROBOSIM_ARTICULATION_DRIVE_PROFILE_METADATA_KEY] = articulation_drive_profile
-    if entity_kind == "environment" and _composite_unbound_rigid_mode(semantics) == "kinematic":
-        metadata["composite_unbound_rigid_mode"] = "kinematic"
+    if entity_kind == "environment" and _is_composite_semantics(semantics):
+        mode = _environment_unbound_rigid_mode(entity)
+        if mode != "authored":
+            metadata["composite_unbound_rigid_mode"] = mode
     if planning_reads_demanded:
         metadata["planning_entity_kind"] = {
             "articulation": "articulation",

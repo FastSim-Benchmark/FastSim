@@ -44,6 +44,7 @@ from fastsim.runtime import (
     CameraRgbFrame,
     DeformableSnapshot,
     EncodedMediaPayload,
+    Freshness,
     ObservationMissingError,
     ParticleFluidSnapshot,
     RuntimeInvariantError,
@@ -322,6 +323,19 @@ class _SceneCommandSettlement:
     result: SceneCommandResult
 
 
+def _trusted_world_state_value(schema: WorldStateFieldSchema, value: np.ndarray) -> WorldStateValue:
+    """Publish a native state array already validated and frozen by capture."""
+
+    if value.flags.writeable:
+        raise RuntimeInvariantError("captured articulation state must be read-only before publication")
+    published = object.__new__(WorldStateValue)
+    object.__setattr__(published, "schema", schema)
+    object.__setattr__(published, "value", value)
+    object.__setattr__(published, "freshness", Freshness.FRESH)
+    object.__setattr__(published, "age_ticks", 0)
+    return published
+
+
 class _UniRoboSimAdapter(AuthorityActuationPort):
     """Own exactly one Provider, Session and World on one authority thread."""
 
@@ -354,6 +368,10 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._native_origin_time = 0.0
         self._state_cache_key: tuple[int, int] | None = None
         self._state_cache: dict[str, _CapturedArticulationState] = {}
+        self._world_state_schema_cache: dict[
+            str,
+            tuple[tuple[str, str, int | None, WorldStateFieldSchema], ...],
+        ] = {}
         self._camera_rgb_cache: dict[tuple[int, int, str], np.ndarray[Any, Any]] = {}
         self._encoded_media_cache: dict[str, object] = {}
         self._persistent_targets: dict[ActuatorResource, _PersistentPositionTarget] = {}
@@ -1871,44 +1889,58 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         result: dict[str, WorldStateValue] = {}
         for entity_id, state in self._state_cache.items():
             projected = self._projection.articulation(entity_id)
-            if len(set(state.joint_position_units)) == 1:
-                fields = (
-                    ("joint_position", state.joint_positions, state.joint_position_units[0]),
-                    ("joint_velocity", state.joint_velocities, state.joint_velocity_units[0]),
-                )
-            else:
-                fields = tuple(
-                    field
-                    for index, joint in enumerate(projected.joint_names)
-                    for field in (
+            fields = self._world_state_schema_cache.get(entity_id)
+            if fields is None:
+                if len(set(state.joint_position_units)) == 1:
+                    declarations = (
                         (
-                            f"joint_position.{joint}",
-                            state.joint_positions[index : index + 1],
-                            state.joint_position_units[index],
+                            "joint_position",
+                            "position",
+                            None,
+                            state.joint_position_units[0],
+                            state.joint_positions.shape,
                         ),
                         (
-                            f"joint_velocity.{joint}",
-                            state.joint_velocities[index : index + 1],
-                            state.joint_velocity_units[index],
+                            "joint_velocity",
+                            "velocity",
+                            None,
+                            state.joint_velocity_units[0],
+                            state.joint_velocities.shape,
                         ),
                     )
+                else:
+                    declarations = tuple(
+                        declaration
+                        for index, joint in enumerate(projected.joint_names)
+                        for declaration in (
+                            (f"joint_position.{joint}", "position", index, state.joint_position_units[index], (1,)),
+                            (f"joint_velocity.{joint}", "velocity", index, state.joint_velocity_units[index], (1,)),
+                        )
+                    )
+                fields = tuple(
+                    (
+                        suffix,
+                        source,
+                        index,
+                        WorldStateFieldSchema(
+                            path=f"{entity_id}.{suffix}",
+                            dtype="float64",
+                            shape=shape,
+                            unit=unit,
+                            frame="none",
+                            provider=self._provider_id,
+                            provider_version=self._provider_version,
+                            schema_version="1",
+                            max_age_ticks=0,
+                        ),
+                    )
+                    for suffix, source, index, unit, shape in declarations
                 )
-            for suffix, values, unit in fields:
-                path = f"{entity_id}.{suffix}"
-                result[path] = WorldStateValue(
-                    WorldStateFieldSchema(
-                        path=path,
-                        dtype="float64",
-                        shape=values.shape,
-                        unit=unit,
-                        frame="none",
-                        provider=self._provider_id,
-                        provider_version=self._provider_version,
-                        schema_version="1",
-                        max_age_ticks=0,
-                    ),
-                    values,
-                )
+                self._world_state_schema_cache[entity_id] = fields
+            for _suffix, source, index, schema in fields:
+                source_values = state.joint_positions if source == "position" else state.joint_velocities
+                values = source_values if index is None else source_values[index : index + 1]
+                result[schema.path] = _trusted_world_state_value(schema, values)
         return result
 
     def read_observation(self, entity_id: str, provider_key: str) -> object:
@@ -3735,6 +3767,8 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                 ) from error
             if not bool(np.isfinite(positions).all()) or not bool(np.isfinite(velocities).all()):
                 raise _runtime_error("state", self._projection.backend.alias, "articulation state is non-finite")
+            positions.flags.writeable = False
+            velocities.flags.writeable = False
             captured[entity_id] = _CapturedArticulationState(
                 positions,
                 velocities,

@@ -336,6 +336,7 @@ scenario:
   scene:
     environment:
       use: scene://example/apartment
+      static: true
     robots:
       mobile_manipulator:
         use: robot://example/mobile-manipulator
@@ -354,6 +355,11 @@ scenario:
   evaluation:
     profile: household-success
 ```
+
+`environment.static` defaults to `true`: the environment remains a collidable static
+support world, while undeclared internal actors are not dynamically solved. Set it to
+`false` when authored mechanisms inside the environment itself must remain interactive.
+Explicit robots, objects, and articulations are unaffected.
 
 The authoring schema has groups for environments, rigid objects, general
 articulations, robots, deformables, fluids, sensors, and lights. The current

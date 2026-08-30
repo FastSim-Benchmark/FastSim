@@ -59,6 +59,7 @@ scenario:
   scene:
     environment:                          # 唯一环境，没有额外别名层。
       use: scene://fastsim/component-demo-room
+      static: true                        # 保留碰撞支撑，不求解环境私有动态实体。
       pose:
         xyz_m: [0.0, 0.0, 0.0]          # 环境世界原点。
         quat_xyzw: [0.0, 0.0, 0.0, 1.0] # 单位方向。
@@ -67,6 +68,12 @@ scenario:
 
 与 `objects`、`robots` 或 `sensors` 不同，`environment` 是单个实体映射，而不是具名
 别名映射。其他实体围绕它组合，同时环境组件不与某个特定任务耦合。
+
+`static` 默认是 `true`。对于 composite Environment，它会冻结没有显式暴露为 FastSim
+object/articulation 的物理实体，但仍保留地面、墙体、桌面和家具碰撞。因此放在桌上的
+动态物体仍会被支撑。只有当 Environment 资产内部 authored 机构必须保持动态时，才设置
+`static: false`；显式声明的 robot、object、articulation 和 embedded entity 在两种模式下
+都保持可交互。
 
 ## `main.py` 验证什么
 
@@ -112,6 +119,7 @@ Resolved file: minimal_room.usda
 - manifest 中的资产路径相对于 manifest，而非 Run。
 - 含嵌入实体的复合 USD 应遵循专用 composite scene 契约，而不是把层级一律看作
   扁平静态环境。
+- `static: true` 不代表删除碰撞，支撑面仍必须参与碰撞。
 
 ## 下一步
 

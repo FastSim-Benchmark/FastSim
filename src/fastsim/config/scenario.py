@@ -851,6 +851,8 @@ def _materialize_entity(
         source = {"use": _exact_use(component.identity, component.version)}
     for field in ("pose", "scale", "initial_state", "params", "enabled"):
         source[field] = copy.deepcopy(entity[field])
+    if "static" in entity:
+        source["static"] = copy.deepcopy(entity["static"])
     if entity.get("mount") is not None:
         source["mount"] = copy.deepcopy(entity["mount"])
     return source

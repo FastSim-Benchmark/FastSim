@@ -107,7 +107,7 @@ _SCENE_FIELDS = {
     "sensors",
     "lights",
 }
-_INSTANCE_FIELDS = {"use", "asset", "pose", "scale", "initial_state", "mount", "params", "enabled"}
+_INSTANCE_FIELDS = {"use", "asset", "pose", "scale", "initial_state", "mount", "params", "enabled", "static"}
 _CONTROL_FIELDS = {"default_robot", "precedence"}
 _PLUGIN_FIELDS = {"use", "access", "session", "bindings", "config"}
 _FORBIDDEN_AUTHORING_KEYS = {"FROM", "include", "$ref", "extends"}
@@ -200,6 +200,7 @@ _PLAN_ENTITY_FIELDS = {
     "scale",
     "semantics",
 }
+_PLAN_ENVIRONMENT_OPTIONAL_FIELDS = {"static"}
 _LOCK_RESOURCE_LOCATION_FIELDS = {
     "component",
     "local_path",
@@ -1583,6 +1584,7 @@ class ConfigCompiler:
         params = merged.get("params", {})
         mount = merged.get("mount")
         enabled = merged.get("enabled", True)
+        static = merged.get("static", True) if group == "environment" else None
         if not isinstance(initial_state, dict):
             diagnostics.append(
                 Diagnostic(
@@ -1609,6 +1611,19 @@ class ConfigCompiler:
                 Diagnostic(code="BOOLEAN_REQUIRED", message="enabled must be boolean", path=f"{path}.enabled")
             )
             enabled = True
+        if group != "environment" and "static" in merged:
+            diagnostics.append(
+                Diagnostic(
+                    code="ENVIRONMENT_STATIC_ONLY",
+                    message="static is only valid on scenario.scene.environment",
+                    path=f"{path}.static",
+                )
+            )
+        if group == "environment" and not isinstance(static, bool):
+            diagnostics.append(
+                Diagnostic(code="BOOLEAN_REQUIRED", message="static must be boolean", path=f"{path}.static")
+            )
+            static = True
         _validate_config_schema(
             params,
             thaw(component.config_schema),
@@ -1653,6 +1668,8 @@ class ConfigCompiler:
             "scale": scale,
             "semantics": thaw(component.semantics),
         }
+        if group == "environment":
+            compiled["static"] = static
         _record_component_provenance(path, component, defaults, raw, provenance, source=source)
         return compiled, component
 
@@ -2771,7 +2788,7 @@ def _validate_composite_scene_bindings(scene: dict[str, Any], diagnostics: list[
             isinstance(marker, dict)
             and marker.get("schema") == "fastsim-composite-scene/1"
             and set(marker) <= {"schema", "unbound_rigid_mode"}
-            and marker.get("unbound_rigid_mode", "authored") in {"authored", "kinematic"}
+            and marker.get("unbound_rigid_mode", "authored") in {"authored", "kinematic", "static"}
         )
         if composite_environment and environment.get("scale") != [1.0, 1.0, 1.0]:
             diagnostics.append(
@@ -6745,11 +6762,19 @@ def _validate_locked_scene_entity(
     backend: Any,
     problems: list[str],
 ) -> None:
-    _validate_exact_lock_fields(entity, _PLAN_ENTITY_FIELDS, path, problems)
+    allowed_fields = _PLAN_ENTITY_FIELDS | (
+        _PLAN_ENVIRONMENT_OPTIONAL_FIELDS if expected_kind == "environment" else set()
+    )
+    for field in sorted(_PLAN_ENTITY_FIELDS - set(entity), key=str):
+        problems.append(f"{path} is missing required field {field!r}")
+    for field in sorted(set(entity) - allowed_fields, key=str):
+        problems.append(f"{path} contains unexpected field {field!r}")
     if entity.get("id") != entity_id:
         problems.append(f"{path}.id must equal {entity_id!r}")
     if not isinstance(entity.get("enabled"), bool):
         problems.append(f"{path}.enabled must be boolean")
+    if expected_kind == "environment" and not isinstance(entity.get("static", True), bool):
+        problems.append(f"{path}.static must be boolean")
     for field in ("initial_state", "params", "pose", "semantics"):
         if not isinstance(entity.get(field), dict):
             problems.append(f"{path}.{field} must be a mapping")
