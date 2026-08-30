@@ -2,6 +2,16 @@
 
 [English](CHANGELOG.md) | 简体中文
 
+## 0.1.0a20
+
+- 当所选后端锁定的能力声明位姿、拖拽或挂接命令时，物化公开的 `scene.command`
+  插件服务。没有匹配能力时裁掉 Optional 请求；Required 请求则以
+  `PLUGIN_REQUIRED_SERVICE_UNAVAILABLE` 结束编译。
+- 将选中的服务通过不可变 Plan 传入可撤销的 `ServiceBroker` Grant，使插件无需接触
+  仿真器句柄即可发出后端无关的位姿、拖拽、挂接与解除挂接命令。
+- Grant 之后仍保留后端的逐命令能力校验：每种命令都需要对应的公开能力，因此只声明
+  Attachment 能力的后端不会隐式获得 Pose 或 Drag 能力。
+
 ## 0.1.0a19
 
 - 新增 `scenario.scene.environment.static`，默认值为 `true`。Composite USD

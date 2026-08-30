@@ -137,6 +137,26 @@ def _planning_capture_service_key() -> str:
     return PLANNING_CAPTURE_SERVICE_KEY
 
 
+def _scene_command_service_availability(backend_capabilities: frozenset[str]) -> tuple[str, bool]:
+    # Keep configuration imports acyclic while deriving the service from the
+    # exact public backend capabilities locked into this compilation.
+    from fastsim.api.scene_command import (
+        SCENE_ATTACHMENT_COMMAND_CAPABILITY,
+        SCENE_COMMAND_SERVICE_KEY,
+        SCENE_DRAG_COMMAND_CAPABILITY,
+        SCENE_POSE_COMMAND_CAPABILITY,
+    )
+
+    command_capabilities = frozenset(
+        {
+            SCENE_ATTACHMENT_COMMAND_CAPABILITY,
+            SCENE_DRAG_COMMAND_CAPABILITY,
+            SCENE_POSE_COMMAND_CAPABILITY,
+        }
+    )
+    return SCENE_COMMAND_SERVICE_KEY, not command_capabilities.isdisjoint(backend_capabilities)
+
+
 def compile_plugin_runtime(
     value: Any,
     *,
@@ -2988,6 +3008,7 @@ def materialize_plugin_requirements(
     *,
     binding_policy: dict[str, Any],
     service_dependencies: dict[str, list[str]],
+    backend_capabilities: frozenset[str],
     scenario_inputs: dict[str, str],
     control_discovery: dict[str, str],
     control_capable: bool,
@@ -3055,6 +3076,9 @@ def materialize_plugin_requirements(
         "scene.query",
         "visualization",
     }
+    scene_command_service, scene_command_available = _scene_command_service_availability(backend_capabilities)
+    if scene_command_available:
+        available_services.add(scene_command_service)
     if any(mode != "none" and section in scenario_sections for section, mode in scenario_inputs.items()):
         available_services.add(_SCENARIO_READ_SERVICE_KEY)
     if any(control_groups.values()):
@@ -3166,9 +3190,7 @@ def _materialize_plugin_media_demand(
             else None
         )
         quality = (
-            raw_item.get(quality_field, declaration.get("default_quality"))
-            if isinstance(quality_field, str)
-            else None
+            raw_item.get(quality_field, declaration.get("default_quality")) if isinstance(quality_field, str) else None
         )
         required = raw_item.get(required_field) if isinstance(required_field, str) else None
         descriptor = catalog.get(source) if isinstance(source, str) else None

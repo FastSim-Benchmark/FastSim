@@ -2,6 +2,19 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a20
+
+- Materialize the public `scene.command` plugin service when the selected backend's
+  locked capabilities declare pose, drag, or attachment commands. Optional requests
+  are pruned when no matching capability exists; required requests fail compilation
+  with `PLUGIN_REQUIRED_SERVICE_UNAVAILABLE`.
+- Carry the selected service through the immutable Plan into a revocable
+  `ServiceBroker` grant, allowing plugins to issue backend-neutral pose, drag,
+  attach, and detach commands without simulator handles.
+- Preserve granular backend enforcement after the grant: each command kind still
+  requires its corresponding public capability, so a backend advertising only
+  attachment support does not implicitly gain pose or drag support.
+
 ## 0.1.0a19
 
 - Add `scenario.scene.environment.static`, defaulting to `true`. Composite USD

@@ -14,6 +14,7 @@ import pytest
 import fastsim.application.services as service_implementation
 from fastsim.api import (
     SCENARIO_READ_SERVICE_ID,
+    SCENE_COMMAND_SERVICE_KEY,
     ControlAuditService,
     ControlAxisDescriptor,
     ControlCommandSpaceDescriptor,
@@ -462,7 +463,7 @@ def test_direct_application_policy_tolerates_the_observe_submit_tick_race(monkey
 
 
 def test_plugin_scene_command_grant_exposes_attach_and_detach() -> None:
-    plugin = _plugin("plugin://example/mission", services=["scene.command"])
+    plugin = _plugin("plugin://example/mission", services=[SCENE_COMMAND_SERVICE_KEY])
     plan = _plan({"mission": plugin})
 
     def execute(command, deadline):
@@ -482,7 +483,8 @@ def test_plugin_scene_command_grant_exposes_attach_and_detach() -> None:
 
     broker, _kernel, _executor = _broker(plan, scene_command=SceneCommandService(execute))
     services = broker.grant(PluginBinding.from_plan(plan, "mission"))
-    scene = services.require("scene.command")
+    assert tuple(services) == (SCENE_COMMAND_SERVICE_KEY,)
+    scene = services.require(SCENE_COMMAND_SERVICE_KEY)
     attached = scene.attach(
         "objects.cup",
         parent_entity_id="robots.franka",

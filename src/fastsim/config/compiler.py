@@ -2022,6 +2022,7 @@ class ConfigCompiler:
             selected_requirements = materialize_plugin_requirements(
                 binding_policy=semantics["binding_policy"],
                 service_dependencies=semantics["service_dependencies"],
+                backend_capabilities=self._backend_capabilities.get(backend, frozenset()),
                 scenario_inputs=semantics["scenario_inputs"],
                 control_discovery=semantics["control"],
                 control_capable=semantics["control_capable"],
