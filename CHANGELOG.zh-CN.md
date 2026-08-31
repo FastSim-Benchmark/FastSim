@@ -2,6 +2,12 @@
 
 [English](CHANGELOG.md) | 简体中文
 
+## 0.1.0a24
+
+- 将 Isaac Lab Alias 对齐到 UniRoboSim Isaac Lab 0.10.9。规划几何现在会保留实体和
+  祖先 Prim 的有效缩放，使缩放后的 USD 刚体在插件、FSR Geometry 与仿真器中具有
+  相同碰撞尺寸。
+
 ## 0.1.0a23
 
 - Plugin 服务和录制源声明新增有界、不嵌套的 `when.any` 条件。同一服务可在两个

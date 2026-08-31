@@ -103,7 +103,7 @@ def test_quickstart_compiles_to_documented_plan() -> None:
 
 def test_readmes_name_current_version_and_language_switch() -> None:
     english, chinese = (path.read_text(encoding="utf-8") for path in READMES)
-    assert "0.1.0a23" in english and "0.1.0a23" in chinese
+    assert "0.1.0a24" in english and "0.1.0a24" in chinese
     assert "[简体中文](README.zh-CN.md)" in english
     assert "[English](README.md)" in chinese
     assert "fastsim config compile" in english and "fastsim config compile" in chinese
@@ -112,7 +112,7 @@ def test_readmes_name_current_version_and_language_switch() -> None:
 def test_changelogs_open_with_current_and_previous_releases() -> None:
     for changelog in CHANGELOGS:
         releases = re.findall(r"^## (\S+)$", changelog.read_text(encoding="utf-8"), flags=re.MULTILINE)
-        assert releases[:2] == ["0.1.0a23", "0.1.0a22"]
+        assert releases[:2] == ["0.1.0a24", "0.1.0a23"]
 
 
 def test_readmes_cover_the_complete_current_cli_tree() -> None:

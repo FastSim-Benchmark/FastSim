@@ -2,6 +2,12 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a24
+
+- Align the Isaac Lab alias with UniRoboSim Isaac Lab 0.10.9. Planning geometry now
+  retains effective entity/ancestor scale, so scaled USD rigid objects expose the
+  same collision size to plugins, FSR geometry and the simulator.
+
 ## 0.1.0a23
 
 - Add bounded, non-nested `when.any` conditions to Plugin service and recording-source
