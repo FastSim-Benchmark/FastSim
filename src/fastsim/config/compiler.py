@@ -6338,24 +6338,9 @@ def _normalized_locked_conditioned_services(
         elif conditioned and isinstance(declaration, dict) and set(declaration) == {"service", "when"}:
             service = declaration.get("service")
             when = declaration.get("when")
-            if (
-                type(service) is not str
-                or not isinstance(when, dict)
-                or set(when) != {"path", "equals"}
-                or type(when.get("path")) is not str
-                or not 0 < len(when["path"]) <= 512
-                or len(when["path"].split(".")) > 32
-                or any(_IDENTIFIER_RE.fullmatch(part) is None for part in when["path"].split("."))
-                or type(when.get("equals")) not in {bool, int, float, str}
-                or (type(when.get("equals")) is float and not math.isfinite(when["equals"]))
-            ):
+            enabled = _normalized_locked_condition_enabled(when, config)
+            if type(service) is not str or enabled is None:
                 return None
-            value: Any = config
-            for segment in when["path"].split("."):
-                if not isinstance(value, dict) or segment not in value:
-                    return None
-                value = value[segment]
-            enabled = type(value) is type(when.get("equals")) and value == when.get("equals")
         else:
             return None
         if service not in allowed or service in declared:
@@ -6364,6 +6349,38 @@ def _normalized_locked_conditioned_services(
         if enabled:
             selected.append(service)
     return declared, selected
+
+
+def _normalized_locked_condition_enabled(condition: Any, config: dict[str, Any]) -> bool | None:
+    if not isinstance(condition, dict):
+        return None
+    if set(condition) == {"any"}:
+        branches = condition.get("any")
+        if not isinstance(branches, list) or not 1 <= len(branches) <= 16:
+            return None
+        values = [_normalized_locked_condition_enabled(branch, config) for branch in branches]
+        if any(value is None for value in values):
+            return None
+        return any(values)
+    if set(condition) != {"path", "equals"}:
+        return None
+    path = condition.get("path")
+    equals = condition.get("equals")
+    if (
+        type(path) is not str
+        or not 0 < len(path) <= 512
+        or len(path.split(".")) > 32
+        or any(_IDENTIFIER_RE.fullmatch(part) is None for part in path.split("."))
+        or type(equals) not in {bool, int, float, str}
+        or (type(equals) is float and not math.isfinite(equals))
+    ):
+        return None
+    value: Any = config
+    for segment in path.split("."):
+        if not isinstance(value, dict) or segment not in value:
+            return None
+        value = value[segment]
+    return type(value) is type(equals) and value == equals
 
 
 def _select_locked_config_values(config: dict[str, Any], selector: str) -> dict[tuple[str, ...], tuple[Any, str]]:

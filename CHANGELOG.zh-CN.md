@@ -2,6 +2,13 @@
 
 [English](CHANGELOG.md) | 简体中文
 
+## 0.1.0a23
+
+- Plugin 服务和录制源声明新增有界、不嵌套的 `when.any` 条件。同一服务可在两个
+  显式配置开关任意一个开启时激活，无需变成无条件运行时源。
+- 新声明保留严格 Lock 校验和确定性条件排序。Record 0.3.9 使用该能力，保证
+  FSR 几何与 render-state 录制均关闭时不会激活额外录制源。
+
 ## 0.1.0a22
 
 - 将 Isaac Lab Alias 对齐到 UniRoboSim Isaac Lab 0.10.8。可渲染的 `headless`

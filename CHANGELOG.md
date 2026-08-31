@@ -2,6 +2,15 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a23
+
+- Add bounded, non-nested `when.any` conditions to Plugin service and recording-source
+  declarations. A shared service can now activate when either of two explicit config
+  switches is enabled without becoming an unconditional runtime source.
+- Preserve exact lock verification and deterministic condition ordering for the new
+  declaration. Record 0.3.9 uses it so optional FSR geometry has zero source activation
+  when both geometry and render-state capture are disabled.
+
 ## 0.1.0a22
 
 - Align the Isaac Lab alias with UniRoboSim Isaac Lab 0.10.8. Render-capable

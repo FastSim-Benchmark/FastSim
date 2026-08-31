@@ -2455,20 +2455,14 @@ def _compile_conditioned_service_items(
         elif allow_conditions and isinstance(item, Mapping) and set(item) == {"service", "when"}:
             service = item.get("service")
             when = item.get("when")
-            if (
-                type(service) is not str
-                or not isinstance(when, Mapping)
-                or set(when) != {"path", "equals"}
-                or not _valid_plugin_condition_path(when.get("path"))
-                or type(when.get("equals")) not in {bool, int, float, str}
-                or (type(when.get("equals")) is float and not math.isfinite(when["equals"]))
-            ):
+            compiled_when = _compile_service_condition(when)
+            if type(service) is not str or compiled_when is None:
                 diagnostics.append(
                     Diagnostic(
                         code=invalid_code,
                         message=(
-                            "conditioned service items require exact service and "
-                            "when: {path, equals} fields"
+                            "conditioned service items require exact service and either "
+                            "when: {path, equals} or when: {any: [{path, equals}, ...]}"
                         ),
                         path=item_path,
                         actual=item,
@@ -2477,7 +2471,7 @@ def _compile_conditioned_service_items(
                 continue
             compiled = {
                 "service": service,
-                "when": {"path": when["path"], "equals": when["equals"]},
+                "when": compiled_when,
             }
         else:
             diagnostics.append(
@@ -2526,6 +2520,39 @@ def _valid_plugin_condition_path(value: Any) -> bool:
         and len(value.split(".")) <= 32
         and all(_IDENTIFIER_RE.fullmatch(part) is not None for part in value.split("."))
     )
+
+
+def _compile_service_condition(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, Mapping):
+        return None
+    if set(value) == {"path", "equals"}:
+        path = value.get("path")
+        equals = value.get("equals")
+        if (
+            not _valid_plugin_condition_path(path)
+            or type(equals) not in {bool, int, float, str}
+            or (type(equals) is float and not math.isfinite(equals))
+        ):
+            return None
+        return {"path": path, "equals": equals}
+    if set(value) != {"any"}:
+        return None
+    declarations = value.get("any")
+    if not isinstance(declarations, list) or not 1 <= len(declarations) <= 16:
+        return None
+    conditions: list[dict[str, Any]] = []
+    identities: set[tuple[str, type, Any]] = set()
+    for declaration in declarations:
+        condition = _compile_service_condition(declaration)
+        if condition is None or "any" in condition:
+            return None
+        identity = (condition["path"], type(condition["equals"]), condition["equals"])
+        if identity in identities:
+            return None
+        identities.add(identity)
+        conditions.append(condition)
+    conditions.sort(key=lambda item: (item["path"], type(item["equals"]).__name__, repr(item["equals"])))
+    return {"any": conditions}
 
 
 def _service_keys(items: Iterable[str | Mapping[str, Any]]) -> tuple[str, ...]:
@@ -3294,29 +3321,47 @@ def _materialize_conditioned_services(
         when = declaration.get("when")
         if not isinstance(when, Mapping):
             continue
-        config_path = when.get("path")
-        if type(config_path) is not str:
-            continue
-        value: Any = config
-        found = True
-        for segment in config_path.split("."):
-            if not isinstance(value, Mapping) or segment not in value:
-                found = False
-                break
-            value = value[segment]
-        if not found:
+        if _materialize_service_condition(
+            when,
+            config,
+            path=f"{path}.{index}.when",
+            diagnostics=diagnostics,
+        ):
+            selected.append(service)
+    return tuple(sorted(selected))
+
+
+def _materialize_service_condition(
+    condition: Mapping[str, Any],
+    config: Mapping[str, Any],
+    *,
+    path: str,
+    diagnostics: list[Diagnostic],
+) -> bool:
+    branches = condition.get("any")
+    if isinstance(branches, list):
+        return any(
+            _materialize_service_condition(branch, config, path=f"{path}.any.{index}", diagnostics=diagnostics)
+            for index, branch in enumerate(branches)
+            if isinstance(branch, Mapping)
+        )
+    config_path = condition.get("path")
+    if type(config_path) is not str:
+        return False
+    value: Any = config
+    for segment in config_path.split("."):
+        if not isinstance(value, Mapping) or segment not in value:
             diagnostics.append(
                 Diagnostic(
                     code="PLUGIN_CONDITION_CONFIG_PATH_MISSING",
                     message="conditioned service path is absent from materialized Plugin config",
-                    path=f"{path}.{index}.when.path",
+                    path=f"{path}.path",
                     actual=config_path,
                 )
             )
-            continue
-        if type(value) is type(when.get("equals")) and value == when.get("equals"):
-            selected.append(service)
-    return tuple(sorted(selected))
+            return False
+        value = value[segment]
+    return type(value) is type(condition.get("equals")) and value == condition.get("equals")
 
 
 def _materialize_plugin_media_demand(

@@ -67,6 +67,7 @@ def _register_record(component_world) -> None:
         defaults={
             "streams": {
                 "cameras": {},
+                "geometry": {"enabled": False},
                 "observations": {"include": {}, "mode": "none"},
                 "render_state": {"enabled": False},
             }
@@ -102,7 +103,12 @@ def _register_record(component_world) -> None:
                     "control.audit",
                     {
                         "service": "render.state.capture",
-                        "when": {"equals": True, "path": "streams.render_state.enabled"},
+                        "when": {
+                            "any": [
+                                {"equals": True, "path": "streams.geometry.enabled"},
+                                {"equals": True, "path": "streams.render_state.enabled"},
+                            ]
+                        },
                     },
                 ],
                 "role": "data_consumer",
@@ -115,7 +121,12 @@ def _register_record(component_world) -> None:
                         "event.subscribe",
                         {
                             "service": "render.state.capture",
-                            "when": {"equals": True, "path": "streams.render_state.enabled"},
+                            "when": {
+                                "any": [
+                                    {"equals": True, "path": "streams.geometry.enabled"},
+                                    {"equals": True, "path": "streams.render_state.enabled"},
+                                ]
+                            },
                         },
                         "run.lifecycle",
                         "run.manifest",
@@ -234,6 +245,18 @@ def test_conditioned_render_state_capture_materializes_only_when_enabled(compone
     record = thaw(enabled.execution_plan.plugins)["record"]
     assert "render.state.capture" in record["requirements"]["services"]
     assert "render.state.capture" in record["requirements"]["recording_sources"]
+
+    geometry_enabled = component_world.compiler().compile_mapping(
+        _run(
+            {
+                "config": {"streams": {"geometry": {"enabled": True}}},
+                "use": "plugin://fastsim/record",
+            }
+        )
+    )
+    geometry_record = thaw(geometry_enabled.execution_plan.plugins)["record"]
+    assert "render.state.capture" in geometry_record["requirements"]["services"]
+    assert "render.state.capture" in geometry_record["requirements"]["recording_sources"]
 
 
 def test_disabled_record_and_legacy_plugin_do_not_create_compiled_demand(component_world) -> None:
