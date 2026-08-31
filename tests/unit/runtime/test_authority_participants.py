@@ -185,6 +185,43 @@ def pause_and_reset_to_tick_zero(runtime: RuntimeKernel) -> None:
     assert runtime.snapshot.tick == 0
 
 
+def test_start_paused_render_frames_commit_non_contiguous_source_clock_without_physics() -> None:
+    trace: list[str] = []
+    backend = TraceBackend(trace)
+    participant = RecordingParticipant("observer", trace)
+    runtime = RuntimeKernel(
+        plan(dt=backend.dt),
+        backend,
+        authority_participants=(participant_spec("observer", 10, participant),),
+        start_paused=True,
+    )
+    runtime.prepare(timeout=1)
+    started = runtime.start(timeout=1)
+    assert started.state is RuntimeState.PAUSED
+    assert backend.tick == 0
+
+    assert runtime.submit_render_frame(
+        RecordCommand(2),
+        source_tick=2,
+        source_sim_time_seconds=2.0 / 60.0,
+    ).result(1) == 2
+    assert runtime.submit_render_frame(
+        RecordCommand(4),
+        source_tick=4,
+        source_sim_time_seconds=4.0 / 60.0,
+    ).result(1) == 4
+
+    assert runtime.snapshot.tick == 4
+    assert backend.tick == 0
+    assert not any(item.startswith("backend.step") for item in trace)
+    assert participant.tick_starts == []
+    assert [item.start.mode for item in participant.tick_commits] == [
+        AuthorityStepMode.RENDER_FRAME,
+        AuthorityStepMode.RENDER_FRAME,
+    ]
+    runtime.close(timeout=1)
+
+
 def test_participant_contracts_are_public_and_contexts_expose_no_backend_or_kernel() -> None:
     public_names = {
         "AuthorityCloseReason",

@@ -38,7 +38,9 @@ from fastsim.control import (
 from fastsim.control.errors import ControlBackendError
 from fastsim.plan import ExecutionPlan, content_digest
 from fastsim.runtime import (
+    RENDER_STATE_WRITE_CAPABILITY,
     SIMULATION_QUERY_PAYLOAD_LIMIT_BYTES,
+    ArticulationRenderState,
     AuthorityGuard,
     BackendTick,
     CameraRgbFrame,
@@ -46,7 +48,13 @@ from fastsim.runtime import (
     EncodedMediaPayload,
     Freshness,
     ObservationMissingError,
+    ParticleFluidRenderState,
     ParticleFluidSnapshot,
+    RecordedRenderStateEnvelope,
+    RenderStateApplyResult,
+    RenderStateApplyStatus,
+    RenderStateErrorCode,
+    RigidRenderState,
     RuntimeInvariantError,
     RuntimeSnapshot,
     ThreadAffinityError,
@@ -395,6 +403,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._native_deformable_reads = 0
         self._native_camera_reads = 0
         self._native_commands = 0
+        self._render_state_revision = 0
         self._world_close_attempts = 0
         self._session_close_attempts = 0
         self._planning_static_view: _PlanningStaticView | None = None
@@ -1693,6 +1702,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             native_tick = self._native_tick("build")
             self._native_origin_step, self._native_origin_time = _portable_tick_fields(native_tick, "build")
             self._generation = 1
+            self._render_state_revision = 0
             self._local_tick = 0
             self._invalidate_caches()
             self._state = "prepared"
@@ -1750,6 +1760,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             self._resolve_all()
             self._native_origin_step, self._native_origin_time = _portable_tick_fields(current, "reset")
             self._generation += 1
+            self._render_state_revision = 0
             self._scene_command_settlements.clear()
             self._local_tick = 0
             self._record("world.reset")
@@ -2113,11 +2124,11 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                 raise RuntimeInvariantError("encoded media frame differs from locked demand")
             self._encoded_media_cache[descriptor.source_channel] = frame
 
-    def _capture_encoded_media(self) -> tuple[EncodedMediaPayload, ...]:
+    def _capture_encoded_media(self, *, tick: int | None = None) -> tuple[EncodedMediaPayload, ...]:
         """Return due compressed frames for the current tick on the authority thread."""
 
         self._require_prepared("media.capture")
-        due = self._due_uncached_encoded_media()
+        due = self._due_uncached_encoded_media(tick=tick)
         if due:
             api = _api()
             world = cast(Any, self._required_world())
@@ -2409,6 +2420,326 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         except BaseException as error:
             _scrub_exception(error)
             raise _SimulationQueryFault("integrity", "particle-fluid state validation failed") from None
+
+    def _capture_recorded_render_state(
+        self,
+        context: RuntimeSnapshot,
+    ) -> tuple[
+        tuple[ArticulationRenderState, ...],
+        tuple[RigidRenderState, ...],
+        tuple[ParticleFluidRenderState, ...],
+    ]:
+        """Capture only the backend-neutral visual state demanded by Record."""
+
+        self._require_prepared("render.state.capture")
+        if type(context) is not RuntimeSnapshot or context.generation != self._generation:
+            raise RuntimeInvariantError("render-state capture Runtime identity is stale")
+        self._capture_state()
+        articulations = tuple(
+            ArticulationRenderState(
+                entity_id=entity_id,
+                joint_names=live.projected.joint_names,
+                joint_positions=tuple(float(value) for value in self._state_cache[entity_id].joint_positions),
+                joint_velocities=tuple(float(value) for value in self._state_cache[entity_id].joint_velocities),
+                joint_position_units=self._state_cache[entity_id].joint_position_units,
+                joint_velocity_units=self._state_cache[entity_id].joint_velocity_units,
+            )
+            for entity_id, live in self._live.items()
+        )
+        api = _api()
+        world = cast(Any, self._required_world())
+        before = self._native_tick("render.state.capture")
+        rigids: list[RigidRenderState] = []
+        for entity_id, live_rigid in self._live_rigids.items():
+            rigid_state = _invoke(
+                "render.state.capture.rigid",
+                self._projection.backend.alias,
+                lambda live_rigid=live_rigid: world.read_rigid_body(live_rigid.handle),
+            )
+            if (
+                not isinstance(rigid_state, api.RigidBodyState)
+                or rigid_state.tick != before
+                or rigid_state.positions_m.shape != (1, 3)
+                or rigid_state.orientations_xyzw.shape != (1, 4)
+            ):
+                raise RuntimeInvariantError("recorded rigid render-state is invalid or stale")
+            rigids.append(
+                RigidRenderState(
+                    entity_id=entity_id,
+                    position_m=cast(
+                        tuple[float, float, float],
+                        tuple(float(value) for value in rigid_state.positions_m.rows()[0]),
+                    ),
+                    orientation_xyzw=cast(
+                        tuple[float, float, float, float],
+                        tuple(float(value) for value in rigid_state.orientations_xyzw.rows()[0]),
+                    ),
+                    linear_velocity_m_s=cast(
+                        tuple[float, float, float],
+                        tuple(float(value) for value in rigid_state.linear_velocities_m_s.rows()[0]),
+                    ),
+                    angular_velocity_rad_s=cast(
+                        tuple[float, float, float],
+                        tuple(float(value) for value in rigid_state.angular_velocities_rad_s.rows()[0]),
+                    ),
+                )
+            )
+        particle_fluids: list[ParticleFluidRenderState] = []
+        for entity_id, live_fluid in self._live_fluids.items():
+            fluid_state = _invoke(
+                "render.state.capture.fluid",
+                self._projection.backend.alias,
+                lambda live_fluid=live_fluid: world.read_particle_fluid(live_fluid.handle),
+            )
+            positions = getattr(fluid_state, "particle_positions_m", None)
+            count = live_fluid.projected.particle_count
+            if (
+                not isinstance(fluid_state, api.ParticleFluidState)
+                or fluid_state.tick != before
+                or not isinstance(positions, api.ArrayValue)
+                or positions.shape != (1, count, 3)
+                or positions.dtype not in {"float32", "float64"}
+                or positions.device != "cpu"
+            ):
+                raise RuntimeInvariantError("recorded particle-fluid render-state is invalid or stale")
+            try:
+                packed = np.asarray(positions.values, dtype="<f4").reshape(count, 3).tobytes(order="C")
+            except (OverflowError, TypeError, ValueError) as error:
+                raise RuntimeInvariantError("recorded particle-fluid positions cannot be packed") from error
+            particle_fluids.append(ParticleFluidRenderState(entity_id, count, packed))
+        if self._native_tick("render.state.capture") != before:
+            raise RuntimeInvariantError("render-state capture advanced the native physics clock")
+        return articulations, tuple(rigids), tuple(particle_fluids)
+
+    def _apply_recorded_render_state(
+        self,
+        frame: RecordedRenderStateEnvelope,
+        context: RuntimeSnapshot,
+        target_generation: int,
+    ) -> RenderStateApplyResult:
+        """Restore one visual frame directly, without stepping or planning updates."""
+
+        self._require_prepared("render.state.apply")
+        if (
+            type(frame) is not RecordedRenderStateEnvelope
+            or type(context) is not RuntimeSnapshot
+            or target_generation != self._generation
+            or context.generation != self._generation
+        ):
+            return self._render_state_rejected(
+                frame,
+                context,
+                RenderStateErrorCode.STALE_GENERATION,
+                "target generation changed",
+            )
+        if frame.sim_tick <= context.tick or frame.sim_time_s <= context.sim_time_seconds:
+            return self._render_state_rejected(
+                frame,
+                context,
+                RenderStateErrorCode.INVALID_REQUEST,
+                "render frames must advance the committed replay clock strictly",
+            )
+        world = cast(Any, self._required_world())
+        api = _api()
+        frame_writer = getattr(world, "apply_render_state", None)
+        render_types = tuple(
+            getattr(api, name, None)
+            for name in (
+                "PackedFloat32Array",
+                "RenderArticulationState",
+                "RenderParticleFluidState",
+                "RenderRigidBodyState",
+                "RenderStateFrame",
+                "RenderStateResult",
+            )
+        )
+        if (
+            RENDER_STATE_WRITE_CAPABILITY not in self._declared_capabilities
+            or not callable(frame_writer)
+            or any(not isinstance(value, type) for value in render_types)
+        ):
+            return self._render_state_rejected(
+                frame,
+                context,
+                RenderStateErrorCode.UNSUPPORTED,
+                "backend lacks render.state.apply@1 / World.apply_render_state",
+            )
+        live_articulations: list[tuple[ArticulationRenderState, _LiveArticulation]] = []
+        live_rigids: list[tuple[RigidRenderState, _LiveRigid]] = []
+        live_fluids: list[tuple[ParticleFluidRenderState, _LiveParticleFluid]] = []
+        for articulation_state in frame.articulations:
+            live_articulation = self._live.get(articulation_state.entity_id)
+            if (
+                live_articulation is None
+                or articulation_state.joint_names != live_articulation.projected.joint_names
+                or articulation_state.joint_position_units != live_articulation.projected.joint_position_units
+            ):
+                return self._render_state_rejected(
+                    frame,
+                    context,
+                    RenderStateErrorCode.INVALID_REQUEST,
+                    f"articulation {articulation_state.entity_id!r} differs from the active Plan",
+                )
+            live_articulations.append((articulation_state, live_articulation))
+        for rigid_state in frame.rigids:
+            live_rigid = self._live_rigids.get(rigid_state.entity_id)
+            if live_rigid is None:
+                return self._render_state_rejected(
+                    frame,
+                    context,
+                    RenderStateErrorCode.INVALID_REQUEST,
+                    f"rigid {rigid_state.entity_id!r} differs from the active Plan",
+                )
+            live_rigids.append((rigid_state, live_rigid))
+        for fluid_state in frame.particle_fluids:
+            live_fluid = self._live_fluids.get(fluid_state.entity_id)
+            if live_fluid is None or fluid_state.particle_count != live_fluid.projected.particle_count:
+                return self._render_state_rejected(
+                    frame,
+                    context,
+                    RenderStateErrorCode.INVALID_REQUEST,
+                    f"fluid {fluid_state.entity_id!r} differs from the active Plan",
+                )
+            live_fluids.append((fluid_state, live_fluid))
+        try:
+            assert callable(frame_writer)
+            (
+                packed_float32_array,
+                render_articulation_state,
+                render_particle_fluid_state,
+                render_rigid_body_state,
+                render_state_frame,
+                render_state_result,
+            ) = cast(tuple[type, type, type, type, type, type], render_types)
+            native_frame = render_state_frame(
+                articulations=tuple(
+                    render_articulation_state(
+                        handle=live_articulation.handle,
+                        joint_positions=api.ArrayValue(
+                            shape=(1, len(articulation_state.joint_positions)),
+                            values=articulation_state.joint_positions,
+                            dtype="float64",
+                        ),
+                        joint_velocities=api.ArrayValue(
+                            shape=(1, len(articulation_state.joint_velocities)),
+                            values=articulation_state.joint_velocities,
+                            dtype="float64",
+                        ),
+                        environment_indices=(0,),
+                        degree_of_freedom_indices=tuple(range(len(articulation_state.joint_positions))),
+                        root_positions_m=(
+                            None
+                            if articulation_state.root_position_m is None
+                            else api.ArrayValue((1, 3), articulation_state.root_position_m, dtype="float64")
+                        ),
+                        root_orientations_xyzw=(
+                            None
+                            if articulation_state.root_orientation_xyzw is None
+                            else api.ArrayValue((1, 4), articulation_state.root_orientation_xyzw, dtype="float64")
+                        ),
+                        root_linear_velocities_m_s=(
+                            None
+                            if articulation_state.root_linear_velocity_m_s is None
+                            else api.ArrayValue((1, 3), articulation_state.root_linear_velocity_m_s, dtype="float64")
+                        ),
+                        root_angular_velocities_rad_s=(
+                            None
+                            if articulation_state.root_angular_velocity_rad_s is None
+                            else api.ArrayValue((1, 3), articulation_state.root_angular_velocity_rad_s, dtype="float64")
+                        ),
+                    )
+                    for articulation_state, live_articulation in live_articulations
+                ),
+                rigid_bodies=tuple(
+                    render_rigid_body_state(
+                        handle=live_rigid.handle,
+                        positions_m=api.ArrayValue((1, 3), rigid_state.position_m, dtype="float64"),
+                        orientations_xyzw=api.ArrayValue(
+                            (1, 4),
+                            rigid_state.orientation_xyzw,
+                            dtype="float64",
+                        ),
+                        linear_velocities_m_s=api.ArrayValue(
+                            (1, 3),
+                            rigid_state.linear_velocity_m_s,
+                            dtype="float64",
+                        ),
+                        angular_velocities_rad_s=api.ArrayValue(
+                            (1, 3),
+                            rigid_state.angular_velocity_rad_s,
+                            dtype="float64",
+                        ),
+                        environment_indices=(0,),
+                    )
+                    for rigid_state, live_rigid in live_rigids
+                ),
+                particle_fluids=tuple(
+                    render_particle_fluid_state(
+                        handle=live_fluid.handle,
+                        positions_m=packed_float32_array(
+                            shape=(1, fluid_state.particle_count, 3),
+                            data=fluid_state.positions_f32le,
+                        ),
+                        velocities_m_s=None,
+                        environment_indices=(0,),
+                        first_particle_index=0,
+                    )
+                    for fluid_state, live_fluid in live_fluids
+                ),
+            )
+            before = self._native_tick("render.state.apply")
+            settlement = frame_writer(native_frame)
+            after = self._native_tick("render.state.apply")
+            expected_count = len(live_articulations) + len(live_rigids) + len(live_fluids)
+            if (
+                type(settlement) is not render_state_result
+                or after != before
+                or settlement.tick != after
+                or settlement.generation != self._generation
+                or settlement.articulation_count != len(live_articulations)
+                or settlement.rigid_body_count != len(live_rigids)
+                or settlement.particle_fluid_count != len(live_fluids)
+                or settlement.state_revision <= self._render_state_revision
+                or expected_count <= 0
+            ):
+                raise RuntimeInvariantError("atomic render-state apply returned an invalid settlement")
+            self._render_state_revision = settlement.state_revision
+            self._native_commands += 1
+        except BaseException as error:
+            _scrub_exception(error)
+            raise RuntimeInvariantError("backend rejected direct recorded render-state application") from None
+        self._invalidate_caches()
+        self._record("render.state.applied")
+        return RenderStateApplyResult(
+            status=RenderStateApplyStatus.APPLIED,
+            source_run_id=frame.run_id,
+            source_generation=frame.generation,
+            source_sim_tick=frame.sim_tick,
+            target_run_id=context.run_id,
+            target_generation=context.generation,
+            target_sim_tick=frame.sim_tick,
+            applied_entity_count=len(frame.articulations) + len(frame.rigids) + len(frame.particle_fluids),
+        )
+
+    def _render_state_rejected(
+        self,
+        frame: RecordedRenderStateEnvelope,
+        context: RuntimeSnapshot,
+        code: RenderStateErrorCode,
+        message: str,
+    ) -> RenderStateApplyResult:
+        return RenderStateApplyResult(
+            status=RenderStateApplyStatus.REJECTED,
+            source_run_id=frame.run_id,
+            source_generation=frame.generation,
+            source_sim_tick=frame.sim_tick,
+            target_run_id=context.run_id,
+            target_generation=context.generation,
+            target_sim_tick=context.tick,
+            applied_entity_count=0,
+            error_code=code,
+            message=message,
+        )
 
     def _simulation_deformable(
         self,

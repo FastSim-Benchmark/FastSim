@@ -128,12 +128,20 @@ class RuntimeBundle(Protocol):
     fluid_audit: object
     fluid_emitters: object
     fluid_replay: object
+    render_state_apply: object
+    render_state_capture: object
 
     @property
     def fluid_audit_sequence(self) -> int: ...
 
     @property
     def fluid_audit_subscriber_count(self) -> int: ...
+
+    @property
+    def render_state_capture_sequence(self) -> int: ...
+
+    @property
+    def render_state_capture_subscriber_count(self) -> int: ...
 
     @property
     def planning_raw(self) -> object | None: ...
@@ -237,6 +245,8 @@ class _ServiceBrokerFactory(Protocol):
         fluid_audit: object | None = None,
         fluid_emitters: object | None = None,
         fluid_replay: object | None = None,
+        render_state_apply: object | None = None,
+        render_state_capture: object | None = None,
     ) -> _ServiceBroker: ...
 
 
@@ -805,8 +815,22 @@ class CompositionRoot:
                     raise RuntimeError(
                         "ordered fluid.audit capture requires a prepared subscriber before producers start"
                     )
+                if (
+                    self._recording_capture is not None
+                    and self._recording_capture.is_selected(RecordingSource.RENDER_STATE)
+                    and self._bundle.render_state_capture_subscriber_count <= 0
+                ):
+                    raise RuntimeError(
+                        "ordered render.state.capture requires a prepared subscriber before producers start"
+                    )
+                render_apply_active = getattr(self._bundle, "render_state_apply", None) is not None
+                if render_apply_active:
+                    # Replay may schedule its first load as soon as Plugin start runs.
+                    # Expose the target only after Runtime has atomically entered PAUSED.
+                    self._bundle.runtime.start(timeout=normalized_timeout)
                 await host.start(timeout_seconds=normalized_timeout)
-                self._bundle.runtime.start(timeout=normalized_timeout)
+                if not render_apply_active:
+                    self._bundle.runtime.start(timeout=normalized_timeout)
             except BaseException as error:
                 lifecycle_error = error
             if lifecycle_error is not None:
@@ -930,6 +954,8 @@ class CompositionRoot:
             fluid_audit = getattr(self._bundle, "fluid_audit", None)
             fluid_emitters = getattr(self._bundle, "fluid_emitters", None)
             fluid_replay = getattr(self._bundle, "fluid_replay", None)
+            render_state_apply = getattr(self._bundle, "render_state_apply", None)
+            render_state_capture = getattr(self._bundle, "render_state_capture", None)
             scene_command = getattr(self._bundle, "scene_command", None)
             visualization = getattr(self._bundle, "visualization", None)
             media = getattr(self._bundle, "media", None)
@@ -945,6 +971,10 @@ class CompositionRoot:
                     broker_options["fluid_audit"] = fluid_audit
                 if _accepts_keyword(self._broker_factory, "fluid_replay"):
                     broker_options["fluid_replay"] = fluid_replay
+                if _accepts_keyword(self._broker_factory, "render_state_apply"):
+                    broker_options["render_state_apply"] = render_state_apply
+                if _accepts_keyword(self._broker_factory, "render_state_capture"):
+                    broker_options["render_state_capture"] = render_state_capture
                 if _accepts_keyword(self._broker_factory, "scene_command"):
                     broker_options["scene_command"] = scene_command
                 if _accepts_keyword(self._broker_factory, "visualization"):
@@ -975,6 +1005,10 @@ class CompositionRoot:
                     broker_options["fluid_audit"] = fluid_audit
                 if _accepts_keyword(self._broker_factory, "fluid_replay"):
                     broker_options["fluid_replay"] = fluid_replay
+                if _accepts_keyword(self._broker_factory, "render_state_apply"):
+                    broker_options["render_state_apply"] = render_state_apply
+                if _accepts_keyword(self._broker_factory, "render_state_capture"):
+                    broker_options["render_state_capture"] = render_state_capture
                 if _accepts_keyword(self._broker_factory, "scene_command"):
                     broker_options["scene_command"] = scene_command
                 if _accepts_keyword(self._broker_factory, "visualization"):
@@ -1461,6 +1495,11 @@ class CompositionRoot:
             if capture is not None and capture.is_selected(RecordingSource.FLUID_AUDIT)
             else 0
         )
+        render_state_sequence = (
+            self._bundle.render_state_capture_sequence
+            if capture is not None and capture.is_selected(RecordingSource.RENDER_STATE)
+            else 0
+        )
         details = {
             "last_record_sequence": record_sequence,
             "last_lifecycle_sequence": lifecycle_sequence,
@@ -1469,6 +1508,7 @@ class CompositionRoot:
             "last_observation_sequence": observation_sequence,
             "last_media_sequence": media_sequence,
             "last_fluid_audit_sequence": fluid_audit_sequence,
+            "last_render_state_sequence": render_state_sequence,
         }
         event = runtime._publish_application_event(RuntimeEventKind.TERMINAL_SEMANTIC_CUT, details)
         actual_record_sequence = 0 if event.record_sequence is None else event.record_sequence
@@ -1483,6 +1523,7 @@ class CompositionRoot:
             observation_sequence=observation_sequence,
             media_sequence=media_sequence,
             fluid_audit_sequence=fluid_audit_sequence,
+            render_state_sequence=render_state_sequence,
         )
 
     def _publish_finalizer_results(self, coordinator: RunTerminalCoordinator) -> None:

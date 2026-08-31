@@ -13,7 +13,7 @@ from __future__ import annotations
 import copy
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from fastsim.diagnostics import Diagnostic
@@ -114,6 +114,8 @@ PLUGIN_PUBLIC_SERVICE_KEYS = frozenset(
         "frame.query",
         "observations",
         "media",
+        "render.state.apply",
+        "render.state.capture",
         "planning.capture",
         "run.info",
         "scenario.read",
@@ -2276,7 +2278,7 @@ def validate_plugin_manifest_v2_semantics(
         plugin.get("recording_sources"),
         present="recording_sources" in plugin,
         role=role,
-        declared_services=frozenset((*services["required"], *services["optional"])),
+        declared_services=frozenset(_service_keys((*services["required"], *services["optional"]))),
         observation_demand=observation_demand,
         path=f"{path}.recording_sources",
         diagnostics=diagnostics,
@@ -2288,7 +2290,7 @@ def validate_plugin_manifest_v2_semantics(
         path=f"{path}.control",
         diagnostics=diagnostics,
     )
-    declared_services = set(services["required"]) | set(services["optional"])
+    declared_services = set(_service_keys((*services["required"], *services["optional"])))
     if any(mode != "none" for mode in scenario_inputs.values()) and _SCENARIO_READ_SERVICE_KEY not in declared_services:
         diagnostics.append(
             Diagnostic(
@@ -2298,7 +2300,9 @@ def validate_plugin_manifest_v2_semantics(
             )
         )
     if role == "control_producer":
-        missing_control = sorted({"control", "control.targets"} - set(services["required"]))
+        missing_control = sorted(
+            {"control", "control.targets"} - set(_service_keys(services["required"]))
+        )
         if missing_control:
             diagnostics.append(
                 Diagnostic(
@@ -2358,12 +2362,19 @@ def _compile_recording_sources(
     observation_demand: dict[str, Any] | None,
     path: str,
     diagnostics: list[Diagnostic],
-) -> list[str] | None:
+) -> list[str | dict[str, Any]] | None:
     """Validate explicit ownership of the one globally ordered capture."""
 
     if not present:
         return None
-    sources = _validated_unique_strings(value)
+    sources = _compile_conditioned_service_items(
+        value,
+        allowed=PLUGIN_RECORDING_SOURCE_SERVICE_KEYS,
+        path=path,
+        diagnostics=diagnostics,
+        invalid_code="INVALID_PLUGIN_RECORDING_SOURCES",
+        unsupported_code="PLUGIN_RECORDING_SOURCE_UNSUPPORTED",
+    )
     if sources is None:
         diagnostics.append(
             Diagnostic(
@@ -2385,18 +2396,7 @@ def _compile_recording_sources(
                 suggestions=tuple(sorted(PLUGIN_RECORDING_SOURCE_SERVICE_KEYS)),
             )
         )
-    unsupported = sorted(set(sources) - PLUGIN_RECORDING_SOURCE_SERVICE_KEYS)
-    if unsupported:
-        diagnostics.append(
-            Diagnostic(
-                code="PLUGIN_RECORDING_SOURCE_UNSUPPORTED",
-                message="recording_sources contains a service that cannot own ordered capture",
-                path=path,
-                actual=unsupported,
-                suggestions=tuple(sorted(PLUGIN_RECORDING_SOURCE_SERVICE_KEYS)),
-            )
-        )
-        sources = sorted(set(sources) - set(unsupported))
+    source_keys = set(_service_keys(sources))
     if role != "data_consumer":
         diagnostics.append(
             Diagnostic(
@@ -2407,7 +2407,7 @@ def _compile_recording_sources(
                 suggestions=("data_consumer",),
             )
         )
-    undeclared = sorted(set(sources) - declared_services)
+    undeclared = sorted(source_keys - declared_services)
     if undeclared:
         diagnostics.append(
             Diagnostic(
@@ -2418,8 +2418,9 @@ def _compile_recording_sources(
                 suggestions=tuple(sorted(declared_services)),
             )
         )
-        sources = sorted(set(sources) - set(undeclared))
-    if "observations" in sources and observation_demand is None:
+        sources = [item for item in sources if _conditioned_service_key(item) not in set(undeclared)]
+        source_keys = set(_service_keys(sources))
+    if "observations" in source_keys and observation_demand is None:
         diagnostics.append(
             Diagnostic(
                 code="PLUGIN_RECORDING_OBSERVATION_DEMAND_REQUIRED",
@@ -2427,7 +2428,108 @@ def _compile_recording_sources(
                 path=path,
             )
         )
-    return sorted(sources)
+    return sources
+
+
+def _compile_conditioned_service_items(
+    value: Any,
+    *,
+    allowed: frozenset[str],
+    path: str,
+    diagnostics: list[Diagnostic],
+    invalid_code: str,
+    unsupported_code: str,
+    allow_conditions: bool = True,
+) -> list[str | dict[str, Any]] | None:
+    """Compile static keys or config-conditioned public-service declarations."""
+
+    if not isinstance(value, list):
+        return None
+    result: list[str | dict[str, Any]] = []
+    seen: set[str] = set()
+    for index, item in enumerate(value):
+        item_path = f"{path}.{index}"
+        if type(item) is str:
+            service = item
+            compiled: str | dict[str, Any] = item
+        elif allow_conditions and isinstance(item, Mapping) and set(item) == {"service", "when"}:
+            service = item.get("service")
+            when = item.get("when")
+            if (
+                type(service) is not str
+                or not isinstance(when, Mapping)
+                or set(when) != {"path", "equals"}
+                or not _valid_plugin_condition_path(when.get("path"))
+                or type(when.get("equals")) not in {bool, int, float, str}
+                or (type(when.get("equals")) is float and not math.isfinite(when["equals"]))
+            ):
+                diagnostics.append(
+                    Diagnostic(
+                        code=invalid_code,
+                        message=(
+                            "conditioned service items require exact service and "
+                            "when: {path, equals} fields"
+                        ),
+                        path=item_path,
+                        actual=item,
+                    )
+                )
+                continue
+            compiled = {
+                "service": service,
+                "when": {"path": when["path"], "equals": when["equals"]},
+            }
+        else:
+            diagnostics.append(
+                Diagnostic(
+                    code=invalid_code,
+                    message="service items must be public keys or config-conditioned declarations",
+                    path=item_path,
+                    actual=item,
+                )
+            )
+            continue
+        if _SCOPE_NAME_RE.fullmatch(service) is None or service not in allowed:
+            diagnostics.append(
+                Diagnostic(
+                    code=unsupported_code,
+                    message="service dependency is not in the exact public Plugin service catalog",
+                    path=item_path,
+                    actual=service,
+                    suggestions=tuple(sorted(allowed)),
+                )
+            )
+            continue
+        if service in seen:
+            diagnostics.append(
+                Diagnostic(
+                    code=invalid_code,
+                    message="service declarations must have unique service keys",
+                    path=item_path,
+                    actual=service,
+                )
+            )
+            continue
+        seen.add(service)
+        result.append(compiled)
+    return sorted(result, key=_conditioned_service_key)
+
+
+def _conditioned_service_key(item: str | Mapping[str, Any]) -> str:
+    return item if type(item) is str else str(item.get("service"))
+
+
+def _valid_plugin_condition_path(value: Any) -> bool:
+    return (
+        type(value) is str
+        and 0 < len(value) <= 512
+        and len(value.split(".")) <= 32
+        and all(_IDENTIFIER_RE.fullmatch(part) is not None for part in value.split("."))
+    )
+
+
+def _service_keys(items: Iterable[str | Mapping[str, Any]]) -> tuple[str, ...]:
+    return tuple(_conditioned_service_key(item) for item in items)
 
 
 def _compile_dynamic_binding_policy(
@@ -2514,7 +2616,7 @@ def _compile_service_dependencies(
     present: bool,
     path: str,
     diagnostics: list[Diagnostic],
-) -> dict[str, list[str]]:
+) -> dict[str, list[str | dict[str, Any]]]:
     if not present:
         diagnostics.append(
             Diagnostic(
@@ -2544,10 +2646,17 @@ def _compile_service_dependencies(
                 path=f"{path}.{field}",
             )
         )
-    result: dict[str, list[str]] = {}
+    result: dict[str, list[str | dict[str, Any]]] = {}
     for field in ("required", "optional"):
-        services = _validated_unique_strings(declaration.get(field, []))
-        if services is None or any(_SCOPE_NAME_RE.fullmatch(item) is None for item in services):
+        services = _compile_conditioned_service_items(
+            declaration.get(field, []),
+            allowed=_PUBLIC_PLUGIN_SERVICES,
+            path=f"{path}.{field}",
+            diagnostics=diagnostics,
+            invalid_code="INVALID_PLUGIN_SERVICE_DEPENDENCY",
+            unsupported_code="PLUGIN_SERVICE_UNSUPPORTED",
+        )
+        if services is None:
             diagnostics.append(
                 Diagnostic(
                     code="INVALID_PLUGIN_SERVICE_DEPENDENCY",
@@ -2557,20 +2666,10 @@ def _compile_service_dependencies(
                 )
             )
             services = []
-        unsupported = sorted(set(services) - set(_PUBLIC_PLUGIN_SERVICES))
-        if unsupported:
-            diagnostics.append(
-                Diagnostic(
-                    code="PLUGIN_SERVICE_UNSUPPORTED",
-                    message="service dependency is not in the exact public Plugin service catalog",
-                    path=f"{path}.{field}",
-                    actual=unsupported,
-                    suggestions=tuple(sorted(_PUBLIC_PLUGIN_SERVICES)),
-                )
-            )
-            services = sorted(set(services) - set(unsupported))
         result[field] = services
-    duplicate = sorted(set(result["required"]) & set(result["optional"]))
+    required_keys = set(_service_keys(result["required"]))
+    optional_keys = set(_service_keys(result["optional"]))
+    duplicate = sorted(required_keys & optional_keys)
     if duplicate:
         diagnostics.append(
             Diagnostic(
@@ -2580,10 +2679,12 @@ def _compile_service_dependencies(
                 actual=duplicate,
             )
         )
-        result["optional"] = sorted(set(result["optional"]) - set(duplicate))
+        result["optional"] = [
+            item for item in result["optional"] if _conditioned_service_key(item) not in set(duplicate)
+        ]
     planning_capture_service = _planning_capture_service_key()
-    if planning_capture_service in result["required"]:
-        missing = sorted(_PLANNING_CAPTURE_CONTROL_SERVICES - set(result["required"]))
+    if planning_capture_service in required_keys:
+        missing = sorted(_PLANNING_CAPTURE_CONTROL_SERVICES - required_keys)
         if missing:
             diagnostics.append(
                 Diagnostic(
@@ -2594,8 +2695,8 @@ def _compile_service_dependencies(
                     suggestions=tuple(sorted(_PLANNING_CAPTURE_CONTROL_SERVICES)),
                 )
             )
-    elif planning_capture_service in result["optional"]:
-        declared = set(result["required"]) | set(result["optional"])
+    elif planning_capture_service in optional_keys:
+        declared = required_keys | optional_keys
         missing = sorted(_PLANNING_CAPTURE_CONTROL_SERVICES - declared)
         if missing:
             diagnostics.append(
@@ -3009,7 +3110,7 @@ def compile_plugin_bindings(
 def materialize_plugin_requirements(
     *,
     binding_policy: dict[str, Any],
-    service_dependencies: dict[str, list[str]],
+    service_dependencies: dict[str, list[str | dict[str, Any]]],
     backend_capabilities: frozenset[str],
     scenario_inputs: dict[str, str],
     control_discovery: dict[str, str],
@@ -3021,7 +3122,7 @@ def materialize_plugin_requirements(
     artifacts: dict[str, dict[str, Any]],
     observation_demand: dict[str, Any] | None,
     media_demand: dict[str, Any] | None,
-    recording_sources: list[str] | None,
+    recording_sources: list[str | dict[str, Any]] | None,
     backend: str,
     config: dict[str, Any],
     path: str,
@@ -3074,6 +3175,8 @@ def materialize_plugin_requirements(
         "run.manifest",
         "run.output",
         "run.info",
+        "render.state.apply",
+        "render.state.capture",
         "scene.geometry",
         "scene.query",
         "visualization",
@@ -3098,8 +3201,22 @@ def materialize_plugin_requirements(
         available_services.update({"fluid.audit", "fluid.emitters", "fluid.replay"})
     available_services &= set(_PUBLIC_PLUGIN_SERVICES)
 
-    required = set(service_dependencies.get("required", ()))
-    optional = set(service_dependencies.get("optional", ()))
+    required = set(
+        _materialize_conditioned_services(
+            service_dependencies.get("required", ()),
+            config,
+            path=f"{path}.use.semantics.plugin.services.required",
+            diagnostics=diagnostics,
+        )
+    )
+    optional = set(
+        _materialize_conditioned_services(
+            service_dependencies.get("optional", ()),
+            config,
+            path=f"{path}.use.semantics.plugin.services.optional",
+            diagnostics=diagnostics,
+        )
+    )
     missing = sorted(required - available_services)
     for service in missing:
         diagnostics.append(
@@ -3126,11 +3243,80 @@ def materialize_plugin_requirements(
     if media_demand is not None:
         requirements["media_demand"] = copy.deepcopy(compiled_media_demand)
     if recording_sources is not None:
-        effective_recording_sources = sorted(set(recording_sources) & set(requirements["services"]))
+        selected_recording_sources = _materialize_conditioned_services(
+            recording_sources,
+            config,
+            path=f"{path}.use.semantics.plugin.recording_sources",
+            diagnostics=diagnostics,
+        )
+        effective_recording_sources = sorted(set(selected_recording_sources) & set(requirements["services"]))
         if "observations" in effective_recording_sources and not compiled_observation_demand:
             effective_recording_sources.remove("observations")
         requirements["recording_sources"] = effective_recording_sources
     return requirements
+
+
+def materialize_plugin_service_dependencies(
+    service_dependencies: Mapping[str, Iterable[str | Mapping[str, Any]]],
+    config: Mapping[str, Any],
+    *,
+    path: str,
+    diagnostics: list[Diagnostic],
+) -> dict[str, list[str]]:
+    """Select exact required and optional service keys for one Plugin config."""
+
+    return {
+        field: list(
+            _materialize_conditioned_services(
+                service_dependencies.get(field, ()),
+                config,
+                path=f"{path}.{field}",
+                diagnostics=diagnostics,
+            )
+        )
+        for field in ("required", "optional")
+    }
+
+
+def _materialize_conditioned_services(
+    declarations: Iterable[str | Mapping[str, Any]],
+    config: Mapping[str, Any],
+    *,
+    path: str,
+    diagnostics: list[Diagnostic],
+) -> tuple[str, ...]:
+    selected: list[str] = []
+    for index, declaration in enumerate(declarations):
+        service = _conditioned_service_key(declaration)
+        if type(declaration) is str:
+            selected.append(service)
+            continue
+        when = declaration.get("when")
+        if not isinstance(when, Mapping):
+            continue
+        config_path = when.get("path")
+        if type(config_path) is not str:
+            continue
+        value: Any = config
+        found = True
+        for segment in config_path.split("."):
+            if not isinstance(value, Mapping) or segment not in value:
+                found = False
+                break
+            value = value[segment]
+        if not found:
+            diagnostics.append(
+                Diagnostic(
+                    code="PLUGIN_CONDITION_CONFIG_PATH_MISSING",
+                    message="conditioned service path is absent from materialized Plugin config",
+                    path=f"{path}.{index}.when.path",
+                    actual=config_path,
+                )
+            )
+            continue
+        if type(value) is type(when.get("equals")) and value == when.get("equals"):
+            selected.append(service)
+    return tuple(sorted(selected))
 
 
 def _materialize_plugin_media_demand(
@@ -3573,6 +3759,7 @@ __all__ = (
     "compile_plugin_session",
     "derive_plugin_config_access",
     "materialize_plugin_requirements",
+    "materialize_plugin_service_dependencies",
     "merge_plugin_config_access",
     "validate_plugin_control_groups",
     "validate_plugin_manifest_v2_semantics",

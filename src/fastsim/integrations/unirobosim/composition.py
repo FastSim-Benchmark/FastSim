@@ -38,6 +38,7 @@ from fastsim.runtime import (
     MediaHub,
     RecordingCaptureContext,
     RecordingSource,
+    RenderStateHub,
     RuntimeKernel,
     RuntimeOptions,
     RuntimeService,
@@ -45,6 +46,7 @@ from fastsim.runtime import (
 )
 
 from ._fluid_emitter import _configured_fluid_declarations, _FluidEmitterRoot
+from ._render_state import _RenderStateRoot
 from ._scene_command import _SceneCommandRoot
 from ._simulation_query import _SimulationQueryRoot
 from ._visualization import _VisualizationRoot
@@ -57,9 +59,18 @@ from .services import PlanControlCapabilities, PlanWorldDependencies
 class _EncodedMediaParticipant:
     """Publish adapter-owned compressed frames after the matching committed tick."""
 
-    def __init__(self, adapter: _UniRoboSimAdapter, hub: MediaHub) -> None:
+    def __init__(
+        self,
+        adapter: _UniRoboSimAdapter,
+        hub: MediaHub,
+        *,
+        publish_generation_start: bool = True,
+    ) -> None:
+        if type(publish_generation_start) is not bool:
+            raise TypeError("publish_generation_start must be boolean")
         self._adapter = adapter
         self._hub = hub
+        self._publish_generation_start = publish_generation_start
 
     def participant_spec(self) -> AuthorityParticipantSpec:
         return AuthorityParticipantSpec("fastsim.media", 110, self)
@@ -69,7 +80,8 @@ class _EncodedMediaParticipant:
 
     def generation_started(self, context: AuthorityGenerationStarted) -> None:
         self._hub.begin_generation(context.runtime.generation)
-        self._publish(context.runtime.generation, context.runtime.tick, context.runtime.sim_time_seconds)
+        if self._publish_generation_start:
+            self._publish(context.runtime.generation, context.runtime.tick, context.runtime.sim_time_seconds)
 
     def before_physics(self, context: AuthorityTickStart) -> None:
         del context
@@ -86,7 +98,7 @@ class _EncodedMediaParticipant:
         self._hub.close()
 
     def _publish(self, generation: int, tick: int, sim_time_s: float) -> None:
-        payloads = self._adapter._capture_encoded_media()
+        payloads = self._adapter._capture_encoded_media(tick=tick)
         if payloads:
             self._hub.publish(
                 generation=generation,
@@ -109,6 +121,7 @@ class UniRoboSimRuntimeBundle:
         "__planning_raw",
         "__projection_evidence",
         "__recording_capture",
+        "__render_state_root",
         "__scene_command_root",
         "__simulation_root",
         "__visualization_root",
@@ -117,6 +130,8 @@ class UniRoboSimRuntimeBundle:
         "fluid_emitters",
         "fluid_replay",
         "media",
+        "render_state_apply",
+        "render_state_capture",
         "runtime",
         "scene_command",
         "simulation",
@@ -137,6 +152,7 @@ class UniRoboSimRuntimeBundle:
         simulation_root: _SimulationQueryRoot,
         visualization_root: _VisualizationRoot,
         recording_capture: RecordingCaptureContext | None,
+        render_state_root: _RenderStateRoot | None,
         media: MediaHub | None = None,
     ) -> None:
         self.__kernel = runtime
@@ -150,6 +166,7 @@ class UniRoboSimRuntimeBundle:
         self.__simulation_root = simulation_root
         self.__visualization_root = visualization_root
         self.__recording_capture = recording_capture
+        self.__render_state_root = render_state_root
         self.__media = media
         self.simulation: SimulationQueryService = simulation_root.service
         self.scene_command = scene_command_root.service
@@ -158,6 +175,8 @@ class UniRoboSimRuntimeBundle:
         self.fluid_audit = fluid_emitter_root.audit_service if projection.fluids else None
         self.fluid_replay = fluid_emitter_root.replay_service if projection.fluids else None
         self.media = media
+        self.render_state_capture = None if render_state_root is None else render_state_root.capture_service
+        self.render_state_apply = None if render_state_root is None else render_state_root.apply_service
         self.__projection_evidence = _portable_projection_evidence(projection)
         self.__close_lock = threading.Lock()
 
@@ -183,6 +202,16 @@ class UniRoboSimRuntimeBundle:
     @property
     def fluid_audit_subscriber_count(self) -> int:
         service = self.fluid_audit
+        return 0 if service is None else service.subscriber_count
+
+    @property
+    def render_state_capture_sequence(self) -> int:
+        service = self.render_state_capture
+        return 0 if service is None else service.last_sequence
+
+    @property
+    def render_state_capture_subscriber_count(self) -> int:
+        service = self.render_state_capture
         return 0 if service is None else service.subscriber_count
 
     @property
@@ -223,6 +252,9 @@ class UniRoboSimRuntimeBundle:
             visualization_root = getattr(self, "_UniRoboSimRuntimeBundle__visualization_root", None)
             if visualization_root is not None:
                 visualization_root._close()
+            render_state_root = getattr(self, "_UniRoboSimRuntimeBundle__render_state_root", None)
+            if render_state_root is not None:
+                render_state_root._close()
             try:
                 self.runtime.close(timeout=timeout)
             except BaseException as error:
@@ -392,6 +424,8 @@ def _compose_unirobosim_runtime(
             world_id=projection.world_spec.world_id,
         )
         participants.append(planning_bridge.participant_spec())
+    capture_render_state = _plan_requests_service(plan, "render.state.capture")
+    apply_render_state = _plan_requests_service(plan, "render.state.apply")
     media = None
     if projection.media_demand:
         media = MediaHub(
@@ -401,7 +435,37 @@ def _compose_unirobosim_runtime(
                 None if recording_capture is None else recording_capture.allocator_for(RecordingSource.MEDIA)
             ),
         )
-        participants.append(_EncodedMediaParticipant(adapter, media).participant_spec())
+        participants.append(
+            _EncodedMediaParticipant(
+                adapter,
+                media,
+                publish_generation_start=not apply_render_state,
+            ).participant_spec()
+        )
+    render_state_root: _RenderStateRoot | None = None
+    if capture_render_state or apply_render_state:
+        render_state_hub = (
+            RenderStateHub(
+                run_id,
+                physics_hz=projection.physics_hz,
+                record_sequence_allocator=(
+                    None
+                    if recording_capture is None
+                    or not recording_capture.is_selected(RecordingSource.RENDER_STATE)
+                    else recording_capture.allocator_for(RecordingSource.RENDER_STATE)
+                ),
+            )
+            if capture_render_state
+            else None
+        )
+        render_state_root = _RenderStateRoot(
+            run_id=run_id,
+            adapter=adapter,
+            capture_hub=render_state_hub,
+            apply_enabled=apply_render_state,
+        )
+        if capture_render_state:
+            participants.append(render_state_root.participant_spec())
     scene_command_root = _SceneCommandRoot(
         run_id=run_id,
         mark_scene_mutated=(None if planning_raw is None else cast(Any, planning_raw)._mark_scene_mutated),
@@ -430,6 +494,7 @@ def _compose_unirobosim_runtime(
         observation_channel_record_sequence_allocator=(observation_allocator if channel_capture else None),
         observation_channel_capture_keys=recording_observation_demand,
         observation_once_channels=projection.observation_once_channels,
+        start_paused=apply_render_state,
     )
     if projection.fluids:
         fluid_emitter_root.bind_snapshot_provider(lambda: runtime.snapshot)
@@ -438,6 +503,8 @@ def _compose_unirobosim_runtime(
     simulation_root._bind_authority_reads(runtime.submit_authority_read, lambda: runtime.snapshot)
     scene_command_root._bind_authority(runtime.submit_authority, lambda: runtime.snapshot)
     visualization_root._bind_authority(runtime.submit_authority, lambda: runtime.snapshot)
+    if render_state_root is not None:
+        render_state_root._bind_authority(runtime.submit_render_frame, lambda: runtime.snapshot)
     executor.bind_authority_submitter(runtime.submit_authority)
     for provider in observation_providers(projection):
         runtime.observations.register(provider)
@@ -453,6 +520,7 @@ def _compose_unirobosim_runtime(
         simulation_root=simulation_root,
         visualization_root=visualization_root,
         recording_capture=recording_capture,
+        render_state_root=render_state_root,
         media=media,
     )
 

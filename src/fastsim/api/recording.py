@@ -281,6 +281,7 @@ class TerminalSemanticCut:
     observation_sequence: int
     media_sequence: int = 0
     fluid_audit_sequence: int = 0
+    render_state_sequence: int = 0
     schema: str = field(default="fastsim-terminal-semantic-cut/1", init=False)
 
     def __post_init__(self) -> None:
@@ -292,6 +293,7 @@ class TerminalSemanticCut:
             "observation_sequence",
             "media_sequence",
             "fluid_audit_sequence",
+            "render_state_sequence",
         ):
             value = getattr(self, name)
             if type(value) is not int or value < 0:

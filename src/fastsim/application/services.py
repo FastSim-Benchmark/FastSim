@@ -93,6 +93,10 @@ from fastsim.runtime import (
     FLUID_REPLAY_SERVICE_KEY,
     MEDIA_SERVICE_ID,
     MEDIA_SERVICE_KEY,
+    RENDER_STATE_APPLY_SERVICE_ID,
+    RENDER_STATE_APPLY_SERVICE_KEY,
+    RENDER_STATE_CAPTURE_SERVICE_ID,
+    RENDER_STATE_CAPTURE_SERVICE_KEY,
     SCENE_COMMAND_SERVICE_ID,
     SCENE_COMMAND_SERVICE_KEY,
     EncodedMediaDescriptor,
@@ -120,9 +124,14 @@ from fastsim.runtime import (
     ObservationSnapshot,
     ObservationStreamItem,
     ObservationSubscription,
+    RecordedRenderStateEnvelope,
     RecordingCaptureContext,
     RecordingHistoryUnavailableError,
     RecordingSource,
+    RenderStateApplyResult,
+    RenderStateApplyService,
+    RenderStateCaptureService,
+    RenderStateSubscription,
     RuntimeService,
     SceneCommand,
     SceneCommandResult,
@@ -368,6 +377,138 @@ class _FluidReplayGrant:
     def load(self, schedule: tuple[FluidAuditEnvelope, ...]) -> None:
         self._token.require_active(self.service_id)
         self._root.load(schedule)
+
+    async def _revoke(self, deadline: float) -> None:
+        del deadline
+
+
+class _ScopedRenderStateSubscription:
+    __slots__ = ("_grant", "_lock", "_root", "_token")
+
+    def __init__(
+        self,
+        root: RenderStateSubscription,
+        token: _RevocationToken,
+        grant: _RenderStateCaptureGrant,
+    ) -> None:
+        self._root: RenderStateSubscription | None = root
+        self._token = token
+        self._grant = grant
+        self._lock = threading.Lock()
+
+    @property
+    def closed(self) -> bool:
+        with self._lock:
+            root = self._root
+        return root is None or root.closed
+
+    @property
+    def queued_items(self) -> int:
+        return self._active_root().queued_items
+
+    def get(self, timeout: float | None = None) -> RecordedRenderStateEnvelope:
+        root = self._active_root()
+        try:
+            return root.get(timeout)
+        except Exception:
+            self._token.require_active(RENDER_STATE_CAPTURE_SERVICE_ID)
+            raise
+
+    async def get_async(self, timeout: float | None = None) -> RecordedRenderStateEnvelope:
+        return await asyncio.to_thread(self.get, timeout)
+
+    def close(self) -> None:
+        with self._lock:
+            root, self._root = self._root, None
+        if root is not None:
+            root.close()
+            self._grant._forget_subscription(self)
+
+    def _active_root(self) -> RenderStateSubscription:
+        self._token.require_active(RENDER_STATE_CAPTURE_SERVICE_ID)
+        with self._lock:
+            root = self._root
+        if root is None:
+            raise RuntimeError("scoped render-state subscription is closed")
+        return root
+
+    def _force_close(self) -> None:
+        with self._lock:
+            root, self._root = self._root, None
+        if root is not None:
+            root.close()
+
+
+class _RenderStateCaptureGrant:
+    __slots__ = ("_lock", "_root", "_subscriptions", "_token")
+    service_id = RENDER_STATE_CAPTURE_SERVICE_ID
+
+    def __init__(self, root: RenderStateCaptureService, token: _RevocationToken) -> None:
+        self._root: RenderStateCaptureService | None = root
+        self._token = token
+        self._lock = threading.Lock()
+        self._subscriptions: set[_ScopedRenderStateSubscription] = set()
+
+    def subscribe(self, *, capacity: int = 8, rate_hz: float = 30.0) -> _ScopedRenderStateSubscription:
+        self._token.require_active(self.service_id)
+        with self._lock:
+            root = self._root
+            if root is None:
+                raise self._token.revoked_error(self.service_id) from None
+            scoped = _ScopedRenderStateSubscription(
+                root.subscribe(capacity=capacity, rate_hz=rate_hz),
+                self._token,
+                self,
+            )
+            self._subscriptions.add(scoped)
+        return scoped
+
+    def _forget_subscription(self, subscription: _ScopedRenderStateSubscription) -> None:
+        with self._lock:
+            self._subscriptions.discard(subscription)
+
+    async def _revoke(self, deadline: float) -> None:
+        del deadline
+        with self._lock:
+            self._root = None
+            subscriptions = tuple(self._subscriptions)
+            self._subscriptions.clear()
+        for subscription in subscriptions:
+            subscription._force_close()
+
+
+class _RenderStateApplyGrant:
+    __slots__ = ("_root", "_token")
+    service_id = RENDER_STATE_APPLY_SERVICE_ID
+
+    def __init__(self, root: RenderStateApplyService, token: _RevocationToken) -> None:
+        self._root = root
+        self._token = token
+
+    def load(
+        self,
+        frame: RecordedRenderStateEnvelope,
+        timeout: float | None = None,
+    ) -> RenderStateApplyResult:
+        self._token.require_active(self.service_id)
+        return self._root.load(frame, timeout)
+
+    def apply(
+        self,
+        frame: RecordedRenderStateEnvelope,
+        timeout: float | None = None,
+    ) -> RenderStateApplyResult:
+        return self.load(frame, timeout)
+
+    async def load_async(
+        self,
+        frame: RecordedRenderStateEnvelope,
+        timeout: float | None = None,
+    ) -> RenderStateApplyResult:
+        self._token.require_active(self.service_id)
+        result = await self._root.load_async(frame, timeout)
+        self._token.require_active(self.service_id)
+        return result
 
     async def _revoke(self, deadline: float) -> None:
         del deadline
@@ -1666,6 +1807,8 @@ class ServiceBroker:
         "_policy_factory",
         "_recording_capture",
         "_records",
+        "_render_state_apply",
+        "_render_state_capture",
         "_revoke_timeout_seconds",
         "_run_info",
         "_runtime",
@@ -1691,6 +1834,8 @@ class ServiceBroker:
         fluid_audit: FluidAuditService | None = None,
         fluid_emitters: FluidEmitterService | None = None,
         fluid_replay: FluidReplayService | None = None,
+        render_state_apply: RenderStateApplyService | None = None,
+        render_state_capture: RenderStateCaptureService | None = None,
         scene_command: SceneCommandService | None = None,
         visualization: VisualizationService | None = None,
         event_history_capacity: int = 1024,
@@ -1726,6 +1871,10 @@ class ServiceBroker:
             raise TypeError("fluid_emitters must be an exact FluidEmitterService or None")
         if fluid_replay is not None and type(fluid_replay) is not FluidReplayService:
             raise TypeError("fluid_replay must be an exact FluidReplayService or None")
+        if render_state_apply is not None and type(render_state_apply) is not RenderStateApplyService:
+            raise TypeError("render_state_apply must be an exact RenderStateApplyService or None")
+        if render_state_capture is not None and type(render_state_capture) is not RenderStateCaptureService:
+            raise TypeError("render_state_capture must be an exact RenderStateCaptureService or None")
         if scene_command is not None and type(scene_command) is not SceneCommandService:
             raise TypeError("scene_command must be an exact SceneCommandService or None")
         if visualization is not None and type(visualization) is not VisualizationService:
@@ -1760,6 +1909,8 @@ class ServiceBroker:
         self._fluid_audit = fluid_audit
         self._fluid_emitters = fluid_emitters
         self._fluid_replay = fluid_replay
+        self._render_state_apply = render_state_apply
+        self._render_state_capture = render_state_capture
         self._scene_command = scene_command
         self._visualization = visualization
         self._policy_factory = ControlPolicyFactory(plan)
@@ -1863,6 +2014,8 @@ class ServiceBroker:
                 has_fluid_audit=self._fluid_audit is not None,
                 has_fluid_emitters=self._fluid_emitters is not None,
                 has_fluid_replay=self._fluid_replay is not None,
+                has_render_state_apply=self._render_state_apply is not None,
+                has_render_state_capture=self._render_state_capture is not None,
                 has_scene_command=self._scene_command is not None,
                 has_visualization=self._visualization is not None,
             )
@@ -1906,6 +2059,30 @@ class ServiceBroker:
                 fluid_replay_grant = _FluidReplayGrant(root, token)
                 catalog[FLUID_REPLAY_SERVICE_KEY] = fluid_replay_grant
                 resources.append(fluid_replay_grant)
+
+            if RENDER_STATE_CAPTURE_SERVICE_KEY in requested:
+                render_capture_root = self._render_state_capture
+                if render_capture_root is None:
+                    raise PluginServiceAccessError(
+                        service_id=RENDER_STATE_CAPTURE_SERVICE_ID,
+                        instance=binding.instance,
+                        reason="the active Runtime has no recorded render-state source",
+                    ) from None
+                render_capture_grant = _RenderStateCaptureGrant(render_capture_root, token)
+                catalog[RENDER_STATE_CAPTURE_SERVICE_KEY] = render_capture_grant
+                resources.append(render_capture_grant)
+
+            if RENDER_STATE_APPLY_SERVICE_KEY in requested:
+                render_apply_root = self._render_state_apply
+                if render_apply_root is None:
+                    raise PluginServiceAccessError(
+                        service_id=RENDER_STATE_APPLY_SERVICE_ID,
+                        instance=binding.instance,
+                        reason="the active Runtime has no recorded render-state target",
+                    ) from None
+                render_apply_grant = _RenderStateApplyGrant(render_apply_root, token)
+                catalog[RENDER_STATE_APPLY_SERVICE_KEY] = render_apply_grant
+                resources.append(render_apply_grant)
 
             if SCENE_COMMAND_SERVICE_KEY in requested:
                 root = self._scene_command
@@ -2872,6 +3049,8 @@ def _validate_requested_services(
     has_fluid_audit: bool,
     has_fluid_emitters: bool,
     has_fluid_replay: bool,
+    has_render_state_apply: bool,
+    has_render_state_capture: bool,
     has_scene_command: bool,
     has_visualization: bool,
 ) -> None:
@@ -2899,6 +3078,18 @@ def _validate_requested_services(
             service_id=FLUID_REPLAY_SERVICE_ID,
             instance=instance,
             reason="fluid.replay requires an active particle-fluid replay target",
+        ) from None
+    if RENDER_STATE_CAPTURE_SERVICE_KEY in requested and not has_render_state_capture:
+        raise PluginServiceAccessError(
+            service_id=RENDER_STATE_CAPTURE_SERVICE_ID,
+            instance=instance,
+            reason="render.state.capture requires an active recorded render-state source",
+        ) from None
+    if RENDER_STATE_APPLY_SERVICE_KEY in requested and not has_render_state_apply:
+        raise PluginServiceAccessError(
+            service_id=RENDER_STATE_APPLY_SERVICE_ID,
+            instance=instance,
+            reason="render.state.apply requires an active recorded render-state target",
         ) from None
     if SCENE_COMMAND_SERVICE_KEY in requested and not has_scene_command:
         raise PluginServiceAccessError(
@@ -2933,6 +3124,18 @@ def _validate_requested_services(
             service_id="fastsim.plugin-services@1",
             instance=instance,
             reason=f"plugin role {role!r} cannot receive: {FLUID_REPLAY_SERVICE_KEY}",
+        ) from None
+    if RENDER_STATE_CAPTURE_SERVICE_KEY in requested and role != "data_consumer":
+        raise PluginServiceAccessError(
+            service_id="fastsim.plugin-services@1",
+            instance=instance,
+            reason=f"plugin role {role!r} cannot receive: {RENDER_STATE_CAPTURE_SERVICE_KEY}",
+        ) from None
+    if RENDER_STATE_APPLY_SERVICE_KEY in requested and role != "control_producer":
+        raise PluginServiceAccessError(
+            service_id="fastsim.plugin-services@1",
+            instance=instance,
+            reason=f"plugin role {role!r} cannot receive: {RENDER_STATE_APPLY_SERVICE_KEY}",
         ) from None
     if RUN_OUTPUT_SERVICE_KEY in requested and role != "data_consumer":
         raise PluginServiceAccessError(

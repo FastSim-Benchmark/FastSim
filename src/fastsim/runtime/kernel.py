@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import queue
 import threading
 import time
@@ -118,6 +119,7 @@ class _Envelope(Generic[T]):
     mutation: bool = False
     accepted_generation: int | None = None
     execute_deadline_monotonic: float | None = None
+    render_frame_clock: BackendTick | None = None
     accepted: threading.Event = field(default_factory=threading.Event)
 
 
@@ -220,6 +222,7 @@ class RuntimeKernel:
         observation_channel_record_sequence_allocator: Callable[[], int] | None = None,
         observation_channel_capture_keys: Iterable[str] = (),
         observation_once_channels: Iterable[str] = (),
+        start_paused: bool = False,
     ):
         if not isinstance(backend, RuntimeBackend):
             raise TypeError("backend does not implement RuntimeBackend")
@@ -231,6 +234,8 @@ class RuntimeKernel:
             raise TypeError("runtime seed must be an integer")
         if not callable(seed_hook):
             raise TypeError("seed_hook must be callable")
+        if type(start_paused) is not bool:
+            raise TypeError("start_paused must be boolean")
         if record_sequence_allocator is not None and not callable(record_sequence_allocator):
             raise TypeError("record_sequence_allocator must be callable or None")
         if observation_record_sequence_allocator is _INHERIT_RECORD_SEQUENCE_ALLOCATOR:
@@ -244,6 +249,7 @@ class RuntimeKernel:
         ):
             raise TypeError("observation_channel_record_sequence_allocator must be callable or None")
         self._seed_hook = seed_hook
+        self._start_paused = start_paused
         self._physics_dt = self._plan_physics_dt(plan)
         self._thread_name = thread_name or f"fastsim-authority-{id(self):x}"
         try:
@@ -756,6 +762,60 @@ class RuntimeKernel:
             cancellation_token=cancellation_token,
         )
 
+    def submit_render_frame(
+        self,
+        command: AuthorityCommand,
+        *,
+        source_tick: int,
+        source_sim_time_seconds: float,
+        submit_timeout: float | None = None,
+        execute_deadline_seconds: float | None = None,
+    ) -> RuntimeTicket[object]:
+        """Apply state and commit one replay frame without advancing physics.
+
+        This trusted composition-root port is intentionally distinct from the
+        ordinary mutation boundary.  It is accepted only while paused and its
+        source clock must advance strictly.  After the command
+        succeeds, Core commits WorldState/Observation and invokes normal
+        ``after_commit`` participants (including encoded media), but never calls
+        :meth:`RuntimeBackend.step`.
+        """
+
+        if not isinstance(command, AuthorityCommand):
+            raise TypeError("render-frame command does not implement AuthorityCommand")
+        if not isinstance(command.operation, str) or not command.operation.strip():
+            raise ValueError("render-frame command operation must be non-empty")
+        if type(source_tick) is not int or source_tick < 0:
+            raise ValueError("render-frame source_tick must be a non-negative exact integer")
+        if (
+            type(source_sim_time_seconds) not in {int, float}
+            or not math.isfinite(float(source_sim_time_seconds))
+            or float(source_sim_time_seconds) < 0.0
+        ):
+            raise ValueError("render-frame source_sim_time_seconds must be finite and non-negative")
+        submit_timeout = normalize_timeout(submit_timeout, "render-frame submit timeout")
+        execute_deadline_seconds = normalize_timeout(
+            execute_deadline_seconds,
+            "render-frame execute deadline",
+            positive=True,
+        )
+        requested_clock = BackendTick(source_tick, float(source_sim_time_seconds))
+
+        def execute() -> object:
+            self._require_state(command.operation, RuntimeState.PAUSED)
+            self.assert_authority_thread()
+            return command.execute(self._backend, self.snapshot)
+
+        deadline = None if execute_deadline_seconds is None else time.monotonic() + execute_deadline_seconds
+        return self._submit(
+            command.operation,
+            execute,
+            mutation=True,
+            submit_timeout=submit_timeout,
+            execute_deadline_monotonic=deadline,
+            render_frame_clock=requested_clock,
+        )
+
     def submit_authority_read(
         self,
         request: _AuthorityReadRequest[T],
@@ -940,6 +1000,7 @@ class RuntimeKernel:
         submit_timeout: float | None = None,
         execute_deadline_monotonic: float | None = None,
         cancellation_token: CancellationToken | None = None,
+        render_frame_clock: BackendTick | None = None,
     ) -> RuntimeTicket[T]:
         state = self.state
         if state is RuntimeState.NEW and operation != "prepare":
@@ -974,6 +1035,7 @@ class RuntimeKernel:
                 mutation=mutation,
                 accepted_generation=accepted_generation if mutation or pin_generation else None,
                 execute_deadline_monotonic=execute_deadline_monotonic,
+                render_frame_clock=render_frame_clock,
             )
             try:
                 if self._options.mailbox_overflow_policy is MailboxOverflowPolicy.REJECT_NEW:
@@ -1300,6 +1362,8 @@ class RuntimeKernel:
         cleanup_sequence = self._cleanup_sequence
         try:
             result = envelope.execute()
+            if envelope.render_frame_clock is not None:
+                self._commit_render_frame(envelope.render_frame_clock)
         except CancellationRequestedError:
             envelope.ticket._cancel_running()
         except InvalidRuntimeStateError as error:
@@ -1560,8 +1624,13 @@ class RuntimeKernel:
         start = getattr(self._backend, "start", None)
         if start is not None:
             start()
-        self._set_state(RuntimeState.RUNNING)
-        self._emit(RuntimeEventKind.STARTED, {})
+        if self._start_paused:
+            self._set_state(RuntimeState.PAUSED)
+            self._emit(RuntimeEventKind.STARTED, {"start_paused": True})
+            self._emit(RuntimeEventKind.PAUSED, {"reason": "render_state_apply"})
+        else:
+            self._set_state(RuntimeState.RUNNING)
+            self._emit(RuntimeEventKind.STARTED, {})
         return self.snapshot
 
     def _do_pause(self) -> RuntimeSnapshot:
@@ -1671,7 +1740,43 @@ class RuntimeKernel:
             )
         return self.snapshot
 
-    def _commit_snapshots(self) -> tuple[WorldStateSnapshot, ObservationSnapshot]:
+    def _commit_render_frame(self, tick: BackendTick) -> RuntimeSnapshot:
+        """Commit already-applied visual state on a replay clock, without physics."""
+
+        self._require_state("render.state.apply", RuntimeState.PAUSED)
+        self.assert_authority_thread()
+        if tick.step_index <= self._tick:
+            raise RuntimeInvariantError(
+                f"render-frame tick must advance strictly: {self._tick} -> {tick.step_index}"
+            )
+        if tick.sim_time_seconds <= self._sim_time:
+            raise RuntimeInvariantError("render-frame simulation time must increase on every commit")
+        world_state_before, observation_before = self._latest_committed_snapshots()
+        tick_start = AuthorityTickStart(
+            runtime=self.snapshot,
+            next_tick=tick.step_index,
+            nominal_dt_seconds=tick.sim_time_seconds - self._sim_time,
+            mode=AuthorityStepMode.RENDER_FRAME,
+            world_state=world_state_before,
+            observation=observation_before,
+        )
+        self._set_clock(tick)
+        world_state, observation = self._commit_snapshots(render_frame=True)
+        self._after_commit_participants(
+            AuthorityTickCommit(
+                start=tick_start,
+                runtime=self.snapshot,
+                world_state=world_state,
+                observation=observation,
+            )
+        )
+        return self.snapshot
+
+    def _commit_snapshots(
+        self,
+        *,
+        render_frame: bool = False,
+    ) -> tuple[WorldStateSnapshot, ObservationSnapshot]:
         """Commit WorldState then Observation with one captured tick envelope."""
 
         captured_ns = time.monotonic_ns()
@@ -1719,7 +1824,7 @@ class RuntimeKernel:
             captured_monotonic_ns=captured_ns,
         )
         snapshots = world_snapshot, collected.snapshot
-        self._committed_ticks.publish(committed, snapshots)
+        self._committed_ticks.publish(committed, snapshots, allow_tick_gap=render_frame)
         self._record_event(
             RuntimeEventKind.OBSERVATION_COMMITTED,
             {"sequence": collected.snapshot.sequence, "field_count": len(collected.snapshot.values)},

@@ -23,6 +23,7 @@ class RecordingSource(StrEnum):
     OBSERVATION = "observation"
     MEDIA = "media"
     FLUID_AUDIT = "fluid.audit"
+    RENDER_STATE = "render.state.capture"
 
 
 _ALL_RECORDING_SOURCES = frozenset(RecordingSource)
@@ -194,9 +195,17 @@ class _CommittedTickSource:
                 return None
             return self._latest, self._latest_snapshots
 
-    def publish(self, envelope: CommittedTickEnvelope, snapshots: tuple[object, object]) -> None:
+    def publish(
+        self,
+        envelope: CommittedTickEnvelope,
+        snapshots: tuple[object, object],
+        *,
+        allow_tick_gap: bool = False,
+    ) -> None:
         if type(envelope) is not CommittedTickEnvelope:
             raise TypeError("committed tick source accepts exact CommittedTickEnvelope values")
+        if type(allow_tick_gap) is not bool:
+            raise TypeError("allow_tick_gap must be boolean")
         with self._lock:
             previous = self._latest
             if envelope.run_id != self._run_id:
@@ -209,7 +218,12 @@ class _CommittedTickSource:
             elif envelope.captured_monotonic_ns < previous.captured_monotonic_ns:
                 raise RuntimeInvariantError("committed capture timestamp must not decrease")
             elif envelope.generation == previous.generation:
-                if envelope.sim_tick != previous.sim_tick + 1 or envelope.sim_time_s <= previous.sim_time_s:
+                valid_tick = (
+                    envelope.sim_tick > previous.sim_tick
+                    if allow_tick_gap
+                    else envelope.sim_tick == previous.sim_tick + 1
+                )
+                if not valid_tick or envelope.sim_time_s <= previous.sim_time_s:
                     raise RuntimeInvariantError("committed ticks must advance exactly once within a generation")
             elif envelope.generation == previous.generation + 1:
                 if envelope.sim_tick != 0 or envelope.sim_time_s != 0.0:

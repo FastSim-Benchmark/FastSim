@@ -53,9 +53,9 @@ backend provider.
 
 | Package | Current compatible version | Python | Notes |
 | --- | ---: | ---: | --- |
-| `fastsim` | `0.1.0a21` | 3.11, 3.12 | Pins `unirobosim==0.10.0`; kinematics remains optional |
+| `fastsim` | `0.1.0a21` | 3.11, 3.12 | Pins `unirobosim==0.10.1`; kinematics remains optional |
 | `unirobosim` | `0.10.0` | 3.11, 3.12 | Portable core; no simulator is bundled |
-| `unirobosim-isaaclab` | `0.10.6` | 3.12 | Requires a compatible Isaac Lab 3.0 / Isaac Sim 6.0 installation |
+| `unirobosim-isaaclab` | `0.10.7` | 3.12 | Requires a compatible Isaac Lab 3.0 / Isaac Sim 6.0 installation |
 | `unirobosim-mujoco` | `0.9.3` | 3.12 | Provider currently pins MuJoCo 3.11.0 |
 | `unirobosim-pybullet` | `0.9.3` | 3.11 | Provider currently pins PyBullet 3.2.7 |
 | `fastsim-kinematics-solver-spi` | `0.1.0` | 3.11, 3.12 | Optional provider contract |

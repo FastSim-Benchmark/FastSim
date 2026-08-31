@@ -1595,6 +1595,8 @@ def test_known_grantable_service_keys_are_the_exact_r2_set() -> None:
         "media",
         "observations",
         "planning.capture",
+        "render.state.apply",
+        "render.state.capture",
         "run.info",
         "run.lifecycle",
         "run.manifest",

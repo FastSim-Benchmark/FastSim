@@ -72,6 +72,7 @@ from .fluid_declarations import (
 )
 from .ingress import _detach_config_source, _resolve_config_path
 from .plugin_contract import (
+    PLUGIN_PUBLIC_SERVICE_KEYS,
     PLUGIN_RECORDING_SOURCE_SERVICE_KEYS,
     apply_plugin_access_limit,
     compile_plugin_access,
@@ -83,6 +84,7 @@ from .plugin_contract import (
     compile_plugin_semantics,
     compile_plugin_session,
     materialize_plugin_requirements,
+    materialize_plugin_service_dependencies,
     validate_plugin_control_groups,
 )
 from .registry import ComponentRegistry, ManifestSelection, validate_component_semantics
@@ -2055,9 +2057,15 @@ class ConfigCompiler:
                 path=path,
                 diagnostics=diagnostics,
             )
+            materialized_service_dependencies = materialize_plugin_service_dependencies(
+                semantics["service_dependencies"],
+                config,
+                path=f"{path}.use.semantics.plugin.services",
+                diagnostics=diagnostics,
+            )
             selected_requirements = materialize_plugin_requirements(
                 binding_policy=semantics["binding_policy"],
-                service_dependencies=semantics["service_dependencies"],
+                service_dependencies=materialized_service_dependencies,
                 backend_capabilities=self._backend_capabilities.get(backend, frozenset()),
                 scenario_inputs=semantics["scenario_inputs"],
                 control_discovery=semantics["control"],
@@ -2107,7 +2115,7 @@ class ConfigCompiler:
                     set(requirements["recording_sources"]) & set(requirements["services"])
                 )
             missing_required_after_policy = sorted(
-                set(semantics["service_dependencies"]["required"]) - set(requirements["services"])
+                set(materialized_service_dependencies["required"]) - set(requirements["services"])
             )
             for service in missing_required_after_policy:
                 if any(
@@ -2173,7 +2181,7 @@ class ConfigCompiler:
                     if "media" in access["services"] and item.get("source_channel") in access["observe"]
                 ]
             for service in sorted(
-                (set(semantics["service_dependencies"]["required"]) & set(requirements["services"]))
+                (set(materialized_service_dependencies["required"]) & set(requirements["services"]))
                 - set(access["services"])
             ):
                 diagnostics.append(
@@ -6272,6 +6280,7 @@ def _normalized_locked_plugin_scenario_inputs(component: Any) -> dict[str, str] 
 
 def _normalized_locked_plugin_recording_sources(
     component: Any,
+    config: Any,
 ) -> tuple[bool, list[str]] | None:
     semantics = component.get("semantics") if isinstance(component, dict) else None
     plugin_semantics = semantics.get("plugin") if isinstance(semantics, dict) else None
@@ -6280,25 +6289,81 @@ def _normalized_locked_plugin_recording_sources(
     if "recording_sources" not in plugin_semantics:
         return False, []
     raw = plugin_semantics.get("recording_sources")
-    if (
-        not isinstance(raw, list)
-        or any(type(source) is not str for source in raw)
-        or not raw
-        or len(raw) != len(set(raw))
-        or not set(raw) <= PLUGIN_RECORDING_SOURCE_SERVICE_KEYS
-        or plugin_semantics.get("role") != "data_consumer"
-    ):
+    normalized_sources = _normalized_locked_conditioned_services(
+        raw,
+        config,
+        allowed=PLUGIN_RECORDING_SOURCE_SERVICE_KEYS,
+    )
+    if normalized_sources is None or not normalized_sources[0] or plugin_semantics.get("role") != "data_consumer":
         return None
     services = plugin_semantics.get("services")
     if not isinstance(services, dict):
         return None
     required = services.get("required")
     optional = services.get("optional")
-    if not isinstance(required, list) or not isinstance(optional, list):
+    normalized_required = _normalized_locked_conditioned_services(
+        required,
+        config,
+        allowed=PLUGIN_PUBLIC_SERVICE_KEYS,
+    )
+    normalized_optional = _normalized_locked_conditioned_services(
+        optional,
+        config,
+        allowed=PLUGIN_PUBLIC_SERVICE_KEYS,
+    )
+    if normalized_required is None or normalized_optional is None:
         return None
-    if not set(raw) <= set(required) | set(optional):
+    declared_source_keys, selected_sources = normalized_sources
+    declared_service_keys = normalized_required[0] | normalized_optional[0]
+    if not declared_source_keys <= declared_service_keys:
         return None
-    return True, sorted(raw)
+    return True, sorted(selected_sources)
+
+
+def _normalized_locked_conditioned_services(
+    declarations: Any,
+    config: Any,
+    *,
+    allowed: frozenset[str],
+    conditioned: bool = True,
+) -> tuple[set[str], list[str]] | None:
+    if not isinstance(declarations, list) or not isinstance(config, dict):
+        return None
+    declared: set[str] = set()
+    selected: list[str] = []
+    for declaration in declarations:
+        if type(declaration) is str:
+            service = declaration
+            enabled = True
+        elif conditioned and isinstance(declaration, dict) and set(declaration) == {"service", "when"}:
+            service = declaration.get("service")
+            when = declaration.get("when")
+            if (
+                type(service) is not str
+                or not isinstance(when, dict)
+                or set(when) != {"path", "equals"}
+                or type(when.get("path")) is not str
+                or not 0 < len(when["path"]) <= 512
+                or len(when["path"].split(".")) > 32
+                or any(_IDENTIFIER_RE.fullmatch(part) is None for part in when["path"].split("."))
+                or type(when.get("equals")) not in {bool, int, float, str}
+                or (type(when.get("equals")) is float and not math.isfinite(when["equals"]))
+            ):
+                return None
+            value: Any = config
+            for segment in when["path"].split("."):
+                if not isinstance(value, dict) or segment not in value:
+                    return None
+                value = value[segment]
+            enabled = type(value) is type(when.get("equals")) and value == when.get("equals")
+        else:
+            return None
+        if service not in allowed or service in declared:
+            return None
+        declared.add(service)
+        if enabled:
+            selected.append(service)
+    return declared, selected
 
 
 def _select_locked_config_values(config: dict[str, Any], selector: str) -> dict[tuple[str, ...], tuple[Any, str]]:
@@ -7578,7 +7643,7 @@ def _validate_locked_plugin_recording_sources(
     path: str,
     problems: list[str],
 ) -> None:
-    declaration = _normalized_locked_plugin_recording_sources(component)
+    declaration = _normalized_locked_plugin_recording_sources(component, plugin.get("config"))
     if declaration is None:
         problems.append(f"{path}.requirements.recording_sources cannot be derived from locked Plugin semantics")
         return

@@ -898,6 +898,23 @@ def test_preflight_is_native_free_and_lifecycle_order_is_exact() -> None:
     asyncio.run(scenario())
 
 
+def test_render_apply_runtime_starts_before_replay_plugin() -> None:
+    async def scenario() -> None:
+        trace: list[str] = []
+        plan = _plan({"replay": "control_producer"})
+        root, bundle, _, _ = await _compose(plan, trace)
+        bundle.render_state_apply = object()
+
+        await root.prepare()
+        trace.clear()
+        await root.start()
+
+        assert trace == ["runtime.start", "start:replay"]
+        await root.close()
+
+    asyncio.run(scenario())
+
+
 def test_ordered_capture_context_exists_before_bundle_and_identity_is_retained() -> None:
     async def scenario() -> None:
         trace: list[str] = []
@@ -2156,9 +2173,10 @@ def test_completion_request_runs_boundary_cut_finalizer_and_outcome_vertical(
             "last_control_audit_sequence",
             "last_plugin_event_sequence",
             "last_observation_sequence",
-            "last_media_sequence",
-            "last_fluid_audit_sequence",
-        }
+                "last_media_sequence",
+                "last_fluid_audit_sequence",
+                "last_render_state_sequence",
+            }
         assert cut_event.details["last_observation_sequence"] == 0
         assert cut_event.details["last_media_sequence"] == 0
         assert cut_event.details["last_fluid_audit_sequence"] == 0
@@ -2211,9 +2229,10 @@ def test_terminal_semantic_cut_fences_the_last_fluid_audit_sequence() -> None:
             "last_control_audit_sequence": 0,
             "last_plugin_event_sequence": 0,
             "last_observation_sequence": 0,
-            "last_media_sequence": 0,
-            "last_fluid_audit_sequence": 3,
-        }
+                "last_media_sequence": 0,
+                "last_fluid_audit_sequence": 3,
+                "last_render_state_sequence": 0,
+            }
     ]
 
 

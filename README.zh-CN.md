@@ -46,9 +46,9 @@ Python 版本。
 
 | 包 | 当前兼容版本 | Python | 说明 |
 | --- | ---: | ---: | --- |
-| `fastsim` | `0.1.0a21` | 3.11、3.12 | 固定依赖 `unirobosim==0.10.0`；运动学为可选功能 |
+| `fastsim` | `0.1.0a21` | 3.11、3.12 | 固定依赖 `unirobosim==0.10.1`；运动学为可选功能 |
 | `unirobosim` | `0.10.0` | 3.11、3.12 | 可移植核心，不内置任何仿真器 |
-| `unirobosim-isaaclab` | `0.10.6` | 3.12 | 需要兼容的 Isaac Lab 3.0 / Isaac Sim 6.0 环境 |
+| `unirobosim-isaaclab` | `0.10.7` | 3.12 | 需要兼容的 Isaac Lab 3.0 / Isaac Sim 6.0 环境 |
 | `unirobosim-mujoco` | `0.9.3` | 3.12 | Provider 当前固定 MuJoCo 3.11.0 |
 | `unirobosim-pybullet` | `0.9.3` | 3.11 | Provider 当前固定 PyBullet 3.2.7 |
 | `fastsim-kinematics-solver-spi` | `0.1.0` | 3.11、3.12 | 可选 Provider 契约 |

@@ -24,6 +24,7 @@ _PARTICIPANT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]*$")
 
 class AuthorityStepMode(StrEnum):
     AUTOMATIC = "automatic"
+    RENDER_FRAME = "render_frame"
     SINGLE_STEP = "single_step"
 
 
@@ -116,7 +117,12 @@ class AuthorityTickStart:
     observation: ObservationSnapshot
 
     def __post_init__(self) -> None:
-        if self.next_tick != self.runtime.tick + 1:
+        if not isinstance(self.mode, AuthorityStepMode):
+            raise RuntimeInvariantError("authority tick mode is invalid")
+        if self.mode is AuthorityStepMode.RENDER_FRAME:
+            if self.next_tick <= self.runtime.tick:
+                raise RuntimeInvariantError("render-frame tick must advance strictly")
+        elif self.next_tick != self.runtime.tick + 1:
             raise RuntimeInvariantError("authority tick start must target exactly the next physics tick")
         if (
             not isinstance(self.nominal_dt_seconds, (int, float))
@@ -126,11 +132,11 @@ class AuthorityTickStart:
         ):
             raise RuntimeInvariantError("authority tick start dt must be finite and positive")
         object.__setattr__(self, "nominal_dt_seconds", float(self.nominal_dt_seconds))
-        if not isinstance(self.mode, AuthorityStepMode):
-            raise RuntimeInvariantError("authority tick mode is invalid")
-        expected_state = (
-            RuntimeState.RUNNING if self.mode is AuthorityStepMode.AUTOMATIC else RuntimeState.SINGLE_STEPPING
-        )
+        expected_state = {
+            AuthorityStepMode.AUTOMATIC: RuntimeState.RUNNING,
+            AuthorityStepMode.RENDER_FRAME: RuntimeState.PAUSED,
+            AuthorityStepMode.SINGLE_STEP: RuntimeState.SINGLE_STEPPING,
+        }[self.mode]
         if self.runtime.state is not expected_state:
             raise RuntimeInvariantError(
                 f"authority tick mode {self.mode.value!r} requires runtime state {expected_state.value!r}"

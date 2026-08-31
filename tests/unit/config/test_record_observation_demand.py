@@ -68,6 +68,7 @@ def _register_record(component_world) -> None:
             "streams": {
                 "cameras": {},
                 "observations": {"include": {}, "mode": "none"},
+                "render_state": {"enabled": False},
             }
         },
         semantics={
@@ -99,13 +100,23 @@ def _register_record(component_world) -> None:
                     "observations",
                     "event.subscribe",
                     "control.audit",
+                    {
+                        "service": "render.state.capture",
+                        "when": {"equals": True, "path": "streams.render_state.enabled"},
+                    },
                 ],
                 "role": "data_consumer",
                 "services": {
-                    "optional": ["observations"],
+                    "optional": [
+                        "observations",
+                    ],
                     "required": [
                         "control.audit",
                         "event.subscribe",
+                        {
+                            "service": "render.state.capture",
+                            "when": {"equals": True, "path": "streams.render_state.enabled"},
+                        },
                         "run.lifecycle",
                         "run.manifest",
                         "run.output",
@@ -205,6 +216,24 @@ def test_empty_compiled_demand_removes_optional_observation_capture_source(compo
         "event.subscribe",
         "run.lifecycle",
     ]
+
+
+def test_conditioned_render_state_capture_materializes_only_when_enabled(component_world) -> None:
+    _register_camera(component_world)
+    _register_record(component_world)
+
+    enabled = component_world.compiler().compile_mapping(
+        _run(
+            {
+                "config": {"streams": {"render_state": {"enabled": True}}},
+                "use": "plugin://fastsim/record",
+            }
+        )
+    )
+
+    record = thaw(enabled.execution_plan.plugins)["record"]
+    assert "render.state.capture" in record["requirements"]["services"]
+    assert "render.state.capture" in record["requirements"]["recording_sources"]
 
 
 def test_disabled_record_and_legacy_plugin_do_not_create_compiled_demand(component_world) -> None:
