@@ -50,9 +50,14 @@ Example:
 
 ```bash
 python acceptance.py --output-dir ./output/visualizer-acceptance
+python acceptance.py --launch-profile headless --output-dir ./output/visualizer-headless
 python orbit_acceptance.py --output-dir ./output/visualizer-orbit
 python interactive_debug_acceptance.py --output-dir ./output/interactive-debug
 ```
 
 The formal 39-item report, manual-inspection record, still images, and videos are
 stored by the JDY integration work item rather than committed to the source package.
+
+`headless` opens no desktop window but keeps RTX scene-camera rendering, so native
+overlays appear in the saved PNG and MP4 evidence. `headless-physics` intentionally
+has no renderer and is not a screenshot mode.

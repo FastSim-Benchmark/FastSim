@@ -85,6 +85,7 @@ class _VisualizationRoot:
         "__generation",
         "__lock",
         "__metrics",
+        "__native_overlay_available",
         "__run_id",
         "__runtime_snapshot",
         "__sequence",
@@ -92,10 +93,13 @@ class _VisualizationRoot:
         "service",
     )
 
-    def __init__(self, run_id: str) -> None:
+    def __init__(self, run_id: str, *, native_overlay_available: bool) -> None:
         if type(run_id) is not str or not run_id:
             raise TypeError("visualization root requires a non-empty run_id")
+        if type(native_overlay_available) is not bool:
+            raise TypeError("native_overlay_available must be boolean")
         self.__run_id = run_id
+        self.__native_overlay_available = native_overlay_available
         self.__submit: Any = None
         self.__runtime_snapshot: Any = None
         self.__closed = False
@@ -140,6 +144,7 @@ class _VisualizationRoot:
     ) -> VisualizationPublishResult:
         submit, snapshot_port = self._ports()
         before = self._snapshot(snapshot_port)
+        self._require_native_overlay(before)
         if expected_generation is not None and expected_generation != before.generation:
             self._raise(
                 VisualizationErrorCode.STALE_GENERATION,
@@ -175,6 +180,7 @@ class _VisualizationRoot:
     ) -> VisualizationClearResult:
         submit, snapshot_port = self._ports()
         before = self._snapshot(snapshot_port)
+        self._require_native_overlay(before)
         if expected_generation is not None and expected_generation != before.generation:
             self._raise(
                 VisualizationErrorCode.STALE_GENERATION,
@@ -321,6 +327,16 @@ class _VisualizationRoot:
         except BaseException as error:
             _scrub(error)
             self._raise(VisualizationErrorCode.UNAVAILABLE, "visualization operation failed")
+
+    def _require_native_overlay(self, snapshot: RuntimeSnapshot) -> None:
+        if self.__native_overlay_available:
+            return
+        self._raise(
+            VisualizationErrorCode.UNAVAILABLE,
+            "native debug drawing requires runtime.launch_profile=headless or visible; "
+            "headless-physics has no renderer",
+            snapshot,
+        )
 
     def _ports(self) -> tuple[Any, Any]:
         with self.__lock:

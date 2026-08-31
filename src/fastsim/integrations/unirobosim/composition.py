@@ -470,7 +470,10 @@ def _compose_unirobosim_runtime(
         run_id=run_id,
         mark_scene_mutated=(None if planning_raw is None else cast(Any, planning_raw)._mark_scene_mutated),
     )
-    visualization_root = _VisualizationRoot(run_id)
+    visualization_root = _VisualizationRoot(
+        run_id,
+        native_overlay_available=projection.launch_profile != "headless-physics",
+    )
     recording_observation_demand = (
         _recording_observation_demand(plan)
         if recording_capture is not None and recording_capture.is_selected(RecordingSource.OBSERVATION)

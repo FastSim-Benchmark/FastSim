@@ -2,6 +2,14 @@
 
 [English](CHANGELOG.md) | 简体中文
 
+## 0.1.0a22
+
+- 将 Isaac Lab Alias 对齐到 UniRoboSim Isaac Lab 0.10.8。可渲染的 `headless`
+  Run 支持把原生调试图元写入离屏场景相机画面；纯物理档位会在触碰 Isaac
+  debug-draw 插件前明确报告不支持边界。
+- 为官方 Visualizer 验收程序增加显式启动档位选择，使同一套场景相机证据可同时验证
+  可见模式和无窗口模式。
+
 ## 0.1.0a21
 
 - 新增按需启用的 `fastsim.fluid.audit@1` 服务与紧凑的不可变发射 Batch 契约。Core

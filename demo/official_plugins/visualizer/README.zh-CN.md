@@ -45,8 +45,12 @@ Link、Joint 检查，两路场景相机，图层控制，关节命令/状态曲
 
 ```bash
 python acceptance.py --output-dir ./output/visualizer-acceptance
+python acceptance.py --launch-profile headless --output-dir ./output/visualizer-headless
 python orbit_acceptance.py --output-dir ./output/visualizer-orbit
 python interactive_debug_acceptance.py --output-dir ./output/interactive-debug
 ```
 
 正式的 39 项报告、人工检查记录、图片和视频由 JDY 集成工作项统一保存，不提交进源码包。
+
+`headless` 不创建桌面窗口，但保留 RTX 场景相机渲染，因此保存的 PNG 与 MP4 中会包含
+原生调试图元。`headless-physics` 明确没有渲染器，不是截图档位。

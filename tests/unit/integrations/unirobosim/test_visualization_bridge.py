@@ -71,6 +71,23 @@ def test_runtime_authority_publishes_upserts_and_clears(plan_factory) -> None:
         bundle.close(timeout=2)
 
 
+def test_physics_only_visualization_fails_locally_without_poisoning_runtime(plan_factory) -> None:
+    provider = _PlanningProvider()
+    plan = _object_plan(lambda: plan_factory(launch_profile="headless-physics"))
+    bundle = _bundle(plan, provider, run_id="visualization-physics-only")
+    try:
+        bundle.runtime.prepare(timeout=2)
+        with pytest.raises(VisualizationError, match="headless-physics has no renderer") as caught:
+            bundle.visualization.publish(
+                (points("goal", ((0.0, 0.0, 0.0),)),),
+                deadline_s=2,
+            )
+        assert caught.value.code is VisualizationErrorCode.UNAVAILABLE
+        assert bundle.runtime.snapshot.state.value == "ready"
+    finally:
+        bundle.close(timeout=2)
+
+
 def test_non_world_frame_is_resolved_before_native_publish(plan_factory) -> None:
     provider = _PlanningProvider()
     bundle = _bundle(

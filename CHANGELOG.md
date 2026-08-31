@@ -2,6 +2,15 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a22
+
+- Align the Isaac Lab alias with UniRoboSim Isaac Lab 0.10.8. Render-capable
+  `headless` runs support native debug overlays in offscreen scene-camera images;
+  physics-only runs report the unsupported boundary before touching Isaac's
+  debug-draw plugin.
+- Extend the official Visualizer acceptance program with an explicit launch-profile
+  selector so the same scene-camera evidence can verify visible and headless modes.
+
 ## 0.1.0a21
 
 - Add the pay-for-play `fastsim.fluid.audit@1` service and compact immutable

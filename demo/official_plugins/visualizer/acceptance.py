@@ -160,14 +160,19 @@ class SceneCameraRecorder:
             raise RuntimeError(f"ffmpeg exited with code {code}")
 
 
-async def main(output_dir: Path) -> None:
+async def main(output_dir: Path, launch_profile: str) -> None:
     video = output_dir / "VA-01-to-05-native-visualization.mp4"
     recorder = SceneCameraRecorder(video)
     stop = asyncio.Event()
     segments: list[Segment] = []
     started = time.monotonic()
 
-    async with fastsim.app(RUN_FILE, planning_reads=True, timeout=120.0) as simulation:
+    async with fastsim.app(
+        RUN_FILE,
+        planning_reads=True,
+        launch_profile=launch_profile,
+        timeout=120.0,
+    ) as simulation:
         await simulation.start(timeout=120.0)
         run_info = await simulation.run_info()
         camera_task = asyncio.create_task(recorder.record(simulation, stop))
@@ -467,6 +472,7 @@ async def main(output_dir: Path) -> None:
     metadata = {
         "schema": "fastsim-visualization-acceptance/1",
         "backend": run_info.backend,
+        "launch_profile": launch_profile,
         "run_name": run_info.name,
         "plan_digest": run_info.plan_digest,
         "camera": {
@@ -596,8 +602,10 @@ def _primitive_legend() -> tuple[object, ...]:
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output-dir", type=Path, default=Path("output/acceptance"))
+    parser.add_argument("--launch-profile", choices=("visible", "headless"), default="visible")
     return parser.parse_args()
 
 
 if __name__ == "__main__":
-    asyncio.run(main(_parse_args().output_dir.resolve()))
+    arguments = _parse_args()
+    asyncio.run(main(arguments.output_dir.resolve(), arguments.launch_profile))
