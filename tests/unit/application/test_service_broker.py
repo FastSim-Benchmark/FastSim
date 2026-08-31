@@ -84,6 +84,9 @@ from fastsim.plugins import (
 from fastsim.runtime import (
     BackendTick,
     EntityId,
+    FluidAuditHub,
+    FluidAuditService,
+    FluidReplayService,
     ObservationChannelEnvelope,
     ObservationChannelGenerationBarrier,
     ObservationDescriptor,
@@ -724,6 +727,55 @@ def test_artifact_read_is_explicit_exact_isolated_verified_and_revocable(tmp_pat
         assert (await second_reader.resolve("policy")).local_path == str(second_path)
 
     asyncio.run(exercise())
+
+
+def test_fluid_record_replay_services_have_exact_roles_and_are_revocable() -> None:
+    plan = _plan(
+        {
+            "record": _plugin(
+                "plugin://example/fluid-data",
+                role="data_consumer",
+                services=["fluid.audit"],
+            ),
+            "replay": _plugin(
+                "plugin://example/fluid-control",
+                role="control_producer",
+                services=["fluid.replay"],
+            ),
+            "wrong-record": _plugin(
+                "plugin://example/wrong-fluid-record",
+                role="control_producer",
+                services=["fluid.audit"],
+            ),
+            "wrong-replay": _plugin(
+                "plugin://example/wrong-fluid-replay",
+                role="data_consumer",
+                services=["fluid.replay"],
+            ),
+        }
+    )
+    hub = FluidAuditHub("run-1")
+    audit = FluidAuditService(hub.subscribe, lambda: hub.subscriber_count, lambda: hub.last_sequence)
+    loaded: list[tuple] = []
+    replay = FluidReplayService(loaded.append, lambda: bool(loaded))
+    broker, _, _ = _broker(plan, fluid_audit=audit, fluid_replay=replay)
+
+    record_services = broker.grant(PluginBinding.from_plan(plan, "record"))
+    replay_services = broker.grant(PluginBinding.from_plan(plan, "replay"))
+    subscription = record_services.require("fluid.audit").subscribe(capacity=1)
+    assert hub.subscriber_count == 1
+    replay_services.require("fluid.replay").load(())
+    assert loaded == [()]
+    with pytest.raises(PluginServiceAccessError, match=r"cannot receive: fluid.audit"):
+        broker.grant(PluginBinding.from_plan(plan, "wrong-record"))
+    with pytest.raises(PluginServiceAccessError, match=r"cannot receive: fluid.replay"):
+        broker.grant(PluginBinding.from_plan(plan, "wrong-replay"))
+
+    asyncio.run(broker.revoke("record"))
+    assert subscription.closed
+    asyncio.run(broker.revoke("replay"))
+    with pytest.raises(PluginServiceRevokedError):
+        replay_services.require("fluid.replay").load(())
 
 
 @pytest.mark.parametrize(

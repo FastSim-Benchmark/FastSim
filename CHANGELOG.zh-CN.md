@@ -2,6 +2,18 @@
 
 [English](CHANGELOG.md) | 简体中文
 
+## 0.1.0a21
+
+- 新增按需启用的 `fastsim.fluid.audit@1` 服务与紧凑的不可变发射 Batch 契约。Core
+  仅在后端接受非空原生 Batch 后发布，复用 Record 的有序序号分配器，并在不复制活动
+  粒子状态的前提下提供精确的终态流体序号 Fence。
+- 新增仅启动期可用的 `fastsim.fluid.replay@1` 服务，用于加载经过完整校验的不可变
+  Schedule。Replay 会关闭配置中的实时发射器，重建原始 Batch 的索引、位置与速度，
+  并在记录 Tick 的 Physics 之前注入；空 Schedule 合法且幂等。
+- `fluid.audit` 仅授予 `data_consumer` 插件，`fluid.replay` 仅授予
+  `control_producer` 插件。Record 0.3.8 与 Replay 0.2.15 使用这两个新增 Core 服务；
+  回放仍明确限制为单 Generation。
+
 ## 0.1.0a20
 
 - 当所选后端锁定的能力声明位姿、拖拽或挂接命令时，物化公开的 `scene.command`

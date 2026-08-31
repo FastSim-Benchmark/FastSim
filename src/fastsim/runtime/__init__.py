@@ -66,6 +66,20 @@ from .fluid_emitter import (
     FluidTrigger,
     FluidTriggerMode,
 )
+from .fluid_recording import (
+    FLUID_AUDIT_SCHEMA_VERSION,
+    FLUID_AUDIT_SERVICE_ID,
+    FLUID_AUDIT_SERVICE_KEY,
+    FLUID_EMISSION_BATCH_SCHEMA_VERSION,
+    FLUID_REPLAY_SERVICE_ID,
+    FLUID_REPLAY_SERVICE_KEY,
+    FluidAuditEnvelope,
+    FluidAuditHub,
+    FluidAuditService,
+    FluidAuditSubscription,
+    FluidEmissionBatch,
+    FluidReplayService,
+)
 from .kernel import RuntimeEventSubscription, RuntimeKernel
 from .media import (
     MEDIA_FRAME_SCHEMA,
@@ -168,8 +182,14 @@ from .world_state import (
 
 __all__ = [
     "COMMITTED_TICK_SCHEMA",
+    "FLUID_AUDIT_SCHEMA_VERSION",
+    "FLUID_AUDIT_SERVICE_ID",
+    "FLUID_AUDIT_SERVICE_KEY",
+    "FLUID_EMISSION_BATCH_SCHEMA_VERSION",
     "FLUID_EMITTER_SERVICE_ID",
     "FLUID_EMITTER_SERVICE_KEY",
+    "FLUID_REPLAY_SERVICE_ID",
+    "FLUID_REPLAY_SERVICE_KEY",
     "MEDIA_FRAME_SCHEMA",
     "MEDIA_SERVICE_ID",
     "MEDIA_SERVICE_KEY",
@@ -217,10 +237,16 @@ __all__ = [
     "EncodedMediaPayload",
     "EntityId",
     "FluidAttachment",
+    "FluidAuditEnvelope",
+    "FluidAuditHub",
+    "FluidAuditService",
+    "FluidAuditSubscription",
+    "FluidEmissionBatch",
     "FluidEmitterRequest",
     "FluidEmitterService",
     "FluidEmitterState",
     "FluidEmitterStatus",
+    "FluidReplayService",
     "FluidReservoirSpec",
     "FluidReservoirStatus",
     "FluidTrigger",

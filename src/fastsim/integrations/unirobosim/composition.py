@@ -34,6 +34,7 @@ from fastsim.runtime import (
     AuthorityPrepareContext,
     AuthorityTickCommit,
     AuthorityTickStart,
+    FluidAuditHub,
     MediaHub,
     RecordingCaptureContext,
     RecordingSource,
@@ -112,7 +113,9 @@ class UniRoboSimRuntimeBundle:
         "__simulation_root",
         "__visualization_root",
         "control",
+        "fluid_audit",
         "fluid_emitters",
+        "fluid_replay",
         "media",
         "runtime",
         "scene_command",
@@ -152,6 +155,8 @@ class UniRoboSimRuntimeBundle:
         self.scene_command = scene_command_root.service
         self.visualization = visualization_root.service
         self.fluid_emitters = fluid_emitter_root.service if projection.fluids else None
+        self.fluid_audit = fluid_emitter_root.audit_service if projection.fluids else None
+        self.fluid_replay = fluid_emitter_root.replay_service if projection.fluids else None
         self.media = media
         self.__projection_evidence = _portable_projection_evidence(projection)
         self.__close_lock = threading.Lock()
@@ -167,6 +172,18 @@ class UniRoboSimRuntimeBundle:
         """Return the exact optional capture identity supplied by composition."""
 
         return self.__recording_capture
+
+    @property
+    def fluid_audit_sequence(self) -> int:
+        """Return the last accepted compact emission source sequence."""
+
+        service = self.fluid_audit
+        return 0 if service is None else service.last_sequence
+
+    @property
+    def fluid_audit_subscriber_count(self) -> int:
+        service = self.fluid_audit
+        return 0 if service is None else service.subscriber_count
 
     @property
     def diagnostics(self) -> Mapping[str, object]:
@@ -337,12 +354,26 @@ def _compose_unirobosim_runtime(
     )
     driver = ControlAuthorityDriver(executor, adapter)
     configured_reservoirs, configured_emitters = _configured_fluid_declarations(plan)
+    fluid_audit_hub = (
+        FluidAuditHub(
+            run_id,
+            record_sequence_allocator=(
+                None
+                if recording_capture is None
+                else recording_capture.allocator_for(RecordingSource.FLUID_AUDIT)
+            ),
+        )
+        if projection.fluids and _plan_requests_service(plan, "fluid.audit")
+        else None
+    )
     fluid_emitter_root = _FluidEmitterRoot(
         projection,
         adapter,
         run_id,
         configured_reservoirs=configured_reservoirs,
         configured_emitters=configured_emitters,
+        audit_hub=fluid_audit_hub,
+        replay_enabled=bool(projection.fluids) and _plan_requests_service(plan, "fluid.replay"),
     )
     planning_raw: object | None = None
     participants = [driver.participant_spec()]
@@ -436,6 +467,10 @@ def _recording_observation_demand(plan: ExecutionPlan) -> tuple[str, ...]:
 
 
 def _plan_requests_control_audit(plan: ExecutionPlan) -> bool:
+    return _plan_requests_service(plan, "control.audit")
+
+
+def _plan_requests_service(plan: ExecutionPlan, service_key: str) -> bool:
     for instance, record in plan.plugins.items():
         if not isinstance(record, Mapping):
             raise ValueError(f"compiled plugin {instance!r} is not a mapping")
@@ -445,7 +480,7 @@ def _plan_requests_control_audit(plan: ExecutionPlan) -> bool:
         services = access.get("services")
         if not isinstance(services, tuple) or any(type(item) is not str for item in services):
             raise ValueError(f"compiled plugin {instance!r} has malformed service access")
-        if "control.audit" in services:
+        if service_key in services:
             return True
     return False
 

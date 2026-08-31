@@ -109,6 +109,8 @@ PLUGIN_PUBLIC_SERVICE_KEYS = frozenset(
         "control.targets",
         "event.publish",
         "fluid.emitters",
+        "fluid.audit",
+        "fluid.replay",
         "frame.query",
         "observations",
         "media",
@@ -3093,7 +3095,7 @@ def materialize_plugin_requirements(
     if isinstance(fluids, Mapping) and any(
         isinstance(entity, Mapping) and entity.get("enabled", True) for entity in fluids.values()
     ):
-        available_services.add("fluid.emitters")
+        available_services.update({"fluid.audit", "fluid.emitters", "fluid.replay"})
     available_services &= set(_PUBLIC_PLUGIN_SERVICES)
 
     required = set(service_dependencies.get("required", ()))

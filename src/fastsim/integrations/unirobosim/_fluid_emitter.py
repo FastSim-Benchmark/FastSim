@@ -6,6 +6,8 @@ import math
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
+from types import MappingProxyType
+from typing import cast
 
 from fastsim.plan import ExecutionPlan, FrozenDict
 from fastsim.runtime import (
@@ -17,10 +19,15 @@ from fastsim.runtime import (
     AuthorityTickCommit,
     AuthorityTickStart,
     FluidAttachment,
+    FluidAuditEnvelope,
+    FluidAuditHub,
+    FluidAuditService,
+    FluidEmissionBatch,
     FluidEmitterRequest,
     FluidEmitterService,
     FluidEmitterState,
     FluidEmitterStatus,
+    FluidReplayService,
     FluidReservoirSpec,
     FluidReservoirStatus,
     FluidTrigger,
@@ -74,6 +81,7 @@ class _OutletState:
 @dataclass(frozen=True, slots=True)
 class _PendingBatch:
     emitter: _Emitter
+    outlet: _OutletState
     indices: tuple[int, ...]
     positions: tuple[tuple[float, float, float], ...]
     velocities: tuple[tuple[float, float, float], ...]
@@ -175,6 +183,8 @@ class _FluidEmitterRoot:
         *,
         configured_reservoirs: tuple[FluidReservoirSpec, ...] = (),
         configured_emitters: tuple[FluidEmitterRequest, ...] = (),
+        audit_hub: FluidAuditHub | None = None,
+        replay_enabled: bool = False,
     ) -> None:
         self._adapter = adapter
         self._run_id = run_id
@@ -186,18 +196,33 @@ class _FluidEmitterRoot:
         self._particle_min_separation_m = {
             fluid.entity_id: fluid.particle_radius_m * 0.63 for fluid in projection.fluids
         }
-        self._gravity_m_s2 = tuple(float(value) for value in projection.world_spec.physics.gravity_m_s2)
+        self._gravity_m_s2 = cast(
+            tuple[float, float, float],
+            tuple(float(value) for value in projection.world_spec.physics.gravity_m_s2),
+        )
         gravity_norm = math.sqrt(sum(value * value for value in self._gravity_m_s2))
-        self._gravity_direction = (
-            (0.0, 0.0, -1.0)
-            if gravity_norm <= 1.0e-12
-            else tuple(value / gravity_norm for value in self._gravity_m_s2)
+        self._gravity_direction = cast(
+            tuple[float, float, float],
+            (
+                (0.0, 0.0, -1.0)
+                if gravity_norm <= 1.0e-12
+                else tuple(value / gravity_norm for value in self._gravity_m_s2)
+            ),
         )
         self._next = {entity_id: 0 for entity_id in self._capacities}
         self._emitters: dict[str, _Emitter] = {}
         self._reservoirs: dict[str, _Reservoir] = {}
         self._configured_reservoirs = configured_reservoirs
         self._configured_emitters = configured_emitters
+        if audit_hub is not None and type(audit_hub) is not FluidAuditHub:
+            raise TypeError("audit_hub must be an exact FluidAuditHub or None")
+        if type(replay_enabled) is not bool:
+            raise TypeError("replay_enabled must be boolean")
+        self._audit_hub = audit_hub
+        self._replay_enabled = replay_enabled
+        self._replay_schedule: tuple[FluidAuditEnvelope, ...] | None = None
+        self._replay_by_tick: MappingProxyType[int, tuple[FluidAuditEnvelope, ...]] | None = None
+        self._replay_generation: int | None = None
         self._snapshot: RuntimeSnapshot | None = None
         self._snapshot_provider: Callable[[], RuntimeSnapshot] | None = None
         self._dt = 0.0
@@ -212,6 +237,20 @@ class _FluidEmitterRoot:
             create_reservoir=self._create_reservoir,
             reservoir_status=self._reservoir_status,
             set_reservoir_volume=self._set_reservoir_volume,
+        )
+        self.audit_service = (
+            None
+            if audit_hub is None
+            else FluidAuditService(
+                audit_hub.subscribe,
+                lambda: audit_hub.subscriber_count,
+                lambda: audit_hub.last_sequence,
+            )
+        )
+        self.replay_service = (
+            FluidReplayService(self._load_replay, lambda: self._replay_schedule is not None)
+            if replay_enabled
+            else None
         )
 
     def bind_snapshot_provider(self, provider: Callable[[], RuntimeSnapshot]) -> None:
@@ -233,6 +272,11 @@ class _FluidEmitterRoot:
 
     def generation_started(self, context: AuthorityGenerationStarted) -> None:
         with self._lock:
+            if self._replay_schedule is not None:
+                if self._replay_generation != context.runtime.generation:
+                    raise RuntimeInvariantError("fluid replay supports one generation and cannot cross reset")
+                self._snapshot = context.runtime
+                return
             self._snapshot = context.runtime
             self._next = {entity_id: 0 for entity_id in self._capacities}
             self._emitters.clear()
@@ -255,6 +299,12 @@ class _FluidEmitterRoot:
     def before_physics(self, context: AuthorityTickStart) -> None:
         with self._lock:
             self._snapshot = context.runtime
+            replay = self._replay_by_tick
+            if replay is not None:
+                due = replay.get(context.next_tick, ())
+                for envelope in due:
+                    self._emit_replay_batch(context, envelope)
+                return
             candidates = tuple(
                 emitter
                 for emitter in self._emitters.values()
@@ -312,7 +362,7 @@ class _FluidEmitterRoot:
                     self._gravity_m_s2,
                     self._particle_min_separation_m[emitter.request.fluid_id],
                 )
-                pending.append(_PendingBatch(emitter, indices, positions, velocities))
+                pending.append(_PendingBatch(emitter, outlet, indices, positions, velocities))
 
         # Backend mutation happens without holding the service lock. Runtime
         # authority serializes this method with reset and tick transitions.
@@ -323,6 +373,7 @@ class _FluidEmitterRoot:
                 batch.positions,
                 batch.velocities,
             )
+            sequence_offset = batch.emitter.emitted_particles
             with self._lock:
                 emitter = batch.emitter
                 count = len(batch.indices)
@@ -343,6 +394,31 @@ class _FluidEmitterRoot:
                     < emitter.particle_volume_ml
                 ):
                     _complete(emitter, "reservoir_empty")
+            audit_hub = self._audit_hub
+            if audit_hub is not None and audit_hub.has_subscribers:
+                request = batch.emitter.request
+                audit_hub.publish(
+                    generation=context.runtime.generation,
+                    sim_tick=context.next_tick,
+                    sim_time_s=context.runtime.sim_time_seconds + context.nominal_dt_seconds,
+                    payload=FluidEmissionBatch(
+                        emitter_id=request.emitter_id or "",
+                        fluid_id=request.fluid_id,
+                        first_particle_index=batch.indices[0],
+                        particle_count=len(batch.indices),
+                        sequence_offset=sequence_offset,
+                        outlet_position_m=batch.outlet.position_m,
+                        outlet_direction=batch.outlet.direction,
+                        inherited_velocity_m_s=batch.outlet.inherited_velocity_m_s,
+                        rate_particles_s=batch.emitter.rate_particles_s,
+                        speed_m_s=request.speed_m_s,
+                        spread_radius_m=request.spread_radius_m,
+                        spray_half_angle_rad=request.spray_half_angle_rad,
+                        seed=request.seed,
+                        gravity_m_s2=self._gravity_m_s2,
+                        minimum_separation_m=self._particle_min_separation_m[request.fluid_id],
+                    ),
+                )
 
     def after_commit(self, context: AuthorityTickCommit) -> None:
         with self._lock:
@@ -365,11 +441,19 @@ class _FluidEmitterRoot:
             self._next.clear()
             self._configured_emitters = ()
             self._configured_reservoirs = ()
+            self._replay_schedule = None
+            self._replay_by_tick = None
+            self._replay_generation = None
             self._snapshot = None
             self._snapshot_provider = None
+            audit_hub = self._audit_hub
+            self._audit_hub = None
+        if audit_hub is not None:
+            audit_hub.close()
 
     def _start(self, request: FluidEmitterRequest) -> FluidEmitterStatus:
         with self._lock:
+            self._require_live_mutations()
             snapshot = self._usable_snapshot()
             return self._start_locked(request, snapshot)
 
@@ -429,6 +513,7 @@ class _FluidEmitterRoot:
 
     def _stop(self, emitter_id: str) -> FluidEmitterStatus:
         with self._lock:
+            self._require_live_mutations()
             emitter = self._required(emitter_id)
             if emitter.state not in {FluidEmitterState.COMPLETED, FluidEmitterState.STOPPED}:
                 emitter.state = FluidEmitterState.STOPPED
@@ -438,6 +523,7 @@ class _FluidEmitterRoot:
 
     def _set_enabled(self, emitter_id: str, enabled: bool) -> FluidEmitterStatus:
         with self._lock:
+            self._require_live_mutations()
             emitter = self._required(emitter_id)
             if emitter.state in {FluidEmitterState.COMPLETED, FluidEmitterState.STOPPED}:
                 raise RuntimeError("a completed or stopped fluid emitter cannot be re-enabled")
@@ -458,6 +544,7 @@ class _FluidEmitterRoot:
 
     def _create_reservoir(self, spec: FluidReservoirSpec) -> FluidReservoirStatus:
         with self._lock:
+            self._require_live_mutations()
             snapshot = self._usable_snapshot()
             if spec.fluid_id not in self._capacities:
                 raise ValueError(f"fluid entity {spec.fluid_id!r} is not present in the scene")
@@ -473,6 +560,7 @@ class _FluidEmitterRoot:
 
     def _set_reservoir_volume(self, reservoir_id: str, volume_ml: float) -> FluidReservoirStatus:
         with self._lock:
+            self._require_live_mutations()
             reservoir = self._required_reservoir(reservoir_id)
             if volume_ml > reservoir.spec.capacity_ml:
                 raise ValueError("reservoir volume cannot exceed capacity_ml")
@@ -516,9 +604,79 @@ class _FluidEmitterRoot:
         snapshot = self._snapshot_provider() if self._snapshot_provider is not None else self._snapshot
         if self._closed or not self._prepared or type(snapshot) is not RuntimeSnapshot:
             raise RuntimeError("fluid emitter service is unavailable")
+        snapshot = cast(RuntimeSnapshot, snapshot)
         if snapshot.state not in {RuntimeState.READY, RuntimeState.RUNNING, RuntimeState.PAUSED}:
             raise RuntimeError(f"fluid emitter service is unavailable while Runtime is {snapshot.state.value}")
         return snapshot
+
+    def _require_live_mutations(self) -> None:
+        if self._replay_schedule is not None:
+            raise RuntimeError("fluid emitter mutations are unavailable after replay is loaded")
+
+    def _load_replay(self, schedule: tuple[FluidAuditEnvelope, ...]) -> None:
+        with self._lock:
+            if not self._replay_enabled:
+                raise RuntimeError("fluid replay service is unavailable")
+            snapshot = self._usable_snapshot()
+            if snapshot.state is not RuntimeState.READY or snapshot.tick != 0:
+                raise RuntimeError("fluid replay schedule must be loaded while Runtime is READY at tick 0")
+            if self._replay_schedule is not None:
+                if schedule == self._replay_schedule:
+                    return
+                raise RuntimeError("fluid replay schedule is immutable once loaded")
+            by_tick = _validated_replay_schedule(schedule, self._capacities)
+            self._emitters.clear()
+            self._replay_schedule = schedule
+            self._replay_by_tick = MappingProxyType(by_tick)
+            self._replay_generation = snapshot.generation
+
+    def _emit_replay_batch(self, context: AuthorityTickStart, envelope: FluidAuditEnvelope) -> None:
+        payload = envelope.payload
+        request = FluidEmitterRequest(
+            emitter_id=payload.emitter_id,
+            fluid_id=payload.fluid_id,
+            position_m=payload.outlet_position_m,
+            direction=payload.outlet_direction,
+            rate_particles_s=payload.rate_particles_s,
+            particle_count=1,
+            speed_m_s=payload.speed_m_s,
+            spread_radius_m=payload.spread_radius_m,
+            spray_half_angle_rad=payload.spray_half_angle_rad,
+            seed=payload.seed,
+        )
+        emitter = _Emitter(
+            request=request,
+            generation=context.runtime.generation,
+            started_tick=0,
+            first_particle=payload.first_particle_index - payload.sequence_offset,
+            reserved_particles=payload.sequence_offset + payload.particle_count,
+            rate_particles_s=payload.rate_particles_s,
+            particle_volume_ml=0.0,
+            completion_reason="replay_batch",
+            emitted_particles=payload.sequence_offset,
+        )
+        outlet = _OutletState(
+            payload.outlet_position_m,
+            payload.outlet_direction,
+            payload.inherited_velocity_m_s,
+        )
+        positions, velocities = _batch_values(
+            emitter,
+            payload.particle_count,
+            outlet,
+            payload.gravity_m_s2,
+            payload.minimum_separation_m,
+        )
+        indices = tuple(range(payload.first_particle_index, payload.first_particle_index + payload.particle_count))
+        self._adapter._emit_particle_fluid(payload.fluid_id, indices, positions, velocities)
+        audit_hub = self._audit_hub
+        if audit_hub is not None and audit_hub.has_subscribers:
+            audit_hub.publish(
+                generation=context.runtime.generation,
+                sim_tick=context.next_tick,
+                sim_time_s=context.runtime.sim_time_seconds + context.nominal_dt_seconds,
+                payload=payload,
+            )
 
 
 def _reservoir_status(reservoir: _Reservoir) -> FluidReservoirStatus:
@@ -530,6 +688,85 @@ def _reservoir_status(reservoir: _Reservoir) -> FluidReservoirStatus:
         initial_volume_ml=reservoir.spec.initial_volume_ml,
         remaining_volume_ml=reservoir.remaining_volume_ml,
     )
+
+
+def _validated_replay_schedule(
+    schedule: tuple[FluidAuditEnvelope, ...],
+    capacities: dict[str, int],
+) -> dict[int, tuple[FluidAuditEnvelope, ...]]:
+    generations = {envelope.generation for envelope in schedule}
+    if len(generations) > 1:
+        raise ValueError("fluid replay schedule must contain exactly one source generation")
+    previous_record_sequence = 0
+    previous_tick = 0
+    emitter_state: dict[str, tuple[str, int, int, tuple[object, ...]]] = {}
+    intervals: list[tuple[str, int, int, str]] = []
+    by_tick_lists: dict[int, list[FluidAuditEnvelope]] = {}
+    for expected_sequence, envelope in enumerate(schedule, start=1):
+        if envelope.sequence != expected_sequence:
+            raise ValueError("fluid replay source sequence must be contiguous and start at one")
+        record_sequence = envelope.record_sequence
+        if record_sequence is None or record_sequence <= previous_record_sequence:
+            raise ValueError("fluid replay record_sequence values must be present and strictly increasing")
+        if envelope.sim_tick < previous_tick:
+            raise ValueError("fluid replay schedule ticks must not move backwards")
+        previous_record_sequence = record_sequence
+        previous_tick = envelope.sim_tick
+        payload = envelope.payload
+        capacity = capacities.get(payload.fluid_id)
+        if capacity is None:
+            raise ValueError(f"fluid replay target {payload.fluid_id!r} is absent from the current scene")
+        end = payload.first_particle_index + payload.particle_count
+        if end > capacity:
+            raise ValueError(f"fluid replay batch for {payload.fluid_id!r} exceeds the current particle capacity")
+        fixed_parameters: tuple[object, ...] = (
+            payload.rate_particles_s,
+            payload.speed_m_s,
+            payload.spread_radius_m,
+            payload.spray_half_angle_rad,
+            payload.seed,
+            payload.gravity_m_s2,
+            payload.minimum_separation_m,
+        )
+        state = emitter_state.get(payload.emitter_id)
+        base = payload.first_particle_index - payload.sequence_offset
+        if base < 0:
+            raise ValueError("fluid replay emitter-local sequence offset exceeds its target particle index")
+        if state is None:
+            if payload.sequence_offset != 0:
+                raise ValueError("fluid replay emitter schedule must begin at sequence_offset zero")
+            emitter_state[payload.emitter_id] = (
+                payload.fluid_id,
+                end,
+                payload.particle_count,
+                fixed_parameters,
+            )
+        else:
+            fluid_id, expected_first, expected_offset, expected_parameters = state
+            if (
+                payload.fluid_id != fluid_id
+                or payload.first_particle_index != expected_first
+                or payload.sequence_offset != expected_offset
+                or fixed_parameters != expected_parameters
+            ):
+                raise ValueError("fluid replay emitter batches are not one coherent contiguous schedule")
+            emitter_state[payload.emitter_id] = (
+                fluid_id,
+                end,
+                expected_offset + payload.particle_count,
+                expected_parameters,
+            )
+        intervals.append((payload.fluid_id, payload.first_particle_index, end, payload.emitter_id))
+        by_tick_lists.setdefault(envelope.sim_tick, []).append(envelope)
+
+    for previous, current in zip(
+        sorted(intervals, key=lambda item: (item[0], item[1], item[2])),
+        sorted(intervals, key=lambda item: (item[0], item[1], item[2]))[1:],
+        strict=False,
+    ):
+        if previous[0] == current[0] and current[1] < previous[2]:
+            raise ValueError("fluid replay target particle ranges overlap")
+    return {tick: tuple(envelopes) for tick, envelopes in by_tick_lists.items()}
 
 
 def _complete(emitter: _Emitter, reason: str) -> None:
@@ -728,7 +965,7 @@ def _orthogonal_basis(
     reference = (0.0, 0.0, 1.0) if abs(direction[2]) < 0.9 else (1.0, 0.0, 0.0)
     first = _cross(direction, reference)
     norm = math.sqrt(sum(value * value for value in first))
-    first = tuple(value / norm for value in first)
+    first = cast(tuple[float, float, float], tuple(value / norm for value in first))
     second = _cross(direction, first)
     return first, second  # type: ignore[return-value]
 

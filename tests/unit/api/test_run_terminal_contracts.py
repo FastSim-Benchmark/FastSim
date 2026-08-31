@@ -51,6 +51,7 @@ def test_terminal_contracts_normalize_only_portable_immutable_values() -> None:
     # itself always has a positive source sequence.
     assert cut.record_sequence == 0
     assert cut.lifecycle_sequence == 4
+    assert cut.fluid_audit_sequence == 0
 
 
 @pytest.mark.parametrize(
@@ -79,6 +80,7 @@ def test_terminal_contracts_normalize_only_portable_immutable_values() -> None:
         ),
         lambda: TerminalSemanticCut("run", 0, 0, 0, 0, 0),
         lambda: TerminalSemanticCut("run", False, 1, 0, 0, 0),
+        lambda: TerminalSemanticCut("run", 0, 1, 0, 0, 0, fluid_audit_sequence=False),
         lambda: RunFinalOutcome("succeeded", "DONE", "failed", False, "completion_request"),
         lambda: RunFinalOutcome("failed", "FAILED", "failed", False, "required_finalizer"),
         lambda: RunFinalOutcome("succeeded", "DONE", "completed", True, "completion_request"),
@@ -99,3 +101,4 @@ def test_terminal_contract_schema_values_are_fixed_by_construction() -> None:
     assert RunCompletionRequest("done", "succeeded", "DONE").schema == "fastsim-run-completion-request/1"
     assert FinalizerResult("record", "succeeded", "DONE").schema == "fastsim-plugin-finalizer-result/1"
     assert TerminalSemanticCut("run", 0, 1, 0, 0, 0).schema == "fastsim-terminal-semantic-cut/1"
+    assert TerminalSemanticCut("run", 0, 1, 0, 0, 0, fluid_audit_sequence=7).fluid_audit_sequence == 7

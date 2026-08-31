@@ -2,6 +2,20 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a21
+
+- Add the pay-for-play `fastsim.fluid.audit@1` service and compact immutable
+  emission-batch contract. Core publishes only after a non-empty native batch is
+  accepted, shares the ordered Record allocator, and exposes the exact terminal
+  fluid sequence fence without copying active particle state.
+- Add the startup-only `fastsim.fluid.replay@1` service for validated immutable
+  schedules. Replay suppresses configured live emitters, reconstructs the original
+  batch indices, positions, and velocities, and injects them before physics at the
+  recorded tick; empty schedules are valid and idempotent.
+- Restrict fluid audit to `data_consumer` plugins and fluid replay to
+  `control_producer` plugins. Record 0.3.8 and Replay 0.2.15 use these additive Core
+  services; replay remains explicitly single-generation.
+
 ## 0.1.0a20
 
 - Materialize the public `scene.command` plugin service when the selected backend's

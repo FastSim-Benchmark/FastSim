@@ -125,7 +125,15 @@ class RuntimeBundle(Protocol):
     simulation: object
     scene_command: object
     visualization: object
+    fluid_audit: object
     fluid_emitters: object
+    fluid_replay: object
+
+    @property
+    def fluid_audit_sequence(self) -> int: ...
+
+    @property
+    def fluid_audit_subscriber_count(self) -> int: ...
 
     @property
     def planning_raw(self) -> object | None: ...
@@ -226,7 +234,9 @@ class _ServiceBrokerFactory(Protocol):
         recording_capture: RecordingCaptureContext | None = None,
         terminal_coordinator: RunTerminalCoordinator | None = None,
         application_state: Callable[[], str] | None = None,
+        fluid_audit: object | None = None,
         fluid_emitters: object | None = None,
+        fluid_replay: object | None = None,
     ) -> _ServiceBroker: ...
 
 
@@ -787,6 +797,14 @@ class CompositionRoot:
                     raise RuntimeError(
                         "ordered control.audit capture requires a prepared subscriber before producers start"
                     )
+                if (
+                    self._recording_capture is not None
+                    and self._recording_capture.is_selected(RecordingSource.FLUID_AUDIT)
+                    and self._bundle.fluid_audit_subscriber_count <= 0
+                ):
+                    raise RuntimeError(
+                        "ordered fluid.audit capture requires a prepared subscriber before producers start"
+                    )
                 await host.start(timeout_seconds=normalized_timeout)
                 self._bundle.runtime.start(timeout=normalized_timeout)
             except BaseException as error:
@@ -909,7 +927,9 @@ class CompositionRoot:
                 generation=runtime_snapshot.generation,
                 demanded=demanded,
             )
+            fluid_audit = getattr(self._bundle, "fluid_audit", None)
             fluid_emitters = getattr(self._bundle, "fluid_emitters", None)
+            fluid_replay = getattr(self._bundle, "fluid_replay", None)
             scene_command = getattr(self._bundle, "scene_command", None)
             visualization = getattr(self._bundle, "visualization", None)
             media = getattr(self._bundle, "media", None)
@@ -921,6 +941,10 @@ class CompositionRoot:
                 }
                 if _accepts_keyword(self._broker_factory, "fluid_emitters"):
                     broker_options["fluid_emitters"] = fluid_emitters
+                if _accepts_keyword(self._broker_factory, "fluid_audit"):
+                    broker_options["fluid_audit"] = fluid_audit
+                if _accepts_keyword(self._broker_factory, "fluid_replay"):
+                    broker_options["fluid_replay"] = fluid_replay
                 if _accepts_keyword(self._broker_factory, "scene_command"):
                     broker_options["scene_command"] = scene_command
                 if _accepts_keyword(self._broker_factory, "visualization"):
@@ -947,6 +971,10 @@ class CompositionRoot:
                 broker_options = {"planning_reads": planning_reads}
                 if _accepts_keyword(self._broker_factory, "fluid_emitters"):
                     broker_options["fluid_emitters"] = fluid_emitters
+                if _accepts_keyword(self._broker_factory, "fluid_audit"):
+                    broker_options["fluid_audit"] = fluid_audit
+                if _accepts_keyword(self._broker_factory, "fluid_replay"):
+                    broker_options["fluid_replay"] = fluid_replay
                 if _accepts_keyword(self._broker_factory, "scene_command"):
                     broker_options["scene_command"] = scene_command
                 if _accepts_keyword(self._broker_factory, "visualization"):
@@ -1428,6 +1456,11 @@ class CompositionRoot:
             if media is not None and capture is not None and capture.is_selected(RecordingSource.MEDIA)
             else 0
         )
+        fluid_audit_sequence = (
+            self._bundle.fluid_audit_sequence
+            if capture is not None and capture.is_selected(RecordingSource.FLUID_AUDIT)
+            else 0
+        )
         details = {
             "last_record_sequence": record_sequence,
             "last_lifecycle_sequence": lifecycle_sequence,
@@ -1435,6 +1468,7 @@ class CompositionRoot:
             "last_plugin_event_sequence": plugin_event_sequence,
             "last_observation_sequence": observation_sequence,
             "last_media_sequence": media_sequence,
+            "last_fluid_audit_sequence": fluid_audit_sequence,
         }
         event = runtime._publish_application_event(RuntimeEventKind.TERMINAL_SEMANTIC_CUT, details)
         actual_record_sequence = 0 if event.record_sequence is None else event.record_sequence
@@ -1448,6 +1482,7 @@ class CompositionRoot:
             plugin_event_sequence=plugin_event_sequence,
             observation_sequence=observation_sequence,
             media_sequence=media_sequence,
+            fluid_audit_sequence=fluid_audit_sequence,
         )
 
     def _publish_finalizer_results(self, coordinator: RunTerminalCoordinator) -> None:

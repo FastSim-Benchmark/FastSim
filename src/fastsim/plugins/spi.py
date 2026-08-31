@@ -21,6 +21,12 @@ from fastsim.api.recording import RECORD_SERVICE_IDS
 from fastsim.api.scene import SCENE_QUERY_SERVICE_ID, SCENE_QUERY_SERVICE_KEY
 from fastsim.plan import ExecutionPlan, FrozenDict, ImmutableValue, ResolvedComponent, ResourceRecord, freeze, thaw
 from fastsim.runtime.fluid_emitter import FLUID_EMITTER_SERVICE_ID, FLUID_EMITTER_SERVICE_KEY
+from fastsim.runtime.fluid_recording import (
+    FLUID_AUDIT_SERVICE_ID,
+    FLUID_AUDIT_SERVICE_KEY,
+    FLUID_REPLAY_SERVICE_ID,
+    FLUID_REPLAY_SERVICE_KEY,
+)
 from fastsim.runtime.media import MEDIA_SERVICE_ID, MEDIA_SERVICE_KEY
 from fastsim.runtime.scene_command import SCENE_COMMAND_SERVICE_ID, SCENE_COMMAND_SERVICE_KEY
 
@@ -54,6 +60,8 @@ _PUBLIC_SERVICE_IDS = {
     "control.targets": "fastsim.control.targets@1",
     "event.publish": "fastsim.event.publish@1",
     FLUID_EMITTER_SERVICE_KEY: FLUID_EMITTER_SERVICE_ID,
+    FLUID_AUDIT_SERVICE_KEY: FLUID_AUDIT_SERVICE_ID,
+    FLUID_REPLAY_SERVICE_KEY: FLUID_REPLAY_SERVICE_ID,
     FRAME_QUERY_SERVICE_KEY: FRAME_QUERY_SERVICE_ID,
     "observations": "fastsim.observations@1",
     MEDIA_SERVICE_KEY: MEDIA_SERVICE_ID,

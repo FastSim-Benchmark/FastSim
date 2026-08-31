@@ -88,10 +88,12 @@ def test_config_public_service_catalog_is_the_exact_v2_product_target() -> None:
             "control.targets",
             "event.publish",
             "event.subscribe",
+            "fluid.audit",
             "fluid.emitters",
-                "frame.query",
-                "media",
-                "observations",
+            "fluid.replay",
+            "frame.query",
+            "media",
+            "observations",
             "planning.capture",
             "run.info",
             "run.lifecycle",
@@ -363,6 +365,69 @@ def test_required_service_is_fail_fast_and_optional_absence_is_not_a_grant(compo
         component_world.compiler().compile_mapping(run)
     assert "PLUGIN_REQUIRED_SERVICE_UNAVAILABLE" in _codes(caught.value)
     assert any(item.actual == "artifact.read" for item in caught.value.diagnostics)
+
+
+def test_fluid_audit_and_replay_services_are_available_only_with_an_enabled_fluid(component_world) -> None:
+    component_world.register("fluid://water", "fluid")
+    _register_actor(component_world, "robot://example/alpha", "robot", ("arm",))
+    _register_plugin(
+        component_world,
+        identity="plugin://example/fluid-record",
+        role="data_consumer",
+        required=("fluid.audit",),
+        optional=(),
+        scenario_input=False,
+    )
+    _register_plugin(
+        component_world,
+        identity="plugin://example/fluid-replay",
+        role="control_producer",
+        required=("control", "control.targets", "fluid.replay"),
+        optional=(),
+        scenario_input=False,
+    )
+    record_plugin = {
+        "access": {
+            "control": {},
+            "observe": [],
+            "services": ["fluid.audit"],
+        },
+        "use": "plugin://example/fluid-record",
+    }
+    replay_plugin = {
+        "access": {
+            "control": {"alpha": ["arm"]},
+            "observe": [],
+            "services": ["control", "control.targets", "fluid.replay"],
+        },
+        "use": "plugin://example/fluid-replay",
+    }
+    fluid_scene = {"fluids": {"water": {"use": "fluid://water"}}}
+    replay_scene = {
+        **fluid_scene,
+        "robots": {"alpha": {"use": "robot://example/alpha"}},
+    }
+    record_compiled = component_world.compiler().compile_mapping(_run(fluid_scene, record_plugin))
+    replay_compiled = component_world.compiler().compile_mapping(_run(replay_scene, replay_plugin))
+    assert thaw(record_compiled.effective)["plugins"]["dynamic"]["access"]["services"] == ["fluid.audit"]
+    assert thaw(replay_compiled.effective)["plugins"]["dynamic"]["access"]["services"] == [
+        "control",
+        "control.targets",
+        "fluid.replay",
+    ]
+
+    for scene, plugin, expected_service in (
+        ({}, record_plugin, "fluid.audit"),
+        ({"robots": replay_scene["robots"]}, replay_plugin, "fluid.replay"),
+    ):
+        with pytest.raises(ConfigCompileError) as caught:
+            component_world.compiler().compile_mapping(_run(scene, plugin))
+        assert "PLUGIN_REQUIRED_SERVICE_UNAVAILABLE" in _codes(caught.value)
+        assert {
+            item.actual
+            for item in caught.value.diagnostics
+            if item.code == "PLUGIN_REQUIRED_SERVICE_UNAVAILABLE"
+        } == {expected_service}
 
 
 def test_mapping_is_an_exact_restriction_and_overreach_is_rejected(component_world) -> None:

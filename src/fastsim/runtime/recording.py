@@ -22,6 +22,7 @@ class RecordingSource(StrEnum):
     PLUGIN_EVENT = "plugin.event"
     OBSERVATION = "observation"
     MEDIA = "media"
+    FLUID_AUDIT = "fluid.audit"
 
 
 _ALL_RECORDING_SOURCES = frozenset(RecordingSource)

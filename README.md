@@ -8,7 +8,7 @@ starts one simulator through UniRoboSim, and gives independently installed plugi
 scoped access to observations, scene queries, planning geometry, and asynchronous
 control.
 
-FastSim `0.1.0a20` is an alpha release. This repository is the clean vNext
+FastSim `0.1.0a21` is an alpha release. This repository is the clean vNext
 implementation: it intentionally does not accept legacy FastSim configuration or
 provide legacy import aliases.
 
@@ -53,7 +53,7 @@ backend provider.
 
 | Package | Current compatible version | Python | Notes |
 | --- | ---: | ---: | --- |
-| `fastsim` | `0.1.0a20` | 3.11, 3.12 | Pins `unirobosim==0.10.0`; kinematics remains optional |
+| `fastsim` | `0.1.0a21` | 3.11, 3.12 | Pins `unirobosim==0.10.0`; kinematics remains optional |
 | `unirobosim` | `0.10.0` | 3.11, 3.12 | Portable core; no simulator is bundled |
 | `unirobosim-isaaclab` | `0.10.6` | 3.12 | Requires a compatible Isaac Lab 3.0 / Isaac Sim 6.0 installation |
 | `unirobosim-mujoco` | `0.9.3` | 3.12 | Provider currently pins MuJoCo 3.11.0 |
@@ -61,14 +61,14 @@ backend provider.
 | `fastsim-kinematics-solver-spi` | `0.1.0` | 3.11, 3.12 | Optional provider contract |
 | `fastsim-kinematics-solver-portable` | `0.1.0` | 3.11, 3.12 | Optional deterministic URDF provider |
 
-FastSim `0.1.0a20` retains the opt-in, independently stamped observation-channel
-stream introduced in `0.1.0a12` and used by Record `0.3.7`. The existing snapshot query and subscription API
+FastSim `0.1.0a21` retains the opt-in, independently stamped observation-channel
+stream introduced in `0.1.0a12` and used by Record `0.3.8`. The existing snapshot query and subscription API
 is preserved, while direct application state reads now return the WorldState and
 Observation pair atomically from one committed tick. Live channel delivery and
 ordered capture use separate sequences:
 `channel_sequence` orders every due live item, while optional `capture_sequence`
 orders only recorded items. Record `0.2.3` targets FastSim `0.1.0a8`; the current
-Record `0.3.7` and managed Replay `0.2.14` support the compatible FastSim
+Record `0.3.8` and managed Replay `0.2.15` support the compatible FastSim
 `>=0.1.0a17,<0.2` release train. Do not combine
 packages from different release trains. In ordered capture, a Run uses exactly
 one observation lane. A `data_consumer` does not become a recorder merely by
@@ -693,6 +693,9 @@ sees services granted in its compiled binding. Current public service keys are:
 | `scene.command` | Revocable scene pose, drag, attach, and detach commands when the selected backend declares a matching public command capability |
 | `planning.capture` | Coherent scene/frame/geometry/control-target capture plus revalidation |
 | `observations` | Authorized observation snapshots and subscriptions |
+| `fluid.emitters` | Live particle-fluid reservoir and emitter control |
+| `fluid.audit` | Compact post-acceptance emission batches for a `data_consumer` recorder |
+| `fluid.replay` | Startup-only immutable emission schedule loading for a `control_producer` replay plugin |
 | `control.targets` | Authorized actors, resource groups, axes, command spaces, and controllers |
 | `control` | Sessions, chunk submission, cancellation, and status |
 | `artifact.read` | Bounded reads of manifest-declared plugin artifacts |

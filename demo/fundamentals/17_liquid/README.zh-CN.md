@@ -110,6 +110,18 @@ output/17-liquid-stream-and-spray-1280x720.mp4
 
 MP4 来自仿真场景内相机，不是桌面或窗口录屏。
 
+## Record → Replay
+
+FastSim Core 可以通过按需启用的 `fluid.audit` 服务发布每个已经被后端接受的非空发射
+Batch。Record 0.3.8 把这些紧凑的确定性输入写入 FSR 的 `fluid.emissions` Stream，
+不会在每一帧复制全部活动粒子。Replay 0.2.15 在 Prepare 阶段通过 `fluid.replay`
+加载完整 Stream，关闭配置中的实时发射器，并在记录的 Tick、Physics 之前注入重建后的
+Batch；之后的粒子运动仍由物理仿真继续计算。
+
+本案例的离线 Project 目前只包含共享 Component Catalog，并显式设置
+`installed_packages: false`。因此，在 Project Catalog 能解析这两个精确插件版本之前，
+这里不会提交无法运行的 Record/Replay Run 文件。
+
 ## 与规划几何的关系
 
 粒子流体永远不会进入 `planning.scene`。规划器能够看到管道、水壶、机械臂和地面的碰撞几何，

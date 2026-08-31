@@ -15,13 +15,14 @@ from typing import cast
 from .models import ExecutionPlan
 
 RECORDING_CAPTURE_SERVICE_KEYS = frozenset(
-    {"control.audit", "event.subscribe", "media", "observations", "run.lifecycle"}
+    {"control.audit", "event.subscribe", "fluid.audit", "media", "observations", "run.lifecycle"}
 )
 
 _SERVICE_CAPTURE_SOURCES = MappingProxyType(
     {
         "control.audit": "control.audit",
         "event.subscribe": "plugin.event",
+        "fluid.audit": "fluid.audit",
         "media": "media",
         "observations": "observation",
         "run.lifecycle": "lifecycle",

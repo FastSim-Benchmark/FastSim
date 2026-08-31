@@ -2157,9 +2157,11 @@ def test_completion_request_runs_boundary_cut_finalizer_and_outcome_vertical(
             "last_plugin_event_sequence",
             "last_observation_sequence",
             "last_media_sequence",
+            "last_fluid_audit_sequence",
         }
         assert cut_event.details["last_observation_sequence"] == 0
         assert cut_event.details["last_media_sequence"] == 0
+        assert cut_event.details["last_fluid_audit_sequence"] == 0
         if fail_after_successful_finalizer:
             with pytest.raises(ApplicationLifecycleError):
                 await root.close()
@@ -2167,6 +2169,52 @@ def test_completion_request_runs_boundary_cut_finalizer_and_outcome_vertical(
             await root.close()
 
     asyncio.run(scenario())
+
+
+def test_terminal_semantic_cut_fences_the_last_fluid_audit_sequence() -> None:
+    capture = RecordingCaptureContext(
+        "fluid-terminal",
+        (RecordingSource.FLUID_AUDIT, RecordingSource.LIFECYCLE),
+    )
+    for _ in range(3):
+        capture.next_sequence()
+    published: list[dict[str, object]] = []
+
+    class Runtime:
+        _last_event_sequence = 8
+        _last_observation_recording_sequence = 0
+
+        def _publish_application_event(self, kind, details):
+            assert kind is RuntimeEventKind.TERMINAL_SEMANTIC_CUT
+            published.append(dict(details))
+            return SimpleNamespace(sequence=9, record_sequence=capture.next_sequence())
+
+    root = object.__new__(CompositionRoot)
+    root._bundle = SimpleNamespace(
+        runtime=Runtime(),
+        control=SimpleNamespace(audit_sequence=0),
+        media=None,
+        fluid_audit_sequence=3,
+    )
+    root._recording_capture = capture
+    root._run_id = "fluid-terminal"
+    root._broker = SimpleNamespace(event_sequence=0)
+
+    cut = root._publish_terminal_cut(SimpleNamespace())
+
+    assert cut.record_sequence == 4
+    assert cut.fluid_audit_sequence == 3
+    assert published == [
+        {
+            "last_record_sequence": 4,
+            "last_lifecycle_sequence": 9,
+            "last_control_audit_sequence": 0,
+            "last_plugin_event_sequence": 0,
+            "last_observation_sequence": 0,
+            "last_media_sequence": 0,
+            "last_fluid_audit_sequence": 3,
+        }
+    ]
 
 
 @pytest.mark.parametrize("fail_final_outcome_publish", (False, True))

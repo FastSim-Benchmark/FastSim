@@ -6,7 +6,7 @@ FastSim 是面向可复现机器人仿真的配置驱动应用运行时。它把
 配置编译成不可变执行计划，通过 UniRoboSim 启动一个仿真器，并向独立安装的
 插件授予范围明确的观测、场景查询、规划几何与异步控制接口。
 
-FastSim `0.1.0a20` 目前是 Alpha 版本。本仓库是全新的 vNext 实现：不读取旧版
+FastSim `0.1.0a21` 目前是 Alpha 版本。本仓库是全新的 vNext 实现：不读取旧版
 FastSim 配置，也不提供旧运行时的兼容导入。
 
 ## 为什么需要 FastSim？
@@ -46,7 +46,7 @@ Python 版本。
 
 | 包 | 当前兼容版本 | Python | 说明 |
 | --- | ---: | ---: | --- |
-| `fastsim` | `0.1.0a20` | 3.11、3.12 | 固定依赖 `unirobosim==0.10.0`；运动学为可选功能 |
+| `fastsim` | `0.1.0a21` | 3.11、3.12 | 固定依赖 `unirobosim==0.10.0`；运动学为可选功能 |
 | `unirobosim` | `0.10.0` | 3.11、3.12 | 可移植核心，不内置任何仿真器 |
 | `unirobosim-isaaclab` | `0.10.6` | 3.12 | 需要兼容的 Isaac Lab 3.0 / Isaac Sim 6.0 环境 |
 | `unirobosim-mujoco` | `0.9.3` | 3.12 | Provider 当前固定 MuJoCo 3.11.0 |
@@ -54,12 +54,12 @@ Python 版本。
 | `fastsim-kinematics-solver-spi` | `0.1.0` | 3.11、3.12 | 可选 Provider 契约 |
 | `fastsim-kinematics-solver-portable` | `0.1.0` | 3.11、3.12 | 可选的确定性 URDF Provider |
 
-FastSim `0.1.0a20` 保留了 `0.1.0a12` 引入的按需启用、逐通道独立时间戳与序号的观测流，
-供 Record `0.3.7` 使用；原有快照查询与订阅 API 保持不变，直接应用读取状态时则会从同一个已
+FastSim `0.1.0a21` 保留了 `0.1.0a12` 引入的按需启用、逐通道独立时间戳与序号的观测流，
+供 Record `0.3.8` 使用；原有快照查询与订阅 API 保持不变，直接应用读取状态时则会从同一个已
 提交 Tick 原子取得 WorldState 与 Observation。实时分发和有序录制使用两套序号：
 `channel_sequence` 对所有到期的实时观测项排序，可选的 `capture_sequence` 只对实际
-录制项排序。Record `0.2.3` 对应 FastSim `0.1.0a8`；当前 Record `0.3.7` 与托管
-Replay `0.2.14` 支持兼容的 FastSim `>=0.1.0a17,<0.2` 版本线，不同发布列的包不得混装。
+录制项排序。Record `0.2.3` 对应 FastSim `0.1.0a8`；当前 Record `0.3.8` 与托管
+Replay `0.2.15` 支持兼容的 FastSim `>=0.1.0a17,<0.2` 版本线，不同发布列的包不得混装。
 启用有序录制时，
 一次 Run 只会选择一条
 观测录制通道。`data_consumer` 仅仅读取观测并不会自动成为 Recorder；安装包 Manifest
@@ -626,6 +626,9 @@ Freeze/Thaw 工具。
 | `scene.command` | 当所选后端声明匹配的公开命令能力时，提供可撤销的场景位姿、拖拽、挂接与解除挂接命令 |
 | `planning.capture` | 一致的 scene/frame/geometry/control-target 捕获与重新校验 |
 | `observations` | 已授权 Observation 快照与订阅 |
+| `fluid.emitters` | 实时粒子流体 Reservoir 与 Emitter 控制 |
+| `fluid.audit` | 向 `data_consumer` 录制插件提供后端接受后的紧凑发射 Batch |
+| `fluid.replay` | 向 `control_producer` 回放插件提供仅启动期可用的不可变发射计划加载 |
 | `control.targets` | 已授权 Actor、Resource Group、Axis、Command Space 与 Controller |
 | `control` | Session、Chunk 提交、取消与状态 |
 | `artifact.read` | 对 Manifest 声明插件制品的有界读取 |

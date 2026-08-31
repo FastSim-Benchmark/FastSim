@@ -118,6 +118,19 @@ output/17-liquid-stream-and-spray-1280x720.mp4
 
 The MP4 comes from the scene camera, not a desktop or window recorder.
 
+## Record → Replay
+
+FastSim Core can expose each accepted, non-empty emission batch through the
+pay-for-play `fluid.audit` service. Record 0.3.8 writes those compact deterministic
+inputs to the `fluid.emissions` FSR stream; it does not copy every active particle
+on every frame. Replay 0.2.15 loads the complete stream through `fluid.replay`
+during prepare, disables the configured live emitters, and injects each reconstructed
+batch before physics at its recorded tick. Physics then evolves the particles normally.
+
+This demo's offline Project intentionally contains only the shared component catalog
+and has `installed_packages: false`. Record/Replay Run files are therefore not checked
+in here until those exact plugin releases are present in the Project catalog.
+
 ## Planning geometry
 
 Particle fluids never enter `planning.scene` geometry. A planner sees the pipe,
