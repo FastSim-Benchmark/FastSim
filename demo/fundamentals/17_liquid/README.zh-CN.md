@@ -25,6 +25,7 @@
 | 成簇连续流 | `spray_half_angle_rad=0.0` |
 | 锥形喷洒 | `spray_half_angle_rad=math.radians(40.0)` |
 | 实时粒子状态查询 | `simulation.particle_fluid(...)` |
+| 不依赖插件的纯配置储液与出口 | `declarative.yaml` |
 
 ## 场景配置
 
@@ -36,6 +37,10 @@
 
 `color_rgba` 是每个液体 component 自己的属性。修改水壶里的水不会改变管道咖啡的颜色，
 也不会改变密度、黏度和表面张力等物理属性。
+
+`declarative.yaml` 展示更短的纯配置路径。`reservoirs` 和 `emitters` 是每个 fluid
+实体下可选的 Core 字段；Runtime 在 Run prepare 时创建它们，并在 reset 时恢复。
+整个过程不需要安装液体插件，也不需要 Python 初始化代码。
 
 ## 成簇连续流与喷洒流
 
@@ -91,6 +96,9 @@ FluidEmitterRequest(
 ```bash
 cd demo/fundamentals/17_liquid
 fastsim config validate run.yaml --project ../.fastsim/project.yaml --offline
+fastsim config validate declarative.yaml --project ../.fastsim/project.yaml --offline
+# 不安装液体插件，直接运行纯配置版本：
+fastsim run declarative.yaml --project ../.fastsim/project.yaml
 python main.py
 ```
 

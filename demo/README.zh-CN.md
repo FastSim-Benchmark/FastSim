@@ -79,6 +79,6 @@ Client，直接连接另行启动的 `fastsim-server`，可以要求 Server 从�
 
 ## 官方插件应用
 
-[`official_plugins/`](official_plugins/README.zh-CN.md) 收录由独立安装的官方插件组成的
-配置优先应用。当前已经提供纯配置 Liquid 案例；其他插件在出现能够提供新增证据的跨插件
-应用前，继续以各自包内的可运行指南为准。
+[`official_plugins/`](official_plugins/README.zh-CN.md) 收录独立安装的官方包应用与验收
+指南。液体 reservoir 和 emitter 已属于 Core Scenario 配置，在基础案例 17 中讲解，
+不再作为插件提供。

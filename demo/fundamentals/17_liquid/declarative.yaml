@@ -21,6 +21,26 @@ scenario:
     fluids:
       water:
         use: fluid://fastsim/faucet-water-pool
+        reservoirs:
+          kettle_water:
+            capacity_ml: 100.0
+            initial_volume_ml: 25.0
+        emitters:
+          kettle_spout:
+            bind:
+              entity: objects.kettle
+            position_m: [0.16, 0.0, 0.0]
+            direction: [1.0, 0.0, 0.0]
+            reservoir: kettle_water
+            flow:
+              rate_ml_s: 15.0
+              speed_m_s: 0.3
+              spread_radius_m: 0.008
+              spray_half_angle_deg: 40.0
+            trigger:
+              mode: gravity_pour
+              start_angle_deg: 20.0
+              stop_angle_deg: 30.0
     sensors:
       overview:
         use: sensor://fastsim/demo-rgb-camera
@@ -31,29 +51,3 @@ scenario:
           width_px: 1280
           height_px: 720
           modalities: [rgb]
-
-plugins:
-  liquid:
-    use: plugin://fastsim/liquid
-    config:
-      reservoirs:
-        kettle_water:
-          fluid: water
-          capacity_ml: 100.0
-          initial_volume_ml: 25.0
-      emitters:
-        kettle_spout:
-          fluid: water
-          bind: objects.kettle
-          position_m: [0.16, 0.0, 0.0]
-          direction: [1.0, 0.0, 0.0]
-          reservoir: kettle_water
-          flow:
-            rate_ml_s: 15.0
-            speed_m_s: 0.3
-            spread_radius_m: 0.008
-            spray_half_angle_deg: 40.0
-          trigger:
-            mode: gravity_pour
-            start_angle_deg: 20.0
-            stop_angle_deg: 30.0

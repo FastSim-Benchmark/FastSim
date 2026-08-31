@@ -63,6 +63,13 @@ from .config_components import (
     compile_config_component_semantics,
     compile_config_preset_semantics,
 )
+from .fluid_declarations import (
+    FLUID_DECLARATION_FIELDS,
+    compile_fluid_declarations,
+    strip_fluid_declarations,
+    validate_and_resolve_fluid_bindings,
+    validate_locked_fluid_declarations,
+)
 from .ingress import _detach_config_source, _resolve_config_path
 from .plugin_contract import (
     PLUGIN_RECORDING_SOURCE_SERVICE_KEYS,
@@ -201,6 +208,7 @@ _PLAN_ENTITY_FIELDS = {
     "semantics",
 }
 _PLAN_ENVIRONMENT_OPTIONAL_FIELDS = {"static"}
+_PLAN_FLUID_OPTIONAL_FIELDS = set(FLUID_DECLARATION_FIELDS)
 _LOCK_RESOURCE_LOCATION_FIELDS = {
     "component",
     "local_path",
@@ -658,6 +666,12 @@ class ConfigCompiler:
         )
         _attach_missing_diagnostic_source(diagnostics, scene_diagnostic_start, scenario_diagnostic_source)
         _validate_composite_scene_bindings(scene, diagnostics)
+        validate_and_resolve_fluid_bindings(
+            scene,
+            entity_aliases,
+            entity_components,
+            diagnostics,
+        )
         control = self._compile_control(
             control_raw,
             scene=scene,
@@ -1423,7 +1437,8 @@ class ConfigCompiler:
         locations: Mapping[str, SourceLocation],
         source: str,
     ) -> tuple[dict[str, Any], ResolvedComponent] | None:
-        _unknown_fields(raw, _INSTANCE_FIELDS, path, diagnostics, locations, source)
+        allowed_instance_fields = _INSTANCE_FIELDS | (set(FLUID_DECLARATION_FIELDS) if group == "fluids" else set())
+        _unknown_fields(raw, allowed_instance_fields, path, diagnostics, locations, source)
         has_use = "use" in raw
         has_asset = "asset" in raw
         if has_use and has_asset:
@@ -1577,7 +1592,8 @@ class ConfigCompiler:
         _merge_resolved_component(resolved_components, component)
         user_values = {field: copy.deepcopy(value) for field, value in raw.items() if field not in {"use", "asset"}}
         merged = _deep_merge(defaults, user_values)
-        _unknown_fields(merged, _INSTANCE_FIELDS - {"use", "asset"}, path, diagnostics, locations, source)
+        allowed_merged_fields = allowed_instance_fields - {"use", "asset"}
+        _unknown_fields(merged, allowed_merged_fields, path, diagnostics, locations, source)
         pose = _compile_pose(merged.get("pose", {}), f"{path}.pose", diagnostics)
         scale = _compile_scale(merged.get("scale", [1.0, 1.0, 1.0]), f"{path}.scale", diagnostics)
         initial_state = merged.get("initial_state", {})
@@ -1670,6 +1686,26 @@ class ConfigCompiler:
         }
         if group == "environment":
             compiled["static"] = static
+        if group == "fluids":
+            reservoirs, emitters = compile_fluid_declarations(
+                merged.get("reservoirs"),
+                merged.get("emitters"),
+                fluid_id=f"fluids.{name}",
+                path=path,
+                diagnostics=diagnostics,
+            )
+            if (reservoirs or emitters) and not enabled:
+                diagnostics.append(
+                    Diagnostic(
+                        code="DISABLED_FLUID_DECLARATION",
+                        message="reservoirs and emitters require an enabled fluid entity",
+                        path=path,
+                    )
+                )
+            if reservoirs:
+                compiled["reservoirs"] = reservoirs
+            if emitters:
+                compiled["emitters"] = emitters
         _record_component_provenance(path, component, defaults, raw, provenance, source=source)
         return compiled, component
 
@@ -4278,7 +4314,10 @@ def _flatten_entities(scene: dict[str, Any]) -> dict[str, Any]:
         values = scene.get(group, {})
         if isinstance(values, dict):
             for name, entity in values.items():
-                entities[f"{group}.{name}"] = entity
+                if group == "fluids" and isinstance(entity, dict):
+                    entities[f"{group}.{name}"] = strip_fluid_declarations(entity)
+                else:
+                    entities[f"{group}.{name}"] = entity
     return entities
 
 
@@ -6765,6 +6804,8 @@ def _validate_locked_scene_entity(
 ) -> None:
     allowed_fields = _PLAN_ENTITY_FIELDS | (
         _PLAN_ENVIRONMENT_OPTIONAL_FIELDS if expected_kind == "environment" else set()
+    ) | (
+        _PLAN_FLUID_OPTIONAL_FIELDS if expected_kind == "fluid" else set()
     )
     for field in sorted(_PLAN_ENTITY_FIELDS - set(entity), key=str):
         problems.append(f"{path} is missing required field {field!r}")
@@ -6776,6 +6817,8 @@ def _validate_locked_scene_entity(
         problems.append(f"{path}.enabled must be boolean")
     if expected_kind == "environment" and not isinstance(entity.get("static", True), bool):
         problems.append(f"{path}.static must be boolean")
+    if expected_kind == "fluid":
+        validate_locked_fluid_declarations(entity, path, problems)
     for field in ("initial_state", "params", "pose", "semantics"):
         if not isinstance(entity.get(field), dict):
             problems.append(f"{path}.{field} must be a mapping")

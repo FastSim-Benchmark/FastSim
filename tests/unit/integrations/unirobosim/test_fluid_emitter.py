@@ -1,18 +1,21 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import pytest
-from tests.unit.integrations.unirobosim.test_procedural_projection import _with_procedural_entities
+from tests.unit.integrations.unirobosim.test_procedural_projection import _seal, _with_procedural_entities
 from tests.unit.integrations.unirobosim.test_unirobosim_composition import _bundle, _Provider
 from tests.unit.integrations.unirobosim.test_unirobosim_projection import _multi_entity_plan
 
+from fastsim.config.fluid_declarations import compile_fluid_declarations
 from fastsim.integrations.unirobosim._fluid_emitter import (
     _batch_values,
     _Emitter,
     _outlet_state,
     _OutletState,
 )
+from fastsim.plan import content_digest, freeze, thaw
 from fastsim.runtime import (
     FluidAttachment,
     FluidEmitterRequest,
@@ -155,6 +158,72 @@ def test_reservoir_debits_only_committed_particles_and_reset_restores_volume(pla
         assert restored.remaining_volume_ml == 3.0
         with pytest.raises(KeyError, match="unknown fluid emitter"):
             bundle.fluid_emitters.status("kettle-spout")
+    finally:
+        bundle.close(timeout=2)
+
+
+def test_compiled_declarations_register_on_prepare_restore_on_reset_and_release_on_close(plan_factory) -> None:
+    plan = _with_procedural_entities(plan_factory())
+    diagnostics = []
+    reservoirs, emitters = compile_fluid_declarations(
+        {"configured-tank": {"capacity_ml": 5.0, "initial_volume_ml": 3.0}},
+        {
+            "configured-spout": {
+                "reservoir": "configured-tank",
+                "flow": {"rate_particles_s": 100_000.0},
+            }
+        },
+        fluid_id="fluids.water",
+        path="scenario.scene.fluids.water",
+        diagnostics=diagnostics,
+    )
+    assert diagnostics == []
+    scene = thaw(plan.scenario.scene)
+    scene["fluids"]["water"]["reservoirs"] = reservoirs
+    scene["fluids"]["water"]["emitters"] = emitters
+    scenario = replace(
+        plan.scenario,
+        scene=freeze(scene),
+        digest=content_digest(
+            {
+                "behavior": None,
+                "evaluation": None,
+                "scene": scene,
+                "schema": plan.scenario.schema,
+            }
+        ),
+    )
+    configured_plan = _seal(replace(plan, scenario=scenario))
+    bundle = _bundle(configured_plan, _Provider(), run_id="configured-fluid")
+    root = bundle._UniRoboSimRuntimeBundle__fluid_emitter_root
+    try:
+        prepared = bundle.runtime.prepare(timeout=2)
+        assert bundle.fluid_emitters.status("configured-spout").generation == prepared.generation
+        assert bundle.fluid_emitters.reservoir_status("configured-tank").remaining_volume_ml == 3.0
+        bundle.runtime.start(timeout=2)
+        bundle.runtime.pause(timeout=2)
+        bundle.runtime.single_step(timeout=2)
+        assert bundle.fluid_emitters.status("configured-spout").state is FluidEmitterState.COMPLETED
+
+        reset = bundle.runtime.reset(timeout=2)
+        restored = bundle.fluid_emitters.status("configured-spout")
+        assert restored.generation == reset.generation
+        assert restored.emitted_particles == 0
+        assert bundle.fluid_emitters.reservoir_status("configured-tank").remaining_volume_ml == 3.0
+    finally:
+        bundle.close(timeout=2)
+    assert root._emitters == {}
+    assert root._reservoirs == {}
+    assert root._configured_emitters == ()
+    assert root._configured_reservoirs == ()
+
+
+def test_scene_without_fluid_has_no_emitter_service_or_authority_participant(plan_factory) -> None:
+    bundle = _bundle(plan_factory(), _Provider(), run_id="no-fluid")
+    try:
+        assert bundle.fluid_emitters is None
+        kernel = bundle._UniRoboSimRuntimeBundle__kernel
+        assert "fastsim.fluid.emitters" not in kernel.authority_participant_ids
     finally:
         bundle.close(timeout=2)
 

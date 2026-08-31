@@ -109,6 +109,19 @@ def test_every_demo_run_compiles_from_its_project_context() -> None:
     assert failures == {}
 
 
+def test_liquid_declarative_variant_compiles_to_core_without_a_plugin() -> None:
+    run = FUNDAMENTALS / "17_liquid" / "declarative.yaml"
+    plan = load_project(run).compiler().compile_file(run).execution_plan
+
+    assert plan.plugins == {}
+    water = plan.scenario.scene["fluids"]["water"]
+    assert set(water["reservoirs"]) == {"kettle_water"}
+    assert set(water["emitters"]) == {"kettle_spout"}
+    assert water["emitters"]["kettle_spout"]["bind"]["entity"] == "objects.kettle"
+    assert "reservoirs" not in plan.entities["fluids.water"]
+    assert "emitters" not in plan.entities["fluids.water"]
+
+
 @pytest.mark.parametrize("catalog", [SHARED_COMPONENTS, COMPONENT_CATALOG])
 def test_demo_registry_manifest_hashes_are_current(catalog: Path) -> None:
     index = yaml.safe_load((catalog / "index.yaml").read_text(encoding="utf-8"))

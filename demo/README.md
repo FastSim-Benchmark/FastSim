@@ -88,7 +88,6 @@ process.
 
 ## Official plugin applications
 
-[`official_plugins/`](official_plugins/README.md) contains configuration-first
-applications built from separately installed official packages. The first released
-case is the declarative Liquid plugin; other packages keep their package-specific
-runnable guides until a cross-plugin application adds distinct end-to-end evidence.
+[`official_plugins/`](official_plugins/README.md) contains application and acceptance
+guides for separately installed official packages. Liquid reservoirs and emitters are
+Core Scenario configuration and are taught in Fundamental 17 instead of a plugin.

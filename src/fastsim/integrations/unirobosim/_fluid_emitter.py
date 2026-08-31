@@ -7,6 +7,7 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from fastsim.plan import ExecutionPlan, FrozenDict
 from fastsim.runtime import (
     AuthorityGenerationEnding,
     AuthorityGenerationStarted,
@@ -15,12 +16,14 @@ from fastsim.runtime import (
     AuthorityPrepareContext,
     AuthorityTickCommit,
     AuthorityTickStart,
+    FluidAttachment,
     FluidEmitterRequest,
     FluidEmitterService,
     FluidEmitterState,
     FluidEmitterStatus,
     FluidReservoirSpec,
     FluidReservoirStatus,
+    FluidTrigger,
     FluidTriggerMode,
     RuntimeInvariantError,
     RuntimeSnapshot,
@@ -76,10 +79,103 @@ class _PendingBatch:
     velocities: tuple[tuple[float, float, float], ...]
 
 
+def _configured_fluid_declarations(
+    plan: ExecutionPlan,
+) -> tuple[tuple[FluidReservoirSpec, ...], tuple[FluidEmitterRequest, ...]]:
+    """Translate compiler-owned Scenario declarations to the existing Core API types."""
+
+    if type(plan) is not ExecutionPlan:
+        raise TypeError("configured fluid declarations require an exact ExecutionPlan")
+    fluids = plan.scenario.scene.get("fluids")
+    if fluids is None:
+        return (), ()
+    if not isinstance(fluids, FrozenDict):
+        raise ValueError("compiled scenario.scene.fluids must be immutable")
+    reservoirs: list[FluidReservoirSpec] = []
+    emitters: list[FluidEmitterRequest] = []
+    for fluid_name, entity in sorted(fluids.items()):
+        if not isinstance(entity, FrozenDict):
+            raise ValueError("compiled fluid entity must be immutable")
+        fluid_id = f"fluids.{fluid_name}"
+        configured_reservoirs = entity.get("reservoirs", FrozenDict())
+        if not isinstance(configured_reservoirs, FrozenDict):
+            raise ValueError("compiled fluid reservoirs must be immutable")
+        for reservoir_id, spec in sorted(configured_reservoirs.items()):
+            if not isinstance(spec, FrozenDict):
+                raise ValueError("compiled fluid reservoir must be immutable")
+            reservoirs.append(
+                FluidReservoirSpec(
+                    reservoir_id=reservoir_id,
+                    fluid_id=fluid_id,
+                    capacity_ml=spec["capacity_ml"],
+                    initial_volume_ml=spec["initial_volume_ml"],
+                )
+            )
+
+        configured_emitters = entity.get("emitters", FrozenDict())
+        if not isinstance(configured_emitters, FrozenDict):
+            raise ValueError("compiled fluid emitters must be immutable")
+        for emitter_id, declaration in sorted(configured_emitters.items()):
+            if not isinstance(declaration, FrozenDict):
+                raise ValueError("compiled fluid emitter must be immutable")
+            flow = declaration["flow"]
+            limit = declaration["limit"]
+            trigger = declaration["trigger"]
+            bind = declaration["bind"]
+            if not all(isinstance(item, FrozenDict) for item in (flow, limit, trigger)):
+                raise ValueError("compiled fluid emitter sub-sections must be immutable")
+            attachment = None
+            if bind is not None:
+                if not isinstance(bind, FrozenDict):
+                    raise ValueError("compiled fluid emitter binding must be immutable")
+                attachment = FluidAttachment(
+                    parent=bind["entity"],
+                    link_name=bind["link"],
+                    position_m=declaration["position_m"],
+                    orientation_xyzw=declaration["orientation_xyzw"],
+                    direction_local=declaration["direction"],
+                    inherit_velocity=declaration["inherit_velocity"],
+                )
+            emitters.append(
+                FluidEmitterRequest(
+                    emitter_id=emitter_id,
+                    fluid_id=fluid_id,
+                    position_m=declaration["position_m"],
+                    direction=declaration["direction"],
+                    attachment=attachment,
+                    reservoir_id=declaration["reservoir"],
+                    speed_m_s=flow["speed_m_s"],
+                    rate_particles_s=flow["rate_particles_s"],
+                    flow_rate_ml_s=flow["rate_ml_s"],
+                    particle_count=limit["particle_count"],
+                    volume_ml=limit["volume_ml"],
+                    duration_s=limit["duration_s"],
+                    spread_radius_m=flow["spread_radius_m"],
+                    spray_half_angle_rad=math.radians(flow["spray_half_angle_deg"]),
+                    trigger=FluidTrigger(
+                        mode=FluidTriggerMode(trigger["mode"]),
+                        start_angle_rad=math.radians(trigger["start_angle_deg"]),
+                        stop_angle_rad=math.radians(trigger["stop_angle_deg"]),
+                    ),
+                    enabled=declaration["enabled"],
+                    seed=declaration["seed"],
+                )
+            )
+    return tuple(reservoirs), tuple(emitters)
+
+
 class _FluidEmitterRoot:
     """Own the plugin facade and no-work-when-idle authority participant."""
 
-    def __init__(self, projection: UniRoboSimProjection, adapter: _UniRoboSimAdapter, run_id: str) -> None:
+    def __init__(
+        self,
+        projection: UniRoboSimProjection,
+        adapter: _UniRoboSimAdapter,
+        run_id: str,
+        *,
+        configured_reservoirs: tuple[FluidReservoirSpec, ...] = (),
+        configured_emitters: tuple[FluidEmitterRequest, ...] = (),
+    ) -> None:
         self._adapter = adapter
         self._run_id = run_id
         self._capacities = {fluid.entity_id: fluid.particle_count for fluid in projection.fluids}
@@ -100,6 +196,8 @@ class _FluidEmitterRoot:
         self._next = {entity_id: 0 for entity_id in self._capacities}
         self._emitters: dict[str, _Emitter] = {}
         self._reservoirs: dict[str, _Reservoir] = {}
+        self._configured_reservoirs = configured_reservoirs
+        self._configured_emitters = configured_emitters
         self._snapshot: RuntimeSnapshot | None = None
         self._snapshot_provider: Callable[[], RuntimeSnapshot] | None = None
         self._dt = 0.0
@@ -141,6 +239,18 @@ class _FluidEmitterRoot:
             for reservoir in self._reservoirs.values():
                 reservoir.generation = context.runtime.generation
                 reservoir.remaining_volume_ml = reservoir.spec.initial_volume_ml
+            for spec in self._configured_reservoirs:
+                existing = self._reservoirs.get(spec.reservoir_id)
+                if existing is None:
+                    self._reservoirs[spec.reservoir_id] = _Reservoir(
+                        spec,
+                        context.runtime.generation,
+                        spec.initial_volume_ml,
+                    )
+                elif existing.spec != spec:
+                    raise RuntimeInvariantError("configured fluid reservoir identity changed")
+            for request in self._configured_emitters:
+                self._start_locked(request, context.runtime)
 
     def before_physics(self, context: AuthorityTickStart) -> None:
         with self._lock:
@@ -250,63 +360,72 @@ class _FluidEmitterRoot:
     def close(self, context: AuthorityParticipantClose) -> None:
         with self._lock:
             self._closed = True
-            self._snapshot = context.runtime
+            self._emitters.clear()
+            self._reservoirs.clear()
+            self._next.clear()
+            self._configured_emitters = ()
+            self._configured_reservoirs = ()
+            self._snapshot = None
+            self._snapshot_provider = None
 
     def _start(self, request: FluidEmitterRequest) -> FluidEmitterStatus:
         with self._lock:
             snapshot = self._usable_snapshot()
-            assert request.emitter_id is not None
-            if request.emitter_id in self._emitters:
-                raise ValueError(f"fluid emitter {request.emitter_id!r} already exists")
-            capacity = self._capacities.get(request.fluid_id)
-            if capacity is None:
-                raise ValueError(f"fluid entity {request.fluid_id!r} is not present in the scene")
-            particle_volume_ml = self._particle_volume_ml[request.fluid_id]
-            rate = (
-                request.rate_particles_s
-                if request.rate_particles_s is not None
-                else request.flow_rate_ml_s / particle_volume_ml  # type: ignore[operator]
-            )
-            limits: list[tuple[int, str]] = [(capacity - self._next[request.fluid_id], "particle_pool_exhausted")]
-            if request.particle_count is not None:
-                limits.append((request.particle_count, "particle_limit_reached"))
-            if request.volume_ml is not None:
-                limits.append((int((request.volume_ml + 1.0e-12) / particle_volume_ml), "volume_limit_reached"))
-            if request.duration_s is not None:
-                limits.append((max(1, math.ceil(rate * request.duration_s - 1.0e-12)), "duration_reached"))
-            reservoir = None
-            if request.reservoir_id is not None:
-                reservoir = self._reservoirs.get(request.reservoir_id)
-                if reservoir is None:
-                    raise ValueError(f"fluid reservoir {request.reservoir_id!r} does not exist")
-                if reservoir.spec.fluid_id != request.fluid_id:
-                    raise ValueError("fluid emitter and reservoir must reference the same fluid entity")
-                limits.append(
-                    (
-                        int((reservoir.remaining_volume_ml + 1.0e-12) / particle_volume_ml),
-                        "reservoir_empty",
-                    )
+            return self._start_locked(request, snapshot)
+
+    def _start_locked(self, request: FluidEmitterRequest, snapshot: RuntimeSnapshot) -> FluidEmitterStatus:
+        assert request.emitter_id is not None
+        if request.emitter_id in self._emitters:
+            raise ValueError(f"fluid emitter {request.emitter_id!r} already exists")
+        capacity = self._capacities.get(request.fluid_id)
+        if capacity is None:
+            raise ValueError(f"fluid entity {request.fluid_id!r} is not present in the scene")
+        particle_volume_ml = self._particle_volume_ml[request.fluid_id]
+        rate = (
+            request.rate_particles_s
+            if request.rate_particles_s is not None
+            else request.flow_rate_ml_s / particle_volume_ml  # type: ignore[operator]
+        )
+        limits: list[tuple[int, str]] = [(capacity - self._next[request.fluid_id], "particle_pool_exhausted")]
+        if request.particle_count is not None:
+            limits.append((request.particle_count, "particle_limit_reached"))
+        if request.volume_ml is not None:
+            limits.append((int((request.volume_ml + 1.0e-12) / particle_volume_ml), "volume_limit_reached"))
+        if request.duration_s is not None:
+            limits.append((max(1, math.ceil(rate * request.duration_s - 1.0e-12)), "duration_reached"))
+        reservoir = None
+        if request.reservoir_id is not None:
+            reservoir = self._reservoirs.get(request.reservoir_id)
+            if reservoir is None:
+                raise ValueError(f"fluid reservoir {request.reservoir_id!r} does not exist")
+            if reservoir.spec.fluid_id != request.fluid_id:
+                raise ValueError("fluid emitter and reservoir must reference the same fluid entity")
+            limits.append(
+                (
+                    int((reservoir.remaining_volume_ml + 1.0e-12) / particle_volume_ml),
+                    "reservoir_empty",
                 )
-            reserved, completion_reason = min(limits, key=lambda item: item[0])
-            if reserved <= 0:
-                reason = "reservoir is empty" if reservoir is not None else "fluid particle pool is exhausted"
-                raise ValueError(reason)
-            first = self._next[request.fluid_id]
-            emitter = _Emitter(
-                request=request,
-                generation=snapshot.generation,
-                started_tick=snapshot.tick,
-                first_particle=first,
-                reserved_particles=reserved,
-                rate_particles_s=rate,
-                particle_volume_ml=particle_volume_ml,
-                completion_reason=completion_reason,
-                enabled=request.enabled,
             )
-            _update_flow_state(emitter, request.direction, self._gravity_direction, initial=True)
-            self._next[request.fluid_id] = first + reserved
-            self._emitters[request.emitter_id] = emitter
-            return self._emitter_status(emitter)
+        reserved, completion_reason = min(limits, key=lambda item: item[0])
+        if reserved <= 0:
+            reason = "reservoir is empty" if reservoir is not None else "fluid particle pool is exhausted"
+            raise ValueError(reason)
+        first = self._next[request.fluid_id]
+        emitter = _Emitter(
+            request=request,
+            generation=snapshot.generation,
+            started_tick=snapshot.tick,
+            first_particle=first,
+            reserved_particles=reserved,
+            rate_particles_s=rate,
+            particle_volume_ml=particle_volume_ml,
+            completion_reason=completion_reason,
+            enabled=request.enabled,
+        )
+        _update_flow_state(emitter, request.direction, self._gravity_direction, initial=True)
+        self._next[request.fluid_id] = first + reserved
+        self._emitters[request.emitter_id] = emitter
+        return self._emitter_status(emitter)
 
     def _stop(self, emitter_id: str) -> FluidEmitterStatus:
         with self._lock:

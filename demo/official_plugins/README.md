@@ -2,13 +2,12 @@
 
 [简体中文](README.zh-CN.md)
 
-These applications use separately installed official plugins and prefer declarative
-Run configuration over custom Python.
+These application and acceptance guides use separately installed official plugins.
 
 | Application | Package | What it demonstrates | Evidence |
 | --- | --- | --- | --- |
-| [Declarative bound liquid](liquid/README.md) | `fastsim-plugin-liquid==0.1.0` | A finite reservoir, gravity trigger, object-bound outlet, and planning-geometry exclusion | Real visible Isaac liquid vertical |
+| [Visualizer diagnostics](visualizer/README.md) | `fastsim-plugin-visualizer` | Native and Web diagnostics for Mission development | Reproducible acceptance programs |
 
-Install the package and run the selected application from its own directory. Other
-official packages keep runnable package-local guides; this directory adds an example
-only when composing plugins creates a distinct end-to-end application.
+Install the package and run the selected guide from its own directory. Other official
+packages keep runnable package-local guides; this directory adds a case only when it
+provides distinct end-to-end evidence.

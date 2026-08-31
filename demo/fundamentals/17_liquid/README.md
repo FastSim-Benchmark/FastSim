@@ -27,6 +27,7 @@ Both are real Isaac Lab particle fluids recorded by the 1280×720 scene camera.
 | Coherent stream | `spray_half_angle_rad=0.0` |
 | Cone spray | `spray_half_angle_rad=math.radians(40.0)` |
 | Live particle-state query | `simulation.particle_fluid(...)` |
+| Plugin-free declarative reservoir and outlet | `declarative.yaml` |
 
 ## Configuration
 
@@ -39,6 +40,11 @@ because they have different capacity and appearance:
 
 `color_rgba` belongs to each fluid component. Changing one liquid does not recolor
 the other, and it does not alter the physical density, viscosity, or surface tension.
+
+`declarative.yaml` shows the smaller configuration-only path. `reservoirs` and
+`emitters` are optional Core fields nested under a fluid entity; Runtime creates them
+when the Run is prepared and restores them on reset. No plugin or Python setup code
+is involved.
 
 ## Continuous stream and spray
 
@@ -98,6 +104,9 @@ particle.
 ```bash
 cd demo/fundamentals/17_liquid
 fastsim config validate run.yaml --project ../.fastsim/project.yaml --offline
+fastsim config validate declarative.yaml --project ../.fastsim/project.yaml --offline
+# Run the configuration-only variant without installing a liquid plugin:
+fastsim run declarative.yaml --project ../.fastsim/project.yaml
 python main.py
 ```
 

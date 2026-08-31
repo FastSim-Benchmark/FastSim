@@ -43,7 +43,7 @@ from fastsim.runtime import (
     SimulationQueryService,
 )
 
-from ._fluid_emitter import _FluidEmitterRoot
+from ._fluid_emitter import _configured_fluid_declarations, _FluidEmitterRoot
 from ._scene_command import _SceneCommandRoot
 from ._simulation_query import _SimulationQueryRoot
 from ._visualization import _VisualizationRoot
@@ -336,7 +336,14 @@ def _compose_unirobosim_runtime(
         audit_hub=audit_hub,
     )
     driver = ControlAuthorityDriver(executor, adapter)
-    fluid_emitter_root = _FluidEmitterRoot(projection, adapter, run_id)
+    configured_reservoirs, configured_emitters = _configured_fluid_declarations(plan)
+    fluid_emitter_root = _FluidEmitterRoot(
+        projection,
+        adapter,
+        run_id,
+        configured_reservoirs=configured_reservoirs,
+        configured_emitters=configured_emitters,
+    )
     planning_raw: object | None = None
     participants = [driver.participant_spec()]
     if projection.fluids:
