@@ -22,6 +22,7 @@ from unirobosim.api.values import ArrayValue
 
 from fastsim._visualization_contract import (
     VisualizationClearResult,
+    VisualizationMeshResource,
     VisualizationPrimitive,
     VisualizationPrimitiveKind,
     VisualizationPublishResult,
@@ -3318,6 +3319,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
     def _publish_visualization(
         self,
         primitives: tuple[VisualizationPrimitive, ...],
+        mesh_resources: tuple[VisualizationMeshResource, ...],
         event_id: str | None,
         expected_generation: int,
         context: RuntimeSnapshot,
@@ -3341,6 +3343,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             sim_time_s=context.sim_time_seconds,
             world_generation=context.generation,
             event_id=event_id,
+            mesh_resources=mesh_resources,
         )
         report = _invoke(
             "visualization.publish",
@@ -4448,6 +4451,24 @@ def _transform_visualization_primitive(
                     cast(tuple[float, float, float, float], values[offset + 6 : offset + 10]),
                 )
             )
+        transformed = tuple(rows)
+    elif primitive.kind is VisualizationPrimitiveKind.MESH_INSTANCE:
+        rows = []
+        for offset in range(0, len(values), 10):
+            rows.extend(
+                _transform_point(
+                    position,
+                    orientation,
+                    cast(tuple[float, float, float], values[offset : offset + 3]),
+                )
+            )
+            rows.extend(
+                _quaternion_multiply(
+                    orientation,
+                    cast(tuple[float, float, float, float], values[offset + 3 : offset + 7]),
+                )
+            )
+            rows.extend(float(value) for value in values[offset + 7 : offset + 10])
         transformed = tuple(rows)
     else:  # pragma: no cover - the public enum is closed and validated upstream
         raise _runtime_error("visualization.publish", "unirobosim", "visualization primitive kind is unknown")

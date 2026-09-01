@@ -16,6 +16,7 @@ from fastsim._visualization_contract import (
     VisualizationErrorCode,
     VisualizationEventRecord,
     VisualizationLifetimeMode,
+    VisualizationMeshResource,
     VisualizationMetricRecord,
     VisualizationPrimitive,
     VisualizationPublishResult,
@@ -46,13 +47,20 @@ _AVAILABLE_STATES = frozenset({RuntimeState.READY, RuntimeState.RUNNING, Runtime
 class _PublishVisualization:
     operation: ClassVar[str] = "visualization.publish"
     primitives: tuple[VisualizationPrimitive, ...]
+    mesh_resources: tuple[VisualizationMeshResource, ...]
     event_id: str | None
     expected_generation: int
 
     def execute(self, backend: RuntimeBackend, context: RuntimeSnapshot) -> VisualizationPublishResult:
         if type(backend) is not _UniRoboSimAdapter:
             raise RuntimeError("visualization authority backend is unavailable")
-        return backend._publish_visualization(self.primitives, self.event_id, self.expected_generation, context)
+        return backend._publish_visualization(
+            self.primitives,
+            self.mesh_resources,
+            self.event_id,
+            self.expected_generation,
+            context,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +92,7 @@ class _VisualizationRoot:
         "__events",
         "__generation",
         "__lock",
+        "__mesh_resources",
         "__metrics",
         "__native_overlay_available",
         "__run_id",
@@ -110,6 +119,7 @@ class _VisualizationRoot:
             tuple[str, str, str],
             tuple[VisualizationPrimitive, int | None],
         ] = {}
+        self.__mesh_resources: dict[str, VisualizationMeshResource] = {}
         self.__metrics: deque[VisualizationMetricRecord] = deque(maxlen=16_384)
         self.__events: deque[VisualizationEventRecord] = deque(maxlen=8_192)
         self.service = VisualizationService(
@@ -141,6 +151,8 @@ class _VisualizationRoot:
         event_id: str | None,
         expected_generation: int | None,
         deadline: float | None,
+        *,
+        mesh_resources: tuple[VisualizationMeshResource, ...] = (),
     ) -> VisualizationPublishResult:
         submit, snapshot_port = self._ports()
         before = self._snapshot(snapshot_port)
@@ -152,7 +164,20 @@ class _VisualizationRoot:
                 before,
             )
         generation = before.generation if expected_generation is None else expected_generation
-        command = _PublishVisualization(primitives, event_id, generation)
+        new_resources: list[VisualizationMeshResource] = []
+        with self.__lock:
+            self._synchronize_locked(before)
+            for resource in mesh_resources:
+                cached = self.__mesh_resources.get(resource.resource_id)
+                if cached is not None and cached.content_sha256 != resource.content_sha256:
+                    self._raise(
+                        VisualizationErrorCode.INTEGRITY,
+                        f"mesh resource {resource.resource_id!r} changed under a stable ID",
+                        before,
+                    )
+                if cached is None:
+                    new_resources.append(resource)
+        command = _PublishVisualization(primitives, tuple(new_resources), event_id, generation)
         result = self._execute(submit, command, deadline)
         if type(result) is not VisualizationPublishResult:
             self._raise(VisualizationErrorCode.INTEGRITY, "visualization backend returned an invalid result", before)
@@ -167,6 +192,8 @@ class _VisualizationRoot:
                     assert primitive.lifetime.step_count is not None
                     expiry = result.sim_tick + primitive.lifetime.step_count
                 self.__active[primitive.key] = (primitive, expiry)
+            for resource in new_resources:
+                self.__mesh_resources[resource.resource_id] = resource
             self.__sequence += 1
         return result
 
@@ -284,6 +311,7 @@ class _VisualizationRoot:
         self.__generation = snapshot.generation
         self.__sequence = 0
         self.__active.clear()
+        self.__mesh_resources.clear()
         self.__metrics.clear()
         self.__events.clear()
 

@@ -14,6 +14,8 @@ from fastsim.api.visualization import (
     VisualizationLifetime,
     VisualizationSeverity,
     lines,
+    mesh_instances,
+    mesh_resource,
     points,
     poses,
     trajectory,
@@ -88,7 +90,7 @@ def test_physics_only_visualization_fails_locally_without_poisoning_runtime(plan
         bundle.close(timeout=2)
 
 
-def test_non_world_frame_is_resolved_before_native_publish(plan_factory) -> None:
+def test_non_world_frame_is_resolved_before_native_publish(plan_factory, monkeypatch: pytest.MonkeyPatch) -> None:
     provider = _PlanningProvider()
     bundle = _bundle(
         _object_plan(plan_factory),
@@ -111,6 +113,34 @@ def test_non_world_frame_is_resolved_before_native_publish(plan_factory) -> None
         assert primitive.geometry_m.values[:3] == pytest.approx(frame.world_pose.position_m)
         assert primitive.metadata["fastsim.source_frame_id"] == frame.frame_id
         assert primitive.metadata["fastsim.frame_id"] == state.world_frame_id
+
+        resource = mesh_resource(
+            "mesh.frame_test",
+            ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)),
+            ((0, 1, 2),),
+        )
+        mesh = mesh_instances(
+            "local-mesh",
+            resource.resource_id,
+            (((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0), (1.0, 2.0, 3.0)),),
+            frame_id=frame.frame_id,
+        )
+        batches = []
+        original_publish_debug = world.publish_debug
+
+        def capture_batch(batch):
+            batches.append(batch)
+            return original_publish_debug(batch)
+
+        monkeypatch.setattr(world, "publish_debug", capture_batch)
+        mesh_result = bundle.visualization.publish((mesh,), mesh_resources=(resource,), deadline_s=2)
+        assert mesh_result.accepted_count == 1
+        resolved_mesh = world._debug_primitives[("debug", "meshes", "local-mesh")]
+        assert resolved_mesh.geometry_m.values[:3] == pytest.approx(frame.world_pose.position_m)
+        assert resolved_mesh.geometry_m.values[7:10] == (1.0, 2.0, 3.0)
+        bundle.visualization.publish((mesh,), mesh_resources=(resource,), deadline_s=2)
+        assert batches[0].mesh_resources == (resource,)
+        assert batches[1].mesh_resources == ()
     finally:
         bundle.close(timeout=2)
 

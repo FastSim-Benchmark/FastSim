@@ -48,6 +48,7 @@ from fastsim.api.visualization import (
     VisualizationError,
     VisualizationErrorCode,
     VisualizationEventRecord,
+    VisualizationMeshResource,
     VisualizationMetricRecord,
     VisualizationPrimitive,
     VisualizationPublishResult,
@@ -949,6 +950,7 @@ class ApplicationVisualizationClient:
         self,
         primitives: Sequence[VisualizationPrimitive],
         *,
+        mesh_resources: Sequence[VisualizationMeshResource] = (),
         event_id: str | None = None,
         generation: int | None = None,
         timeout: float | None = None,
@@ -960,6 +962,7 @@ class ApplicationVisualizationClient:
             service = await self._application._root_required().visualization_async()
             return service.publish(
                 tuple(primitives),
+                mesh_resources=tuple(mesh_resources),
                 event_id=event_id,
                 expected_generation=generation,
                 deadline_s=effective_timeout,

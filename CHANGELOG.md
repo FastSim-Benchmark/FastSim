@@ -2,6 +2,14 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a26
+
+- Add public builders and runtime transport for immutable visualization mesh
+  resources plus batched mesh instances.
+- Cache mesh topology by digest per Run generation; repeated visualization updates
+  send only lightweight instance transforms and appearance.
+- Preserve the existing primitive-only publish call shape for current plugins.
+
 ## 0.1.0a25
 
 - Accept positive XYZ scale on `fastsim-composite-scene/1` environments and preserve

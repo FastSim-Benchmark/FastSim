@@ -24,6 +24,12 @@ from unirobosim.api.debug import (
     DebugLifetimeMode as VisualizationLifetimeMode,
 )
 from unirobosim.api.debug import (
+    DebugMeshResource as VisualizationMeshResource,
+)
+from unirobosim.api.debug import (
+    DebugMeshStyle as VisualizationMeshStyle,
+)
+from unirobosim.api.debug import (
     DebugPrimitive as VisualizationPrimitive,
 )
 from unirobosim.api.debug import (
@@ -271,6 +277,7 @@ class VisualizationService:
         self,
         primitives: Sequence[VisualizationPrimitive],
         *,
+        mesh_resources: Sequence[VisualizationMeshResource] = (),
         event_id: str | None = None,
         expected_generation: int | None = None,
         deadline_s: float | None = None,
@@ -280,11 +287,24 @@ class VisualizationService:
             raise TypeError("visualization publish requires a non-empty sequence of exact primitives")
         if len({item.key for item in values}) != len(values):
             raise ValueError("visualization publish contains duplicate primitive keys")
+        resources = tuple(mesh_resources)
+        if any(type(item) is not VisualizationMeshResource for item in resources):
+            raise TypeError("visualization mesh resources must contain exact resource values")
+        if len({item.resource_id for item in resources}) != len(resources):
+            raise ValueError("visualization publish contains duplicate mesh resource IDs")
         if event_id is not None:
             event_id = _name(event_id, "event_id")
         if expected_generation is not None:
             expected_generation = _generation(expected_generation)
         deadline_s = _deadline(deadline_s)
+        if resources:
+            return self._publish(
+                values,
+                event_id,
+                expected_generation,
+                deadline_s,
+                mesh_resources=resources,
+            )
         return self._publish(values, event_id, expected_generation, deadline_s)
 
     def clear(
@@ -500,6 +520,66 @@ def trajectory(
     )
 
 
+def mesh_resource(
+    resource_id: str,
+    vertices_m: Sequence[Sequence[float]],
+    triangle_indices: Sequence[Sequence[int]],
+) -> VisualizationMeshResource:
+    """Create immutable local-space triangle topology for one or more mesh instances."""
+
+    vertices = tuple(_vector(row, 3, "mesh vertex") for row in vertices_m)
+    if not vertices:
+        raise ValueError("mesh visualization requires at least one vertex")
+    triangles: list[tuple[int, int, int]] = []
+    for row in triangle_indices:
+        values = tuple(row)
+        if len(values) != 3 or any(type(index) is not int for index in values):
+            raise TypeError("mesh triangle indices must contain exact integer triples")
+        triangles.append(cast(tuple[int, int, int], values))
+    if not triangles:
+        raise ValueError("mesh visualization requires at least one triangle")
+    return VisualizationMeshResource(
+        _name(resource_id, "mesh resource_id"),
+        ArrayValue((len(vertices), 3), tuple(value for row in vertices for value in row), dtype="float32"),
+        ArrayValue((len(triangles), 3), tuple(value for row in triangles for value in row), dtype="int32"),
+    )
+
+
+def mesh_instances(
+    primitive_id: str,
+    resource_id: str,
+    values: Sequence[tuple[Sequence[float], Sequence[float], Sequence[float]]],
+    *,
+    style: VisualizationMeshStyle | str = VisualizationMeshStyle.SOLID,
+    **kwargs: Any,
+) -> VisualizationPrimitive:
+    """Create batched render-only instances of an immutable mesh resource."""
+
+    rows = tuple(
+        (
+            *_vector(position, 3, "mesh position"),
+            *_unit_quaternion(orientation),
+            *_positive_vector(scale, "mesh scale"),
+        )
+        for position, orientation, scale in values
+    )
+    if not rows:
+        raise ValueError("mesh visualization requires at least one instance")
+    try:
+        normalized_style = VisualizationMeshStyle(style)
+    except (TypeError, ValueError):
+        raise ValueError("mesh visualization style is invalid") from None
+    return _primitive_from_kwargs(
+        primitive_id,
+        VisualizationPrimitiveKind.MESH_INSTANCE,
+        ArrayValue((1, len(rows), 10), tuple(value for row in rows for value in row), dtype="float64"),
+        "meshes",
+        kwargs,
+        mesh_resource_id=_name(resource_id, "mesh resource_id"),
+        mesh_style=normalized_style,
+    )
+
+
 def _primitive_from_kwargs(
     primitive_id: str,
     kind: VisualizationPrimitiveKind,
@@ -662,6 +742,8 @@ __all__ = (
     "VisualizationEventRecord",
     "VisualizationLifetime",
     "VisualizationLifetimeMode",
+    "VisualizationMeshResource",
+    "VisualizationMeshStyle",
     "VisualizationMetricRecord",
     "VisualizationPrimitive",
     "VisualizationPrimitiveKind",
@@ -672,6 +754,8 @@ __all__ = (
     "boxes",
     "labels",
     "lines",
+    "mesh_instances",
+    "mesh_resource",
     "points",
     "poses",
     "trajectory",

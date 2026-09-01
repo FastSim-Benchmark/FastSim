@@ -2,6 +2,12 @@
 
 [English](CHANGELOG.md) | 简体中文
 
+## 0.1.0a26
+
+- 公共可视化 API 与运行时链路新增不可变网格资源和批量网格实例。
+- 每个 Run generation 按摘要缓存网格拓扑；重复更新只发送轻量实例变换与外观。
+- 现有插件只发布普通图元时，调用形式保持不变。
+
 ## 0.1.0a25
 
 - 允许 `fastsim-composite-scene/1` environment 配置正数 XYZ scale，并经不可变
