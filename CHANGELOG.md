@@ -2,6 +2,13 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a29
+
+- Align the Isaac Lab backend alias with UniRoboSim Isaac Lab 0.10.14.
+- Keep Scenario/WorldSpec poses in the entity Prim frame while the adapter
+  converts initial state to Isaac Lab's physical-root frame.
+- Preserve public configuration, application, plugin and service APIs unchanged.
+
 ## 0.1.0a28
 
 - Align the Isaac Lab backend alias with UniRoboSim Isaac Lab 0.10.13.

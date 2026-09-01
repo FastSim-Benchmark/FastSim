@@ -2,6 +2,13 @@
 
 [English](CHANGELOG.md) | 简体中文
 
+## 0.1.0a29
+
+- 将 Isaac Lab 后端 Alias 对齐到 UniRoboSim Isaac Lab 0.10.14。
+- Scenario/WorldSpec 位姿继续使用 entity Prim 坐标系，由 Adapter 将初始状态换算到
+  Isaac Lab 的 physical-root 坐标系。
+- 公共配置、Application、插件与服务 API 保持不变。
+
 ## 0.1.0a28
 
 - 将 Isaac Lab 后端 Alias 对齐到 UniRoboSim Isaac Lab 0.10.13。
