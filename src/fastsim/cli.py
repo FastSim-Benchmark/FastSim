@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import math
+import os
 import platform
 import sys
+import tempfile
 import time
+import urllib.parse
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -16,6 +20,13 @@ import yaml
 
 from fastsim.config.codecs import dump_config, load_config_file, write_config_file
 from fastsim.config.project import load_project
+from fastsim.config.user_settings import (
+    UserSettings,
+    UserSettingsError,
+    effective_setting,
+    load_user_settings,
+    parse_registry_source,
+)
 from fastsim.diagnostics import ConfigCompileError, Diagnostic
 from fastsim.plan import ExecutionPlan, FrozenDict, PlanLookupError, PlanWriteError, thaw
 from fastsim.plan.documents import TextDocumentError, ensure_bounded_utf8_document
@@ -24,6 +35,9 @@ from fastsim.plugins import InstalledPluginRegistry, PluginBinding, PluginContra
 
 from ._version import __version__
 from .api import ApplicationState, RunOutputPolicy, open_plan
+from .cli_outputs import OutputCommandError, add_outputs_parser, output_root, run_outputs
+from .cli_server import add_server_parser, run_server
+from .cli_settings import add_settings_parser, run_settings
 
 
 def _doctor_payload() -> dict[str, Any]:
@@ -41,7 +55,11 @@ def _doctor_payload() -> dict[str, Any]:
 def _add_context_options(parser: argparse.ArgumentParser, *, backend: bool = True) -> None:
     parser.add_argument("--project", type=Path, help="Explicit .fastsim/project.yaml")
     parser.add_argument("--registry", action="append", default=[], type=Path, help="Additional registry index")
-    parser.add_argument("--offline", action="store_true", help="Forbid remote downloads")
+    network = parser.add_mutually_exclusive_group()
+    network.add_argument("--offline", action="store_true", help="Forbid remote downloads")
+    network.add_argument("--online", action="store_true", help="Allow remote downloads for this command")
+    parser.add_argument("--cache-root", type=Path, help="Override the deployment cache root")
+    parser.add_argument("--network-timeout", type=_positive_finite_float, help="Override network timeout in seconds")
     if backend:
         parser.add_argument("--backend", help="Override the Run backend for this compilation")
         parser.add_argument(
@@ -143,18 +161,76 @@ def _parser() -> argparse.ArgumentParser:
         type=Path,
         help="Trusted recording output directory (default: ./outputs when a plugin requests run.output)",
     )
+    run.add_argument("--gpus", type=_gpu_ids, help="Visible GPU IDs, for example 0 or 0,1")
     _add_context_options(run)
+    add_settings_parser(commands)
+    add_outputs_parser(commands)
+    add_server_parser(commands)
     return parser
 
 
 def _compiler(args: argparse.Namespace, start: Path, *, require_project: bool = True):
+    settings = _user_settings(args)
+    configured_sources = effective_setting(settings, "registries.sources").value or ()
+    local_sources: list[Path] = []
+    remote_sources: list[tuple[str, str]] = []
+    for raw_source in configured_sources:
+        uri, digest, local = parse_registry_source(str(raw_source))
+        if local is not None:
+            local_sources.append(local)
+        else:
+            assert digest is not None
+            remote_sources.append((uri, digest))
+
+    cache = getattr(args, "cache_root", None)
+    if cache is None:
+        cache = effective_setting(settings, "paths.cache_root").value
+    timeout = getattr(args, "network_timeout", None)
+    if timeout is None:
+        timeout = effective_setting(settings, "network.timeout_s").value
+    if getattr(args, "offline", False):
+        offline: bool | None = True
+    elif getattr(args, "online", False):
+        offline = False
+    else:
+        offline = None
+    if offline is None:
+        configured_offline = effective_setting(settings, "network.offline").value
+        offline = None if configured_offline is None else bool(configured_offline)
+
+    bearer_tokens: dict[str, str] = {}
+    token_name = effective_setting(settings, "credentials.registry_token_env").value
+    if remote_sources and token_name is not None:
+        token = os.environ.get(str(token_name))
+        if not token:
+            raise UserSettingsError(
+                "REGISTRY_TOKEN_UNAVAILABLE",
+                f"configured token environment variable {token_name!r} is not set",
+                path="credentials.registry_token_env",
+            )
+        for uri, _digest in remote_sources:
+            parsed = urllib.parse.urlsplit(uri)
+            origin = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, "", "", ""))
+            bearer_tokens[origin] = token
+
     context = load_project(
         start,
-        project_file=args.project,
-        extra_indexes=tuple(args.registry),
-        offline_override=True if args.offline else None,
+        project_file=getattr(args, "project", None),
+        extra_indexes=(*tuple(getattr(args, "registry", ())), *local_sources),
+        offline_override=offline,
+        default_cache_dir=cache,
+        resolver_timeout_seconds=30.0 if timeout is None else float(timeout),
+        bearer_tokens_by_origin=bearer_tokens,
         require_project=require_project,
     )
+    for index, (uri, digest) in enumerate(remote_sources):
+        context.registry.load_index_uri(
+            uri,
+            sha256=digest,
+            resolver=context.resolver,
+            base_dir=context.root,
+            provider=f"user:{index}",
+        )
     return context.compiler()
 
 
@@ -459,8 +535,8 @@ def _cli_output_policy(args: argparse.Namespace, plan: ExecutionPlan) -> RunOutp
 
 
 def _cli_output_root(args: argparse.Namespace) -> Path:
-    configured = getattr(args, "output_root", None)
-    return Path.cwd() / "outputs" if configured is None else configured.expanduser()
+    root, _source = output_root(args, _user_settings(args))
+    return root
 
 
 def _plan_requests_run_output(plan: ExecutionPlan) -> bool:
@@ -485,6 +561,52 @@ def _positive_finite_float(value: str) -> float:
     return result
 
 
+def _gpu_ids(value: str) -> tuple[int, ...]:
+    try:
+        values = tuple(int(item) for item in value.split(","))
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("GPU IDs must be comma-separated non-negative integers") from error
+    if not values or len(set(values)) != len(values) or any(item < 0 or item > 4095 for item in values):
+        raise argparse.ArgumentTypeError("GPU IDs must be unique integers in [0,4095]")
+    return values
+
+
+def _user_settings(args: argparse.Namespace) -> UserSettings:
+    selected = getattr(args, "_user_settings", None)
+    if isinstance(selected, UserSettings):
+        return selected
+    selected = load_user_settings()
+    args._user_settings = selected
+    return selected
+
+
+def _prepare_operator_environment(args: argparse.Namespace, settings: UserSettings) -> None:
+    """Apply only explicitly configured deployment preferences before runtime imports."""
+
+    log_level = effective_setting(settings, "cli.log_level").value
+    if log_level is not None:
+        logging.basicConfig(level=getattr(logging, str(log_level).upper()))
+    language = effective_setting(settings, "cli.language").value
+    if language is not None:
+        os.environ.setdefault("LANGUAGE", str(language))
+    temporary = effective_setting(settings, "paths.temp_root").value
+    if temporary is not None:
+        temporary_path = Path(str(temporary))
+        temporary_path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tempfile.tempdir = str(temporary_path)
+    color = effective_setting(settings, "cli.color").value
+    if color == "never":
+        os.environ.setdefault("NO_COLOR", "1")
+    elif color == "always":
+        os.environ.setdefault("FORCE_COLOR", "1")
+    if args.command == "run":
+        selected_gpus = getattr(args, "gpus", None)
+        if selected_gpus is None and "CUDA_VISIBLE_DEVICES" not in os.environ:
+            selected_gpus = effective_setting(settings, "compute.gpu_ids").value
+        if selected_gpus is not None:
+            os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(str(item) for item in selected_gpus)
+
+
 def _portable_cli_error(error: Exception) -> dict[str, object]:
     actual_type = type(error)
     error_type = _safe_type_name(actual_type)
@@ -492,6 +614,8 @@ def _portable_cli_error(error: Exception) -> dict[str, object]:
         (PluginContractError, "PluginContractError"),
         (PlanLookupError, "PlanLookupError"),
         (PlanWriteError, "PlanWriteError"),
+        (UserSettingsError, "UserSettingsError"),
+        (OutputCommandError, "OutputCommandError"),
     ):
         if actual_type is known_type:
             error_type = known_name
@@ -513,8 +637,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
     try:
+        if args.command == "settings":
+            payload, code = run_settings(args)
+            if args.settings_command != "path":
+                selected_settings = load_user_settings(args.file)
+                if effective_setting(selected_settings, "cli.output_format").value == "json":
+                    args.as_json = True
+            _print_payload(payload, as_json=args.as_json)
+            return code
+        settings = _user_settings(args)
+        configured_format = effective_setting(settings, "cli.output_format").value
+        if configured_format == "json":
+            args.as_json = True
+        _prepare_operator_environment(args, settings)
         if args.command == "doctor":
             payload = _doctor_payload()
+            payload["settings_file"] = str(settings.path)
+            payload["settings_present"] = settings.exists
             if args.as_json:
                 print(json.dumps(payload, sort_keys=True))
             else:
@@ -527,6 +666,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_plugins(args)
         if args.command == "run":
             return _run_application(args)
+        if args.command == "outputs":
+            payload, code = run_outputs(args, settings)
+            if payload is not None:
+                _print_payload(payload, as_json=args.as_json)
+            return code
+        if args.command == "server":
+            payload, code = run_server(args, settings)
+            _print_payload(payload, as_json=args.as_json)
+            return code
         parser.print_help()
         return 0
     except ConfigCompileError as exc:

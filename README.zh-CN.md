@@ -6,7 +6,7 @@ FastSim 是面向可复现机器人仿真的配置驱动应用运行时。它把
 配置编译成不可变执行计划，通过 UniRoboSim 启动一个仿真器，并向独立安装的
 插件授予范围明确的观测、场景查询、规划几何与异步控制接口。
 
-FastSim `0.1.0a31` 目前是 Alpha 版本。本仓库是全新的 vNext 实现：不读取旧版
+FastSim `0.1.0a32` 目前是 Alpha 版本。本仓库是全新的 vNext 实现：不读取旧版
 FastSim 配置，也不提供旧运行时的兼容导入。
 
 ## 为什么需要 FastSim？
@@ -46,7 +46,7 @@ Python 版本。
 
 | 包 | 当前兼容版本 | Python | 说明 |
 | --- | ---: | ---: | --- |
-| `fastsim` | `0.1.0a31` | 3.11、3.12 | 固定依赖 `unirobosim==0.10.4`；运动学为可选功能 |
+| `fastsim` | `0.1.0a32` | 3.11、3.12 | 固定依赖 `unirobosim==0.10.4`；运动学为可选功能 |
 | `unirobosim` | `0.10.4` | 3.11、3.12 | 可移植核心，不内置任何仿真器 |
 | `unirobosim-isaaclab` | `0.10.14` | 3.12 | 需要兼容的 Isaac Lab 3.0 / Isaac Sim 6.0 环境 |
 | `unirobosim-mujoco` | `0.9.3` | 3.12 | Provider 当前固定 MuJoCo 3.11.0 |
@@ -54,7 +54,7 @@ Python 版本。
 | `fastsim-kinematics-solver-spi` | `0.1.0` | 3.11、3.12 | 可选 Provider 契约 |
 | `fastsim-kinematics-solver-portable` | `0.1.0` | 3.11、3.12 | 可选的确定性 URDF Provider |
 
-FastSim `0.1.0a31` 保留了 `0.1.0a12` 引入的按需启用、逐通道独立时间戳与序号的观测流，
+FastSim `0.1.0a32` 保留了 `0.1.0a12` 引入的按需启用、逐通道独立时间戳与序号的观测流，
 供 Record `0.3.9` 使用；原有快照查询与订阅 API 保持不变，直接应用读取状态时则会从同一个已
 提交 Tick 原子取得 WorldState 与 Observation。实时分发和有序录制使用两套序号：
 `channel_sequence` 对所有到期的实时观测项排序，可选的 `capture_sequence` 只对实际
@@ -655,15 +655,25 @@ Freeze/Thaw 工具。
 | `fastsim plugins list RUN` | 不导入代码，列出编译后的插件元数据 |
 | `fastsim plugins inspect RUN INSTANCE` | 不导入代码，检查一个插件实例 |
 | `fastsim plugins diagnose RUN` | 只导入并校验该 Run 实际选择的 Factory |
+| `fastsim settings path\|list\|get\|describe\|set\|unset\|validate\|export\|import\|reset` | 管理可选的工作站级偏好 |
+| `fastsim outputs root\|list\|stats\|inspect\|verify\|open\|remove\|clean` | 管理有界的 Run 输出文件 |
+| `fastsim server status [--url URL]` | 检查独立 FastSim Server 的存活与就绪状态 |
 | `fastsim run RUN` | 编译并运行一个应用 |
 
-所有需要编译的命令都支持 `--project PATH`、可重复的 `--registry PATH`、`--offline`、
+所有需要编译的命令都支持 `--project PATH`、可重复的 `--registry PATH`、`--offline` 或 `--online`、
+`--cache-root PATH`、`--network-timeout SECONDS`、
 `--backend ID`、`--launch-profile {visible,headless,headless-physics}` 和 `--json`；但
 `verify-lock` 没有编译覆盖参数，`convert` 仅转换语法。`run` 另外支持：
 
 - `--lock PATH`：校验并使用已经生成的 Lock；
 - `--duration SECONDS`：经过非负的 Wall-clock 时间后停止；
-- `--timeout SECONDS`：正数生命周期操作超时，默认 30 秒。
+- `--timeout SECONDS`：正数生命周期操作超时，默认 30 秒；
+- `--output-root PATH`：提供给输出型插件的可信本地根目录；
+- `--gpus IDS`：本次 Run 使用的逗号分隔 GPU ID。
+
+用户级设置默认不存在，并且永远不会进入 Run 或 Lock。完整设置项与优先级见
+[用户级设置](docs/user-settings.zh-CN.md)；FSR 查找、校验、打开 Viewer 与有界清理见
+[输出管理 CLI](docs/outputs-cli.zh-CN.md)。
 
 示例：
 
@@ -672,6 +682,9 @@ fastsim config convert run.yaml --to json --output run.json
 fastsim plugins list run.yaml --json
 fastsim plugins inspect run.yaml controller --json
 fastsim plugins diagnose run.yaml --json
+fastsim settings list --effective --json
+fastsim outputs list --status complete --json
+fastsim server status --url http://127.0.0.1:8010 --json
 fastsim run run.yaml --launch-profile headless-physics --duration 60 --timeout 30 --json
 fastsim run run.yaml --lock run.lock --duration 60 --timeout 30 --json
 ```

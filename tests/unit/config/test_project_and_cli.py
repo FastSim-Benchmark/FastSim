@@ -9,6 +9,7 @@ import yaml
 
 from fastsim.cli import main
 from fastsim.config import discover_project, load_config_file, load_project, write_config_file
+from fastsim.config.user_settings import set_user_setting
 from fastsim.diagnostics import ConfigCompileError
 
 _ABSENT = object()
@@ -217,6 +218,25 @@ def test_all_compiler_commands_and_format_conversion(tmp_path: Path, capsys) -> 
     assert json.loads(converted.read_text(encoding="utf-8"))["schema"] == "fastsim/2"
     assert main(["config", "validate", str(converted), *common]) == 0
     assert json.loads(capsys.readouterr().out)["ok"]
+
+
+def test_optional_user_registry_is_a_real_project_fallback(tmp_path: Path, monkeypatch, capsys) -> None:
+    project, run, _ = _write_project(tmp_path)
+    project_data = yaml.safe_load(project.read_text(encoding="utf-8"))
+    project_data["registries"] = []
+    project.write_text(yaml.safe_dump(project_data, sort_keys=True), encoding="utf-8")
+    settings_path = tmp_path / "user-settings.toml"
+    set_user_setting(
+        "registries.sources",
+        (str(tmp_path / "components" / "index.yaml"),),
+        path=settings_path,
+    )
+    monkeypatch.setenv("FASTSIM_SETTINGS_FILE", str(settings_path))
+
+    assert main(["config", "validate", str(run), "--project", str(project), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["backend"] == "isaaclab"
 
 
 def test_cli_json_error_contract_and_backend_override(tmp_path: Path, capsys) -> None:

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "fastsim"
-version = "0.1.0a31"
+version = "0.1.0a32"
 description = "Configuration-driven robotics simulation application runtime"
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
@@ -29,6 +29,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+viewer = [
+  "fastsim-fsr-viewer>=0.2.0a7,<0.3",
+]
 kinematics = [
   "fastsim-kinematics-solver-portable==0.1.0",
   "fastsim-kinematics-solver-spi==0.1.0",

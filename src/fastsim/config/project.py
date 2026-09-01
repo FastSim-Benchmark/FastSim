@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -93,6 +94,9 @@ def load_project(
     project_file: str | Path | None = None,
     extra_indexes: tuple[str | Path, ...] = (),
     offline_override: bool | None = None,
+    default_cache_dir: str | Path | None = None,
+    resolver_timeout_seconds: float = 30.0,
+    bearer_tokens_by_origin: Mapping[str, str] | None = None,
     require_project: bool = True,
 ) -> ProjectContext:
     """Load one project configuration and its explicitly enumerated indexes."""
@@ -157,13 +161,18 @@ def load_project(
         trusted_roots.append(index_path.parent)
     trusted_roots = list(dict.fromkeys(trusted_roots))
 
-    cache_value = data.get("cache_dir", ".fastsim/cache")
-    cache_path = _resolve_project_path(cache_value, path="cache_dir", base=root)
+    if "cache_dir" in data or default_cache_dir is None:
+        cache_value = data.get("cache_dir", ".fastsim/cache")
+        cache_path = _resolve_project_path(cache_value, path="cache_dir", base=root)
+    else:
+        cache_path = Path(default_cache_dir).expanduser().resolve(strict=False)
     offline = data.get("offline", False) if offline_override is None else offline_override
     resolver = ResourceResolver(
         trusted_roots=trusted_roots,
         cache_dir=cache_path,
         offline=offline,
+        timeout_seconds=resolver_timeout_seconds,
+        bearer_tokens_by_origin=bearer_tokens_by_origin,
     )
     registry = ComponentRegistry()
     for index, entry in enumerate(data.get("registries", [])):

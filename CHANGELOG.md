@@ -2,6 +2,17 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a32
+
+- Add strictly optional per-user deployment settings. With no settings file,
+  FastSim creates no state and preserves every 0.1.0a31 default.
+- Add full `fastsim settings` lifecycle commands and wire output, cache, Registry,
+  network, CLI, compute, Server and Viewer preferences to their operator consumers.
+- Add bounded `fastsim outputs` discovery, statistics, FSR inspection, validation,
+  Viewer launch and confirmed cleanup, plus `fastsim server status`.
+- Keep user preferences outside Run authoring, immutable ExecutionPlans and locks;
+  remote Registry credentials remain environment references and are origin-scoped.
+
 ## 0.1.0a31
 
 - Let the local `fastsim run` deployment create and inject the trusted

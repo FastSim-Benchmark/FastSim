@@ -10,6 +10,7 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -208,6 +209,7 @@ class ResourceResolver:
         offline: bool = False,
         timeout_seconds: float = 30.0,
         max_download_bytes: int = 2 * 1024 * 1024 * 1024,
+        bearer_tokens_by_origin: Mapping[str, str] | None = None,
     ) -> None:
         roots = tuple(Path(root).resolve() for root in trusted_roots)
         if not roots:
@@ -217,6 +219,7 @@ class ResourceResolver:
         self._offline = offline
         self._timeout_seconds = timeout_seconds
         self._max_download_bytes = max_download_bytes
+        self._bearer_tokens_by_origin = _validate_bearer_tokens(bearer_tokens_by_origin or {})
 
     def resolve(
         self,
@@ -292,10 +295,18 @@ class ResourceResolver:
         if self._offline:
             raise self._error("OFFLINE_RESOURCE_MISS", "resource is not present in the digest cache", uri)
         target.parent.mkdir(parents=True, exist_ok=True)
-        request = urllib.request.Request(uri, headers={"User-Agent": "FastSim-ConfigCompiler/1"})
+        request_headers = {"User-Agent": "FastSim-ConfigCompiler/1"}
+        origin = _https_origin(uri)
+        token = self._bearer_tokens_by_origin.get(origin)
+        if token is not None:
+            request_headers["Authorization"] = f"Bearer {token}"
+        request = urllib.request.Request(uri, headers=request_headers)
+        open_request = urllib.request.urlopen
+        if token is not None:
+            open_request = urllib.request.build_opener(_CredentialSafeRedirectHandler()).open
         temporary_path: Path | None = None
         try:
-            with urllib.request.urlopen(request, timeout=self._timeout_seconds) as response:
+            with open_request(request, timeout=self._timeout_seconds) as response:
                 final_uri = response.geturl()
                 try:
                     canonical_final_uri = _canonicalize_resource_uri(final_uri, allow_local_path=False)
@@ -356,6 +367,41 @@ def _safe_sanitize_uri(uri: object) -> str:
 
 def _valid_sha256(value: str) -> bool:
     return len(value) == 64 and all(character in "0123456789abcdefABCDEF" for character in value)
+
+
+def _https_origin(uri: str) -> str:
+    parsed = urllib.parse.urlsplit(uri)
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, "", "", ""))
+
+
+def _validate_bearer_tokens(values: Mapping[str, str]) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for origin, token in values.items():
+        if type(origin) is not str or type(token) is not str:
+            raise ValueError("bearer token origins and values must be bounded canonical HTTPS deployment data")
+        parsed = urllib.parse.urlsplit(origin)
+        canonical = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, "", "", ""))
+        if (
+            parsed.scheme != "https"
+            or not parsed.hostname
+            or origin != canonical
+            or not token
+            or len(token) > 4096
+            or any(ord(character) < 0x20 or ord(character) == 0x7F for character in token)
+        ):
+            raise ValueError("bearer token origins and values must be bounded canonical HTTPS deployment data")
+        result[origin] = token
+    return result
+
+
+class _CredentialSafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip Authorization whenever an HTTPS redirect changes origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None and _https_origin(req.full_url) != _https_origin(newurl):
+            redirected.remove_header("Authorization")
+        return redirected
 
 
 __all__ = (

@@ -8,7 +8,7 @@ starts one simulator through UniRoboSim, and gives independently installed plugi
 scoped access to observations, scene queries, planning geometry, and asynchronous
 control.
 
-FastSim `0.1.0a31` is an alpha release. This repository is the clean vNext
+FastSim `0.1.0a32` is an alpha release. This repository is the clean vNext
 implementation: it intentionally does not accept legacy FastSim configuration or
 provide legacy import aliases.
 
@@ -53,7 +53,7 @@ backend provider.
 
 | Package | Current compatible version | Python | Notes |
 | --- | ---: | ---: | --- |
-| `fastsim` | `0.1.0a31` | 3.11, 3.12 | Pins `unirobosim==0.10.4`; kinematics remains optional |
+| `fastsim` | `0.1.0a32` | 3.11, 3.12 | Pins `unirobosim==0.10.4`; kinematics remains optional |
 | `unirobosim` | `0.10.4` | 3.11, 3.12 | Portable core; no simulator is bundled |
 | `unirobosim-isaaclab` | `0.10.14` | 3.12 | Requires a compatible Isaac Lab 3.0 / Isaac Sim 6.0 installation |
 | `unirobosim-mujoco` | `0.9.3` | 3.12 | Provider currently pins MuJoCo 3.11.0 |
@@ -61,7 +61,7 @@ backend provider.
 | `fastsim-kinematics-solver-spi` | `0.1.0` | 3.11, 3.12 | Optional provider contract |
 | `fastsim-kinematics-solver-portable` | `0.1.0` | 3.11, 3.12 | Optional deterministic URDF provider |
 
-FastSim `0.1.0a31` retains the opt-in, independently stamped observation-channel
+FastSim `0.1.0a32` retains the opt-in, independently stamped observation-channel
 stream introduced in `0.1.0a12` and used by Record `0.3.9`. The existing snapshot query and subscription API
 is preserved, while direct application state reads now return the WorldState and
 Observation pair atomically from one committed tick. Live channel delivery and
@@ -726,17 +726,27 @@ below.
 | `fastsim plugins list RUN` | List compiled plugin metadata without importing plugin code |
 | `fastsim plugins inspect RUN INSTANCE` | Inspect one compiled instance without importing it |
 | `fastsim plugins diagnose RUN` | Import and verify only the factories selected by the Run |
+| `fastsim settings path\|list\|get\|describe\|set\|unset\|validate\|export\|import\|reset` | Manage optional workstation preferences |
+| `fastsim outputs root\|list\|stats\|inspect\|verify\|open\|remove\|clean` | Manage bounded Run output artifacts |
+| `fastsim server status [--url URL]` | Check liveness and readiness of a separate FastSim Server |
 | `fastsim run RUN` | Compile and execute one application |
 
 All compile-based commands accept `--project PATH`, repeatable `--registry PATH`,
-`--offline`, `--backend ID`,
+`--offline` or `--online`, `--cache-root PATH`, `--network-timeout SECONDS`, `--backend ID`,
 `--launch-profile {visible,headless,headless-physics}`, and `--json`, except that
 `verify-lock` has no compilation overrides and `convert` only converts syntax. `run`
 additionally accepts:
 
 - `--lock PATH` — verify and use a previously written lock;
 - `--duration SECONDS` — stop after a non-negative wall-clock duration;
-- `--timeout SECONDS` — positive lifecycle-operation timeout, default 30 seconds.
+- `--timeout SECONDS` — positive lifecycle-operation timeout, default 30 seconds;
+- `--output-root PATH` — trusted local root for output-producing plugins;
+- `--gpus IDS` — comma-separated visible GPU IDs for this Run.
+
+User settings are deliberately absent by default and are never part of a Run or
+lock. See [user settings](docs/user-settings.md) for precedence and the complete
+key catalog. See [outputs CLI](docs/outputs-cli.md) for FSR discovery, validation,
+Viewer launch and bounded cleanup.
 
 Examples:
 
@@ -745,6 +755,9 @@ fastsim config convert run.yaml --to json --output run.json
 fastsim plugins list run.yaml --json
 fastsim plugins inspect run.yaml controller --json
 fastsim plugins diagnose run.yaml --json
+fastsim settings list --effective --json
+fastsim outputs list --status complete --json
+fastsim server status --url http://127.0.0.1:8010 --json
 fastsim run run.yaml --launch-profile headless-physics --duration 60 --timeout 30 --json
 fastsim run run.yaml --lock run.lock --duration 60 --timeout 30 --json
 ```

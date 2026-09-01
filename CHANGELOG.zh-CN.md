@@ -2,6 +2,17 @@
 
 [English](CHANGELOG.md) | 简体中文
 
+## 0.1.0a32
+
+- 新增严格可选的用户级部署设置；没有设置文件时不创建任何状态，并保持
+  `0.1.0a31` 的全部默认行为。
+- 新增完整的 `fastsim settings` 生命周期命令，并把输出、缓存、Registry、网络、CLI、
+  计算资源、Server 与 Viewer 偏好接到实际操作者入口。
+- 新增有界的 `fastsim outputs` 查找、统计、FSR 检查、校验、Viewer 启动和确认式清理，
+  同时新增 `fastsim server status`。
+- 用户偏好不进入 Run、不可变 ExecutionPlan 或 Lock；远程 Registry 凭据只保存环境变量
+  名称，并按 Origin 限定发送范围。
+
 ## 0.1.0a31
 
 - 本地 `fastsim run` 部署现在会为已启用的输出型插件创建并注入可信

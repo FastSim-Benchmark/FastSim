@@ -130,3 +130,58 @@ def test_sanitize_uri_removes_credentials_query_and_fragment() -> None:
     assert sanitize_uri("https://user:pass@example.test/a?token=x#fragment") == "https://example.test/a"
     assert sanitize_uri("https://user:pass@[2001:db8::1]:8443/a?token=x#fragment") == "https://[2001:db8::1]:8443/a"
     assert sanitize_uri("urn:fastsim:run?token=x#fragment") == "urn:fastsim:run"
+
+
+def test_https_bearer_token_is_opt_in_and_scoped_to_exact_origin(monkeypatch, tmp_path: Path) -> None:
+    payload = b"private registry"
+    expected = hashlib.sha256(payload).hexdigest()
+    observed = {}
+
+    class Opener:
+        def open(self, request, *, timeout):
+            observed["authorization"] = request.get_header("Authorization")
+            observed["timeout"] = timeout
+            observed["url"] = request.full_url
+            return _Response(payload, final_url=request.full_url)
+
+    monkeypatch.setattr("urllib.request.build_opener", lambda handler: Opener())
+    resolver = ResourceResolver(
+        trusted_roots=[tmp_path],
+        cache_dir=tmp_path / "cache",
+        timeout_seconds=7.0,
+        bearer_tokens_by_origin={"https://assets.example": "secret-token"},
+    )
+    resolved = resolver.resolve(
+        "https://assets.example/private-index.yaml",
+        base_dir=tmp_path,
+        expected_sha256=expected,
+    )
+    assert resolved.cache_hit is False
+    assert observed == {
+        "authorization": "Bearer secret-token",
+        "timeout": 7.0,
+        "url": "https://assets.example/private-index.yaml",
+    }
+
+
+def test_https_bearer_token_is_not_sent_to_an_unconfigured_origin(monkeypatch, tmp_path: Path) -> None:
+    payload = b"public asset"
+    expected = hashlib.sha256(payload).hexdigest()
+    observed = {}
+
+    def open_ok(request, *, timeout):
+        observed["authorization"] = request.get_header("Authorization")
+        return _Response(payload, final_url=request.full_url)
+
+    monkeypatch.setattr("urllib.request.urlopen", open_ok)
+    resolver = ResourceResolver(
+        trusted_roots=[tmp_path],
+        cache_dir=tmp_path / "cache",
+        bearer_tokens_by_origin={"https://registry.example": "secret-token"},
+    )
+    resolver.resolve(
+        "https://assets.example/model.bin",
+        base_dir=tmp_path,
+        expected_sha256=expected,
+    )
+    assert observed["authorization"] is None
