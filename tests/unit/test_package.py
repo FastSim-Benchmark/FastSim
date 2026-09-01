@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def test_public_version_and_typing_marker() -> None:
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert fastsim.__version__ == project["project"]["version"] == "0.1.0a32"
+    assert fastsim.__version__ == project["project"]["version"] == "0.1.0a33"
     assert files("fastsim").joinpath("py.typed").is_file()
 
 

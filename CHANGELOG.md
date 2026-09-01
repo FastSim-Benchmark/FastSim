@@ -2,6 +2,16 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a33
+
+- Add one producer-computed portable byte-size fact to lifecycle and plugin-event
+  envelopes without changing their stored FSR payload schema.
+- Let lossless Record queues account for actual bounded event bytes instead of the
+  1 MiB per-item service ceiling, preventing false overload after large-geometry
+  startup history.
+- Preserve subscription item limits, global record ordering and genuine critical
+  queue overload failure behavior.
+
 ## 0.1.0a32
 
 - Add strictly optional per-user deployment settings. With no settings file,

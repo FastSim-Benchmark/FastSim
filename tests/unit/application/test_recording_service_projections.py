@@ -108,6 +108,7 @@ def test_lifecycle_projection_uses_the_runtime_committed_source_and_revokes_subs
     assert observation_commit.committed == kernel.committed_tick
     assert observation_commit.record_sequence is None
     assert observation_commit.published_monotonic_ns > 0
+    assert 0 < observation_commit.estimated_size_bytes < 4096
 
     asyncio.run(broker.revoke("observer", "projection revoked"))
     assert subscription.closed
@@ -147,6 +148,7 @@ def test_event_subscribe_filters_qualified_topics_and_stamps_the_latest_commit()
     assert envelope.qualified_topic == "plugin/publisher/action.finished"
     assert envelope.committed == kernel.committed_tick
     assert envelope.record_sequence is None
+    assert 0 < envelope.estimated_size_bytes < 4096
 
     asyncio.run(broker.revoke("recorder", "event stream revoked"))
     assert subscription.closed

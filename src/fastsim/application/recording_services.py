@@ -8,6 +8,7 @@ the immutable values they return are portable across process and storage boundar
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import math
 import threading
@@ -120,6 +121,13 @@ class RunLifecycleEnvelope:
     published_monotonic_ns: int
     committed: CommittedTickEnvelope | None
     details: FrozenDict[str, object]
+    _estimated_size_bytes: int = field(
+        default=0,
+        init=False,
+        repr=False,
+        compare=False,
+        metadata={"portable": False},
+    )
     schema: str = field(default="fastsim-run-lifecycle-envelope/1", init=False)
 
     def __post_init__(self) -> None:
@@ -134,6 +142,13 @@ class RunLifecycleEnvelope:
             raise TypeError("lifecycle committed stamp must be a CommittedTickEnvelope or None")
         if not isinstance(self.details, FrozenDict):
             raise TypeError("lifecycle details must be an immutable portable mapping")
+        object.__setattr__(self, "_estimated_size_bytes", _portable_size(self))
+
+    @property
+    def estimated_size_bytes(self) -> int:
+        """Conservative byte charge for the portable encoded envelope."""
+
+        return self._estimated_size_bytes
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,6 +163,13 @@ class PluginEventEnvelope:
     published_monotonic_ns: int
     committed: CommittedTickEnvelope | None
     payload: Mapping[str, object]
+    _estimated_size_bytes: int = field(
+        default=0,
+        init=False,
+        repr=False,
+        compare=False,
+        metadata={"portable": False},
+    )
     schema: str = field(default="fastsim-plugin-event-envelope/1", init=False)
 
     def __post_init__(self) -> None:
@@ -161,6 +183,13 @@ class PluginEventEnvelope:
             raise TypeError("plugin event committed stamp must be a CommittedTickEnvelope or None")
         if type(self.payload) is not type(MappingProxyType({})):
             raise TypeError("plugin event payload must retain the immutable published payload")
+        object.__setattr__(self, "_estimated_size_bytes", _portable_size(self))
+
+    @property
+    def estimated_size_bytes(self) -> int:
+        """Conservative byte charge for the portable encoded envelope."""
+
+        return self._estimated_size_bytes
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,7 +266,7 @@ class ScopedRunLifecycleSubscription:
         self._token.require_active(RUN_LIFECYCLE_SERVICE_ID)
         event = self._subscription.get(timeout)
         envelope = _lifecycle_envelope(event, self._plan_digest)
-        if _portable_size(envelope.details) > self._max_item_bytes:
+        if envelope.estimated_size_bytes > self._max_item_bytes:
             self._subscription.close()
             raise RuntimeError("lifecycle envelope exceeds max_item_bytes")
         return envelope
@@ -461,7 +490,7 @@ class PluginEventSubscription:
     def _publish(self, envelope: PluginEventEnvelope) -> None:
         if self._topics and not any(envelope.qualified_topic.startswith(prefix) for prefix in self._topics):
             return
-        item_bytes = _portable_size(envelope.payload)
+        item_bytes = envelope.estimated_size_bytes
         with self._condition:
             if self._closed:
                 return
@@ -488,7 +517,7 @@ class PluginEventSubscription:
             for envelope in envelopes
             if not self._topics or any(envelope.qualified_topic.startswith(prefix) for prefix in self._topics)
         )
-        if any(_portable_size(envelope.payload) > self._max_item_bytes for envelope in selected):
+        if any(envelope.estimated_size_bytes > self._max_item_bytes for envelope in selected):
             raise RecordingHistoryUnavailableError("plugin event replay contains an item exceeding max_item_bytes")
         if len(selected) > self._capacity:
             raise RecordingHistoryUnavailableError("plugin event replay exceeds subscription capacity")
@@ -992,10 +1021,20 @@ def _lifecycle_envelope(event: RuntimeEvent, plan_digest: str) -> RunLifecycleEn
 
 def _portable_size(value: object) -> int:
     def portable(item: object) -> object:
+        if item is None or type(item) in {bool, int, float, str}:
+            return item
+        if dataclasses.is_dataclass(item) and not isinstance(item, type):
+            return {
+                dataclass_field.name: portable(getattr(item, dataclass_field.name))
+                for dataclass_field in dataclasses.fields(item)
+                if dataclass_field.metadata.get("portable", True)
+            }
         if isinstance(item, Mapping):
             return {key: portable(child) for key, child in item.items()}
-        if isinstance(item, tuple):
+        if isinstance(item, tuple | list):
             return [portable(child) for child in item]
+        if isinstance(item, frozenset | set):
+            return sorted((portable(child) for child in item), key=repr)
         return item
 
     return len(json.dumps(portable(value), ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8"))
