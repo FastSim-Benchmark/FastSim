@@ -2,6 +2,13 @@
 
 [English](CHANGELOG.md) | 简体中文
 
+## 0.1.0a31
+
+- 本地 `fastsim run` 部署现在会为已启用的输出型插件创建并注入可信
+  `RunOutputPolicy`。
+- CLI 输出默认写入 `./outputs`，并新增 `--output-root` 指定本地目标目录。
+- 文件系统授权仍由部署层持有，不进入 Run 配置或不可变 ExecutionPlan。
+
 ## 0.1.0a30
 
 - 静态规划快照改为依据规划器实际使用的构型进行复核，不再用 PhysX 约束与驱动器的

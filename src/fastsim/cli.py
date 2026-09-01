@@ -23,7 +23,7 @@ from fastsim.plan.immutable import _safe_type_name
 from fastsim.plugins import InstalledPluginRegistry, PluginBinding, PluginContractError
 
 from ._version import __version__
-from .api import ApplicationState, open_plan
+from .api import ApplicationState, RunOutputPolicy, open_plan
 
 
 def _doctor_payload() -> dict[str, Any]:
@@ -137,6 +137,11 @@ def _parser() -> argparse.ArgumentParser:
         type=_positive_finite_float,
         default=30.0,
         help="Lifecycle operation timeout in seconds (default: 30)",
+    )
+    run.add_argument(
+        "--output-root",
+        type=Path,
+        help="Trusted recording output directory (default: ./outputs when a plugin requests run.output)",
     )
     _add_context_options(run)
     return parser
@@ -392,13 +397,18 @@ def _run_application(args: argparse.Namespace) -> int:
     plan = _compile_for_command(args)
     timeout = args.timeout
     duration = args.duration
+    output_policy = _cli_output_policy(args, plan)
+    output_root = None if output_policy is None else str(_cli_output_root(args).resolve())
     interrupted = False
     final_state = ApplicationState.NEW
     terminal_state: ApplicationState | None = None
     started_at = time.monotonic()
     run = None
     try:
-        with open_plan(plan, timeout=timeout) as run:
+        open_options: dict[str, object] = {"timeout": timeout}
+        if output_policy is not None:
+            open_options["output_policy"] = output_policy
+        with open_plan(plan, **open_options) as run:
             snapshot = run.start(timeout=timeout)
             final_state = snapshot.state
             started_at = time.monotonic()
@@ -418,12 +428,16 @@ def _run_application(args: argparse.Namespace) -> int:
                 final_state = snapshot.state
     except KeyboardInterrupt:
         interrupted = True
+    finally:
+        if output_policy is not None:
+            output_policy.close()
     if run is not None:
         terminal_state = run.snapshot().state
     payload = {
         "elapsed_wall_seconds": max(0.0, time.monotonic() - started_at),
         "interrupted": interrupted,
         "ok": not interrupted and final_state is not ApplicationState.FAILED,
+        "output_root": output_root,
         "plan_digest": plan.digest,
         "state": final_state.value,
         "terminal_state": None if terminal_state is None else terminal_state.value,
@@ -432,6 +446,29 @@ def _run_application(args: argparse.Namespace) -> int:
     if interrupted:
         return 130
     return 3 if final_state is ApplicationState.FAILED else 0
+
+
+def _cli_output_policy(args: argparse.Namespace, plan: ExecutionPlan) -> RunOutputPolicy | None:
+    """Create the local CLI deployment policy only when the Plan requests output."""
+
+    if not _plan_requests_run_output(plan):
+        return None
+    root = _cli_output_root(args)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return RunOutputPolicy(root, preserve_incomplete=True)
+
+
+def _cli_output_root(args: argparse.Namespace) -> Path:
+    configured = getattr(args, "output_root", None)
+    return Path.cwd() / "outputs" if configured is None else configured.expanduser()
+
+
+def _plan_requests_run_output(plan: ExecutionPlan) -> bool:
+    for plugin in plan.plugins.values():
+        requirements = plugin.get("requirements")
+        if isinstance(requirements, FrozenDict) and "run.output" in requirements.get("services", ()):
+            return True
+    return False
 
 
 def _non_negative_finite_float(value: str) -> float:

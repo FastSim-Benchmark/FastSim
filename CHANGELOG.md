@@ -2,6 +2,15 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a31
+
+- Let the local `fastsim run` deployment create and inject the trusted
+  `RunOutputPolicy` required by enabled output-producing plugins.
+- Default CLI-owned artifacts to `./outputs` and add `--output-root` for an
+  explicit local destination.
+- Keep Run documents and immutable ExecutionPlans free of deployment-owned
+  filesystem authority.
+
 ## 0.1.0a30
 
 - Revalidate static planning captures from planner-consumed configurations rather

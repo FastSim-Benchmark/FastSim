@@ -217,6 +217,76 @@ def test_run_duration_zero_uses_app_api_and_closes_cleanly(monkeypatch, capsys) 
     assert payload["state"] == "running"
     assert payload["terminal_state"] == "closed"
     assert payload["ok"] is True
+    assert payload["output_root"] is None
+
+
+def test_run_injects_local_output_policy_when_plugin_requests_output(monkeypatch, tmp_path, capsys) -> None:
+    plan = _plan()
+    plugins = {
+        key: dict(value)
+        for key, value in plan.plugins.items()
+    }
+    reader = plugins["reader"]
+    reader["requirements"] = {
+        **dict(reader["requirements"]),
+        "services": ["run.output"],
+    }
+    output_plan = replace(plan, plugins=freeze(plugins))
+    run = _Run()
+    observed: dict[str, object] = {}
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_compile_for_command", lambda _args: output_plan)
+
+    def open_with_policy(selected, *, timeout, output_policy):
+        observed["plan"] = selected
+        observed["timeout"] = timeout
+        observed["policy"] = output_policy
+        return run
+
+    monkeypatch.setattr(cli, "open_plan", open_with_policy)
+
+    assert cli.main(["run", "run.yaml", "--duration", "0", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert observed["plan"] is output_plan
+    assert observed["timeout"] == 30.0
+    assert observed["policy"].closed is True
+    assert (tmp_path / "outputs").is_dir()
+    assert payload["output_root"] == str((tmp_path / "outputs").resolve())
+
+
+def test_run_output_root_override_is_forwarded_to_policy(monkeypatch, tmp_path, capsys) -> None:
+    plan = _plan()
+    plugins = {key: dict(value) for key, value in plan.plugins.items()}
+    reader = plugins["reader"]
+    reader["requirements"] = {
+        **dict(reader["requirements"]),
+        "services": ["run.output"],
+    }
+    output_plan = replace(plan, plugins=freeze(plugins))
+    run = _Run()
+    selected_root = tmp_path / "recordings"
+
+    monkeypatch.setattr(cli, "_compile_for_command", lambda _args: output_plan)
+    monkeypatch.setattr(cli, "open_plan", lambda _plan, *, timeout, output_policy: run)
+
+    assert (
+        cli.main(
+            [
+                "run",
+                "run.yaml",
+                "--duration",
+                "0",
+                "--output-root",
+                str(selected_root),
+                "--json",
+            ]
+        )
+        == 0
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert selected_root.is_dir()
+    assert payload["output_root"] == str(selected_root.resolve())
 
 
 def test_run_failed_state_returns_nonzero_after_clean_close(monkeypatch, capsys) -> None:
