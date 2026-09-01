@@ -2,6 +2,14 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a25
+
+- Accept positive XYZ scale on `fastsim-composite-scene/1` environments and preserve
+  it through the immutable ExecutionPlan into UniRoboSim Core 0.10.2.
+- Require the Provider-owned `entity.scale.composite_scene@1` capability instead of
+  silently ignoring scale; Isaac Lab conformance is supplied by Adapter 0.10.10.
+- Keep all existing rigid/static scene and standalone articulation scale behavior.
+
 ## 0.1.0a24
 
 - Align the Isaac Lab alias with UniRoboSim Isaac Lab 0.10.9. Planning geometry now

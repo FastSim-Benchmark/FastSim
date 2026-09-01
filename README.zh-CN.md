@@ -6,7 +6,7 @@ FastSim 是面向可复现机器人仿真的配置驱动应用运行时。它把
 配置编译成不可变执行计划，通过 UniRoboSim 启动一个仿真器，并向独立安装的
 插件授予范围明确的观测、场景查询、规划几何与异步控制接口。
 
-FastSim `0.1.0a24` 目前是 Alpha 版本。本仓库是全新的 vNext 实现：不读取旧版
+FastSim `0.1.0a25` 目前是 Alpha 版本。本仓库是全新的 vNext 实现：不读取旧版
 FastSim 配置，也不提供旧运行时的兼容导入。
 
 ## 为什么需要 FastSim？
@@ -46,20 +46,20 @@ Python 版本。
 
 | 包 | 当前兼容版本 | Python | 说明 |
 | --- | ---: | ---: | --- |
-| `fastsim` | `0.1.0a24` | 3.11、3.12 | 固定依赖 `unirobosim==0.10.1`；运动学为可选功能 |
-| `unirobosim` | `0.10.1` | 3.11、3.12 | 可移植核心，不内置任何仿真器 |
-| `unirobosim-isaaclab` | `0.10.9` | 3.12 | 需要兼容的 Isaac Lab 3.0 / Isaac Sim 6.0 环境 |
+| `fastsim` | `0.1.0a25` | 3.11、3.12 | 固定依赖 `unirobosim==0.10.2`；运动学为可选功能 |
+| `unirobosim` | `0.10.2` | 3.11、3.12 | 可移植核心，不内置任何仿真器 |
+| `unirobosim-isaaclab` | `0.10.10` | 3.12 | 需要兼容的 Isaac Lab 3.0 / Isaac Sim 6.0 环境 |
 | `unirobosim-mujoco` | `0.9.3` | 3.12 | Provider 当前固定 MuJoCo 3.11.0 |
 | `unirobosim-pybullet` | `0.9.3` | 3.11 | Provider 当前固定 PyBullet 3.2.7 |
 | `fastsim-kinematics-solver-spi` | `0.1.0` | 3.11、3.12 | 可选 Provider 契约 |
 | `fastsim-kinematics-solver-portable` | `0.1.0` | 3.11、3.12 | 可选的确定性 URDF Provider |
 
-FastSim `0.1.0a24` 保留了 `0.1.0a12` 引入的按需启用、逐通道独立时间戳与序号的观测流，
+FastSim `0.1.0a25` 保留了 `0.1.0a12` 引入的按需启用、逐通道独立时间戳与序号的观测流，
 供 Record `0.3.9` 使用；原有快照查询与订阅 API 保持不变，直接应用读取状态时则会从同一个已
 提交 Tick 原子取得 WorldState 与 Observation。实时分发和有序录制使用两套序号：
 `channel_sequence` 对所有到期的实时观测项排序，可选的 `capture_sequence` 只对实际
 录制项排序。Record `0.2.3` 对应 FastSim `0.1.0a8`；当前 Record `0.3.9` 与托管
-Replay `0.2.16` 使用 FastSim `>=0.1.0a24,<0.2` 版本线，不同发布列的包不得混装。
+Replay `0.2.16` 使用 FastSim `>=0.1.0a25,<0.2` 版本线，不同发布列的包不得混装。
 启用有序录制时，
 一次 Run 只会选择一条
 观测录制通道。`data_consumer` 仅仅读取观测并不会自动成为 Recorder；安装包 Manifest
@@ -375,9 +375,10 @@ runtime:
 时，物理频率必须是每个控制或传感器频率的整数倍；`accumulate` 允许非整数比例。
 
 配置编译器可以接受有名称的 `sensor_hz` 条目，但当前 UniRoboSim Runtime Lowering
-要求该 Mapping 为空。类似地，Scene 中的正数 `scale` 可以通过配置编译，而当前物理
-Lowering 只接受单位缩放 `[1.0, 1.0, 1.0]`。这两类不支持值都会在启动原生仿真器前
-被拒绝。
+要求该 Mapping 为空。所有可缩放的物理实体均可配置正数 XYZ `scale`：刚体与静态场景
+可非等比缩放，独立铰接体仅允许等比缩放；Isaac Lab 复合 USD 若包含内嵌动态实体可等比
+缩放，非等比缩放仅在 author 后为静态、且碰撞表达支持时放行。不支持的资产与 scale
+组合会在启动仿真前明确失败，不会静默忽略配置。
 
 用户在 Run 中选择后端。未锁定时，也可在检查或启动时临时覆盖而不修改文件：
 

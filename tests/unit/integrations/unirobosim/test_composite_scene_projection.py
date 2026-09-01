@@ -189,6 +189,31 @@ def test_composite_scene_and_embedded_articulation_lower_to_v6_without_respawn(t
     assert projection.articulation("articulations.door").embedded is True
 
 
+def test_composite_scene_xyz_scale_reaches_portable_world_and_capability(tmp_path: Path) -> None:
+    plan = _composite_plan(tmp_path)
+    entities = thaw(plan.entities)
+    entities["environment"]["scale"] = [0.1, 0.2, 0.15]
+    scene = {
+        "articulations": {"door": entities["articulations.door"]},
+        "environment": entities["environment"],
+    }
+    scenario = replace(
+        plan.scenario,
+        scene=freeze(scene),
+        digest=content_digest(
+            {"behavior": None, "evaluation": None, "scene": scene, "schema": "fastsim-scenario-plan/1"}
+        ),
+    )
+    plan = _seal(replace(plan, scenario=scenario, entities=freeze(entities), digest=""))
+
+    projection = project_execution_plan(plan)
+
+    environment = next(item for item in projection.world_spec.entities if item.path.value == "/environment")
+    assert environment.scale_xyz == (0.1, 0.2, 0.15)
+    capabilities = {item.capability.value for item in projection.world_spec.requirements}
+    assert "entity.scale.composite_scene@1" in capabilities
+
+
 def test_composite_kinematic_remainder_is_locked_into_metadata_and_capability(tmp_path: Path) -> None:
     projection = project_execution_plan(_composite_plan(tmp_path, unbound_rigid_mode="kinematic"))
 

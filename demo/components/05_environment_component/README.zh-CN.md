@@ -63,7 +63,7 @@ scenario:
       pose:
         xyz_m: [0.0, 0.0, 0.0]          # 环境世界原点。
         quat_xyzw: [0.0, 0.0, 0.0, 1.0] # 单位方向。
-      scale: [1.0, 1.0, 1.0]            # 单位 XYZ 缩放。
+      scale: [0.1, 0.2, 0.15]           # 正数、非等比 XYZ 缩放。
 ```
 
 与 `objects`、`robots` 或 `sensors` 不同，`environment` 是单个实体映射，而不是具名
@@ -82,7 +82,7 @@ object/articulation 的物理实体，但仍保留地面、墙体、桌面和家
 - `isaaclab` 后端选择 `isaaclab` variant；
 - 组件 kind 为 `environment`；
 - `model` 资源明确为 `model/vnd.usd`；
-- 不可变环境实体引用精确组件并使用单位 scale。
+- 不可变环境实体引用精确组件，并保留非等比 XYZ scale。
 
 脚本只读取元数据；导入 `fastsim.config` 不会启动 Isaac Sim。
 
@@ -116,6 +116,8 @@ Resolved file: minimal_room.usda
 - 不要在 `environment` 下增加一层别名，直接写 `environment: {use: ...}`。
 - `COMPONENT_VARIANT_NOT_FOUND` 表示所选后端没有声明 variant。
 - USD 编译成功不代表每个 USD Prim 都具有正确物理 schema；仍需独立原生资产验收。
+- 非等比 scale 适合静态 USD 几何；若复合场景含刚体或铰接体，通常应使用等比 scale，
+  或先把资产烹制为目标尺寸。
 - manifest 中的资产路径相对于 manifest，而非 Run。
 - 含嵌入实体的复合 USD 应遵循专用 composite scene 契约，而不是把层级一律看作
   扁平静态环境。

@@ -2835,14 +2835,6 @@ def _validate_composite_scene_bindings(scene: dict[str, Any], diagnostics: list[
             and set(marker) <= {"schema", "unbound_rigid_mode"}
             and marker.get("unbound_rigid_mode", "authored") in {"authored", "kinematic", "static"}
         )
-        if composite_environment and environment.get("scale") != [1.0, 1.0, 1.0]:
-            diagnostics.append(
-                Diagnostic(
-                    code="COMPOSITE_SCENE_SCALE_UNSUPPORTED",
-                    message="fastsim-composite-scene/1 requires unit scale",
-                    path="scenario.scene.environment.scale",
-                )
-            )
     for group in ("articulations", "robots"):
         entities = scene.get(group, {})
         if not isinstance(entities, dict):

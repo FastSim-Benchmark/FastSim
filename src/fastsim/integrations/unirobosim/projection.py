@@ -1953,8 +1953,6 @@ def _project_physical_entity(
     scale = (scale_values[0], scale_values[1], scale_values[2])
     if any(value <= 0.0 for value in scale):
         raise _lowering_error(f"entity {entity_id!r} scale must contain only positive finite numbers")
-    if entity_kind == "environment" and _is_composite_semantics(entity["semantics"]) and scale != (1.0, 1.0, 1.0):
-        raise _lowering_error(f"entity {entity_id!r} composite scene requires unit scale")
     if entity_kind in {"articulation", "robot"} and not (scale[0] == scale[1] == scale[2]):
         raise _lowering_error(f"entity {entity_id!r} articulation scale must be uniform")
 

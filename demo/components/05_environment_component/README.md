@@ -68,7 +68,7 @@ scenario:
       pose:
         xyz_m: [0.0, 0.0, 0.0]          # Environment world origin.
         quat_xyzw: [0.0, 0.0, 0.0, 1.0] # Identity orientation.
-      scale: [1.0, 1.0, 1.0]            # Unit XYZ scale.
+      scale: [0.1, 0.2, 0.15]           # Positive, non-uniform XYZ scale.
 ```
 
 Unlike `objects`, `robots`, or `sensors`, `environment` is a single entity mapping,
@@ -89,7 +89,8 @@ The public compiler resolves the Run from any current directory and asserts:
 - backend `isaaclab` selected variant `isaaclab`;
 - the component kind is `environment`;
 - resource `model` is explicitly `model/vnd.usd`;
-- the immutable environment entity refers to the exact component and unit scale.
+- the immutable environment entity refers to the exact component and preserves its
+  non-uniform XYZ scale.
 
 The script reads metadata only; importing `fastsim.config` does not boot Isaac Sim.
 
@@ -124,6 +125,8 @@ Resolved file: minimal_room.usda
 - `COMPONENT_VARIANT_NOT_FOUND` means the selected backend has no declared variant.
 - USD compilation does not prove that every USD prim has suitable physics schemas;
   native asset acceptance remains a separate gate.
+- Non-uniform scale is suitable for static USD geometry. A composite scene containing
+  rigid bodies or articulations generally requires uniform scale or a pre-cooked asset.
 - Asset paths in a manifest are relative to the manifest, not the Run.
 - For composite USD scenes with embedded entities, follow the dedicated composite
   scene contract rather than treating every hierarchy as a flat static environment.

@@ -18,7 +18,7 @@ def main() -> None:
     assert component.kind == "environment"
     assert component.variant == "isaaclab"
     assert resource.format == "model/vnd.usd"
-    assert tuple(entity["scale"]) == (1.0, 1.0, 1.0)
+    assert tuple(entity["scale"]) == (0.1, 0.2, 0.15)
     assert entity["component"]["identity"] == IDENTITY
 
     print("Entity: environment")

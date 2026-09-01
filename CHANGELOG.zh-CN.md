@@ -2,6 +2,14 @@
 
 [English](CHANGELOG.md) | 简体中文
 
+## 0.1.0a25
+
+- 允许 `fastsim-composite-scene/1` environment 配置正数 XYZ scale，并经不可变
+  ExecutionPlan 原样传递给 UniRoboSim Core 0.10.2。
+- 通过 Provider 所有的 `entity.scale.composite_scene@1` 能力进行门禁，禁止静默忽略；
+  Isaac Lab 一致性由 Adapter 0.10.10 提供。
+- 保持现有刚体、静态场景和独立铰接体 scale 行为不变。
+
 ## 0.1.0a24
 
 - 将 Isaac Lab Alias 对齐到 UniRoboSim Isaac Lab 0.10.9。规划几何现在会保留实体和
