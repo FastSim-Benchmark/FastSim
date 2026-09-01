@@ -874,6 +874,13 @@ def _validate_scene_delta_resulting_closure(
 
 @dataclass(frozen=True, slots=True)
 class EntityState:
+    """Dynamic state of the entity asset-root frame.
+
+    ``pose`` is the imported asset/model root pose. For USD backends this is
+    the spawned entity Prim pose; articulation root-link poses are exposed only
+    through :class:`LinkState`.
+    """
+
     entity_id: str
     pose: Pose
     twist: Twist

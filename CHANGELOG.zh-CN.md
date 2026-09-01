@@ -2,6 +2,13 @@
 
 [English](CHANGELOG.md) | 简体中文
 
+## 0.1.0a27
+
+- 将 `EntityState.pose` 定义为导入资产或模型的根；对 USD 资产而言，它就是生成的
+  entity Prim，绝不从 articulation root link 推断。
+- 刚体和铰接体的场景 set pose 都遵循同一实体契约，同时继续单独提供显式物理 link 状态。
+- 固定依赖 UniRoboSim Core 0.10.4，禁止把新旧状态与控制语义混装在同一运行环境中。
+
 ## 0.1.0a26
 
 - 公共可视化 API 与运行时链路新增不可变网格资源和批量网格实例。

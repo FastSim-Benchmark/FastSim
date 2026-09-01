@@ -783,7 +783,12 @@ class ApplicationSceneClient(_ApplicationReadClient):
         command_id: str | None = None,
         deadline_s: float | None = None,
     ) -> SceneCommandResult:
-        """Move one existing rigid entity in world coordinates."""
+        """Set a rigid or articulated entity asset-root pose in world coordinates.
+
+        On USD backends the target is the spawned entity Prim, never an inferred
+        articulation root link. Query root-link state explicitly when it is
+        required.
+        """
 
         return await self._command(
             "set_pose",

@@ -132,8 +132,8 @@ def test_scene_command_service_applies_deduplicates_rejects_and_drags(plan_facto
         )
         assert (missing.status, missing.error_code) == (SceneCommandStatus.REJECTED, "target_not_found")
         assert (articulation.status, articulation.error_code) == (
-            SceneCommandStatus.REJECTED,
-            "unsupported_entity_kind",
+            SceneCommandStatus.APPLIED,
+            None,
         )
 
         attachment = service.attach(

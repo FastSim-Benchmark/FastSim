@@ -2,6 +2,15 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a27
+
+- Define `EntityState.pose` as the imported asset/model root; for USD assets it is
+  the spawned entity Prim and never an inferred articulation root link.
+- Apply scene pose commands to rigid and articulated entities through that same
+  contract while keeping explicit physical link states separate.
+- Pin UniRoboSim Core 0.10.4 so runtime state and command semantics cannot be mixed
+  with an older Core.
+
 ## 0.1.0a26
 
 - Add public builders and runtime transport for immutable visualization mesh
