@@ -2,6 +2,13 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a28
+
+- Align the Isaac Lab backend alias with UniRoboSim Isaac Lab 0.10.13.
+- Preserve the asset-root `EntityState.pose` contract for scaled USD entities while
+  the adapter removes scale and shear before extracting a normalized rotation.
+- Keep public FastSim configuration and plugin service APIs unchanged.
+
 ## 0.1.0a27
 
 - Define `EntityState.pose` as the imported asset/model root; for USD assets it is

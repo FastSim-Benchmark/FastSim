@@ -2,6 +2,13 @@
 
 [English](CHANGELOG.md) | 简体中文
 
+## 0.1.0a28
+
+- 将 Isaac Lab 后端 Alias 对齐到 UniRoboSim Isaac Lab 0.10.13。
+- 对带 scale 的 USD 实体继续遵守资产根 `EntityState.pose` 契约；Adapter 会在提取
+  归一化旋转前移除 scale 与 shear。
+- FastSim 公共配置和插件服务 API 保持不变。
+
 ## 0.1.0a27
 
 - 将 `EntityState.pose` 定义为导入资产或模型的根；对 USD 资产而言，它就是生成的
