@@ -42,9 +42,7 @@ from fastsim.api.services import (
 )
 from fastsim.application._planning_capture import (
     _ANGULAR_POSITION_TOLERANCE_RAD,
-    _ANGULAR_VELOCITY_TOLERANCE_RAD_S,
     _LINEAR_POSITION_TOLERANCE_M,
-    _LINEAR_VELOCITY_TOLERANCE_M_S,
     _planning_world_equivalent,
     _shared_physical_dependency,
     _target_catalog_digest,
@@ -408,7 +406,7 @@ def test_dynamic_tick_and_revision_only_changes_are_equivalent(
     )
 
 
-def test_subthreshold_pose_twist_joint_frame_and_geometry_noise_is_equivalent(
+def test_subthreshold_pose_joint_frame_and_geometry_noise_is_equivalent(
     dynamic_composite: _LargeComposite,
 ) -> None:
     alpha = dynamic_composite.scene_state.entity_states[0]
@@ -421,8 +419,8 @@ def test_subthreshold_pose_twist_joint_frame_and_geometry_noise_is_equivalent(
         ),
         twist=Twist(
             "world",
-            (_LINEAR_VELOCITY_TOLERANCE_M_S * 0.5, 0.0, 0.0),
-            (0.0, 0.0, _ANGULAR_VELOCITY_TOLERANCE_RAD_S * 0.5),
+            (12.0, 0.0, 0.0),
+            (0.0, 0.0, -8.0),
         ),
     )
     articulation = dynamic_composite.scene_state.articulation_states[0]
@@ -433,8 +431,8 @@ def test_subthreshold_pose_twist_joint_frame_and_geometry_noise_is_equivalent(
             _LINEAR_POSITION_TOLERANCE_M * 0.5,
         ),
         velocities=(
-            _ANGULAR_VELOCITY_TOLERANCE_RAD_S * 0.5,
-            _LINEAR_VELOCITY_TOLERANCE_M_S * 0.5,
+            -7.0,
+            5.0,
         ),
     )
     noisy_scene = replace(
@@ -489,12 +487,8 @@ def test_subthreshold_pose_twist_joint_frame_and_geometry_noise_is_equivalent(
     (
         "entity_translation",
         "entity_rotation",
-        "linear_twist",
-        "angular_twist",
         "revolute_position",
         "prismatic_position",
-        "revolute_velocity",
-        "prismatic_velocity",
         "frame_rotation",
         "geometry_translation",
     ),
@@ -514,16 +508,6 @@ def test_above_threshold_physical_motion_is_not_equivalent(
         alpha = replace(alpha, pose=_pose("world", _LINEAR_POSITION_TOLERANCE_M * factor))
     elif change == "entity_rotation":
         alpha = replace(alpha, pose=_z_rotation("world", _ANGULAR_POSITION_TOLERANCE_RAD * factor))
-    elif change == "linear_twist":
-        alpha = replace(
-            alpha,
-            twist=Twist("world", (_LINEAR_VELOCITY_TOLERANCE_M_S * factor, 0.0, 0.0), (0.0,) * 3),
-        )
-    elif change == "angular_twist":
-        alpha = replace(
-            alpha,
-            twist=Twist("world", (0.0,) * 3, (0.0, 0.0, _ANGULAR_VELOCITY_TOLERANCE_RAD_S * factor)),
-        )
     elif change == "revolute_position":
         articulation = replace(
             articulation,
@@ -533,16 +517,6 @@ def test_above_threshold_physical_motion_is_not_equivalent(
         articulation = replace(
             articulation,
             positions=(0.0, _LINEAR_POSITION_TOLERANCE_M * factor),
-        )
-    elif change == "revolute_velocity":
-        articulation = replace(
-            articulation,
-            velocities=(_ANGULAR_VELOCITY_TOLERANCE_RAD_S * factor, 0.0),
-        )
-    elif change == "prismatic_velocity":
-        articulation = replace(
-            articulation,
-            velocities=(0.0, _LINEAR_VELOCITY_TOLERANCE_M_S * factor),
         )
     elif change == "frame_rotation":
         frames = (
@@ -577,6 +551,74 @@ def test_above_threshold_physical_motion_is_not_equivalent(
     )
 
     assert not _planning_world_equivalent(dynamic_composite, changed, profile="collision-aware")
+
+
+def test_velocity_only_solver_corrections_do_not_invalidate_static_planning_world(
+    dynamic_composite: _LargeComposite,
+) -> None:
+    scene = dynamic_composite.scene_state
+    alpha = replace(
+        scene.entity_states[0],
+        twist=Twist("world", (12.0, -13.0, 14.0), (-8.0, 9.0, -10.0)),
+    )
+    articulation = replace(
+        scene.articulation_states[0],
+        velocities=(-7.0, 5.0),
+    )
+    changed = replace(
+        dynamic_composite,
+        scene_state=replace(
+            scene,
+            entity_states=(alpha, *scene.entity_states[1:]),
+            articulation_states=(articulation,),
+        ),
+    )
+
+    assert _planning_world_equivalent(dynamic_composite, changed, profile="static")
+    assert _planning_world_equivalent(dynamic_composite, changed, profile="collision-aware")
+    assert _world_dependency(dynamic_composite, profile="collision-aware") != _world_dependency(
+        changed,
+        profile="collision-aware",
+    )
+
+
+def test_measured_physx_settling_envelope_does_not_make_capture_stale(
+    dynamic_composite: _LargeComposite,
+) -> None:
+    """Regression for G2/scene005 idle settling observed during cuRobo solve."""
+
+    scene = dynamic_composite.scene_state
+    alpha = replace(
+        scene.entity_states[0],
+        pose=_pose("world", 0.0001328),
+        # PhysX constraint velocity can disagree with integrated pose motion.
+        twist=Twist("world", (0.00264, -0.01322, 0.0), (0.0, 0.0, 0.0)),
+    )
+    articulation = replace(
+        scene.articulation_states[0],
+        positions=(0.0009, 0.0001356),
+        velocities=(-0.002, 0.001),
+    )
+    frames = (
+        replace(dynamic_composite.frame_transforms[0], target_T_source=_pose("world", 0.0001328)),
+        *dynamic_composite.frame_transforms[1:],
+    )
+    transforms = tuple(
+        replace(item, world_pose=_pose("world", 0.0001328)) if index < 38 else item
+        for index, item in enumerate(dynamic_composite.geometry_transforms.transforms)
+    )
+    changed = replace(
+        dynamic_composite,
+        scene_state=replace(
+            scene,
+            entity_states=(alpha, *scene.entity_states[1:]),
+            articulation_states=(articulation,),
+        ),
+        frame_transforms=frames,
+        geometry_transforms=replace(dynamic_composite.geometry_transforms, transforms=transforms),
+    )
+
+    assert _planning_world_equivalent(dynamic_composite, changed, profile="collision-aware")
 
 
 @pytest.mark.parametrize("catalog", ("scene", "frame", "geometry"))

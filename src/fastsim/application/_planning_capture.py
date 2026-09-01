@@ -39,7 +39,6 @@ from fastsim.api.scene import (
     Pose,
     SceneCatalogSnapshot,
     SceneStateSnapshot,
-    Twist,
 )
 from fastsim.api.services import ControlTargetDescriptor
 from fastsim.control import ControlChunk, ControlObservationRef, WorldDependencyStamp
@@ -59,13 +58,14 @@ _MAX_EXPECTED_MOTION = 4096
 _PLANNING_DIGEST_MAX_NODES = 10_000_000
 _PLANNING_DIGEST_MAX_DEPTH = 64
 
-# Planning revalidation compares physical facts in their declared SI units.
-# These absolute tolerances cover stationary float32/solver publication noise
-# without scaling with world-coordinate magnitude or catalog size.
-_LINEAR_POSITION_TOLERANCE_M = 1.0e-4
-_ANGULAR_POSITION_TOLERANCE_RAD = 1.0e-4
-_LINEAR_VELOCITY_TOLERANCE_M_S = 1.0e-2
-_ANGULAR_VELOCITY_TOLERANCE_RAD_S = 1.0e-2
+# Planning revalidation compares the geometric facts consumed by the static
+# planner in their declared SI units.  A continuously stepped physics solver
+# does not publish bit-stable resting poses: drives, contacts, and constraints
+# settle around their equilibrium even though the planner-visible world has
+# not meaningfully moved.  Keep this deadband below the ordinary collision
+# margin while staying above the measured Isaac/PhysX resting envelope.
+_LINEAR_POSITION_TOLERANCE_M = 1.0e-3
+_ANGULAR_POSITION_TOLERANCE_RAD = 1.0e-3
 
 _ValueT = TypeVar("_ValueT")
 
@@ -261,27 +261,15 @@ def _pose_equivalent(first: Pose, second: Pose) -> bool:
     return angular_distance <= _ANGULAR_POSITION_TOLERANCE_RAD
 
 
-def _twist_equivalent(first: Twist, second: Twist) -> bool:
-    return first == second or (
-        first.frame_id == second.frame_id
-        and _vector_within_absolute_tolerance(
-            first.linear_m_s,
-            second.linear_m_s,
-            _LINEAR_VELOCITY_TOLERANCE_M_S,
-        )
-        and _vector_within_absolute_tolerance(
-            first.angular_rad_s,
-            second.angular_rad_s,
-            _ANGULAR_VELOCITY_TOLERANCE_RAD_S,
-        )
-    )
-
-
 def _entity_state_equivalent(first: EntityState, second: EntityState) -> bool:
     return first == second or (
         first.entity_id == second.entity_id
         and _pose_equivalent(first.pose, second.pose)
-        and _twist_equivalent(first.twist, second.twist)
+        # Raw PhysX velocity includes constraint/drive correction terms that
+        # need not integrate into pose motion.  Static cuRobo captures do not
+        # consume it, so velocity-only solver noise must not invalidate the
+        # geometric planning dependency.
+        and first.twist.frame_id == second.twist.frame_id
     )
 
 
@@ -289,16 +277,12 @@ def _link_state_equivalent(first: LinkState, second: LinkState) -> bool:
     return first == second or (
         first.link_id == second.link_id
         and _pose_equivalent(first.pose, second.pose)
-        and _twist_equivalent(first.twist, second.twist)
+        and first.twist.frame_id == second.twist.frame_id
     )
 
 
 def _joint_position_tolerance(unit: str) -> float:
     return _LINEAR_POSITION_TOLERANCE_M if unit == "m" else _ANGULAR_POSITION_TOLERANCE_RAD
-
-
-def _joint_velocity_tolerance(unit: str) -> float:
-    return _LINEAR_VELOCITY_TOLERANCE_M_S if unit == "m/s" else _ANGULAR_VELOCITY_TOLERANCE_RAD_S
 
 
 def _articulation_state_equivalent(first: ArticulationState, second: ArticulationState) -> bool:
@@ -316,12 +300,13 @@ def _articulation_state_equivalent(first: ArticulationState, second: Articulatio
         second.velocity_units,
     ):
         return False
+    # The static planner consumes the joint configuration, not instantaneous
+    # solver velocities.  Position deltas still reject genuine articulation
+    # motion; velocity-only changes are retained in the validated publication
+    # for observation/audit without making the capture stale.
     return all(
         abs(left - right) <= _joint_position_tolerance(unit)
         for left, right, unit in zip(first.positions, second.positions, first.position_units, strict=True)
-    ) and all(
-        abs(left - right) <= _joint_velocity_tolerance(unit)
-        for left, right, unit in zip(first.velocities, second.velocities, first.velocity_units, strict=True)
     )
 
 
@@ -472,8 +457,10 @@ def _planning_world_equivalent(first: _Composite, second: _Composite, *, profile
 
     Dynamic envelope counters intentionally do not participate. Static
     catalogs remain exact through their provider-validated revision/content
-    identities, while every physical dynamic value is compared directly in SI
-    units. No tolerance is accumulated across records or world magnitude.
+    identities. Planner-consumed positions are compared directly in SI units;
+    raw solver velocities remain observable but do not invalidate a static
+    geometric capture. No tolerance is accumulated across records or world
+    magnitude.
     """
 
     if profile not in {"static", "collision-aware"}:

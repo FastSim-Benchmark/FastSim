@@ -2,6 +2,14 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a30
+
+- Revalidate static planning captures from planner-consumed configurations rather
+  than raw PhysX constraint/drive correction velocities.
+- Admit bounded sub-millimetre and sub-milliradian settling while still rejecting
+  collision-relevant pose, joint, topology, attachment and reset changes.
+- Preserve public configuration, planning, plugin and control APIs unchanged.
+
 ## 0.1.0a29
 
 - Align the Isaac Lab backend alias with UniRoboSim Isaac Lab 0.10.14.
