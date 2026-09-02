@@ -199,6 +199,13 @@ label > span { display: flex; align-items: center; gap: 5px; }
 .connection-problem strong { font-size: 12.5px; font-weight: 650; }
 .connection-problem span { color: #dba5aa; font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
 #backendUrl[aria-invalid="true"] { border-color: var(--error); }
+.token-field { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px; }
+.token-field input {
+  min-height: 34px;
+  font-family: "DejaVu Sans Mono", Consolas, monospace;
+  letter-spacing: 0;
+}
+.token-field button { min-width: 58px; }
 .field-stack { display: grid; gap: 7px; }
 .field-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
 .field-grid input[type="number"] { width: 72px; }

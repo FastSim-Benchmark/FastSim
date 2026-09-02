@@ -32,6 +32,8 @@ const TERMINAL_OPERATION_STATES = new Set(["succeeded", "failed", "cancelled"]);
 const ACTIVE_OPERATION_STATES = new Set(["queued", "running", "cancellation_requested"]);
 const DATA_READY_LIFECYCLE_STATES = new Set(["prepared", "running", "paused"]);
 const BACKEND_URL_STORAGE_KEY = "fastsim.web.backend_url.v1";
+const BEARER_TOKEN_STORAGE_KEY = "fastsim.web.bearer_token.v1";
+const CONFIG_PATH_STORAGE_KEY = "fastsim.web.config_path.v1";
 const BEARER_TOKEN_PATTERN = /^[-A-Za-z0-9._~+\/]+={0,}$/;
 const HEALTH_REQUEST_DEADLINE_MS = 10_000;
 const CAMERA_REQUEST_DEADLINE_MS = 10_000;
@@ -478,6 +480,27 @@ export function loadPersistedBackendBaseUrl(storage, fallback = "http://127.0.0.
   }
 }
 
+export function persistTextPreference(storage, key, value, maximum = 4096) {
+  const text = typeof value === "string" ? value : "";
+  if (!key || text.length > maximum || text.includes("\0")) return "";
+  try {
+    if (text) storage.setItem(key, text);
+    else storage.removeItem(key);
+  } catch {
+    // Browser persistence is optional and must never block the control plane.
+  }
+  return text;
+}
+
+export function loadTextPreference(storage, key, fallback = "", maximum = 4096) {
+  try {
+    const value = storage.getItem(key);
+    return typeof value === "string" && value.length <= maximum && !value.includes("\0") ? value : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 function configSuffix(filename) {
   const lower = String(filename).toLowerCase();
   return [...CONFIG_FILE_FORMATS].find((suffix) => lower.endsWith(suffix)) ?? null;
@@ -718,16 +741,34 @@ export class MemoryBearerToken {
 
   get configured() { return this.#value.length > 0; }
 
+  get value() { return this.#value; }
+
   authorizationHeaders() {
     return this.#value ? { Authorization: `Bearer ${this.#value}` } : {};
   }
 }
 
 export function captureBearerToken(input, tokenVault) {
-  const value = input.value;
-  input.value = "";
+  const value = input.dataset?.masked === "true" ? tokenVault.value : input.value;
   tokenVault.set(value);
+  maskBearerTokenInput(input, tokenVault);
   return tokenVault.configured;
+}
+
+export function maskedBearerToken(value, leading = 6, trailing = 4) {
+  if (!value) return "";
+  if (value.length <= leading + trailing) return "*".repeat(value.length);
+  return `${value.slice(0, leading)}${"*".repeat(Math.min(12, value.length - leading - trailing))}${value.slice(-trailing)}`;
+}
+
+export function maskBearerTokenInput(input, tokenVault) {
+  input.value = maskedBearerToken(tokenVault.value);
+  if (input.dataset) input.dataset.masked = tokenVault.configured ? "true" : "false";
+}
+
+export function revealBearerTokenInput(input, tokenVault) {
+  input.value = tokenVault.value;
+  if (input.dataset) input.dataset.masked = "false";
 }
 
 export function clearBearerToken(input, tokenVault) {
@@ -737,7 +778,7 @@ export function clearBearerToken(input, tokenVault) {
 
 export function disconnectDirectTransport(input, tokenVault, invalidate) {
   invalidate();
-  clearBearerToken(input, tokenVault);
+  maskBearerTokenInput(input, tokenVault);
 }
 
 export function directRequestOptions(options = {}, tokenVault = new MemoryBearerToken()) {
@@ -2511,7 +2552,7 @@ function selectedLaunchSource() {
   return byId("launchSourceUpload").checked ? "upload" : "server_path";
 }
 
-function clearLaunchInputs({ clearPath = true } = {}) {
+function clearLaunchInputs({ clearPath = false } = {}) {
   byId("launchConfigFile").value = "";
   if (clearPath) byId("launchConfigPath").value = "";
 }
@@ -4606,8 +4647,9 @@ function renderConnectionControls() {
   byId("disconnectButton").disabled = !runtime.connected || runtime.connecting;
   byId("backendUrl").disabled = runtime.connected || runtime.connecting;
   byId("bearerToken").disabled = runtime.connected || runtime.connecting;
+  byId("forgetTokenButton").disabled = runtime.connected || runtime.connecting || !runtime.tokenVault.configured;
   byId("tokenState").textContent = runtime.tokenVault.configured
-    ? "Bearer token held in memory"
+    ? "Saved in this browser"
     : "No bearer token";
   const server = serverSelectionPresentation(runtime);
   byId("processSummary").textContent = server.value;
@@ -4627,6 +4669,7 @@ async function connectBackend() {
   try {
     const baseUrl = normalizeBackendBaseUrl(byId("backendUrl").value, window.location.protocol);
     captureBearerToken(byId("bearerToken"), runtime.tokenVault);
+    persistTextPreference(window.localStorage, BEARER_TOKEN_STORAGE_KEY, runtime.tokenVault.value);
     runtime.backendBaseUrl = persistBackendBaseUrl(window.localStorage, baseUrl);
     runtime.client = new DirectFastSimClient(baseUrl, { tokenVault: runtime.tokenVault });
     runtime.connected = true;
@@ -4663,7 +4706,7 @@ async function connectBackend() {
   } catch (error) {
     stopRealtimeTransport();
     runtime.client?.close();
-    runtime.tokenVault.clear();
+    maskBearerTokenInput(byId("bearerToken"), runtime.tokenVault);
     runtime.client = null;
     runtime.connected = false;
     runtime.connecting = false;
@@ -4996,9 +5039,34 @@ function bootstrap() {
   clearSimulationView();
   resetLaunchView();
   byId("backendUrl").value = loadPersistedBackendBaseUrl(window.localStorage);
+  const persistedToken = loadTextPreference(window.localStorage, BEARER_TOKEN_STORAGE_KEY);
+  try {
+    runtime.tokenVault.set(persistedToken);
+  } catch {
+    runtime.tokenVault.clear();
+    persistTextPreference(window.localStorage, BEARER_TOKEN_STORAGE_KEY, "");
+  }
+  maskBearerTokenInput(byId("bearerToken"), runtime.tokenVault);
+  byId("launchConfigPath").value = loadTextPreference(window.localStorage, CONFIG_PATH_STORAGE_KEY);
   renderConnectionControls();
   byId("connectButton").addEventListener("click", () => void connectBackend());
   byId("disconnectButton").addEventListener("click", disconnectBackend);
+  byId("bearerToken").addEventListener("focus", () => revealBearerTokenInput(byId("bearerToken"), runtime.tokenVault));
+  byId("bearerToken").addEventListener("blur", () => {
+    try {
+      captureBearerToken(byId("bearerToken"), runtime.tokenVault);
+      persistTextPreference(window.localStorage, BEARER_TOKEN_STORAGE_KEY, runtime.tokenVault.value);
+      clearConnectionProblem();
+    } catch (error) {
+      showConnectionProblem({ title: "Invalid bearer token", detail: error.message });
+    }
+    renderConnectionControls();
+  });
+  byId("forgetTokenButton").addEventListener("click", () => {
+    clearBearerToken(byId("bearerToken"), runtime.tokenVault);
+    persistTextPreference(window.localStorage, BEARER_TOKEN_STORAGE_KEY, "");
+    renderConnectionControls();
+  });
   byId("launchSourceServer").addEventListener("change", syncLaunchSourceFields);
   byId("launchSourceUpload").addEventListener("change", syncLaunchSourceFields);
   byId("launchRoot").addEventListener("change", () => {
@@ -5007,6 +5075,7 @@ function bootstrap() {
     updateLaunchAvailability();
   });
   byId("launchConfigPath").addEventListener("input", () => {
+    persistTextPreference(window.localStorage, CONFIG_PATH_STORAGE_KEY, byId("launchConfigPath").value);
     runtime.launchSubmitError = "";
     renderLaunchPresentation();
     updateLaunchAvailability();
@@ -5084,7 +5153,6 @@ function bootstrap() {
     stopAllPolling();
     stopRealtimeTransport();
     runtime.client?.close();
-    runtime.tokenVault.clear();
     clearLaunchInputs();
     revokeAllCameraFrames();
     resetArtifactPreview();

@@ -49,12 +49,15 @@
               <strong id="connectionProblemTitle">Server unavailable</strong>
               <span id="connectionProblemDetail"></span>
             </div>
-            <label>Bearer token <span class="optional">memory only</span>
-              <input id="bearerToken" type="password" placeholder="Optional token" autocomplete="new-password" spellcheck="false">
+            <label>Bearer token <span class="optional">saved in this browser</span>
+              <span class="token-field">
+                <input id="bearerToken" type="text" placeholder="Optional token" autocomplete="off" spellcheck="false" aria-label="Bearer token">
+                <button id="forgetTokenButton" data-tooltip="Remove the saved bearer token from this browser" class="ghost tiny" type="button">Forget</button>
+              </span>
             </label>
             <div class="button-row">
               <button id="connectButton" data-tooltip="Connect this tab to the validated Server URL; checks Live, Ready, and Run-slot state" class="primary" type="button">Connect</button>
-              <button id="disconnectButton" data-tooltip="Disconnect only this tab and clear its memory token; the remote Run continues unchanged" class="ghost" type="button" disabled>Disconnect</button>
+              <button id="disconnectButton" data-tooltip="Disconnect this tab; the remote Run continues and the saved connection remains available" class="ghost" type="button" disabled>Disconnect</button>
             </div>
           </div>
 

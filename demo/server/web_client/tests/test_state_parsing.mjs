@@ -46,6 +46,9 @@ import {
   launchTransitionRequiresRunReset,
   lifecycleActionAllowed,
   loadPersistedBackendBaseUrl,
+  loadTextPreference,
+  maskBearerTokenInput,
+  maskedBearerToken,
   mutationRequestHeaders,
   normalizeArtifactCatalog,
   normalizePluginDiagnostics,
@@ -58,6 +61,7 @@ import {
   operationCanCancel,
   operationFailureDetail,
   persistBackendBaseUrl,
+  persistTextPreference,
   pngDimensions,
   pollingLanePolicy,
   parseAxisValues,
@@ -104,6 +108,7 @@ test("standalone HTML preserves the complete control-plane DOM contract without 
     "connectionProblemTitle",
     "connectionProblemDetail",
     "bearerToken",
+    "forgetTokenButton",
     "connectButton",
     "disconnectButton",
     "liveState",
@@ -417,9 +422,12 @@ test("plugin diagnostics retain bounded exact statuses, failures, and events", (
   assert.equal(Object.isFrozen(diagnostics.events), true);
 });
 
-test("launch secrets have no browser persistence path", () => {
+test("connection and launch preferences use browser-local persistence", () => {
   const source = readFileSync(new URL("../static/app.mjs", import.meta.url), "utf8");
-  assert.equal((source.match(/window\.localStorage/g) ?? []).length, 2);
+  assert.match(source, /fastsim\.web\.backend_url\.v1/);
+  assert.match(source, /fastsim\.web\.bearer_token\.v1/);
+  assert.match(source, /fastsim\.web\.config_path\.v1/);
+  assert.match(source, /window\.localStorage/);
   assert.doesNotMatch(source, /sessionStorage|indexedDB/);
   assert.match(source, /clearLaunchInputs\(\)/);
   assert.match(source, /byId\("launchConfigFile"\)\.value = ""/);
@@ -888,6 +896,21 @@ test("persists only the validated backend URL", () => {
   assert.deepEqual([...entries.values()], ["https://sim.example"]);
 });
 
+test("persists bounded token and configuration preferences", () => {
+  const entries = new Map();
+  const storage = {
+    getItem: (key) => entries.get(key) ?? null,
+    setItem: (key, value) => entries.set(key, value),
+    removeItem: (key) => entries.delete(key),
+  };
+  assert.equal(persistTextPreference(storage, "token", "A".repeat(32)), "A".repeat(32));
+  assert.equal(persistTextPreference(storage, "config", "demo/run.yaml"), "demo/run.yaml");
+  assert.equal(loadTextPreference(storage, "token"), "A".repeat(32));
+  assert.equal(loadTextPreference(storage, "config"), "demo/run.yaml");
+  persistTextPreference(storage, "config", "");
+  assert.equal(loadTextPreference(storage, "config", "fallback"), "fallback");
+});
+
 test("blocked local storage does not block URL normalization or connection setup", () => {
   const blockedStorage = {
     getItem: () => { throw new Error("storage blocked"); },
@@ -1114,12 +1137,13 @@ test("launch operations use stable failure details and never offer invalid cance
   assert.equal(operationFailureDetail({ state: "failed" }), "operation_failed");
 });
 
-test("captures the bearer in memory, clears the input, and sends it only as Authorization", async () => {
+test("captures and masks the bearer while sending the exact token only as Authorization", async () => {
   const token = "session-secret-0123456789-abcdef";
-  const input = { value: token };
+  const input = { value: token, dataset: {} };
   const vault = new MemoryBearerToken();
   assert.equal(captureBearerToken(input, vault), true);
-  assert.equal(input.value, "");
+  assert.equal(input.value, "sessio************cdef");
+  assert.equal(input.dataset.masked, "true");
   assert.equal(JSON.stringify(vault), "{}");
 
   const calls = [];
@@ -1143,16 +1167,16 @@ test("captures the bearer in memory, clears the input, and sends it only as Auth
   assert.equal(calls[0].url.includes(token), false);
 });
 
-test("disconnect invalidates polling and clears the vault without an HTTP stop or close", () => {
-  const input = { value: "session-secret-0123456789-abcdef" };
+test("disconnect invalidates polling but retains the masked saved credential", () => {
+  const input = { value: "session-secret-0123456789-abcdef", dataset: {} };
   const vault = new MemoryBearerToken();
   captureBearerToken(input, vault);
   const requests = [];
   let generations = 0;
   disconnectDirectTransport(input, vault, () => { generations += 1; });
   assert.equal(generations, 1);
-  assert.equal(vault.configured, false);
-  assert.equal(input.value, "");
+  assert.equal(vault.configured, true);
+  assert.equal(input.value, "sessio************cdef");
   assert.deepEqual(requests, []);
 });
 
@@ -1190,10 +1214,21 @@ test("memory token rejects every value that FastSim Server cannot authenticate",
   for (const token of invalid) assert.throws(() => vault.set(token), /RFC6750 b64token/);
 });
 
-test("a rejected bearer is still removed from its DOM input", () => {
-  const input = { value: "short" };
+test("a rejected bearer remains editable for correction", () => {
+  const input = { value: "short", dataset: {} };
   assert.throws(() => captureBearerToken(input, new MemoryBearerToken()), /RFC6750 b64token/);
-  assert.equal(input.value, "");
+  assert.equal(input.value, "short");
+});
+
+test("classic token presentation keeps only a prefix and suffix visible", () => {
+  const token = "session-secret-0123456789-abcdef";
+  const vault = new MemoryBearerToken();
+  vault.set(token);
+  const input = { value: "", dataset: {} };
+  maskBearerTokenInput(input, vault);
+  assert.equal(input.value, maskedBearerToken(token));
+  assert.equal(input.value, "sessio************cdef");
+  assert.equal(input.value.includes("secret"), false);
 });
 
 test("direct client preserves typed FastSim HTTP failures", async () => {
