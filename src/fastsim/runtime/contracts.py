@@ -69,6 +69,8 @@ class RuntimeEventKind(StrEnum):
     TERMINAL_SEMANTIC_CUT = "terminal_semantic_cut"
     FINALIZER_RESULT = "finalizer_result"
     FINAL_OUTCOME = "final_outcome"
+    CHECKPOINT_CREATED = "checkpoint_created"
+    CHECKPOINT_RESTORED = "checkpoint_restored"
 
 
 class CallbackFailurePolicy(StrEnum):

@@ -453,6 +453,8 @@ class RuntimeKernel:
             RuntimeEventKind.TERMINAL_SEMANTIC_CUT,
             RuntimeEventKind.FINALIZER_RESULT,
             RuntimeEventKind.FINAL_OUTCOME,
+            RuntimeEventKind.CHECKPOINT_CREATED,
+            RuntimeEventKind.CHECKPOINT_RESTORED,
         }
         if kind not in allowed:
             raise ValueError("application event kind is outside the Core-owned marker set")

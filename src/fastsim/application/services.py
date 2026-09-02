@@ -12,6 +12,7 @@ from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Protocol, cast
 
@@ -28,6 +29,13 @@ from fastsim._visualization_contract import (
 )
 from fastsim.api.artifacts import ARTIFACT_READ_SERVICE_ID
 from fastsim.api.authority import ApplicationAuthority, normalize_application_authority
+from fastsim.api.checkpoint import (
+    CHECKPOINT_SERVICE_ID,
+    CHECKPOINT_SERVICE_KEY,
+    CheckpointHandle,
+    CheckpointRestoreResult,
+    CheckpointService,
+)
 from fastsim.api.output import RUN_OUTPUT_SERVICE_ID, RUN_OUTPUT_SERVICE_KEY
 from fastsim.api.planning import PLANNING_CAPTURE_SERVICE_ID, PLANNING_CAPTURE_SERVICE_KEY
 from fastsim.api.recording import (
@@ -507,6 +515,44 @@ class _RenderStateApplyGrant:
     ) -> RenderStateApplyResult:
         self._token.require_active(self.service_id)
         result = await self._root.load_async(frame, timeout)
+        self._token.require_active(self.service_id)
+        return result
+
+    async def _revoke(self, deadline: float) -> None:
+        del deadline
+
+
+class _CheckpointGrant:
+    """Revocable async checkpoint service exposed without backend handles."""
+
+    __slots__ = ("_root", "_token")
+    service_id = CHECKPOINT_SERVICE_ID
+
+    def __init__(self, root: CheckpointService, token: _RevocationToken) -> None:
+        self._root = root
+        self._token = token
+
+    async def create(self) -> CheckpointHandle:
+        self._token.require_active(self.service_id)
+        result = await self._root.create()
+        self._token.require_active(self.service_id)
+        return result
+
+    async def restore(self, handle: CheckpointHandle) -> CheckpointRestoreResult:
+        self._token.require_active(self.service_id)
+        result = await self._root.restore(handle)
+        self._token.require_active(self.service_id)
+        return result
+
+    async def save(self, handle: CheckpointHandle, path: str | Path) -> Path:
+        self._token.require_active(self.service_id)
+        result = await self._root.save(handle, path)
+        self._token.require_active(self.service_id)
+        return result
+
+    async def load(self, path: str | Path) -> CheckpointHandle:
+        self._token.require_active(self.service_id)
+        result = await self._root.load(path)
         self._token.require_active(self.service_id)
         return result
 
@@ -1792,6 +1838,7 @@ class ServiceBroker:
     __slots__ = (
         "_application_record",
         "_application_state",
+        "_checkpoint",
         "_closed",
         "_control",
         "_fluid_audit",
@@ -1838,6 +1885,7 @@ class ServiceBroker:
         render_state_capture: RenderStateCaptureService | None = None,
         scene_command: SceneCommandService | None = None,
         visualization: VisualizationService | None = None,
+        checkpoint: CheckpointService | None = None,
         event_history_capacity: int = 1024,
         revoke_timeout_seconds: float = 5.0,
     ) -> None:
@@ -1879,6 +1927,8 @@ class ServiceBroker:
             raise TypeError("scene_command must be an exact SceneCommandService or None")
         if visualization is not None and type(visualization) is not VisualizationService:
             raise TypeError("visualization must be an exact VisualizationService or None")
+        if checkpoint is not None and type(checkpoint) is not CheckpointService:
+            raise TypeError("checkpoint must be an exact CheckpointService or None")
         revoke_timeout = _positive_seconds(revoke_timeout_seconds, "revoke_timeout_seconds")
         run_id = runtime.snapshot.run_id
         if control.run_id != run_id:
@@ -1913,6 +1963,7 @@ class ServiceBroker:
         self._render_state_capture = render_state_capture
         self._scene_command = scene_command
         self._visualization = visualization
+        self._checkpoint = checkpoint
         self._policy_factory = ControlPolicyFactory(plan)
         self._revoke_timeout_seconds = revoke_timeout
         self._run_info = RunInfoSnapshot(
@@ -2018,6 +2069,7 @@ class ServiceBroker:
                 has_render_state_capture=self._render_state_capture is not None,
                 has_scene_command=self._scene_command is not None,
                 has_visualization=self._visualization is not None,
+                has_checkpoint=self._checkpoint is not None,
             )
 
             token = _RevocationToken(binding.instance)
@@ -2107,6 +2159,18 @@ class ServiceBroker:
                 visualization_grant = _VisualizationGrant(root, token)
                 catalog[VISUALIZATION_SERVICE_KEY] = visualization_grant
                 resources.append(visualization_grant)
+
+            if CHECKPOINT_SERVICE_KEY in requested:
+                root = self._checkpoint
+                if root is None:
+                    raise PluginServiceAccessError(
+                        service_id=CHECKPOINT_SERVICE_ID,
+                        instance=binding.instance,
+                        reason="the active Runtime has no checkpoint service",
+                    ) from None
+                checkpoint_grant = _CheckpointGrant(root, token)
+                catalog[CHECKPOINT_SERVICE_KEY] = checkpoint_grant
+                resources.append(checkpoint_grant)
 
             if SCENARIO_READ_SERVICE_KEY in requested:
                 scenario_grant = _scenario_read_grant(
@@ -3053,6 +3117,7 @@ def _validate_requested_services(
     has_render_state_capture: bool,
     has_scene_command: bool,
     has_visualization: bool,
+    has_checkpoint: bool,
 ) -> None:
     unknown = sorted(set(requested) - _SUPPORTED_EXPLICIT_SERVICES)
     if unknown:
@@ -3102,6 +3167,12 @@ def _validate_requested_services(
             service_id=VISUALIZATION_SERVICE_ID,
             instance=instance,
             reason="visualization requires an active Runtime visualization service",
+        ) from None
+    if CHECKPOINT_SERVICE_KEY in requested and not has_checkpoint:
+        raise PluginServiceAccessError(
+            service_id=CHECKPOINT_SERVICE_ID,
+            instance=instance,
+            reason="checkpoint requires an active Runtime checkpoint service",
         ) from None
     restricted_record_services = {CONTROL_AUDIT_SERVICE_KEY, EVENT_SUBSCRIBE_SERVICE_KEY}
     disallowed = (

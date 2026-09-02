@@ -181,6 +181,23 @@ class _PersistentPositionTarget:
 
 
 @dataclass(frozen=True, slots=True)
+class _CheckpointTarget:
+    entity_id: str
+    group: str
+    axes: tuple[str, ...]
+    values: tuple[float, ...]
+    units: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _AdapterCheckpoint:
+    """FastSim adapter state paired with one opaque UniRoboSim checkpoint."""
+
+    world_checkpoint: object
+    persistent_targets: tuple[_CheckpointTarget, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class _PositionConvergenceSample:
     tick: int
     positions: tuple[float, ...]
@@ -384,6 +401,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._camera_rgb_cache: dict[tuple[int, int, str], np.ndarray[Any, Any]] = {}
         self._encoded_media_cache: dict[str, object] = {}
         self._persistent_targets: dict[ActuatorResource, _PersistentPositionTarget] = {}
+        self._startup_checkpoint: _AdapterCheckpoint | None = None
         self._position_convergence_samples: dict[ActuatorResource, _PositionConvergenceSample] = {}
         self._provider_id: str | None = None
         self._provider_version: str | None = None
@@ -419,6 +437,135 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
     @property
     def generation(self) -> int:
         return self._generation
+
+    def _create_checkpoint(self) -> _AdapterCheckpoint:
+        """Capture physical state without releasing the native World."""
+
+        self._require_prepared("checkpoint.create")
+        self._assert_authority("checkpoint.create")
+        api = _api()
+        world = cast(Any, self._required_world())
+        if not isinstance(world, api.CheckpointWorld):
+            raise _runtime_error(
+                "checkpoint.create",
+                self._projection.backend.alias,
+                "selected backend does not implement checkpoint@1",
+            )
+        checkpoint = _invoke(
+            "checkpoint.create",
+            self._projection.backend.alias,
+            world.create_checkpoint,
+        )
+        if type(checkpoint) is not api.WorldCheckpoint:
+            raise _runtime_error(
+                "checkpoint.create",
+                self._projection.backend.alias,
+                "backend returned an invalid WorldCheckpoint",
+            )
+        targets = tuple(
+            _CheckpointTarget(
+                entity_id=resource.entity_id.value,
+                group=resource.group.value,
+                axes=target.axes,
+                values=target.values,
+                units=target.units,
+            )
+            for resource, target in sorted(self._persistent_targets.items())
+        )
+        self._record("checkpoint.created")
+        return _AdapterCheckpoint(checkpoint, targets)
+
+    def _checkpoint_identity(self) -> tuple[str, str, int, bool]:
+        """Return the live identity used for non-fatal checkpoint admission."""
+
+        self._require_prepared("checkpoint.identity")
+        self._assert_authority("checkpoint.identity")
+        api = _api()
+        world = cast(Any, self._required_world())
+        if self._provider_id is None:
+            raise _runtime_error(
+                "checkpoint.identity",
+                self._projection.backend.alias,
+                "checkpoint provider identity is unavailable",
+            )
+        return self._provider_id, world.world_id, self._generation, isinstance(world, api.CheckpointWorld)
+
+    def _stage_startup_checkpoint(self, checkpoint: _AdapterCheckpoint) -> None:
+        """Stage one external checkpoint before the native World is opened."""
+
+        if type(checkpoint) is not _AdapterCheckpoint:
+            raise TypeError("startup checkpoint requires an exact adapter checkpoint")
+        if self._state != "new" or self._startup_checkpoint is not None:
+            raise RuntimeError("startup checkpoint may be staged exactly once before Runtime prepare")
+        self._startup_checkpoint = checkpoint
+
+    def _restore_checkpoint(self, checkpoint: _AdapterCheckpoint) -> object:
+        """Restore one previously validated adapter checkpoint atomically."""
+
+        self._require_prepared("checkpoint.restore")
+        self._assert_authority("checkpoint.restore")
+        if type(checkpoint) is not _AdapterCheckpoint:
+            raise _runtime_error(
+                "checkpoint.restore",
+                self._projection.backend.alias,
+                "checkpoint has an invalid adapter envelope",
+            )
+        api = _api()
+        if type(checkpoint.world_checkpoint) is not api.WorldCheckpoint:
+            raise _runtime_error(
+                "checkpoint.restore",
+                self._projection.backend.alias,
+                "checkpoint has an invalid backend payload",
+            )
+        staged_targets: dict[ActuatorResource, _PersistentPositionTarget] = {}
+        for item in checkpoint.persistent_targets:
+            if type(item) is not _CheckpointTarget:
+                raise _runtime_error(
+                    "checkpoint.restore",
+                    self._projection.backend.alias,
+                    "checkpoint target envelope is invalid",
+                )
+            resource = ActuatorResource(item.entity_id, item.group)
+            live, group_axes = self._resource_binding(resource)
+            if (
+                not item.axes
+                or any(axis not in group_axes for axis in item.axes)
+                or len(item.axes) != len(item.values)
+                or len(item.axes) != len(item.units)
+                or tuple(item.units) != tuple(live.projected.joint_units[axis] for axis in item.axes)
+                or not _all_finite_numbers(item.values)
+            ):
+                raise _runtime_error(
+                    "checkpoint.restore",
+                    self._projection.backend.alias,
+                    "checkpoint persistent target differs from the active Plan",
+                )
+            staged_targets[resource] = _PersistentPositionTarget(item.axes, item.values, item.units)
+        world = cast(Any, self._required_world())
+        if not isinstance(world, api.CheckpointWorld):
+            raise _runtime_error(
+                "checkpoint.restore",
+                self._projection.backend.alias,
+                "selected backend does not implement checkpoint@1",
+            )
+        result = _invoke(
+            "checkpoint.restore",
+            self._projection.backend.alias,
+            lambda: world.restore_checkpoint(checkpoint.world_checkpoint),
+        )
+        if type(result) is not api.CheckpointRestoreResult:
+            raise _runtime_error(
+                "checkpoint.restore",
+                self._projection.backend.alias,
+                "backend returned an invalid checkpoint restore result",
+            )
+        self._persistent_targets = staged_targets
+        self._position_convergence_samples.clear()
+        self._scene_command_settlements.clear()
+        self._invalidate_caches()
+        self._render_state_revision += 1
+        self._record("checkpoint.restored")
+        return result
 
     def _planning_capture(self) -> _PlanningSceneCapture:
         """Capture one coherent portable planning pair on simulation authority."""
@@ -1707,6 +1854,11 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             self._local_tick = 0
             self._invalidate_caches()
             self._state = "prepared"
+            startup_checkpoint = self._startup_checkpoint
+            if startup_checkpoint is not None:
+                self._restore_checkpoint(startup_checkpoint)
+                self._startup_checkpoint = None
+                self._record("checkpoint.startup_restored")
             self._record("prepare.complete")
             return BackendTick(0, 0.0)
         except BaseException as error:
@@ -1739,6 +1891,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._invalidate_caches()
         self._invalidate_planning_static_view()
         self._persistent_targets.clear()
+        self._startup_checkpoint = None
         self._position_convergence_samples.clear()
         try:
             api = _api()

@@ -11,6 +11,7 @@ from typing import Protocol, runtime_checkable
 
 import fastsim.plan.immutable as _portable
 from fastsim._visualization_contract import VISUALIZATION_SERVICE_ID, VISUALIZATION_SERVICE_KEY
+from fastsim.api.checkpoint import CHECKPOINT_SERVICE_ID, CHECKPOINT_SERVICE_KEY
 from fastsim.api.frames import FRAME_QUERY_SERVICE_ID, FRAME_QUERY_SERVICE_KEY
 from fastsim.api.geometry import SCENE_GEOMETRY_SERVICE_ID, SCENE_GEOMETRY_SERVICE_KEY
 from fastsim.api.planning import (
@@ -64,6 +65,7 @@ _PUBLIC_SERVICE_IDS = {
     "artifact.read": "fastsim.artifact.read@1",
     "control": "fastsim.control@1",
     "control.targets": "fastsim.control.targets@1",
+    CHECKPOINT_SERVICE_KEY: CHECKPOINT_SERVICE_ID,
     "event.publish": "fastsim.event.publish@1",
     FLUID_EMITTER_SERVICE_KEY: FLUID_EMITTER_SERVICE_ID,
     FLUID_AUDIT_SERVICE_KEY: FLUID_AUDIT_SERVICE_ID,

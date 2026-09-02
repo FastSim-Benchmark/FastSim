@@ -210,7 +210,7 @@ def _descriptor() -> ProviderDescriptor:
     return ProviderDescriptor(
         provider_id="bulletphysics.pybullet",
         display_name="Phase 04 contract Provider",
-        version="0.9.3",
+        version="0.9.4",
         contract_version="v0alpha5",
         capabilities=CapabilitySet((*FAKE_CAPABILITIES, CapabilityDeclaration(CapabilityId("runtime.diagnostics@1")))),
         supported_world_schema_versions=("unirobosim.world/v0alpha4", "unirobosim.world/v0alpha5"),
@@ -247,7 +247,7 @@ class _TracingProvider:
 @dataclass(frozen=True, slots=True)
 class _Distribution:
     name: str = "unirobosim-pybullet"
-    version: str = "0.9.3"
+    version: str = "0.9.4"
 
 
 class _SelectedEntryPoint:

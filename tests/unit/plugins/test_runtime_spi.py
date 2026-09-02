@@ -1583,6 +1583,7 @@ def test_service_catalog_reports_missing_capability_without_exposing_internals()
 def test_known_grantable_service_keys_are_the_exact_r2_set() -> None:
     expected = (
         "artifact.read",
+        "checkpoint",
         "control",
         "control.audit",
         "control.targets",

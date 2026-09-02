@@ -2,6 +2,18 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a34
+
+- Add the plugin-facing `checkpoint` service with opaque in-memory handles,
+  atomic `.fsc` persistence, repeated restore, and `fastsim run --checkpoint`.
+- Stage startup checkpoints before the first committed WorldState and Observation;
+  runtime restores preserve the live clock and invalidate planning caches.
+- Record checkpoint lineage in the globally ordered lifecycle stream so Replay can
+  select and retime the final continuous successful branch while retaining failed
+  attempts in the source FSR.
+- Align the built-in backend aliases with UniRoboSim Core 0.10.5, Isaac Lab 0.10.15,
+  MuJoCo 0.9.4, and PyBullet 0.9.4.
+
 ## 0.1.0a33
 
 - Add one producer-computed portable byte-size fact to lifecycle and plugin-event

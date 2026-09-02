@@ -220,6 +220,29 @@ def test_run_duration_zero_uses_app_api_and_closes_cleanly(monkeypatch, capsys) 
     assert payload["output_root"] is None
 
 
+def test_run_checkpoint_is_forwarded_to_application_open(monkeypatch, tmp_path, capsys) -> None:
+    plan = _plan()
+    run = _Run()
+    checkpoint = tmp_path / "before-pick.fsc"
+    observed: dict[str, object] = {}
+    monkeypatch.setattr(cli, "_compile_for_command", lambda _args: plan)
+
+    def open_with_checkpoint(selected, *, timeout, checkpoint):
+        observed["plan"] = selected
+        observed["timeout"] = timeout
+        observed["checkpoint"] = checkpoint
+        return run
+
+    monkeypatch.setattr(cli, "open_plan", open_with_checkpoint)
+
+    assert cli.main(
+        ["run", "run.yaml", "--checkpoint", str(checkpoint), "--duration", "0", "--timeout", "2", "--json"]
+    ) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert observed == {"plan": plan, "timeout": 2.0, "checkpoint": checkpoint}
+    assert payload["ok"] is True
+
+
 def test_run_injects_local_output_policy_when_plugin_requests_output(monkeypatch, tmp_path, capsys) -> None:
     plan = _plan()
     plugins = {

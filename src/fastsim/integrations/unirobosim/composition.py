@@ -45,6 +45,7 @@ from fastsim.runtime import (
     SimulationQueryService,
 )
 
+from ._checkpoint import _CheckpointRoot
 from ._fluid_emitter import _configured_fluid_declarations, _FluidEmitterRoot
 from ._render_state import _RenderStateRoot
 from ._scene_command import _SceneCommandRoot
@@ -113,6 +114,7 @@ class UniRoboSimRuntimeBundle:
 
     __slots__ = (
         "__adapter",
+        "__checkpoint_root",
         "__close_lock",
         "__executor",
         "__fluid_emitter_root",
@@ -125,6 +127,7 @@ class UniRoboSimRuntimeBundle:
         "__scene_command_root",
         "__simulation_root",
         "__visualization_root",
+        "checkpoint",
         "control",
         "fluid_audit",
         "fluid_emitters",
@@ -146,6 +149,7 @@ class UniRoboSimRuntimeBundle:
         projection: UniRoboSimProjection,
         adapter: _UniRoboSimAdapter,
         executor: ControlChunkExecutor,
+        checkpoint_root: _CheckpointRoot,
         fluid_emitter_root: _FluidEmitterRoot,
         planning_raw: object | None,
         scene_command_root: _SceneCommandRoot,
@@ -160,6 +164,7 @@ class UniRoboSimRuntimeBundle:
         self.control = control
         self.__adapter = adapter
         self.__executor = executor
+        self.__checkpoint_root = checkpoint_root
         self.__fluid_emitter_root = fluid_emitter_root
         self.__planning_raw = planning_raw
         self.__scene_command_root = scene_command_root
@@ -169,6 +174,7 @@ class UniRoboSimRuntimeBundle:
         self.__render_state_root = render_state_root
         self.__media = media
         self.simulation: SimulationQueryService = simulation_root.service
+        self.checkpoint = checkpoint_root.service
         self.scene_command = scene_command_root.service
         self.visualization = visualization_root.service
         self.fluid_emitters = fluid_emitter_root.service if projection.fluids else None
@@ -191,6 +197,16 @@ class UniRoboSimRuntimeBundle:
         """Return the exact optional capture identity supplied by composition."""
 
         return self.__recording_capture
+
+    def _stage_startup_checkpoint(self, handle: object) -> None:
+        """Internal application-composition hook used before Runtime prepare."""
+
+        self.__checkpoint_root._stage_startup(cast(Any, handle))
+
+    def _complete_startup_checkpoint(self) -> object:
+        """Publish the startup restore marker after restored tick zero commits."""
+
+        return self.__checkpoint_root._complete_startup()
 
     @property
     def fluid_audit_sequence(self) -> int:
@@ -255,6 +271,9 @@ class UniRoboSimRuntimeBundle:
             render_state_root = getattr(self, "_UniRoboSimRuntimeBundle__render_state_root", None)
             if render_state_root is not None:
                 render_state_root._close()
+            checkpoint_root = getattr(self, "_UniRoboSimRuntimeBundle__checkpoint_root", None)
+            if checkpoint_root is not None:
+                checkpoint_root._close()
             try:
                 self.runtime.close(timeout=timeout)
             except BaseException as error:
@@ -474,6 +493,13 @@ def _compose_unirobosim_runtime(
         run_id,
         native_overlay_available=projection.launch_profile != "headless-physics",
     )
+    checkpoint_root = _CheckpointRoot(
+        run_id=run_id,
+        plan_digest=projection.plan_digest,
+        adapter=adapter,
+        executor=executor,
+        mark_planning_dirty=(None if planning_raw is None else cast(Any, planning_raw)._mark_scene_mutated),
+    )
     recording_observation_demand = (
         _recording_observation_demand(plan)
         if recording_capture is not None and recording_capture.is_selected(RecordingSource.OBSERVATION)
@@ -506,6 +532,11 @@ def _compose_unirobosim_runtime(
     simulation_root._bind_authority_reads(runtime.submit_authority_read, lambda: runtime.snapshot)
     scene_command_root._bind_authority(runtime.submit_authority, lambda: runtime.snapshot)
     visualization_root._bind_authority(runtime.submit_authority, lambda: runtime.snapshot)
+    checkpoint_root._bind_authority(
+        runtime.submit_authority,
+        lambda: runtime.snapshot,
+        RuntimeService(runtime)._publish_application_event,
+    )
     if render_state_root is not None:
         render_state_root._bind_authority(runtime.submit_render_frame, lambda: runtime.snapshot)
     executor.bind_authority_submitter(runtime.submit_authority)
@@ -517,6 +548,7 @@ def _compose_unirobosim_runtime(
         projection=projection,
         adapter=adapter,
         executor=executor,
+        checkpoint_root=checkpoint_root,
         fluid_emitter_root=fluid_emitter_root,
         planning_raw=planning_raw,
         scene_command_root=scene_command_root,

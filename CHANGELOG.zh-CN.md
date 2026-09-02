@@ -2,6 +2,17 @@
 
 [English](CHANGELOG.md) | 简体中文
 
+## 0.1.0a34
+
+- 新增面向插件的 `checkpoint` 服务，提供不透明内存句柄、原子 `.fsc` 持久化、
+  反复恢复以及 `fastsim run --checkpoint`。
+- 启动检查点在第一次 WorldState 与 Observation 提交前完成恢复；运行时恢复保留
+  当前时钟，并使规划缓存失效。
+- 在全局有序生命周期流中记录检查点分支，使 Replay 默认选择并重新计时最终连续
+  成功分支，同时在源 FSR 中保留失败尝试。
+- 内置后端别名对齐 UniRoboSim Core 0.10.5、Isaac Lab 0.10.15、MuJoCo 0.9.4
+  与 PyBullet 0.9.4。
+
 ## 0.1.0a33
 
 - 生命周期与插件事件 Envelope 新增由生产端一次计算的便携字节大小，但不改变写入

@@ -146,6 +146,11 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("run", type=Path)
     run.add_argument("--lock", type=Path, help="Verify and use this content-addressed Run lock")
     run.add_argument(
+        "--checkpoint",
+        type=Path,
+        help="Restore a .fsc checkpoint after Runtime prepare and before plugins start",
+    )
+    run.add_argument(
         "--duration",
         type=_non_negative_finite_float,
         help="Stop cleanly after this many wall-clock seconds; omit to run until interrupted",
@@ -482,6 +487,8 @@ def _run_application(args: argparse.Namespace) -> int:
     run = None
     try:
         open_options: dict[str, object] = {"timeout": timeout}
+        if args.checkpoint is not None:
+            open_options["checkpoint"] = args.checkpoint
         if output_policy is not None:
             open_options["output_policy"] = output_policy
         with open_plan(plan, **open_options) as run:

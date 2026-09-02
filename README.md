@@ -8,7 +8,7 @@ starts one simulator through UniRoboSim, and gives independently installed plugi
 scoped access to observations, scene queries, planning geometry, and asynchronous
 control.
 
-FastSim `0.1.0a33` is an alpha release. This repository is the clean vNext
+FastSim `0.1.0a34` is an alpha release. This repository is the clean vNext
 implementation: it intentionally does not accept legacy FastSim configuration or
 provide legacy import aliases.
 
@@ -53,22 +53,22 @@ backend provider.
 
 | Package | Current compatible version | Python | Notes |
 | --- | ---: | ---: | --- |
-| `fastsim` | `0.1.0a33` | 3.11, 3.12 | Pins `unirobosim==0.10.4`; kinematics remains optional |
-| `unirobosim` | `0.10.4` | 3.11, 3.12 | Portable core; no simulator is bundled |
-| `unirobosim-isaaclab` | `0.10.14` | 3.12 | Requires a compatible Isaac Lab 3.0 / Isaac Sim 6.0 installation |
-| `unirobosim-mujoco` | `0.9.3` | 3.12 | Provider currently pins MuJoCo 3.11.0 |
-| `unirobosim-pybullet` | `0.9.3` | 3.11 | Provider currently pins PyBullet 3.2.7 |
+| `fastsim` | `0.1.0a34` | 3.11, 3.12 | Pins `unirobosim==0.10.5`; kinematics remains optional |
+| `unirobosim` | `0.10.5` | 3.11, 3.12 | Portable core; no simulator is bundled |
+| `unirobosim-isaaclab` | `0.10.15` | 3.12 | Requires a compatible Isaac Lab 3.0 / Isaac Sim 6.0 installation |
+| `unirobosim-mujoco` | `0.9.4` | 3.12 | Provider currently pins MuJoCo 3.11.0 |
+| `unirobosim-pybullet` | `0.9.4` | 3.11 | Provider currently pins PyBullet 3.2.7 |
 | `fastsim-kinematics-solver-spi` | `0.1.0` | 3.11, 3.12 | Optional provider contract |
 | `fastsim-kinematics-solver-portable` | `0.1.0` | 3.11, 3.12 | Optional deterministic URDF provider |
 
-FastSim `0.1.0a33` retains the opt-in, independently stamped observation-channel
-stream introduced in `0.1.0a12` and used by Record `0.3.10`. The existing snapshot query and subscription API
+FastSim `0.1.0a34` retains the opt-in, independently stamped observation-channel
+stream introduced in `0.1.0a12` and used by Record `0.3.11`. The existing snapshot query and subscription API
 is preserved, while direct application state reads now return the WorldState and
 Observation pair atomically from one committed tick. Live channel delivery and
 ordered capture use separate sequences:
 `channel_sequence` orders every due live item, while optional `capture_sequence`
 orders only recorded items. Record `0.2.3` targets FastSim `0.1.0a8`; the current
-Record `0.3.10` and managed Replay `0.2.16` use the current FastSim
+Record `0.3.11` and managed Replay `0.2.17` use the current FastSim
 `>=0.1.0a26,<0.2` release train. Do not combine
 packages from different release trains. In ordered capture, a Run uses exactly
 one observation lane. A `data_consumer` does not become a recorder merely by

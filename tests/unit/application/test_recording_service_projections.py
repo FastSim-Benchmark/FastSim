@@ -279,7 +279,7 @@ def test_manifest_retains_observation_provider_provenance_without_digesting_it()
     mujoco = _manifest_for(
         _logical_joint_observation(
             provider="unirobosim.mujoco.joints",
-            provider_version="0.9.3",
+            provider_version="0.9.4",
             provenance={**calibration, "calibration_digest": "b" * 64},
         )
     )
@@ -287,7 +287,7 @@ def test_manifest_retains_observation_provider_provenance_without_digesting_it()
     assert isaac.observations[0]["provider"] == "unirobosim.isaaclab.joints"
     assert isaac.observations[0]["provider_version"] == "0.10.2"
     assert mujoco.observations[0]["provider"] == "unirobosim.mujoco.joints"
-    assert mujoco.observations[0]["provider_version"] == "0.9.3"
+    assert mujoco.observations[0]["provider_version"] == "0.9.4"
     assert isaac.observations[0]["provenance"]["calibration_digest"] == "a" * 64
     assert isaac.observations[0]["provenance"]["width_px"] == 1280
     assert isaac.simulation_contract_digest == mujoco.simulation_contract_digest

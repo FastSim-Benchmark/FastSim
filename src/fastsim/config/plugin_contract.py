@@ -107,6 +107,7 @@ PLUGIN_PUBLIC_SERVICE_KEYS = frozenset(
         "artifact.read",
         "control",
         "control.targets",
+        "checkpoint",
         "event.publish",
         "fluid.emitters",
         "fluid.audit",

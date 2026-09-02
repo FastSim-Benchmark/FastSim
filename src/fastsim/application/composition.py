@@ -15,6 +15,7 @@ from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 from typing import Protocol
 
 from fastsim.api.authority import ApplicationAuthority, normalize_application_authority
@@ -122,6 +123,7 @@ class RuntimeBundle(Protocol):
 
     runtime: RuntimeService
     control: ControlService
+    checkpoint: object
     simulation: object
     scene_command: object
     visualization: object
@@ -151,6 +153,10 @@ class RuntimeBundle(Protocol):
 
     @property
     def diagnostics(self) -> Mapping[str, object]: ...
+
+    def _stage_startup_checkpoint(self, handle: object) -> None: ...
+
+    def _complete_startup_checkpoint(self) -> object: ...
 
     def close(self, timeout: float | None = None) -> None: ...
 
@@ -294,6 +300,7 @@ class CompositionRoot:
         "_runtime_monitor_task",
         "_selected",
         "_snapshot_cache",
+        "_startup_checkpoint",
         "_stop_reason",
         "_supervisor_tasks",
         "_terminal_complete",
@@ -327,6 +334,7 @@ class CompositionRoot:
         output_manager: RunOutputManager | None,
         recording_capture: RecordingCaptureContext | None,
         terminal_policy: RunTerminalPolicy,
+        startup_checkpoint: Path | None,
     ) -> None:
         self._loop = asyncio.get_running_loop()
         self._application_thread_id = threading.get_ident()
@@ -334,6 +342,7 @@ class CompositionRoot:
         self._output_manager = output_manager
         self._recording_capture = recording_capture
         self._terminal_policy = terminal_policy
+        self._startup_checkpoint = startup_checkpoint
         self._terminal_coordinator: RunTerminalCoordinator | None = None
         self._completion_task: asyncio.Task[None] | None = None
         self._application_enabled = application_enabled
@@ -418,6 +427,7 @@ class CompositionRoot:
         application_kinematics_entry_points: Callable[[], Iterable[object]] | None = None,
         output_policy: RunOutputPolicy | None = None,
         terminal_policy: RunTerminalPolicy | None = None,
+        startup_checkpoint: Path | None = None,
     ) -> CompositionRoot:
         """Preflight one immutable Plan without opening a native simulator."""
 
@@ -447,6 +457,10 @@ class CompositionRoot:
             raise TypeError("output_policy must be an exact RunOutputPolicy or None")
         if terminal_policy is not None and type(terminal_policy) is not RunTerminalPolicy:
             raise TypeError("terminal_policy must be an exact RunTerminalPolicy or None")
+        if startup_checkpoint is not None:
+            if not isinstance(startup_checkpoint, Path) or startup_checkpoint.suffix.casefold() != ".fsc":
+                raise TypeError("startup_checkpoint must be a .fsc Path or None")
+            startup_checkpoint = startup_checkpoint.expanduser().resolve()
         selected_terminal_policy = RunTerminalPolicy() if terminal_policy is None else terminal_policy
         output_demanded = _plan_requests_output(plan)
         selected_recording_sources = _plan_recording_sources(plan)
@@ -569,6 +583,7 @@ class CompositionRoot:
                 output_manager=output_manager,
                 recording_capture=recording_capture,
                 terminal_policy=selected_terminal_policy,
+                startup_checkpoint=startup_checkpoint,
             )
             root._start_runtime_monitor()
             return root
@@ -916,8 +931,21 @@ class CompositionRoot:
         self._internal_state = _CompositionState.PREPARING
         lifecycle_error: BaseException | None = None
         try:
+            startup_handle = None
+            if self._startup_checkpoint is not None:
+                checkpoint_service = getattr(self._bundle, "checkpoint", None)
+                stage_startup = getattr(self._bundle, "_stage_startup_checkpoint", None)
+                if checkpoint_service is None or not callable(stage_startup):
+                    raise RuntimeError("startup checkpoint staging is unavailable")
+                startup_handle = await checkpoint_service.load(self._startup_checkpoint)
+                stage_startup(startup_handle)
             self._bundle.control.start(timeout=timeout)
             self._bundle.runtime.prepare(timeout=timeout)
+            if startup_handle is not None:
+                complete_startup = getattr(self._bundle, "_complete_startup_checkpoint", None)
+                if not callable(complete_startup):
+                    raise RuntimeError("startup checkpoint completion is unavailable")
+                complete_startup()
             runtime_snapshot = self._bundle.runtime.snapshot
             if self._terminal_coordinator is None and _plan_requests_lifecycle(self._plan):
                 self._terminal_coordinator = RunTerminalCoordinator(
@@ -958,6 +986,7 @@ class CompositionRoot:
             render_state_capture = getattr(self._bundle, "render_state_capture", None)
             scene_command = getattr(self._bundle, "scene_command", None)
             visualization = getattr(self._bundle, "visualization", None)
+            checkpoint = getattr(self._bundle, "checkpoint", None)
             media = getattr(self._bundle, "media", None)
             if self._application_enabled:
                 broker_options: dict[str, object] = {
@@ -979,6 +1008,8 @@ class CompositionRoot:
                     broker_options["scene_command"] = scene_command
                 if _accepts_keyword(self._broker_factory, "visualization"):
                     broker_options["visualization"] = visualization
+                if _accepts_keyword(self._broker_factory, "checkpoint"):
+                    broker_options["checkpoint"] = checkpoint
                 if _accepts_keyword(self._broker_factory, "media"):
                     broker_options["media"] = media
                 if self._output_manager is not None:
@@ -1013,6 +1044,8 @@ class CompositionRoot:
                     broker_options["scene_command"] = scene_command
                 if _accepts_keyword(self._broker_factory, "visualization"):
                     broker_options["visualization"] = visualization
+                if _accepts_keyword(self._broker_factory, "checkpoint"):
+                    broker_options["checkpoint"] = checkpoint
                 if _accepts_keyword(self._broker_factory, "media"):
                     broker_options["media"] = media
                 if self._output_manager is not None:

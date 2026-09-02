@@ -15,6 +15,9 @@ import fastsim.application.services as service_implementation
 from fastsim.api import (
     SCENARIO_READ_SERVICE_ID,
     SCENE_COMMAND_SERVICE_KEY,
+    CheckpointHandle,
+    CheckpointRestoreResult,
+    CheckpointService,
     ControlAuditService,
     ControlAxisDescriptor,
     ControlCommandSpaceDescriptor,
@@ -518,6 +521,55 @@ def test_plugin_visualization_grant_is_explicit_and_revocable() -> None:
     asyncio.run(broker.revoke("visualizer"))
     with pytest.raises(PluginServiceRevokedError):
         visualization.clear()
+
+
+def test_plugin_checkpoint_grant_has_the_simple_async_api_and_is_revocable(tmp_path) -> None:
+    plugin = _plugin("plugin://example/mission", services=["checkpoint"])
+    plan = _plan({"mission": plugin})
+    handle = CheckpointHandle(
+        checkpoint_id="before-pick",
+        run_id="run-1",
+        plan_digest="d" * 64,
+        provider_id="provider",
+        world_id="world",
+        source_generation=1,
+        source_tick=4,
+        source_sim_time_s=0.04,
+        capture_record_sequence=8,
+    )
+    calls: list[object] = []
+
+    async def create() -> CheckpointHandle:
+        calls.append("create")
+        return handle
+
+    async def restore(received: CheckpointHandle) -> CheckpointRestoreResult:
+        calls.append(("restore", received))
+        return CheckpointRestoreResult(received.checkpoint_id, 1, 9, 0.09, 10)
+
+    async def save(received: CheckpointHandle, path):
+        calls.append(("save", received, path))
+        return path.resolve()
+
+    async def load(path):
+        calls.append(("load", path))
+        return handle
+
+    broker, _kernel, _executor = _broker(
+        plan,
+        checkpoint=CheckpointService(create, restore, save, load),
+    )
+    services = broker.grant(PluginBinding.from_plan(plan, "mission"))
+    checkpoint = services.require("checkpoint")
+    path = tmp_path / "before-pick.fsc"
+    assert asyncio.run(checkpoint.create()) == handle
+    assert asyncio.run(checkpoint.restore(handle)).checkpoint_id == "before-pick"
+    assert asyncio.run(checkpoint.save(handle, path)) == path.resolve()
+    assert asyncio.run(checkpoint.load(path)) == handle
+    assert [call if isinstance(call, str) else call[0] for call in calls] == ["create", "restore", "save", "load"]
+    asyncio.run(broker.revoke("mission"))
+    with pytest.raises(PluginServiceRevokedError):
+        asyncio.run(checkpoint.create())
 
 
 def test_application_applied_frame_grant_is_lazy_filtered_bounded_and_revoked(monkeypatch) -> None:

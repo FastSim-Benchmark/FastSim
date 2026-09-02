@@ -26,6 +26,16 @@ from .artifacts import (
     ScopedArtifactReadService,
 )
 from .authority import ApplicationAuthority
+from .checkpoint import (
+    CHECKPOINT_SERVICE_ID,
+    CHECKPOINT_SERVICE_KEY,
+    CheckpointBusyError,
+    CheckpointCompatibilityError,
+    CheckpointError,
+    CheckpointHandle,
+    CheckpointRestoreResult,
+    CheckpointService,
+)
 from .frames import (
     FRAME_QUERY_SERVICE_ID,
     FRAME_QUERY_SERVICE_KEY,
@@ -300,6 +310,8 @@ from .visualization import (
 __all__ = (
     "ANGLE_UNIT",
     "ARTIFACT_READ_SERVICE_ID",
+    "CHECKPOINT_SERVICE_ID",
+    "CHECKPOINT_SERVICE_KEY",
     "CONTROL_AUDIT_SERVICE_ID",
     "CONTROL_AUDIT_SERVICE_KEY",
     "CONTROL_SERVICE_ID",
@@ -375,6 +387,12 @@ __all__ = (
     "AxisAlignedBoundingBox",
     "CameraRgbFrame",
     "CameraRgbSubscription",
+    "CheckpointBusyError",
+    "CheckpointCompatibilityError",
+    "CheckpointError",
+    "CheckpointHandle",
+    "CheckpointRestoreResult",
+    "CheckpointService",
     "CollisionFilterMetadata",
     "ControlAuditService",
     "ControlAxisDescriptor",

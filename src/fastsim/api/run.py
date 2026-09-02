@@ -185,12 +185,16 @@ def open_plan(
     *,
     timeout: float | None = None,
     output_policy: RunOutputPolicy | None = None,
+    checkpoint: str | Path | None = None,
 ) -> FastSimRun:
     """Open one already compiled plan on a dedicated application-loop thread."""
 
-    if output_policy is None:
-        return _open_plan(plan, timeout=timeout)
-    return _open_plan(plan, timeout=timeout, output_policy=output_policy)
+    options: dict[str, object] = {"timeout": timeout}
+    if output_policy is not None:
+        options["output_policy"] = output_policy
+    if checkpoint is not None:
+        options["checkpoint"] = checkpoint
+    return _open_plan(plan, **options)
 
 
 def _open_plan(
@@ -198,6 +202,7 @@ def _open_plan(
     *,
     timeout: float | None = None,
     output_policy: RunOutputPolicy | None = None,
+    checkpoint: str | Path | None = None,
     runtime_bundle_factory: RuntimeBundleFactory | None = None,
     registry_factory=None,
     broker_factory=None,
@@ -213,6 +218,11 @@ def _open_plan(
         if type(output_policy) is not RunOutputPolicy:
             raise TypeError("output_policy must be an exact RunOutputPolicy or None")
         options["output_policy"] = output_policy
+    if checkpoint is not None:
+        checkpoint_path = Path(checkpoint)
+        if checkpoint_path.suffix.casefold() != ".fsc":
+            raise ValueError("checkpoint path must end in .fsc")
+        options["startup_checkpoint"] = checkpoint_path
     if runtime_bundle_factory is not None:
         options["runtime_bundle_factory"] = runtime_bundle_factory
     if registry_factory is not None:
