@@ -214,6 +214,38 @@ def test_camera_only_and_numeric_camera_channel_capture_have_no_global_sequence_
         bundle.close(timeout=2)
 
 
+def test_pure_numeric_recording_allocates_one_global_record_per_snapshot(plan_factory) -> None:
+    key = "robot.joint_position"
+    run_id = "numeric-snapshot-capture"
+    plan = _with_camera_observation_demand(
+        plan_factory(),
+        (key,),
+        role="data_consumer",
+        recording=True,
+    )
+    capture = RecordingCaptureContext(run_id, (RecordingSource.OBSERVATION,))
+    bundle = compose_unirobosim_runtime(
+        plan,
+        run_id=run_id,
+        runtime_options=RuntimeOptions(step_pacing_seconds=0.0),
+        provider_entry_point_source=lambda: (_EntryPoint(_Provider()),),
+        recording_capture=capture,
+    )
+    try:
+        channel_subscription = bundle.runtime.observations.subscribe_channels(capacity=4)
+        bundle.runtime.prepare(timeout=2)
+        snapshot = bundle.runtime.observations.latest_snapshot()
+        assert tuple(snapshot.values) == (key,)
+        assert snapshot.record_sequence == 1
+        assert capture.last_sequence == 1
+        channel = channel_subscription.get(1)
+        assert channel.sample.key.value == key
+        assert channel.record_sequence is None
+        channel_subscription.close()
+    finally:
+        bundle.close(timeout=2)
+
+
 def test_camera_channel_capture_reset_barrier_and_tick_zero_replay_are_gap_free(plan_factory) -> None:
     keys = (
         "sensors.scene_camera.camera.extrinsics.quaternion_xyzw",

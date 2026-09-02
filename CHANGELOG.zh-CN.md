@@ -2,6 +2,14 @@
 
 [English](CHANGELOG.md) | 简体中文
 
+## 0.1.0a36
+
+- 在插件契约编译阶段开放已有的公共 `checkpoint` 服务，使 Mission 等已安装插件可以
+  按条件申请该服务。
+- 纯数值观测改为每个仿真 Tick 写入一个全局有序快照，不再按通道产生队列项；相机 RGB
+  与标定数据继续保持独立的逐通道记录。
+- Run 配置、观测查询、相机录制及 FSR Schema 均保持兼容。
+
 ## 0.1.0a35
 
 - 将 Isaac Lab 后端别名对齐到 UniRoboSim Isaac Lab 0.10.16；其保持位姿的

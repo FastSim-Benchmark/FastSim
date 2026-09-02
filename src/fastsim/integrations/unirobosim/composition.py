@@ -508,7 +508,11 @@ def _compose_unirobosim_runtime(
     observation_allocator = (
         None if recording_capture is None else recording_capture.allocator_for(RecordingSource.OBSERVATION)
     )
-    channel_capture = bool(recording_observation_demand)
+    # Pure numeric recording is snapshot-atomic: one globally ordered Record
+    # item per simulation tick, regardless of how many numeric channels the
+    # scene exposes. Camera recording keeps per-channel ordering because RGB
+    # and calibration values target independent FSR streams.
+    channel_capture = _recording_requires_channel_capture(projection, recording_observation_demand)
     runtime = RuntimeKernel(
         plan,
         adapter,
@@ -567,6 +571,18 @@ def _recording_observation_demand(plan: ExecutionPlan) -> tuple[str, ...]:
     if owner is None or RecordingSource.OBSERVATION.value not in owner.sources:
         return ()
     return owner.observation_demand
+
+
+def _recording_requires_channel_capture(
+    projection: UniRoboSimProjection,
+    demand: tuple[str, ...],
+) -> bool:
+    """Use per-channel ordering only for selected scene-camera RGB streams."""
+
+    if not demand:
+        return False
+    demanded = frozenset(demand)
+    return any(f"{camera.entity_id}.camera.rgb" in demanded for camera in projection.cameras)
 
 
 def _plan_requests_control_audit(plan: ExecutionPlan) -> bool:

@@ -2,6 +2,16 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a36
+
+- Make the existing public `checkpoint` service available during plugin contract
+  compilation, so an installed Mission plugin can request it conditionally.
+- Capture pure numeric observations as one globally ordered snapshot per simulation
+  tick instead of one queue item per channel; camera RGB and calibration streams keep
+  their independent channel records.
+- Keep public Run configuration, observation query, camera recording, and FSR schemas
+  unchanged.
+
 ## 0.1.0a35
 
 - Align the Isaac Lab backend alias with UniRoboSim Isaac Lab 0.10.16, whose
