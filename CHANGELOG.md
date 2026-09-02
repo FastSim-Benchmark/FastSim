@@ -2,6 +2,13 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a35
+
+- Align the Isaac Lab backend alias with UniRoboSim Isaac Lab 0.10.16, whose
+  pose-preserving FixedJoint implementation no longer mixes USD rigid-body Prim
+  frames with PhysX center-of-mass frames.
+- Keep the public `scene.command.attachment@1` API and configuration unchanged.
+
 ## 0.1.0a34
 
 - Add the plugin-facing `checkpoint` service with opaque in-memory handles,

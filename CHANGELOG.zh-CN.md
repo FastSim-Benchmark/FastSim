@@ -2,6 +2,12 @@
 
 [English](CHANGELOG.md) | 简体中文
 
+## 0.1.0a35
+
+- 将 Isaac Lab 后端别名对齐到 UniRoboSim Isaac Lab 0.10.16；其保持位姿的
+  FixedJoint 实现不再混用 USD 刚体 Prim 坐标系与 PhysX 质心坐标系。
+- 保持公开 `scene.command.attachment@1` API 与配置不变。
+
 ## 0.1.0a34
 
 - 新增面向插件的 `checkpoint` 服务，提供不透明内存句柄、原子 `.fsc` 持久化、
