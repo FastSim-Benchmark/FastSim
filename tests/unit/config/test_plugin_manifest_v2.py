@@ -370,6 +370,24 @@ def test_required_service_is_fail_fast_and_optional_absence_is_not_a_grant(compo
     assert any(item.actual == "artifact.read" for item in caught.value.diagnostics)
 
 
+def test_checkpoint_service_is_available_to_plugin_contracts(component_world) -> None:
+    _register_plugin(
+        component_world,
+        role="extension",
+        required=("checkpoint",),
+        optional=(),
+        scenario_input=False,
+    )
+
+    compiled = component_world.compiler().compile_mapping(
+        _run({}, {"use": "plugin://example/dynamic"})
+    )
+
+    plugin = thaw(compiled.effective)["plugins"]["dynamic"]
+    assert plugin["requirements"]["services"] == ["checkpoint"]
+    assert plugin["access"]["services"] == ["checkpoint"]
+
+
 def test_fluid_audit_and_replay_services_are_available_only_with_an_enabled_fluid(component_world) -> None:
     component_world.register("fluid://water", "fluid")
     _register_actor(component_world, "robot://example/alpha", "robot", ("arm",))
