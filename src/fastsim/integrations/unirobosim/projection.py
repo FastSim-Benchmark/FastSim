@@ -64,7 +64,13 @@ _ENVIRONMENT_OPTIONAL_ENTITY_FIELDS = frozenset({"static"})
 _COMPONENT_IDENTITY_FIELDS = frozenset({"identity", "manifest_sha256", "variant", "version"})
 _RESOURCE_SEMANTIC_FIELDS = frozenset({"format", "name", "role", "sha256"})
 _RESOURCE_SEMANTIC_OPTIONAL_FIELDS = frozenset({"dependencies"})
-_RUNTIME_FIELDS = frozenset({"control_hz", "launch_profile", "physics_hz", "rate_policy", "seed", "sensor_hz"})
+_RUNTIME_REQUIRED_FIELDS = frozenset(
+    {"control_hz", "launch_profile", "physics_hz", "rate_policy", "seed", "sensor_hz"}
+)
+_RUNTIME_OPTIONAL_FIELDS = frozenset({"physics_activation"})
+_RUNTIME_FIELDS = _RUNTIME_REQUIRED_FIELDS | _RUNTIME_OPTIONAL_FIELDS
+_PHYSICS_ACTIVATION_FIELDS = frozenset({"hysteresis_m", "mode", "radius_m", "update_hz"})
+_PHYSICS_ACTIVATION_CAPABILITY = "physics.activation.proximity@1"
 _LAUNCH_PROFILES = frozenset({"visible", "headless", "headless-physics"})
 _CONTROL_FIELDS = frozenset({"default_robot", "precedence"})
 _ARTICULATION_REQUIRED_SEMANTIC_FIELDS = frozenset({"groups", "joint_units", "joints"})
@@ -389,7 +395,7 @@ def project_execution_plan(
     content = content_digest(plan.to_dict(include_digest=False, portable=True))
     if plan.digest != content:
         raise _lowering_error("ExecutionPlan.digest does not match its portable content")
-    if set(plan.runtime) != _RUNTIME_FIELDS:
+    if not _RUNTIME_REQUIRED_FIELDS.issubset(plan.runtime) or set(plan.runtime) - _RUNTIME_FIELDS:
         raise _lowering_error("ExecutionPlan.runtime has an unsupported shape")
     if set(plan.control) != _CONTROL_FIELDS:
         raise _lowering_error("ExecutionPlan.control has an unsupported shape")
@@ -440,6 +446,7 @@ def project_execution_plan(
         raise _lowering_error("runtime.physics_hz cannot be represented as a finite time step") from error
     if not math.isfinite(physics_dt) or physics_dt <= 0.0:
         raise _lowering_error("runtime.physics_hz cannot be represented as a finite time step")
+    physics_activation = _project_physics_activation(plan.runtime.get("physics_activation"), physics_hz=physics_hz)
 
     physical_inputs = _preflight_physical_entities(plan)
     embedded_containers = _preflight_composite_entities(physical_inputs)
@@ -530,6 +537,11 @@ def project_execution_plan(
             articulations.append(articulation)
         entity_specs.append(entity_spec)
 
+    if physics_activation is not None:
+        entity_specs = [
+            _apply_physics_activation_entity_policy(api, entity_spec) for entity_spec in entity_specs
+        ]
+
     projected_paths = tuple(
         item.path.value for collection in (physical_entities, deformables, fluids, cameras) for item in collection
     )
@@ -572,7 +584,7 @@ def project_execution_plan(
     uses_composite_unbound_rigid_mode = any(
         entity_kind == "environment"
         and _is_composite_semantics(raw_entity["semantics"])
-        and _environment_unbound_rigid_mode(raw_entity) != "authored"
+        and (_environment_unbound_rigid_mode(raw_entity) != "authored" or physics_activation is not None)
         for _, entity_kind, raw_entity, _ in physical_inputs
     )
     uses_embedded_binding = bool(embedded_containers)
@@ -604,6 +616,8 @@ def project_execution_plan(
         required_capabilities.append("state.fluid.particles@1")
     if cameras:
         required_capabilities.append("sensor.camera@1")
+    if physics_activation is not None:
+        required_capabilities.append(_PHYSICS_ACTIVATION_CAPABILITY)
     for camera in cameras:
         required_capabilities.extend(f"sensor.camera.{modality}@1" for modality in camera.modalities)
     required_capabilities.extend(alias.required_capabilities)
@@ -611,22 +625,33 @@ def project_execution_plan(
     try:
         build_input = _physical_build_input(api, tuple(physical_entities)) if uses_physical_schema else None
         requirements = tuple(api.CapabilityRequirement(api.CapabilityId(value)) for value in required_capabilities)
+        world_metadata: dict[str, object] = {
+            "fastsim_plan_digest": plan.digest,
+            "fastsim_effective_sha256": plan.effective_sha256,
+            "fastsim_authoring_sha256": plan.authoring_sha256,
+            "fastsim_backend": plan.backend,
+            "fastsim_launch_profile": launch_profile,
+            "fastsim_initial_generation_seed": initial_generation_seed,
+        }
+        if physics_activation is not None:
+            world_metadata["fastsim_physics_activation"] = {
+                **physics_activation,
+                "anchor_paths": sorted(
+                    entity.path.value for entity in physical_entities if entity.entity_kind == "robot"
+                ),
+                "managed_paths": sorted(
+                    entity.path.value
+                    for entity in physical_entities
+                    if entity.entity_kind == "object"
+                ),
+            }
         world_spec = api.WorldSpec(
             world_id=f"fastsim-{plan.digest[:16]}",
             physics=api.PhysicsSpec(time_step_seconds=physics_dt, substeps=1),
             environments=api.EnvironmentSpec(count=1),
             entities=tuple(entity_specs),
             requirements=requirements,
-            metadata=api.FrozenMap(
-                {
-                    "fastsim_plan_digest": plan.digest,
-                    "fastsim_effective_sha256": plan.effective_sha256,
-                    "fastsim_authoring_sha256": plan.authoring_sha256,
-                    "fastsim_backend": plan.backend,
-                    "fastsim_launch_profile": launch_profile,
-                    "fastsim_initial_generation_seed": initial_generation_seed,
-                }
-            ),
+            metadata=api.FrozenMap(world_metadata),
             schema_version=(
                 api.COMPOSITE_WORLD_SCHEMA_VERSION
                 if uses_composite_scene
@@ -2821,6 +2846,42 @@ def _simulation_composite_asset(
             f"entity {entity_id!r} {messages.get(error.code, 'entry resource validation failed')}"
         ) from error
     return resolved, resource
+
+
+def _project_physics_activation(value: object, *, physics_hz: float) -> dict[str, object] | None:
+    if value is None:
+        return None
+    if not isinstance(value, FrozenDict) or set(value) != _PHYSICS_ACTIVATION_FIELDS:
+        raise _lowering_error("runtime.physics_activation has an unsupported shape")
+    mode = value["mode"]
+    if type(mode) is not str or mode not in {"full", "proximity"}:
+        raise _lowering_error("runtime.physics_activation.mode is unsupported")
+    radius_m = _positive_float(value["radius_m"], "runtime.physics_activation.radius_m")
+    update_hz = _positive_float(value["update_hz"], "runtime.physics_activation.update_hz")
+    hysteresis_m = _nonnegative_float(
+        value["hysteresis_m"],
+        "runtime.physics_activation.hysteresis_m",
+    )
+    if update_hz > physics_hz:
+        raise _lowering_error("runtime.physics_activation.update_hz cannot exceed runtime.physics_hz")
+    if not _integer_ratio(physics_hz, update_hz):
+        raise _lowering_error("runtime.physics_hz/runtime.physics_activation.update_hz must be an integer")
+    if mode == "full":
+        return None
+    return {
+        "hysteresis_m": hysteresis_m,
+        "mode": mode,
+        "radius_m": radius_m,
+        "update_interval_steps": round(physics_hz / update_hz),
+    }
+
+
+def _apply_physics_activation_entity_policy(api: Any, entity_spec: object) -> object:
+    if entity_spec.kind is not api.EntityKind.COMPOSITE_SCENE:
+        return entity_spec
+    metadata = entity_spec.metadata.to_dict()
+    metadata["composite_unbound_rigid_mode"] = "static"
+    return replace(entity_spec, metadata=api.FrozenMap(metadata))
 
 
 def _positive_float(value: object, path: str) -> float:

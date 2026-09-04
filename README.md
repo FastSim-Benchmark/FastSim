@@ -55,7 +55,7 @@ backend provider.
 | --- | ---: | ---: | --- |
 | `fastsim` | `0.1.0a36` | 3.11, 3.12 | Pins `unirobosim==0.10.5`; kinematics remains optional |
 | `unirobosim` | `0.10.5` | 3.11, 3.12 | Portable core; no simulator is bundled |
-| `unirobosim-isaaclab` | `0.10.16` | 3.12 | Requires a compatible Isaac Lab 3.0 / Isaac Sim 6.0 installation |
+| `unirobosim-isaaclab` | `0.10.17` | 3.12 | Requires a compatible Isaac Lab 3.0 / Isaac Sim 6.0 installation |
 | `unirobosim-mujoco` | `0.9.4` | 3.12 | Provider currently pins MuJoCo 3.11.0 |
 | `unirobosim-pybullet` | `0.9.4` | 3.11 | Provider currently pins PyBullet 3.2.7 |
 | `fastsim-kinematics-solver-spi` | `0.1.0` | 3.11, 3.12 | Optional provider contract |
@@ -410,6 +410,27 @@ camera-capable behavior. The remaining defaults are 60 Hz physics, 30 Hz control
 `exact` rate policy, and seed `0`.
 With `exact`, physics frequency must be an integer multiple of every control or
 sensor frequency. `accumulate` permits non-integer ratios.
+
+Large Isaac Lab scenes may opt into proximity-based physics activation:
+
+```yaml
+runtime:
+  physics_activation:
+    mode: proximity
+    radius_m: 1.5
+    update_hz: 5
+    hysteresis_m: 0.75
+```
+
+This setting is optional. Omitting it, or selecting `mode: full`, preserves the
+existing full-physics path with no activation bookkeeping. In `proximity` mode,
+the Isaac Lab adapter keeps colliders near any robot active while retaining the
+complete geometry catalog for planners. In `headless-physics`, ordinary rigid
+objects outside the radius can also leave the solver until approached or commanded.
+Articulations retain PhysX sleep behavior, and rendering profiles retain dynamic
+rigid bodies because PhysX 6 runtime body disabling is not safe with RTX. Use this
+option for large mostly static environments; it is not expected to improve a scene
+whose cost is dominated by the robot articulation or camera rendering.
 
 Named `sensor_hz` entries are accepted by the configuration compiler, but the
 current UniRoboSim runtime lowering requires this mapping to remain empty. Every

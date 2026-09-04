@@ -118,6 +118,61 @@ def test_explicit_physics_rates_remain_supported(component_world, minimal_run, p
     assert compiled.execution_plan.runtime["control_hz"] == 30.0
 
 
+def test_physics_activation_is_optional_and_canonical(component_world, minimal_run) -> None:
+    component_world.register("object://cube", "object")
+    minimal_run["runtime"] = {
+        "physics_hz": 60,
+        "physics_activation": {"mode": "proximity", "radius_m": 2.5, "update_hz": 5},
+    }
+
+    compiler = component_world.compiler()
+    compiled = compiler.compile_mapping(minimal_run)
+    expected = {
+        "hysteresis_m": 0.75,
+        "mode": "proximity",
+        "radius_m": 2.5,
+        "update_hz": 5.0,
+    }
+
+    assert thaw(compiled.execution_plan.runtime)["physics_activation"] == expected
+    assert compiled.lock_dict()["plan"]["runtime"]["physics_activation"] == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "code", "path"),
+    [
+        ("near", "MAPPING_REQUIRED", "runtime.physics_activation"),
+        ({"mode": "automatic"}, "INVALID_PHYSICS_ACTIVATION_MODE", "runtime.physics_activation.mode"),
+        ({"mode": "proximity", "radius_m": 0}, "POSITIVE_NUMBER_REQUIRED", "runtime.physics_activation.radius_m"),
+        (
+            {"mode": "proximity", "update_hz": 120},
+            "PHYSICS_ACTIVATION_RATE_EXCEEDS_PHYSICS_RATE",
+            "runtime.physics_activation.update_hz",
+        ),
+        (
+            {"mode": "proximity", "update_hz": 7},
+            "INEXACT_PHYSICS_ACTIVATION_RATE",
+            "runtime.physics_activation.update_hz",
+        ),
+    ],
+)
+def test_invalid_physics_activation_fails_during_compilation(
+    component_world,
+    minimal_run,
+    value: object,
+    code: str,
+    path: str,
+) -> None:
+    component_world.register("object://cube", "object")
+    minimal_run["runtime"] = {"physics_activation": value}
+
+    with pytest.raises(ConfigCompileError) as caught:
+        component_world.compiler().compile_mapping(minimal_run)
+
+    assert code in _codes(caught.value)
+    assert any(item.code == code and item.path == path for item in caught.value.diagnostics)
+
+
 def test_exact_rate_policy_rejects_non_integer_60_to_40_control_ratio(component_world, minimal_run) -> None:
     component_world.register("object://cube", "object")
     minimal_run["runtime"] = {"physics_hz": 60, "control_hz": 40, "rate_policy": "exact"}

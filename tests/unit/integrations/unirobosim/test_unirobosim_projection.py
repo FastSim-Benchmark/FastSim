@@ -1745,6 +1745,52 @@ def test_plugins_do_not_mask_unsupported_world_fields(plan_factory, mutator, mes
         project_execution_plan(mutator(plan))
 
 
+def test_proximity_physics_activation_is_explicitly_negotiated_and_projected(plan_factory) -> None:
+    plan = _with_runtime(
+        _multi_entity_plan(plan_factory(backend="isaaclab")),
+        physics_activation={
+            "hysteresis_m": 0.75,
+            "mode": "proximity",
+            "radius_m": 3.0,
+            "update_hz": 5.0,
+        },
+    )
+
+    projection = project_execution_plan(plan)
+    metadata = projection.world_spec.metadata["fastsim_physics_activation"]
+
+    assert metadata["mode"] == "proximity"
+    assert metadata["radius_m"] == 3.0
+    assert metadata["hysteresis_m"] == 0.75
+    assert metadata["update_interval_steps"] == 48
+    assert metadata["anchor_paths"] == ("/robots/alpha", "/robots/beta")
+    assert metadata["managed_paths"] == ("/objects/cube",)
+    assert "physics.activation.proximity@1" in {
+        requirement.capability.value for requirement in projection.world_spec.requirements
+    }
+
+
+def test_full_physics_activation_keeps_backend_world_on_existing_path(plan_factory) -> None:
+    baseline = project_execution_plan(plan_factory())
+    explicit_full = project_execution_plan(
+        _with_runtime(
+            plan_factory(),
+            physics_activation={
+                "hysteresis_m": 0.75,
+                "mode": "full",
+                "radius_m": 3.0,
+                "update_hz": 5.0,
+            },
+        )
+    )
+
+    assert "fastsim_physics_activation" not in baseline.world_spec.metadata
+    assert "fastsim_physics_activation" not in explicit_full.world_spec.metadata
+    assert "physics.activation.proximity@1" not in {
+        requirement.capability.value for requirement in explicit_full.world_spec.requirements
+    }
+
+
 def test_observation_descriptors_use_only_pinned_alias_metadata(plan_factory) -> None:
     projection = project_execution_plan(plan_factory())
     providers = observation_providers(projection)
@@ -1942,7 +1988,7 @@ def test_alias_separates_provider_asset_formats_from_fastsim_execution_profile()
         ("model/vnd.usd", (".usd", ".usda", ".usdc")),
     )
 
-    for name, provider_version in (("mujoco", "0.9.4"), ("isaaclab", "0.10.16")):
+    for name, provider_version in (("mujoco", "0.9.4"), ("isaaclab", "0.10.17")):
         alias = backend_alias(name)
         assert alias.provider_version == provider_version
         assert alias.contract_version == ("v0alpha6" if name == "isaaclab" else "v0alpha5")
@@ -1980,7 +2026,7 @@ def test_builtin_backend_alias_provenance_is_frozen_to_the_release_matrix() -> N
             "unirobosim-isaaclab",
             "unirobosim_isaaclab:create_easy_provider",
             "nvidia.isaaclab",
-            "0.10.16",
+            "0.10.17",
             "v0alpha6",
         ),
     }

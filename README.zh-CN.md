@@ -48,7 +48,7 @@ Python 版本。
 | --- | ---: | ---: | --- |
 | `fastsim` | `0.1.0a36` | 3.11、3.12 | 固定依赖 `unirobosim==0.10.5`；运动学为可选功能 |
 | `unirobosim` | `0.10.5` | 3.11、3.12 | 可移植核心，不内置任何仿真器 |
-| `unirobosim-isaaclab` | `0.10.16` | 3.12 | 需要兼容的 Isaac Lab 3.0 / Isaac Sim 6.0 环境 |
+| `unirobosim-isaaclab` | `0.10.17` | 3.12 | 需要兼容的 Isaac Lab 3.0 / Isaac Sim 6.0 环境 |
 | `unirobosim-mujoco` | `0.9.4` | 3.12 | Provider 当前固定 MuJoCo 3.11.0 |
 | `unirobosim-pybullet` | `0.9.4` | 3.11 | Provider 当前固定 PyBullet 3.2.7 |
 | `fastsim-kinematics-solver-spi` | `0.1.0` | 3.11、3.12 | 可选 Provider 契约 |
@@ -374,6 +374,24 @@ runtime:
 默认值是 `headless`，因此既有 Run 配置仍保持无窗口、可按需使用相机的行为。其他默认值
 是物理 60 Hz、控制 30 Hz、`exact` 频率策略和随机种子 `0`。使用 `exact`
 时，物理频率必须是每个控制或传感器频率的整数倍；`accumulate` 允许非整数比例。
+
+大型 Isaac Lab 场景可以显式启用邻域物理激活：
+
+```yaml
+runtime:
+  physics_activation:
+    mode: proximity
+    radius_m: 1.5
+    update_hz: 5
+    hysteresis_m: 0.75
+```
+
+此项默认不启用；省略它或使用 `mode: full` 时，仍走原来的完整物理路径，也不会产生激活
+管理开销。`proximity` 会保留机器人附近的环境碰撞，同时继续向规划器提供完整几何目录。
+在 `headless-physics` 下，远处普通刚体还会暂时退出求解，直到机器人靠近或该物体收到命令。
+铰接体仍使用 PhysX 原生睡眠；带渲染的档位不会冻结动态刚体，因为 PhysX 6 的运行时
+body disable 与 RTX 组合不安全。这项优化适合“环境很大、实际工作区很小”的场景；如果
+主要成本来自机器人铰接求解或相机渲染，收益会很有限。
 
 配置编译器可以接受有名称的 `sensor_hz` 条目，但当前 UniRoboSim Runtime Lowering
 要求该 Mapping 为空。所有可缩放的物理实体均可配置正数 XYZ `scale`：刚体与静态场景

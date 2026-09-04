@@ -105,7 +105,11 @@ _SCENARIO_READ_SERVICE_KEY = "scenario.read"
 _PLUGIN_INFERRED_BINDING_SOURCE = "scenario_aliases"
 
 _TOP_LEVEL_FIELDS = {"schema", "name", "backend", "runtime", "scenario", "control", "plugins", "overrides"}
-_RUNTIME_FIELDS = {"physics_hz", "control_hz", "sensor_hz", "seed", "rate_policy", "launch_profile"}
+_RUNTIME_REQUIRED_FIELDS = {"physics_hz", "control_hz", "sensor_hz", "seed", "rate_policy", "launch_profile"}
+_RUNTIME_OPTIONAL_FIELDS = {"physics_activation"}
+_RUNTIME_FIELDS = _RUNTIME_REQUIRED_FIELDS | _RUNTIME_OPTIONAL_FIELDS
+_PHYSICS_ACTIVATION_FIELDS = {"mode", "radius_m", "update_hz", "hysteresis_m"}
+_PHYSICS_ACTIVATION_MODES = {"full", "proximity"}
 _SCENE_FIELDS = {
     "environment",
     "objects",
@@ -2766,13 +2770,87 @@ def _compile_runtime(
                     path=f"runtime.sensor_hz.{name}",
                 )
             )
-    return {
+    compiled = {
         "control_hz": control_hz,
         "launch_profile": launch_profile,
         "physics_hz": physics_hz,
         "rate_policy": rate_policy,
         "seed": seed,
         "sensor_hz": compiled_sensor_hz,
+    }
+    if "physics_activation" in raw:
+        compiled["physics_activation"] = _compile_physics_activation(
+            raw["physics_activation"],
+            physics_hz=physics_hz,
+            diagnostics=diagnostics,
+            locations=locations,
+            source=source,
+        )
+    return compiled
+
+
+def _compile_physics_activation(
+    raw: Any,
+    *,
+    physics_hz: float,
+    diagnostics: list[Diagnostic],
+    locations: Mapping[str, SourceLocation],
+    source: str,
+) -> dict[str, Any]:
+    path = "runtime.physics_activation"
+    if not isinstance(raw, dict):
+        diagnostics.append(
+            Diagnostic(
+                code="MAPPING_REQUIRED",
+                message="physics_activation must be a mapping",
+                path=path,
+            )
+        )
+        raw = {}
+    _unknown_fields(raw, _PHYSICS_ACTIVATION_FIELDS, path, diagnostics, locations, source)
+    mode = raw.get("mode", "full")
+    if not isinstance(mode, str) or mode not in _PHYSICS_ACTIVATION_MODES:
+        diagnostics.append(
+            Diagnostic(
+                code="INVALID_PHYSICS_ACTIVATION_MODE",
+                message="mode must be full or proximity",
+                path=f"{path}.mode",
+            )
+        )
+        mode = "full"
+    radius_m = _positive_number(raw.get("radius_m", 3.0), f"{path}.radius_m", diagnostics)
+    update_hz = _positive_number(raw.get("update_hz", 5.0), f"{path}.update_hz", diagnostics)
+    hysteresis = _finite_float(raw.get("hysteresis_m", 0.75))
+    if hysteresis is None or hysteresis < 0.0:
+        diagnostics.append(
+            Diagnostic(
+                code="NON_NEGATIVE_NUMBER_REQUIRED",
+                message="value must be a non-negative finite number",
+                path=f"{path}.hysteresis_m",
+            )
+        )
+        hysteresis = 0.0
+    if update_hz > physics_hz:
+        diagnostics.append(
+            Diagnostic(
+                code="PHYSICS_ACTIVATION_RATE_EXCEEDS_PHYSICS_RATE",
+                message="update_hz cannot exceed runtime.physics_hz",
+                path=f"{path}.update_hz",
+            )
+        )
+    if physics_hz and update_hz and not _integer_ratio(physics_hz, update_hz):
+        diagnostics.append(
+            Diagnostic(
+                code="INEXACT_PHYSICS_ACTIVATION_RATE",
+                message="physics_hz/update_hz must be an integer",
+                path=f"{path}.update_hz",
+            )
+        )
+    return {
+        "hysteresis_m": hysteresis,
+        "mode": mode,
+        "radius_m": radius_m,
+        "update_hz": update_hz,
     }
 
 
@@ -5238,10 +5316,29 @@ def _validate_execution_plan_structure(plan: dict[str, Any], problems: list[str]
             problems.append(f"lock.plan.{field} must be a mapping")
     runtime = plan.get("runtime")
     if isinstance(runtime, dict):
-        _validate_exact_lock_fields(runtime, _RUNTIME_FIELDS, "lock.plan.runtime", problems)
+        _validate_required_and_allowed_lock_fields(
+            runtime,
+            required=_RUNTIME_REQUIRED_FIELDS,
+            allowed=_RUNTIME_FIELDS,
+            path="lock.plan.runtime",
+            problems=problems,
+        )
         launch_profile = runtime.get("launch_profile")
         if not isinstance(launch_profile, str) or launch_profile not in _LAUNCH_PROFILES:
             problems.append("lock.plan.runtime.launch_profile must be visible, headless, or headless-physics")
+        physics_activation = runtime.get("physics_activation")
+        if physics_activation is not None:
+            if not isinstance(physics_activation, dict):
+                problems.append("lock.plan.runtime.physics_activation must be a mapping")
+            else:
+                _validate_exact_lock_fields(
+                    physics_activation,
+                    _PHYSICS_ACTIVATION_FIELDS,
+                    "lock.plan.runtime.physics_activation",
+                    problems,
+                )
+                if physics_activation.get("mode") not in _PHYSICS_ACTIVATION_MODES:
+                    problems.append("lock.plan.runtime.physics_activation.mode must be full or proximity")
     scenario = plan.get("scenario")
     if not isinstance(scenario, dict):
         problems.append("lock.plan.scenario must be a mapping")
@@ -7759,6 +7856,20 @@ def _validate_exact_lock_fields(value: dict[str, Any], expected: set[str], path:
     for field in sorted(expected - set(value), key=str):
         problems.append(f"{path} is missing required field {field!r}")
     for field in sorted(set(value) - expected, key=str):
+        problems.append(f"{path} contains unexpected field {field!r}")
+
+
+def _validate_required_and_allowed_lock_fields(
+    value: dict[str, Any],
+    *,
+    required: set[str],
+    allowed: set[str],
+    path: str,
+    problems: list[str],
+) -> None:
+    for field in sorted(required - set(value), key=str):
+        problems.append(f"{path} is missing required field {field!r}")
+    for field in sorted(set(value) - allowed, key=str):
         problems.append(f"{path} contains unexpected field {field!r}")
 
 
