@@ -3195,6 +3195,7 @@ def materialize_plugin_requirements(
         else compiled_observation_demand
     )
     available_services = {
+        "checkpoint",
         "control.audit",
         "event.subscribe",
         "event.publish",

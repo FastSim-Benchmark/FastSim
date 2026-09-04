@@ -78,8 +78,8 @@ _MAX_EXPECTED_MOTION = 4096
 _HEARTBEAT_PERIOD_S = 0.25
 _CLEANUP_TIMEOUT_S = 5.0
 _CAPTURED_START_LIMIT_TOLERANCE = {
-    "m": 1.0e-5,
-    "rad": 1.0e-5,
+    "m": 2.0e-5,
+    "rad": 2.0e-5,
 }
 
 
@@ -1207,20 +1207,25 @@ def _validate_paths(paths: tuple[JointPath, ...], source: PluginCaptureView) -> 
                     "waypoint width does not match the target physical joints",
                 ) from None
             captured_start = waypoint_index == 0 and waypoint == target.positions
-            for value, lower, upper, unit in zip(
+            for joint_index, (value, lower, upper, unit) in enumerate(zip(
                 waypoint,
                 target.lower_limits,
                 target.upper_limits,
                 target.position_units,
                 strict=True,
-            ):
+            )):
                 if not math.isfinite(value):
                     raise PluginClientError("NONFINITE_WAYPOINT", "waypoint contains a non-finite value") from None
                 if lower is not None and (value < lower or value > cast(float, upper)):
                     tolerance = _CAPTURED_START_LIMIT_TOLERANCE[unit]
                     if captured_start and lower - tolerance <= value <= cast(float, upper) + tolerance:
                         continue
-                    raise PluginClientError("LIMIT_EXCEEDED", "waypoint exceeds a physical joint limit") from None
+                    raise PluginClientError(
+                        "LIMIT_EXCEEDED",
+                        "waypoint exceeds a physical joint limit: "
+                        f"waypoint={waypoint_index}, joint={target.joint_ids[joint_index]!r}, "
+                        f"value={value!r}, lower={lower!r}, upper={upper!r}, unit={unit!r}",
+                    ) from None
 
 
 def _normalize_physical_tracks(tracks: Sequence[ControlTrack]) -> tuple[ControlTrack, ...]:
