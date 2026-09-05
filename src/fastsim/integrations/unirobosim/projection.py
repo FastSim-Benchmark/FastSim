@@ -67,11 +67,12 @@ _RESOURCE_SEMANTIC_OPTIONAL_FIELDS = frozenset({"dependencies"})
 _RUNTIME_REQUIRED_FIELDS = frozenset(
     {"control_hz", "launch_profile", "physics_hz", "rate_policy", "seed", "sensor_hz"}
 )
-_RUNTIME_OPTIONAL_FIELDS = frozenset({"physics_activation"})
+_RUNTIME_OPTIONAL_FIELDS = frozenset({"physics_activation", "physics_profile"})
 _RUNTIME_FIELDS = _RUNTIME_REQUIRED_FIELDS | _RUNTIME_OPTIONAL_FIELDS
 _PHYSICS_ACTIVATION_FIELDS = frozenset({"hysteresis_m", "mode", "radius_m", "update_hz"})
 _PHYSICS_ACTIVATION_CAPABILITY = "physics.activation.proximity@1"
 _LAUNCH_PROFILES = frozenset({"visible", "headless", "headless-physics"})
+_PHYSICS_PROFILES = frozenset({"accurate", "balanced"})
 _CONTROL_FIELDS = frozenset({"default_robot", "precedence"})
 _ARTICULATION_REQUIRED_SEMANTIC_FIELDS = frozenset({"groups", "joint_units", "joints"})
 _ARTICULATION_OPTIONAL_SEMANTIC_FIELDS = frozenset({"embedded_base_joints", "embedded_binding"})
@@ -334,6 +335,7 @@ class UniRoboSimProjection:
     cameras: tuple[ProjectedCamera, ...]
     default_entity_id: str | None
     launch_profile: str
+    physics_profile: str
     physics_hz: float
     physics_dt_seconds: float
     control_hz: float
@@ -431,6 +433,9 @@ def project_execution_plan(
     launch_profile = plan.runtime["launch_profile"]
     if not isinstance(launch_profile, str) or launch_profile not in _LAUNCH_PROFILES:
         raise _lowering_error("runtime.launch_profile is unsupported")
+    physics_profile = plan.runtime.get("physics_profile", "balanced")
+    if not isinstance(physics_profile, str) or physics_profile not in _PHYSICS_PROFILES:
+        raise _lowering_error("runtime.physics_profile is unsupported")
     if alias.alias == "pybullet":
         alias = replace(
             alias,
@@ -631,6 +636,7 @@ def project_execution_plan(
             "fastsim_authoring_sha256": plan.authoring_sha256,
             "fastsim_backend": plan.backend,
             "fastsim_launch_profile": launch_profile,
+            "fastsim_physics_profile": physics_profile,
             "fastsim_initial_generation_seed": initial_generation_seed,
         }
         if physics_activation is not None:
@@ -692,6 +698,7 @@ def project_execution_plan(
         cameras=tuple(cameras),
         default_entity_id=default_entity_id,
         launch_profile=launch_profile,
+        physics_profile=physics_profile,
         physics_hz=physics_hz,
         physics_dt_seconds=physics_dt,
         control_hz=control_hz,

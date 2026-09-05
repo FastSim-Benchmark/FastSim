@@ -449,6 +449,7 @@ def test_plan_001_world_fields_requirements_and_metadata_are_exact(plan_factory)
         "fastsim_effective_sha256": plan.effective_sha256,
         "fastsim_initial_generation_seed": projection.initial_generation_seed,
         "fastsim_launch_profile": "headless",
+        "fastsim_physics_profile": "balanced",
         "fastsim_plan_digest": plan.digest,
     }
 

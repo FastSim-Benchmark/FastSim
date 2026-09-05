@@ -1844,6 +1844,29 @@ def test_projection_rejects_noncanonical_launch_profile(plan_factory, launch_pro
         project_execution_plan(plan)
 
 
+def test_omitted_physics_profile_projects_balanced_compatibility_default(plan_factory) -> None:
+    projection = project_execution_plan(plan_factory())
+
+    assert projection.physics_profile == "balanced"
+    assert projection.world_spec.metadata["fastsim_physics_profile"] == "balanced"
+
+
+@pytest.mark.parametrize("physics_profile", ["balanced", "accurate"])
+def test_physics_profile_is_projected_as_locked_world_intent(plan_factory, physics_profile: str) -> None:
+    projection = project_execution_plan(_with_runtime(plan_factory(), physics_profile=physics_profile))
+
+    assert projection.physics_profile == physics_profile
+    assert projection.world_spec.metadata["fastsim_physics_profile"] == physics_profile
+
+
+@pytest.mark.parametrize("physics_profile", [None, True, "fast", "unknown"])
+def test_projection_rejects_noncanonical_physics_profile(plan_factory, physics_profile: object) -> None:
+    plan = _with_runtime(plan_factory(), physics_profile=physics_profile)
+
+    with pytest.raises(RuntimeInvariantError, match=r"runtime\.physics_profile is unsupported"):
+        project_execution_plan(plan)
+
+
 @pytest.mark.parametrize("physics_hz", [60.0, 120.0, 240.0])
 def test_equal_explicit_physics_and_control_rates_remain_projectable(plan_factory, physics_hz: float) -> None:
     plan = _with_runtime(plan_factory(), physics_hz=physics_hz, control_hz=physics_hz)
@@ -1988,7 +2011,7 @@ def test_alias_separates_provider_asset_formats_from_fastsim_execution_profile()
         ("model/vnd.usd", (".usd", ".usda", ".usdc")),
     )
 
-    for name, provider_version in (("mujoco", "0.9.4"), ("isaaclab", "0.10.17")):
+    for name, provider_version in (("mujoco", "0.9.4"), ("isaaclab", "0.10.18")):
         alias = backend_alias(name)
         assert alias.provider_version == provider_version
         assert alias.contract_version == ("v0alpha6" if name == "isaaclab" else "v0alpha5")
@@ -2026,7 +2049,7 @@ def test_builtin_backend_alias_provenance_is_frozen_to_the_release_matrix() -> N
             "unirobosim-isaaclab",
             "unirobosim_isaaclab:create_easy_provider",
             "nvidia.isaaclab",
-            "0.10.17",
+            "0.10.18",
             "v0alpha6",
         ),
     }

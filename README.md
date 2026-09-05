@@ -8,7 +8,7 @@ starts one simulator through UniRoboSim, and gives independently installed plugi
 scoped access to observations, scene queries, planning geometry, and asynchronous
 control.
 
-FastSim `0.1.0a36` is an alpha release. This repository is the clean vNext
+FastSim `0.1.0a37` is an alpha release. This repository is the clean vNext
 implementation: it intentionally does not accept legacy FastSim configuration or
 provide legacy import aliases.
 
@@ -53,15 +53,15 @@ backend provider.
 
 | Package | Current compatible version | Python | Notes |
 | --- | ---: | ---: | --- |
-| `fastsim` | `0.1.0a36` | 3.11, 3.12 | Pins `unirobosim==0.10.5`; kinematics remains optional |
+| `fastsim` | `0.1.0a37` | 3.11, 3.12 | Pins `unirobosim==0.10.5`; kinematics remains optional |
 | `unirobosim` | `0.10.5` | 3.11, 3.12 | Portable core; no simulator is bundled |
-| `unirobosim-isaaclab` | `0.10.17` | 3.12 | Requires a compatible Isaac Lab 3.0 / Isaac Sim 6.0 installation |
+| `unirobosim-isaaclab` | `0.10.18` | 3.12 | Requires a compatible Isaac Lab 3.0 / Isaac Sim 6.0 installation |
 | `unirobosim-mujoco` | `0.9.4` | 3.12 | Provider currently pins MuJoCo 3.11.0 |
 | `unirobosim-pybullet` | `0.9.4` | 3.11 | Provider currently pins PyBullet 3.2.7 |
 | `fastsim-kinematics-solver-spi` | `0.1.0` | 3.11, 3.12 | Optional provider contract |
 | `fastsim-kinematics-solver-portable` | `0.1.0` | 3.11, 3.12 | Optional deterministic URDF provider |
 
-FastSim `0.1.0a36` retains the opt-in, independently stamped observation-channel
+FastSim `0.1.0a37` retains the opt-in, independently stamped observation-channel
 stream introduced in `0.1.0a12` and used for camera recording. Pure numeric Record capture is snapshot-atomic, so one
 simulation tick creates one queue item regardless of channel count. The existing snapshot query and subscription API
 is preserved, while direct application state reads now return the WorldState and
@@ -133,6 +133,7 @@ backend: pybullet
 
 runtime:
   launch_profile: headless
+  physics_profile: balanced
   physics_hz: 60
   control_hz: 30
   seed: 7
@@ -405,9 +406,12 @@ The launch profile is one of `visible`, `headless`, or `headless-physics`:
 | `headless` | Disabled | Available on demand |
 | `headless-physics` | Disabled | Disabled |
 
-The default is `headless`; existing Run files therefore keep their current no-window,
-camera-capable behavior. The remaining defaults are 60 Hz physics, 30 Hz control,
-`exact` rate policy, and seed `0`.
+The default launch profile is `headless`; existing Run files therefore keep their
+current no-window, camera-capable behavior. `physics_profile` defaults to `balanced`,
+which lets a backend use its measured production-oriented solver policy. Select
+`accurate` explicitly to preserve provider-native and asset-authored solver settings.
+The remaining defaults are 60 Hz physics, 30 Hz control, `exact` rate policy, and
+seed `0`.
 With `exact`, physics frequency must be an integer multiple of every control or
 sensor frequency. `accumulate` permits non-integer ratios.
 
@@ -431,6 +435,14 @@ Articulations retain PhysX sleep behavior, and rendering profiles retain dynamic
 rigid bodies because PhysX 6 runtime body disabling is not safe with RTX. Use this
 option for large mostly static environments; it is not expected to improve a scene
 whose cost is dominated by the robot articulation or camera rendering.
+
+For Isaac Lab, `balanced` only lowers articulation solver iterations that exceed
+the measured `16/1` position/velocity ceiling; it never raises cheaper authored
+values. `accurate` applies no solver override. Neither profile changes collision
+geometry, contact offsets, mass, inertia, drive gains, physics frequency, or
+scene-specific collision filtering. MuJoCo and PyBullet currently retain their
+provider-native settings for both profiles until backend-specific mappings have
+their own accuracy and throughput evidence.
 
 Named `sensor_hz` entries are accepted by the configuration compiler, but the
 current UniRoboSim runtime lowering requires this mapping to remain empty. Every

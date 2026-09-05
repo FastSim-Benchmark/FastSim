@@ -2,6 +2,14 @@
 
 [English](CHANGELOG.md) | 简体中文
 
+## 0.1.0a37
+
+- 新增 `runtime.physics_profile`，默认生成 `balanced`；需要保留资产原始物理解算
+  设置时可显式选择 `accurate`。
+- 该不可变运行意图会传入 UniRoboSim；Isaac Lab 0.10.18 在不改写资产的前提下，
+  将 `balanced` 映射为有上限的铰接体求解迭代数。
+- 场景专属的错误碰撞对仍由资产层修复；实体、控制、规划、插件与服务 API 均不变。
+
 ## 0.1.0a36
 
 - 在插件契约编译阶段开放已有的公共 `checkpoint` 服务，使 Mission 等已安装插件可以

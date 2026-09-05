@@ -6,7 +6,7 @@ FastSim 是面向可复现机器人仿真的配置驱动应用运行时。它把
 配置编译成不可变执行计划，通过 UniRoboSim 启动一个仿真器，并向独立安装的
 插件授予范围明确的观测、场景查询、规划几何与异步控制接口。
 
-FastSim `0.1.0a36` 目前是 Alpha 版本。本仓库是全新的 vNext 实现：不读取旧版
+FastSim `0.1.0a37` 目前是 Alpha 版本。本仓库是全新的 vNext 实现：不读取旧版
 FastSim 配置，也不提供旧运行时的兼容导入。
 
 ## 为什么需要 FastSim？
@@ -46,15 +46,15 @@ Python 版本。
 
 | 包 | 当前兼容版本 | Python | 说明 |
 | --- | ---: | ---: | --- |
-| `fastsim` | `0.1.0a36` | 3.11、3.12 | 固定依赖 `unirobosim==0.10.5`；运动学为可选功能 |
+| `fastsim` | `0.1.0a37` | 3.11、3.12 | 固定依赖 `unirobosim==0.10.5`；运动学为可选功能 |
 | `unirobosim` | `0.10.5` | 3.11、3.12 | 可移植核心，不内置任何仿真器 |
-| `unirobosim-isaaclab` | `0.10.17` | 3.12 | 需要兼容的 Isaac Lab 3.0 / Isaac Sim 6.0 环境 |
+| `unirobosim-isaaclab` | `0.10.18` | 3.12 | 需要兼容的 Isaac Lab 3.0 / Isaac Sim 6.0 环境 |
 | `unirobosim-mujoco` | `0.9.4` | 3.12 | Provider 当前固定 MuJoCo 3.11.0 |
 | `unirobosim-pybullet` | `0.9.4` | 3.11 | Provider 当前固定 PyBullet 3.2.7 |
 | `fastsim-kinematics-solver-spi` | `0.1.0` | 3.11、3.12 | 可选 Provider 契约 |
 | `fastsim-kinematics-solver-portable` | `0.1.0` | 3.11、3.12 | 可选的确定性 URDF Provider |
 
-FastSim `0.1.0a36` 保留了 `0.1.0a12` 引入的按需启用、逐通道独立时间戳与序号的观测流，
+FastSim `0.1.0a37` 保留了 `0.1.0a12` 引入的按需启用、逐通道独立时间戳与序号的观测流，
 用于相机录制；纯数值 Record 捕获改为每个仿真 Tick 一个原子快照，因此通道数量不会放大队列项数。
 原有快照查询与订阅 API 保持不变，直接应用读取状态时则会从同一个已
 提交 Tick 原子取得 WorldState 与 Observation。实时分发和有序录制使用两套序号：
@@ -118,6 +118,7 @@ backend: pybullet
 
 runtime:
   launch_profile: headless
+  physics_profile: balanced
   physics_hz: 60
   control_hz: 30
   seed: 7
@@ -371,8 +372,10 @@ runtime:
 | `headless` | 关闭 | 按需可用 |
 | `headless-physics` | 关闭 | 关闭 |
 
-默认值是 `headless`，因此既有 Run 配置仍保持无窗口、可按需使用相机的行为。其他默认值
-是物理 60 Hz、控制 30 Hz、`exact` 频率策略和随机种子 `0`。使用 `exact`
+启动档位默认是 `headless`，因此既有 Run 配置仍保持无窗口、可按需使用相机的行为。
+`physics_profile` 默认是面向生产吞吐的 `balanced`；需要保留 Provider 与资产原始求解
+设置时，用户可以显式选择 `accurate`。其他默认值是物理 60 Hz、控制 30 Hz、`exact`
+频率策略和随机种子 `0`。使用 `exact`
 时，物理频率必须是每个控制或传感器频率的整数倍；`accumulate` 允许非整数比例。
 
 大型 Isaac Lab 场景可以显式启用邻域物理激活：
@@ -392,6 +395,12 @@ runtime:
 铰接体仍使用 PhysX 原生睡眠；带渲染的档位不会冻结动态刚体，因为 PhysX 6 的运行时
 body disable 与 RTX 组合不安全。这项优化适合“环境很大、实际工作区很小”的场景；如果
 主要成本来自机器人铰接求解或相机渲染，收益会很有限。
+
+对 Isaac Lab 而言，`balanced` 只会把超过实测上限的铰接体位置/速度求解迭代数降到
+`16/1`，已经更低的资产值不会被调高；`accurate` 完全不覆盖求解迭代数。这两个档位都
+不会改变碰撞几何、接触偏移、质量、惯量、驱动参数、物理频率或场景专属碰撞过滤。
+MuJoCo 与 PyBullet 目前在两个档位下都保留 Provider 原生设置，直到各自的映射完成
+独立精度与吞吐验证。
 
 配置编译器可以接受有名称的 `sensor_hz` 条目，但当前 UniRoboSim Runtime Lowering
 要求该 Mapping 为空。所有可缩放的物理实体均可配置正数 XYZ `scale`：刚体与静态场景

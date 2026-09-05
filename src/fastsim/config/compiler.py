@@ -106,7 +106,7 @@ _PLUGIN_INFERRED_BINDING_SOURCE = "scenario_aliases"
 
 _TOP_LEVEL_FIELDS = {"schema", "name", "backend", "runtime", "scenario", "control", "plugins", "overrides"}
 _RUNTIME_REQUIRED_FIELDS = {"physics_hz", "control_hz", "sensor_hz", "seed", "rate_policy", "launch_profile"}
-_RUNTIME_OPTIONAL_FIELDS = {"physics_activation"}
+_RUNTIME_OPTIONAL_FIELDS = {"physics_activation", "physics_profile"}
 _RUNTIME_FIELDS = _RUNTIME_REQUIRED_FIELDS | _RUNTIME_OPTIONAL_FIELDS
 _PHYSICS_ACTIVATION_FIELDS = {"mode", "radius_m", "update_hz", "hysteresis_m"}
 _PHYSICS_ACTIVATION_MODES = {"full", "proximity"}
@@ -138,6 +138,7 @@ _IDENTIFIER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
 _BACKEND_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
 _MAX_BACKEND_ID_LENGTH = 64
 _LAUNCH_PROFILES = frozenset({"visible", "headless", "headless-physics"})
+_PHYSICS_PROFILES = frozenset({"accurate", "balanced"})
 _MAX_LAUNCH_PROFILE_LENGTH = max(map(len, _LAUNCH_PROFILES))
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _ARTIFACT_FORMAT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9+._-]*$")
@@ -2715,6 +2716,17 @@ def _compile_runtime(
     _unknown_fields(raw, _RUNTIME_FIELDS, "runtime", diagnostics, locations, source)
     physics_hz = _positive_number(raw.get("physics_hz", 60), "runtime.physics_hz", diagnostics)
     control_hz = _positive_number(raw.get("control_hz", 30), "runtime.control_hz", diagnostics)
+    physics_profile = raw.get("physics_profile", "balanced")
+    if not isinstance(physics_profile, str) or physics_profile not in _PHYSICS_PROFILES:
+        diagnostics.append(
+            Diagnostic(
+                code="INVALID_PHYSICS_PROFILE",
+                message="physics_profile must be accurate or balanced",
+                path="runtime.physics_profile",
+                actual=physics_profile,
+            )
+        )
+        physics_profile = "balanced"
     seed = raw.get("seed", 0)
     if not isinstance(seed, int) or isinstance(seed, bool) or seed < 0 or seed >= 2**63:
         diagnostics.append(
@@ -2774,6 +2786,7 @@ def _compile_runtime(
         "control_hz": control_hz,
         "launch_profile": launch_profile,
         "physics_hz": physics_hz,
+        "physics_profile": physics_profile,
         "rate_policy": rate_policy,
         "seed": seed,
         "sensor_hz": compiled_sensor_hz,
@@ -5326,6 +5339,9 @@ def _validate_execution_plan_structure(plan: dict[str, Any], problems: list[str]
         launch_profile = runtime.get("launch_profile")
         if not isinstance(launch_profile, str) or launch_profile not in _LAUNCH_PROFILES:
             problems.append("lock.plan.runtime.launch_profile must be visible, headless, or headless-physics")
+        physics_profile = runtime.get("physics_profile", "balanced")
+        if not isinstance(physics_profile, str) or physics_profile not in _PHYSICS_PROFILES:
+            problems.append("lock.plan.runtime.physics_profile must be accurate or balanced")
         physics_activation = runtime.get("physics_activation")
         if physics_activation is not None:
             if not isinstance(physics_activation, dict):

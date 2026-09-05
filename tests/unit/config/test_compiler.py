@@ -35,6 +35,7 @@ def test_omitted_runtime_uses_60_hz_physics_default_in_effective_plan_and_lock(c
         "control_hz": 30.0,
         "launch_profile": "headless",
         "physics_hz": 60.0,
+        "physics_profile": "balanced",
         "rate_policy": "exact",
         "seed": 0,
         "sensor_hz": {},
@@ -43,6 +44,38 @@ def test_omitted_runtime_uses_60_hz_physics_default_in_effective_plan_and_lock(c
     assert thaw(compiled.effective)["runtime"] == expected
     assert thaw(compiled.execution_plan.runtime) == expected
     assert compiled.lock_dict()["plan"]["runtime"] == expected
+
+
+@pytest.mark.parametrize("physics_profile", ["balanced", "accurate"])
+def test_physics_profile_is_canonical_in_effective_plan_lock_and_materialization(
+    component_world, minimal_run, physics_profile: str
+) -> None:
+    component_world.register("object://cube", "object")
+    minimal_run["runtime"] = {"physics_profile": physics_profile}
+
+    compiler = component_world.compiler()
+    compiled = compiler.compile_mapping(minimal_run)
+    materialized = compiler.materialize_mapping(minimal_run)
+
+    assert thaw(compiled.effective)["runtime"]["physics_profile"] == physics_profile
+    assert compiled.execution_plan.runtime["physics_profile"] == physics_profile
+    assert compiled.lock_dict()["plan"]["runtime"]["physics_profile"] == physics_profile
+    assert materialized["runtime"]["physics_profile"] == physics_profile
+    assert compiled.explain("runtime.physics_profile").origin["kind"] == "authoring"
+
+
+@pytest.mark.parametrize("physics_profile", [True, 1, None, "ACCURATE", "fast", "unknown"])
+def test_invalid_physics_profiles_fail_during_compilation(
+    component_world, minimal_run, physics_profile: object
+) -> None:
+    component_world.register("object://cube", "object")
+    minimal_run["runtime"] = {"physics_profile": physics_profile}
+
+    with pytest.raises(ConfigCompileError) as caught:
+        component_world.compiler().compile_mapping(minimal_run)
+
+    assert _codes(caught.value) == {"INVALID_PHYSICS_PROFILE"}
+    assert caught.value.diagnostics[0].path == "runtime.physics_profile"
 
 
 @pytest.mark.parametrize("launch_profile", ["visible", "headless", "headless-physics"])
@@ -556,6 +589,28 @@ def test_lock_without_launch_profile_requires_regeneration(component_world, mini
 
     assert not verification.valid
     assert any("lock.plan.runtime" in problem for problem in verification.problems)
+
+
+def test_lock_without_physics_profile_remains_a_valid_historical_artifact(
+    component_world, minimal_run, tmp_path: Path
+) -> None:
+    component_world.register("object://cube", "object", with_resource=True)
+    compiler = component_world.compiler()
+    lock = compiler.compile_mapping(minimal_run).lock_dict()
+    del lock["plan"]["runtime"]["physics_profile"]
+    plan_without_digest = copy.deepcopy(lock["plan"])
+    plan_without_digest.pop("digest")
+    lock["plan"]["digest"] = content_digest(plan_without_digest)
+    lock["lock_digest"] = content_digest(
+        {"plan": lock["plan"], "resource_locations": lock["resource_locations"]}
+    )
+    lock_path = tmp_path / "pre-physics-profile.lock.yaml"
+    lock_path.write_text(yaml.safe_dump(lock, sort_keys=True), encoding="utf-8")
+
+    verification = compiler.verify_lock(lock_path)
+
+    assert verification.valid
+    assert verification.problems == ()
 
 
 def test_launch_profile_api_override_lock_round_trip_is_verifiable(

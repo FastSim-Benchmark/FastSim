@@ -2,6 +2,15 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a37
+
+- Add `runtime.physics_profile` with `balanced` as the generated default and
+  `accurate` as an explicit fidelity-first choice.
+- Project the immutable profile through UniRoboSim; Isaac Lab 0.10.18 maps
+  `balanced` to bounded articulation solver iterations without rewriting assets.
+- Keep scene-specific collision-pair repairs asset-owned and leave the public
+  entity, control, planning, plugin and service APIs unchanged.
+
 ## 0.1.0a36
 
 - Make the existing public `checkpoint` service available during plugin contract
