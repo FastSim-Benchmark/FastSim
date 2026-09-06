@@ -83,6 +83,7 @@ packages = ["src/fastsim"]
 
 [tool.hatch.build.targets.wheel.shared-data]
 "demo" = "share/fastsim/demo"
+"examples/quickstart/assets/cube.urdf" = "share/fastsim/examples/quickstart/assets/cube.urdf"
 
 [tool.pytest.ini_options]
 addopts = "-ra --strict-config --strict-markers"

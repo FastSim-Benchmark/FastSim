@@ -419,15 +419,23 @@ def test_demo_is_retained_by_source_and_wheel_build_configuration() -> None:
     targets = build["targets"]
     assert "/demo" in targets["sdist"]["include"]
     assert targets["wheel"]["shared-data"]["demo"] == "share/fastsim/demo"
+    assert targets["wheel"]["shared-data"]["examples/quickstart/assets/cube.urdf"] == (
+        "share/fastsim/examples/quickstart/assets/cube.urdf"
+    )
 
 
-def test_built_wheel_excludes_generated_demo_artifacts(tmp_path: Path) -> None:
+@pytest.fixture(scope="module")
+def built_demo_wheel(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    tmp_path = tmp_path_factory.mktemp("demo-wheel")
     project_root = tmp_path / "project"
     project_root.mkdir()
     for name in ("pyproject.toml", "README.md", "README.zh-CN.md"):
         shutil.copy2(ROOT / name, project_root / name)
     for name in ("src", "demo"):
         shutil.copytree(ROOT / name, project_root / name)
+    cube = Path("examples/quickstart/assets/cube.urdf")
+    (project_root / cube).parent.mkdir(parents=True)
+    shutil.copy2(ROOT / cube, project_root / cube)
 
     sentinels = (
         project_root / "demo/fundamentals/01_config_validation_and_compilation/output/wheel-gate.txt",
@@ -452,8 +460,16 @@ def test_built_wheel_excludes_generated_demo_artifacts(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
     wheels = tuple(wheel_dir.glob("*.whl"))
     assert len(wheels) == 1
-    with zipfile.ZipFile(wheels[0]) as archive:
+    return wheels[0]
+
+
+def test_built_wheel_excludes_generated_demo_artifacts(built_demo_wheel: Path) -> None:
+    with zipfile.ZipFile(built_demo_wheel) as archive:
         members = archive.namelist()
+        cube_members = [name for name in members if "/share/fastsim/examples/" in name]
+        assert len(cube_members) == 1
+        assert cube_members[0].endswith("/share/fastsim/examples/quickstart/assets/cube.urdf")
+        assert archive.read(cube_members[0]) == (ROOT / "examples/quickstart/assets/cube.urdf").read_bytes()
 
     assert any(name.endswith("/share/fastsim/demo/server/web_client/static/app.mjs") for name in members)
     forbidden = [
@@ -464,3 +480,90 @@ def test_built_wheel_excludes_generated_demo_artifacts(tmp_path: Path) -> None:
         or name.endswith((".pyc", ".pyo", ".lock.yaml"))
     ]
     assert forbidden == []
+
+
+def _run_relocated_wheel_check(wheel: Path, tmp_path: Path, script: str) -> None:
+    unpacked = tmp_path / "relocated-wheel"
+    assert not unpacked.resolve().is_relative_to(ROOT.resolve())
+    with zipfile.ZipFile(wheel) as archive:
+        archive.extractall(unpacked)
+    environment = os.environ.copy()
+    environment.pop("PYTHONPATH", None)
+    environment.pop("PYTHONHOME", None)
+    bootstrap = """
+import sys
+from pathlib import Path
+unpacked = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(unpacked))
+import fastsim
+assert Path(fastsim.__file__).resolve().is_relative_to(unpacked), fastsim.__file__
+from fastsim.config import load_project
+demo = next(unpacked.glob('*.data/data/share/fastsim/demo'))
+cube = demo.parent / 'examples/quickstart/assets/cube.urdf'
+run = demo / 'fundamentals/01_config_validation_and_compilation/run.yaml'
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", bootstrap + script, str(unpacked)],
+        cwd=tmp_path,
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_built_wheel_demo_runs_compile_outside_checkout(built_demo_wheel: Path, tmp_path: Path) -> None:
+    _run_relocated_wheel_check(built_demo_wheel, tmp_path, """
+failures = {}
+counts = {}
+for group, expected in [('fundamentals', 17), ('components', 12), ('server', 10)]:
+    cases = sorted((demo / group).glob('[0-9][0-9]_*/run.yaml'))
+    counts[group] = len(cases)
+    assert len(cases) == expected, counts
+    for run_file in cases:
+        try:
+            load_project(run_file).compiler().compile_file(run_file)
+        except Exception as error:
+            failures[str(run_file.relative_to(demo))] = str(error)
+assert not failures, failures
+""")
+
+
+@pytest.mark.parametrize("backend", ["pybullet", "mujoco", "isaaclab"])
+def test_built_wheel_cube_variant_uses_only_packaged_resources(
+    built_demo_wheel: Path, tmp_path: Path, backend: str,
+) -> None:
+    _run_relocated_wheel_check(built_demo_wheel, tmp_path, f"""
+plan = load_project(run).compiler().compile_file(run, backend_override={backend!r}).execution_plan
+component = next(item for item in plan.components if item.identity == 'object://fastsim/demo-cube')
+assert component.variant == {backend!r}
+assert component.resources
+for resource in component.resources:
+    path = Path(resource.local_path).resolve()
+    assert path.is_file() and path.is_relative_to(unpacked), path
+    assert path == (cube if {backend!r} != 'isaaclab' else demo / '_shared/assets/red_cube.usda')
+""")
+
+
+@pytest.mark.parametrize("damage", ["missing_asset", "manifest_digest"])
+def test_relocated_wheel_still_rejects_missing_resources_and_wrong_hashes(
+    built_demo_wheel: Path, tmp_path: Path, damage: str,
+) -> None:
+    _run_relocated_wheel_check(built_demo_wheel, tmp_path, f"""
+assert cube.is_file()
+if {damage!r} == 'missing_asset':
+    cube.rename(cube.with_suffix('.missing'))
+    expected = 'RESOURCE_NOT_FOUND'
+else:
+    manifest = demo / '_shared/components/cube.yaml'
+    manifest.write_bytes(manifest.read_bytes() + b'\\n# changed after pinning\\n')
+    expected = 'RESOURCE_DIGEST_MISMATCH'
+try:
+    load_project(run).compiler().compile_file(run)
+except Exception as error:
+    assert expected in str(error), repr(error)
+else:
+    raise AssertionError('damaged wheel data was incorrectly accepted')
+""")
