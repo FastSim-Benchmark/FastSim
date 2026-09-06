@@ -368,7 +368,7 @@ def _validate_value(key: str, value: object, *, base: Path) -> object:
     if kind == "positive_float":
         try:
             number = float(value) if isinstance(value, (str, int, float)) and not isinstance(value, bool) else math.nan
-        except ValueError:
+        except (OverflowError, ValueError):
             number = math.nan
         if not math.isfinite(number) or number <= 0.0:
             raise UserSettingsError("SETTING_NUMBER_INVALID", "value must be finite and positive", path=key)
@@ -410,15 +410,15 @@ def _validate_value(key: str, value: object, *, base: Path) -> object:
             registry_sources.append(canonical)
         return tuple(registry_sources)
     if kind == "language":
-        if value not in {"en", "zh-CN"}:
+        if not isinstance(value, str) or value not in {"en", "zh-CN"}:
             raise UserSettingsError("SETTING_LANGUAGE_INVALID", "language must be en or zh-CN", path=key)
         return value
     if kind == "color":
-        if value not in {"auto", "always", "never"}:
+        if not isinstance(value, str) or value not in {"auto", "always", "never"}:
             raise UserSettingsError("SETTING_COLOR_INVALID", "color must be auto, always or never", path=key)
         return value
     if kind == "output_format":
-        if value not in {"rich", "plain", "json"}:
+        if not isinstance(value, str) or value not in {"rich", "plain", "json"}:
             raise UserSettingsError(
                 "SETTING_OUTPUT_FORMAT_INVALID", "output format must be rich, plain or json", path=key
             )
@@ -434,7 +434,12 @@ def _validate_value(key: str, value: object, *, base: Path) -> object:
     if kind == "server_url":
         if type(value) is not str:
             raise UserSettingsError("SETTING_SERVER_URL_INVALID", "server URL must be a string", path=key)
-        parsed = urllib.parse.urlsplit(value)
+        try:
+            parsed = urllib.parse.urlsplit(value)
+        except ValueError:
+            raise UserSettingsError(
+                "SETTING_SERVER_URL_INVALID", "server URL must be a valid HTTP(S) base URL", path=key
+            ) from None
         if (
             parsed.scheme not in {"http", "https"}
             or not parsed.hostname
