@@ -261,7 +261,10 @@ class ScopedRunOutputGrant:
 
 class _PrimaryTransaction:
     __slots__ = (
+        "_abort_bytes_released",
+        "_abort_incomplete_linked",
         "_abort_receipt",
+        "_abort_staging_removed",
         "_basename",
         "_commit_receipt",
         "_core_fd",
@@ -328,6 +331,9 @@ class _PrimaryTransaction:
         self._published = False
         self._commit_receipt: RunOutputCommitReceipt | None = None
         self._abort_receipt: RunOutputAbortReceipt | None = None
+        self._abort_bytes_released = False
+        self._abort_incomplete_linked = False
+        self._abort_staging_removed = False
         self._validation_receipt: RunOutputValidationReceipt | None = None
         self._lock = threading.RLock()
 
@@ -697,12 +703,13 @@ class _PrimaryTransaction:
             raise TimeoutError("output writer lease did not close before the revocation deadline")
         if readback_lease is not None and not readback_lease._force_close(deadline):
             raise TimeoutError("output readback lease did not close before the revocation deadline")
-        preserved = False
-        incomplete_name: str | None = None
         with self._lock:
             core_fd = self._core_fd
             parent_fd = self._parent_fd
-            part_exists = core_fd is not None
+            # Closing the inode handle does not settle its directory entry.
+            # Keep successful namespace and accounting steps across retries.
+            had_staging = self._staging_identity is not None
+        incomplete_name = f".{self._basename}.{self.transaction_id}.incomplete"
         try:
             if core_fd is not None:
                 if self._policy.preserve_incomplete:
@@ -710,25 +717,26 @@ class _PrimaryTransaction:
                 os.close(core_fd)
                 with self._lock:
                     self._core_fd = None
-            if parent_fd >= 0 and part_exists:
+            if parent_fd >= 0 and had_staging:
                 if self._policy.preserve_incomplete:
-                    incomplete_name = f".{self._basename}.{self.transaction_id}.incomplete"
+                    if not self._abort_incomplete_linked:
+                        os.fsync(parent_fd)
+                        os.link(
+                            self._part_name,
+                            incomplete_name,
+                            src_dir_fd=parent_fd,
+                            dst_dir_fd=parent_fd,
+                            follow_symlinks=False,
+                        )
+                        self._abort_incomplete_linked = True
                     os.fsync(parent_fd)
-                    os.link(
-                        self._part_name,
-                        incomplete_name,
-                        src_dir_fd=parent_fd,
-                        dst_dir_fd=parent_fd,
-                        follow_symlinks=False,
-                    )
-                    os.fsync(parent_fd)
+                if not self._abort_staging_removed:
                     os.unlink(self._part_name, dir_fd=parent_fd)
-                    os.fsync(parent_fd)
-                    preserved = True
-                else:
-                    os.unlink(self._part_name, dir_fd=parent_fd)
-                    os.fsync(parent_fd)
+                    self._abort_staging_removed = True
+                os.fsync(parent_fd)
+                if not self._policy.preserve_incomplete and not self._abort_bytes_released:
                     self._manager._release(self._written)
+                    self._abort_bytes_released = True
             if parent_fd >= 0:
                 os.close(parent_fd)
                 with self._lock:
@@ -745,8 +753,8 @@ class _PrimaryTransaction:
                 transaction_id=self.transaction_id,
                 reason_code=reason_code,
                 bytes_written=self._written,
-                preserved_incomplete=preserved,
-                incomplete_logical_name=incomplete_name,
+                preserved_incomplete=self._abort_incomplete_linked,
+                incomplete_logical_name=incomplete_name if self._abort_incomplete_linked else None,
             )
             self._abort_receipt = receipt
             return receipt
