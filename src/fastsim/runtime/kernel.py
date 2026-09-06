@@ -1004,23 +1004,25 @@ class RuntimeKernel:
         cancellation_token: CancellationToken | None = None,
         render_frame_clock: BackendTick | None = None,
     ) -> RuntimeTicket[T]:
-        state = self.state
-        if state is RuntimeState.NEW and operation != "prepare":
-            raise InvalidRuntimeStateError(
-                operation=operation,
-                current_state=state.value,
-                allowed_states=(),
-            )
-        if state is RuntimeState.FAILED:
-            raise RuntimeFailedError("runtime is failed") from self.failure
-        if state in {RuntimeState.STOPPED, RuntimeState.CLOSED, RuntimeState.STOPPING}:
-            raise InvalidRuntimeStateError(
-                operation=operation,
-                current_state=state.value,
-                allowed_states=(),
-            )
-        accepted_generation = self.snapshot.generation
+        # Keep lifecycle validation and publication in the admission lock shared
+        # by terminal draining. A caller cannot enqueue behind the final drain.
         with self._submission_lock:
+            state = self.state
+            if state is RuntimeState.NEW and operation != "prepare":
+                raise InvalidRuntimeStateError(
+                    operation=operation,
+                    current_state=state.value,
+                    allowed_states=(),
+                )
+            if state is RuntimeState.FAILED:
+                raise RuntimeFailedError("runtime is failed") from self.failure
+            if state in {RuntimeState.STOPPED, RuntimeState.CLOSED, RuntimeState.STOPPING}:
+                raise InvalidRuntimeStateError(
+                    operation=operation,
+                    current_state=state.value,
+                    allowed_states=(),
+                )
+            accepted_generation = self.snapshot.generation
             self._ticket_sequence += 1
             ticket: RuntimeTicket[T] = RuntimeTicket(
                 operation,
@@ -2059,11 +2061,20 @@ class RuntimeKernel:
                 self._pause_barrier.ticket._fail(error)
         while self._deferred_mailbox:
             self._deferred_mailbox.popleft().ticket._fail(error)
+        # A BLOCK_WITH_TIMEOUT producer may hold admission while waiting for a
+        # mailbox slot. Free that slot before taking admission, then drain once
+        # more under the lock to include its in-flight publication.
+        self._drain_failed_mailbox(error)
+        with self._submission_lock:
+            self._drain_failed_mailbox(error)
+
+    def _drain_failed_mailbox(self, error: BaseException) -> None:
         while True:
             try:
                 envelope = self._mailbox.get_nowait()
             except queue.Empty:
                 break
+            envelope.accepted.wait()
             envelope.ticket._fail(error)
 
     def _apply_pending_mutations(self) -> None:
