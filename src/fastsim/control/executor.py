@@ -14,8 +14,9 @@ import re
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import Future, InvalidStateError
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from itertools import pairwise
 from types import MappingProxyType
@@ -232,6 +233,16 @@ class _CoordinationEnvelope:
 
 
 @dataclass(slots=True)
+class _SessionCapability:
+    issuer: object
+    identity: tuple[str, str, int, str]
+    outcome: ControlOperationTicket[None] | None = None
+    failure: ControlError | None = None
+    completed: bool = False
+    outcome_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+
+@dataclass(slots=True)
 class _SessionState:
     handle: ExecutorSessionHandle
     policy: SessionPolicy
@@ -294,6 +305,7 @@ class _AuthorityWatch:
     outcome: ControlOperationTicket[object]
     chunk: ControlChunk | None = None
     ticket: ChunkTicket | None = None
+    closing_session: ExecutorSessionHandle | None = None
 
 
 @dataclass(slots=True)
@@ -380,6 +392,10 @@ class ControlChunkExecutor(ChunkCompletionSink):
         self._runtime_snapshot: RuntimeSnapshot | None = None
         self._authority_terminated = False
         self._sessions: dict[str, _SessionState] = {}
+        self._session_issuer = object()
+        self._session_cleanup_depth = 0
+        self._terminal_session_cleanup_pending = False
+        self._session_cleanup_publications: list[tuple[ControlOperationTicket[None], ControlError | None]] = []
         self._tickets: dict[tuple[str, str], ChunkTicket] = {}
         self._ticket_order: deque[tuple[str, str]] = deque()
         self._queued: list[_ChunkState] = []
@@ -685,9 +701,20 @@ class ControlChunkExecutor(ChunkCompletionSink):
         self,
         handle: ExecutorSessionHandle,
     ) -> ControlRequest[ControlOperationTicket[None]]:
+        try:
+            capability = self._session_capability(handle)
+            # The authority state lock can be held by a slow controller closer.
+            # This tiny publication lock never surrounds controller/callback work.
+            with capability.outcome_lock:
+                completed_or_pending = capability.outcome
+        except ControlSessionError as error:
+            return _failed_request(error)
+        if completed_or_pending is not None:
+            return _completed_request(completed_or_pending)
         return self._enqueue_control_operation(
             "control.close_session",
             lambda outcome: _CloseSessionCommand(self, handle, outcome),
+            closing_session=handle,
         )
 
     def request_context(
@@ -808,6 +835,7 @@ class ControlChunkExecutor(ChunkCompletionSink):
         *,
         chunk: ControlChunk | None = None,
         ticket: ChunkTicket | None = None,
+        closing_session: ExecutorSessionHandle | None = None,
     ) -> ControlRequest[ControlOperationTicket[T]]:
         def submit() -> ControlOperationTicket[T]:
             outcome: ControlOperationTicket[T] = ControlOperationTicket(operation)
@@ -820,7 +848,8 @@ class ControlChunkExecutor(ChunkCompletionSink):
             try:
                 runtime_ticket = self._submit_authority(command(outcome))
             except BaseException as error:
-                outcome._fail(error)
+                if closing_session is None or not self._join_session_cleanup(closing_session, outcome):
+                    outcome._fail(error)
                 if chunk is not None and ticket is not None:
                     self._finish_unadmitted(chunk, ticket, "control.authority_submission_failed", error)
             else:
@@ -830,6 +859,7 @@ class ControlChunkExecutor(ChunkCompletionSink):
                         cast(ControlOperationTicket[object], outcome),
                         chunk,
                         ticket,
+                        closing_session,
                     )
                 )
             return outcome
@@ -927,7 +957,10 @@ class ControlChunkExecutor(ChunkCompletionSink):
             try:
                 watch.runtime_ticket.result(0.0)
             except BaseException as error:
-                watch.outcome._fail(error)
+                if watch.closing_session is None or not self._join_session_cleanup(
+                    watch.closing_session, watch.outcome,
+                ):
+                    watch.outcome._fail(error)
                 if watch.ticket is not None and watch.chunk is not None and not watch.ticket.done:
                     self._finish_abandoned_chunk(watch.chunk, watch.ticket, error)
         self._authority_watches = retained
@@ -966,6 +999,10 @@ class ControlChunkExecutor(ChunkCompletionSink):
     def _fail_authority_watches(self, error: BaseException) -> None:
         watches, self._authority_watches = self._authority_watches, []
         for watch in watches:
+            if watch.closing_session is not None and self._join_session_cleanup(
+                watch.closing_session, watch.outcome,
+            ):
+                continue
             if watch.runtime_ticket.done:
                 try:
                     watch.runtime_ticket.result(0.0)
@@ -982,10 +1019,12 @@ class ControlChunkExecutor(ChunkCompletionSink):
 
     def _fail_session_close_waiters(self, error: BaseException) -> None:
         with self._state_lock:
-            waiters = tuple(
-                waiter for session_waiters in self._session_close_waiters.values() for waiter in session_waiters
+            # Authority-admitted cleanup owns its result independently of the
+            # coordination transport. A stopped queue is not that result.
+            orphaned = tuple(
+                session_id for session_id in self._session_close_waiters if session_id not in self._sessions
             )
-            self._session_close_waiters.clear()
+            waiters = tuple(waiter for key in orphaned for waiter in self._session_close_waiters.pop(key))
         for waiter in waiters:
             waiter._fail(error)
 
@@ -1204,8 +1243,13 @@ class ControlChunkExecutor(ChunkCompletionSink):
 
     def _authority_generation_ending(self, context: AuthorityGenerationEnding) -> None:
         self._assert_authority()
-        with self._state_lock:
+        with self._session_cleanup_boundary(global_cleanup=True), self._state_lock:
             self._runtime_snapshot = context.runtime
+            if context.reason is not AuthorityGenerationEndReason.RESET:
+                # Runtime still has a participant.close phase to perform.
+                self._terminal_session_cleanup_pending = True
+                for session in self._sessions.values():
+                    self._begin_session_cleanup_locked(session)
             if self._completion_requested.is_set() and not self._completion_boundary_attempted:
                 self._complete_at_committed_boundary_locked(context.runtime)
             if context.reason is AuthorityGenerationEndReason.RESET:
@@ -1237,27 +1281,31 @@ class ControlChunkExecutor(ChunkCompletionSink):
     def _authority_close(self, context: AuthorityParticipantClose) -> None:
         self._assert_authority()
         try:
-            with self._state_lock:
+            with self._session_cleanup_boundary(global_cleanup=True), self._state_lock:
                 self._runtime_snapshot = context.runtime
                 self._authority_terminated = True
-                final = self._latest_context.observation_ref if self._latest_context is not None else None
-                self._terminate_all_locked(
-                    ChunkStatus.FAILED if context.reason.value == "failure" else ChunkStatus.CANCELLED,
-                    "control.executor_closed",
-                    final_observation=final,
-                )
                 for session in self._sessions.values():
-                    session.closed = True
-                self._last_command_sim_time_s.clear()
-                self._complete_session_close_waiters_locked()
-                if not self._controllers_closed:
-                    try:
-                        self._controllers.reset(ControllerResetContext(None, ControllerResetReason.EXECUTOR_CLOSED))
-                    finally:
-                        self._controllers.close()
-                        self._controllers_closed = True
-                self._event(ControlEventKind.EXECUTOR_CLOSED, context.runtime, details={"reason": context.reason.value})
-                self._close_succeeded = True
+                    self._begin_session_cleanup_locked(session)
+                final = self._latest_context.observation_ref if self._latest_context is not None else None
+                try:
+                    self._terminate_all_locked(
+                        ChunkStatus.FAILED if context.reason.value == "failure" else ChunkStatus.CANCELLED,
+                        "control.executor_closed",
+                        final_observation=final,
+                    )
+                    self._last_command_sim_time_s.clear()
+                    if not self._controllers_closed:
+                        try:
+                            self._controllers.reset(ControllerResetContext(None, ControllerResetReason.EXECUTOR_CLOSED))
+                        finally:
+                            self._controllers.close()
+                            self._controllers_closed = True
+                    self._event(
+                        ControlEventKind.EXECUTOR_CLOSED, context.runtime, details={"reason": context.reason.value},
+                    )
+                    self._close_succeeded = True
+                finally:
+                    self._terminal_session_cleanup_pending = False
         finally:
             self._close_audit_hub()
             self._stop.set()
@@ -1266,7 +1314,7 @@ class ControlChunkExecutor(ChunkCompletionSink):
     def _authority_before_physics(self, context: AuthorityTickStart) -> None:
         self._assert_authority()
         self._raise_latched_audit_failure()
-        with self._state_lock:
+        with self._session_cleanup_boundary(), self._state_lock:
             self._runtime_snapshot = context.runtime
             self._pending_applications.clear()
             self._pending_terminals.clear()
@@ -1279,7 +1327,7 @@ class ControlChunkExecutor(ChunkCompletionSink):
     def _authority_after_commit(self, context: AuthorityTickCommit) -> bool:
         self._assert_authority()
         pause_requested = False
-        with self._state_lock:
+        with self._session_cleanup_boundary(), self._state_lock:
             self._runtime_snapshot = context.runtime
             self._latest_context = self._make_context(context.world_state, context.observation)
             self._remember_observation_locked(context.observation)
@@ -1385,7 +1433,10 @@ class ControlChunkExecutor(ChunkCompletionSink):
                 run_id=self._run_id,
                 opened_generation=runtime.generation,
                 source_id=policy.source_id,
-                _capability=object(),
+                _capability=_SessionCapability(
+                    self._session_issuer,
+                    (f"session-{self._session_sequence:08d}", self._run_id, runtime.generation, policy.source_id),
+                ),
             )
             now = self._monotonic_ns()
             self._sessions[handle.session_id] = _SessionState(handle, policy, now, now)
@@ -1553,18 +1604,23 @@ class ControlChunkExecutor(ChunkCompletionSink):
         outcome: ControlOperationTicket[None],
     ) -> bool:
         self._assert_authority()
-        with self._state_lock:
+        with self._session_cleanup_boundary(), self._state_lock:
             try:
-                session = self._require_session_locked(handle)
+                capability = self._session_capability(handle)
             except _EXPECTED_CONTROL_REJECTIONS as error:
                 raise _ExpectedControlRejection(error) from error
-            session.closed = True
-            self._terminate_session_locked(session, runtime, "control.session_closed")
-            self._event(ControlEventKind.SESSION_CLOSED, runtime, session_id=session.handle.session_id)
-            if any(state.session is session for state in self._active.values()):
-                self._session_close_waiters.setdefault(session.handle.session_id, []).append(outcome)
+            if capability.outcome is not None:
+                self._queue_session_cleanup_waiter_locked(handle, outcome)
                 return False
-            return True
+            session = self._sessions[handle.session_id]
+            self._begin_session_cleanup_locked(session, outcome)
+            try:
+                self._terminate_session_locked(session, runtime, "control.session_closed")
+            except BaseException as error:
+                self._record_session_cleanup_failure_locked(session, error)
+                raise
+            self._event(ControlEventKind.SESSION_CLOSED, runtime, session_id=session.handle.session_id)
+            return False
 
     def _reclaim_abandoned_session_authority(
         self,
@@ -1572,7 +1628,7 @@ class ControlChunkExecutor(ChunkCompletionSink):
         runtime: RuntimeSnapshot,
     ) -> None:
         self._assert_authority()
-        with self._state_lock:
+        with self._session_cleanup_boundary(), self._state_lock:
             session = self._sessions.get(handle.session_id)
             if (
                 session is None
@@ -1581,14 +1637,18 @@ class ControlChunkExecutor(ChunkCompletionSink):
                 or session.handle.run_id != handle.run_id
             ):
                 return
-            session.closed = True
-            self._terminate_session_locked(session, runtime, "control.session_open_abandoned")
+            self._begin_session_cleanup_locked(session)
+            try:
+                self._terminate_session_locked(session, runtime, "control.session_open_abandoned")
+            except BaseException as error:
+                self._record_session_cleanup_failure_locked(session, error)
+                raise
             self._event(ControlEventKind.SESSION_CLOSED, runtime, session_id=session.handle.session_id)
             self._complete_session_close_waiters_locked()
 
     def _expire_liveness_authority(self, runtime: RuntimeSnapshot) -> None:
         self._assert_authority()
-        with self._state_lock:
+        with self._session_cleanup_boundary(), self._state_lock:
             self._expire_liveness_locked(runtime)
             if runtime.state in {RuntimeState.READY, RuntimeState.PAUSED}:
                 for state in tuple(self._active.values()):
@@ -1598,12 +1658,12 @@ class ControlChunkExecutor(ChunkCompletionSink):
     def _close_executor_authority(self, runtime: RuntimeSnapshot) -> None:
         self._assert_authority()
         try:
-            with self._state_lock:
+            with self._session_cleanup_boundary(global_cleanup=True), self._state_lock:
                 self._authority_terminated = True
+                for session in self._sessions.values():
+                    self._begin_session_cleanup_locked(session)
                 final = self._latest_context.observation_ref if self._latest_context is not None else None
                 self._terminate_all_locked(ChunkStatus.CANCELLED, "control.executor_closed", final_observation=final)
-                for session in self._sessions.values():
-                    session.closed = True
                 self._last_command_sim_time_s.clear()
                 self._complete_session_close_waiters_locked()
                 self._event(ControlEventKind.EXECUTOR_CLOSED, runtime)
@@ -2028,7 +2088,7 @@ class ControlChunkExecutor(ChunkCompletionSink):
         runtime: RuntimeSnapshot,
     ) -> ControlCompletionBoundaryReceipt:
         self._assert_authority()
-        with self._state_lock:
+        with self._session_cleanup_boundary(), self._state_lock:
             self._runtime_snapshot = runtime
             return self._complete_at_committed_boundary_locked(runtime)
 
@@ -2297,6 +2357,7 @@ class ControlChunkExecutor(ChunkCompletionSink):
                 except BaseException as rollback_error:
                     rollback_errors.append(rollback_error)
             if rollback_errors:
+                self._record_session_cleanup_failure_locked(state.session, rollback_errors[0])
                 raise RuntimeError(
                     "controller acquire failed and rollback did not cleanly release all prior owners"
                 ) from rollback_errors[0]
@@ -2324,6 +2385,7 @@ class ControlChunkExecutor(ChunkCompletionSink):
                 failures.append(error)
         state.controllers_acquired = False
         if failures:
+            self._record_session_cleanup_failure_locked(state.session, failures[0])
             raise failures[0]
 
     def _finish_state_locked(
@@ -2502,8 +2564,12 @@ class ControlChunkExecutor(ChunkCompletionSink):
                 continue
             timeout = session.policy.heartbeat_timeout_wall_s
             if timeout is not None and now >= session.heartbeat_monotonic_ns + int(timeout * 1_000_000_000):
-                session.closed = True
-                self._terminate_session_locked(session, runtime, "control.session_heartbeat_expired")
+                self._begin_session_cleanup_locked(session)
+                try:
+                    self._terminate_session_locked(session, runtime, "control.session_heartbeat_expired")
+                except BaseException as error:
+                    self._record_session_cleanup_failure_locked(session, error)
+                    raise
                 self._event(
                     ControlEventKind.SESSION_CLOSED,
                     runtime,
@@ -2690,21 +2756,105 @@ class ControlChunkExecutor(ChunkCompletionSink):
             session_id
             for session_id, session in self._sessions.items()
             if session.closed
+            and self._session_capability(session.handle).completed
             and not any(key[0] == session_id and not ticket.done for key, ticket in self._tickets.items())
         ]
         for session_id in removable:
             self._sessions.pop(session_id, None)
 
     def _complete_session_close_waiters_locked(self) -> None:
+        if self._session_cleanup_depth or self._terminal_session_cleanup_pending:
+            return
         for session_id, waiters in tuple(self._session_close_waiters.items()):
             has_work = any(state.chunk.session_id == session_id for state in self._queued) or any(
                 state.chunk.session_id == session_id for state in self._active.values()
             )
             if has_work:
                 continue
+            capability = self._session_capability(self._sessions[session_id].handle)
+            capability.completed = True
             self._session_close_waiters.pop(session_id, None)
             for waiter in waiters:
-                waiter._succeed(None)
+                self._session_cleanup_publications.append((waiter, capability.failure))
+
+    def _session_capability(self, handle: ExecutorSessionHandle) -> _SessionCapability:
+        if not isinstance(handle, ExecutorSessionHandle) or handle.run_id != self._run_id:
+            raise ControlSessionError("session handle belongs to another executor")
+        capability = handle._capability
+        if (
+            type(capability) is not _SessionCapability
+            or capability.issuer is not self._session_issuer
+            or capability.identity != (handle.session_id, handle.run_id, handle.opened_generation, handle.source_id)
+        ):
+            raise ControlSessionError("control session capability is invalid")
+        return capability
+
+    def _begin_session_cleanup_locked(
+        self, session: _SessionState, outcome: ControlOperationTicket[None] | None = None,
+    ) -> _SessionCapability:
+        capability = self._session_capability(session.handle)
+        session.closed = True
+        if capability.outcome is None:
+            with capability.outcome_lock:
+                capability.outcome = outcome or ControlOperationTicket("control.close_session")
+            self._session_close_waiters[session.handle.session_id] = [capability.outcome]
+        if outcome is not None and outcome is not capability.outcome:
+            self._queue_session_cleanup_waiter_locked(session.handle, outcome)
+        return capability
+
+    def _queue_session_cleanup_waiter_locked(
+        self, handle: ExecutorSessionHandle, outcome: ControlOperationTicket[None],
+    ) -> None:
+        capability = self._session_capability(handle)
+        if capability.completed:
+            self._session_cleanup_publications.append((outcome, capability.failure))
+        else:
+            waiters = self._session_close_waiters.setdefault(handle.session_id, [])
+            if outcome not in waiters:
+                waiters.append(outcome)
+
+    def _join_session_cleanup(self, handle: ExecutorSessionHandle, outcome: ControlOperationTicket[T]) -> bool:
+        with self._session_cleanup_boundary(), self._state_lock:
+            capability = self._session_capability(handle)
+            if capability.outcome is None:
+                return False
+            # Only the control.close_session path calls this transport bridge.
+            self._queue_session_cleanup_waiter_locked(handle, cast(ControlOperationTicket[None], outcome))
+            return True
+
+    def _record_session_cleanup_failure_locked(self, session: _SessionState, error: BaseException) -> None:
+        capability = self._session_capability(session.handle)
+        if not capability.completed and capability.failure is None:
+            capability.failure = _portable_control_error(error, operation="control.close_session")
+
+    @contextmanager
+    def _session_cleanup_boundary(self, *, global_cleanup: bool = False) -> Iterator[None]:
+        # Enter before the authority method's state lock, so ticket callbacks
+        # are published only after that outer state lock has been released.
+        with self._state_lock:
+            self._session_cleanup_depth += 1
+        try:
+            yield
+        except BaseException as error:
+            if global_cleanup:
+                with self._state_lock:
+                    for session in self._sessions.values():
+                        if self._session_capability(session.handle).outcome is not None:
+                            self._record_session_cleanup_failure_locked(session, error)
+            raise
+        finally:
+            with self._state_lock:
+                self._session_cleanup_depth -= 1
+                self._complete_session_close_waiters_locked()
+                if self._session_cleanup_depth:
+                    publications = []
+                else:
+                    publications, self._session_cleanup_publications = self._session_cleanup_publications, []
+            for outcome, failure in publications:
+                if failure is None:
+                    outcome._succeed(None)
+                else:
+                    outcome._fail(failure)
 
     def _require_session_locked(self, handle: ExecutorSessionHandle) -> _SessionState:
         if not isinstance(handle, ExecutorSessionHandle) or handle.run_id != self._run_id:
