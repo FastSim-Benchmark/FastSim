@@ -1645,10 +1645,12 @@ class _EventJournal:
                             evicted.record_sequence,
                         )
                     history.append(envelope)
-        if envelope is None:
-            return event
-        for subscription in subscriptions:
-            subscription._publish(envelope)
+            # Keep live fanout in the same publication order as the retained
+            # journal. Built-in subscriptions only enqueue/notify here; they
+            # never call user code or acquire the journal lock in reverse.
+            if envelope is not None:
+                for subscription in subscriptions:
+                    subscription._publish(envelope)
         return event
 
     def subscribe(
