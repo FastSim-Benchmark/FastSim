@@ -7,7 +7,7 @@ import traceback
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from contextlib import suppress
 from functools import wraps
-from typing import Literal, NoReturn, ParamSpec, Protocol, TypeAlias, TypeVar, cast
+from typing import Generic, Literal, NoReturn, ParamSpec, Protocol, TypeAlias, TypeVar, cast
 
 from fastsim.api.frames import (
     FRAME_QUERY_SERVICE_ID,
@@ -49,6 +49,7 @@ _PROVIDER_SERVICE_KEYS = frozenset({"scene.query", "frame.query", "scene.geometr
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
+_DeltaT = TypeVar("_DeltaT", covariant=True)
 _PublicPlanningError: TypeAlias = SceneQueryError | FrameQueryError | SceneGeometryError
 _PublicPlanningErrorKind: TypeAlias = Literal["scene", "frame", "geometry"]
 _PublicPlanningFailure: TypeAlias = tuple[_PublicPlanningErrorKind, str, str, str | None, int | None]
@@ -380,8 +381,50 @@ class _RevocationToken(Protocol):
     def require_active(self, service_id: str) -> None: ...
 
 
-class _PlanningSubscription(Protocol):
+class _PlanningSubscription(Protocol[_DeltaT]):
+    @property
+    def closed(self) -> bool: ...
+
+    @property
+    def dropped(self) -> int: ...
+
+    async def get_async(self, timeout: float | None = None) -> _DeltaT: ...
+
     def close(self) -> None: ...
+
+
+class _ScopedPlanningSubscription(Generic[_DeltaT]):
+    """Release grant ownership after an explicit successful provider close."""
+
+    __slots__ = ("_close_lock", "_on_close", "_subscription")
+
+    def __init__(
+        self,
+        subscription: _PlanningSubscription[_DeltaT],
+        on_close: Callable[[_PlanningSubscription[object]], None],
+    ) -> None:
+        self._subscription = subscription
+        self._close_lock = threading.Lock()
+        self._on_close: Callable[[_PlanningSubscription[object]], None] | None = on_close
+
+    @property
+    def closed(self) -> bool:
+        return self._subscription.closed
+
+    @property
+    def dropped(self) -> int:
+        return self._subscription.dropped
+
+    @_contain_public_planning_errors_async
+    async def get_async(self, timeout: float | None = None) -> _DeltaT:
+        return await self._subscription.get_async(timeout)
+
+    def close(self) -> None:
+        self._subscription.close()
+        with self._close_lock:
+            on_close, self._on_close = self._on_close, None
+        if on_close is not None:
+            on_close(self)
 
 
 def planning_read_demand(plan: ExecutionPlan) -> bool:
@@ -529,7 +572,7 @@ class _PlanningGrantBase:
         self._generation = provider.generation
         self._entity_scope = entity_scope
         self._lock = threading.Lock()
-        self._subscriptions: set[_PlanningSubscription] = set()
+        self._subscriptions: set[_PlanningSubscription[object]] = set()
 
     async def _revoke(self, deadline: float) -> None:
         del deadline
@@ -546,9 +589,15 @@ class _PlanningGrantBase:
         if failures:
             raise ExceptionGroup("planning subscription revocation failed", failures)
 
-    def _track_subscription(self, subscription: _PlanningSubscription) -> None:
+    def _track_subscription(self, subscription: _PlanningSubscription[_R]) -> _PlanningSubscription[_R]:
+        wrapped = _ScopedPlanningSubscription(subscription, self._discard_subscription)
         with self._lock:
-            self._subscriptions.add(subscription)
+            self._subscriptions.add(wrapped)
+        return wrapped
+
+    def _discard_subscription(self, subscription: _PlanningSubscription[object]) -> None:
+        with self._lock:
+            self._subscriptions.discard(subscription)
 
     def _synchronize_generation(self, generation: int, deadline: float) -> None:
         del deadline
@@ -645,8 +694,7 @@ class _SceneQueryGrant(_PlanningGrantBase):
             raise TypeError("scene query must be an exact SceneQuery or None")
         self._active()
         scoped = _scene_query_for_scope(query, self._entity_scope, self._provider)
-        subscription = self._provider.subscribe_scene(scoped, capacity)
-        self._track_subscription(subscription)
+        subscription = self._track_subscription(self._provider.subscribe_scene(scoped, capacity))
         try:
             self._active()
         except BaseException:
@@ -738,8 +786,7 @@ class _FrameQueryGrant(_PlanningGrantBase):
             raise TypeError("frame query must be an exact FrameQuery or None")
         self._active()
         scoped = _frame_query_for_scope(query, self._entity_scope, self._provider)
-        subscription = self._provider.subscribe_frames(scoped, capacity)
-        self._track_subscription(subscription)
+        subscription = self._track_subscription(self._provider.subscribe_frames(scoped, capacity))
         try:
             self._active()
         except BaseException:
@@ -957,8 +1004,7 @@ class _SceneGeometryGrant(_PlanningGrantBase):
             raise TypeError("geometry query must be an exact GeometryQuery or None")
         self._active()
         scoped = _geometry_query_for_scope(query, self._entity_scope, self._provider)
-        subscription = self._provider.subscribe_geometry(scoped, capacity)
-        self._track_subscription(subscription)
+        subscription = self._track_subscription(self._provider.subscribe_geometry(scoped, capacity))
         try:
             self._active()
         except BaseException:

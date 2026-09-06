@@ -2075,8 +2075,6 @@ def test_peer_revoke_and_publication_preserve_surviving_scope_for_100_cycles(
                 ),
             }
         )
-        original_close = _MappedSubscription.close
-
         for cycle in range(100):
             raw = _LiveRawRoot(
                 _multi_entity_publication(
@@ -2099,6 +2097,7 @@ def test_peer_revoke_and_publication_preserve_surviving_scope_for_100_cycles(
                 geometry_b = box_b.require("scene.geometry")
                 stream_a = scene_a.subscribe(capacity=4)
                 stream_b = scene_b.subscribe(capacity=4)
+                original_close = type(stream_a).close
                 resource_a, resource_b = await asyncio.gather(
                     geometry_a.resolve("geometry.box.mesh"),
                     geometry_b.resolve("geometry.box.mesh"),
@@ -2161,7 +2160,7 @@ def test_peer_revoke_and_publication_preserve_surviving_scope_for_100_cycles(
 
                 surviving_update = asyncio.create_task(stream_b.get_async(2.0))
                 with monkeypatch.context() as race_patch:
-                    race_patch.setattr(_MappedSubscription, "close", close_during_race)
+                    race_patch.setattr(type(stream_a), "close", close_during_race)
                     publisher = threading.Thread(
                         target=publish_survivor_update,
                         name=f"planning-race-publisher:{cycle}",
