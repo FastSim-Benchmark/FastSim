@@ -28,6 +28,7 @@ from .errors import ControlValidationError, UnsupportedControlError
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]*$")
 _POSE_AXES = ("x", "y", "z", "qx", "qy", "qz", "qw")
 _POSE_UNITS = ("m", "m", "m", "dimensionless", "dimensionless", "dimensionless", "dimensionless")
+_STEERING_ROUNDOFF_ULPS = 8
 
 
 class BaseKinematicModel(StrEnum):
@@ -374,6 +375,10 @@ class ProjectionOptions:
     initial-heading displacement ``(f, l)`` and half heading change ``h``, the
     distance is ``abs(l*cos(h) - f*sin(h))``. This is unrelated to
     collision or stale-capture tolerances.
+
+    Ackermann steering is bounded independently in radians, with only eight
+    ulps of the configured angle for floating-point round-off. The spatial
+    tolerance is neither steering slack nor a minimum legal travel distance.
     """
 
     model: BaseKinematicModel = BaseKinematicModel.HOLONOMIC
@@ -565,15 +570,34 @@ class VirtualJointProjection:
                     raise ControlValidationError(f"{label} base path contains infeasible lateral motion")
                 raise ControlValidationError(f"{label} base path violates unicycle arc kinematics")
             if self._options.model is BaseKinematicModel.ACKERMANN:
-                if distance <= tolerance and abs(delta_yaw) > 1e-9:
-                    raise ControlValidationError("Ackermann base cannot rotate in place")
-                if distance > tolerance:
-                    curvature = 2.0 * abs(math.sin(delta_yaw / 2.0)) / distance
+                if distance == 0.0:
+                    if delta_yaw != 0.0:
+                        raise ControlValidationError("Ackermann base cannot rotate in place")
+                else:
                     assert self._options.wheelbase_m is not None
                     assert self._options.max_steering_angle_rad is not None
-                    maximum = math.tan(self._options.max_steering_angle_rad) / self._options.wheelbase_m
-                    if curvature > maximum + tolerance:
+                    wheelbase = self._options.wheelbase_m
+                    turn = 2.0 * abs(math.sin(half_yaw)) if half_yaw != 0.0 else abs(delta_yaw)
+                    steering = _steering_angle(wheelbase, turn, distance)
+                    maximum = self._options.max_steering_angle_rad
+                    roundoff = _STEERING_ROUNDOFF_ULPS * math.ulp(maximum)
+                    if steering > maximum + roundoff:
                         raise ControlValidationError("Ackermann path exceeds configured steering curvature")
+
+
+def _steering_angle(wheelbase: float, turn: float, distance: float) -> float:
+    """atan2(wheelbase * turn, distance) without product over/underflow."""
+
+    if turn == 0.0:
+        return 0.0
+    wheel_mantissa, wheel_exponent = math.frexp(wheelbase)
+    turn_mantissa, turn_exponent = math.frexp(turn)
+    distance_mantissa, distance_exponent = math.frexp(distance)
+    product_exponent = wheel_exponent + turn_exponent
+    common_exponent = max(product_exponent, distance_exponent)
+    numerator = math.ldexp(wheel_mantissa * turn_mantissa, product_exponent - common_exponent)
+    denominator = math.ldexp(distance_mantissa, distance_exponent - common_exponent)
+    return math.atan2(numerator, denominator)
 
 
 def _projected_track_id(resource: ActuatorResource) -> str:
