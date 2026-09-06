@@ -354,6 +354,8 @@ class ControlChunkExecutor(ChunkCompletionSink):
         self._stop = threading.Event()
         self._started = False
         self._closed = False
+        self._close_failure: BaseException | None = None
+        self._close_succeeded = False
         self._lifecycle_lock = threading.Lock()
         self._completion_gate_lock = threading.Lock()
         self._completion_requested = threading.Event()
@@ -751,6 +753,16 @@ class ControlChunkExecutor(ChunkCompletionSink):
         try:
             self._ensure_coordination_started()
         except BaseException as error:
+            # request_close may have observed an open executor immediately
+            # before the coordination loop finished. Closing an already
+            # stopped executor is the same idempotent operation in that race.
+            if (
+                operation == "executor.close"
+                and isinstance(error, ControlRuntimeClosedError)
+                and self._close_succeeded
+                and self._close_failure is None
+            ):
+                return _completed_request(cast(T, None))
             if abandon is not None:
                 abandon(error)
             return _failed_request(error)
@@ -983,12 +995,14 @@ class ControlChunkExecutor(ChunkCompletionSink):
         if has_authority_context:
             try:
                 self._submit_authority(_CloseExecutorCommand(self)).result()
-            except BaseException:
+            except BaseException as error:
+                self._close_failure = _portable_control_error(error, operation="executor.close")
                 self._stop.set()
                 self._wake.set()
                 raise
         else:
             self._stop.set()
+        self._close_succeeded = True
         self._wake.set()
 
     def _fail_coordination_queue(self, error: BaseException) -> None:
@@ -997,6 +1011,15 @@ class ControlChunkExecutor(ChunkCompletionSink):
                 envelope = self._ingress.get_nowait()
             except queue.Empty:
                 return
+            if envelope.operation == "executor.close" and self._close_succeeded and self._close_failure is None:
+                # Runtime/another close already stopped coordination. The
+                # requested terminal state has been reached; only ordinary
+                # control operations are rejected by this terminal drain.
+                _settle_coordination_result(envelope.future, None)
+                continue
+            if envelope.operation == "executor.close" and self._close_failure is not None:
+                _settle_coordination_failure(envelope.future, self._close_failure, operation=envelope.operation)
+                continue
             if envelope.abandon is not None:
                 envelope.abandon(error)
             _settle_coordination_failure(envelope.future, error, operation=envelope.operation)
@@ -1210,6 +1233,7 @@ class ControlChunkExecutor(ChunkCompletionSink):
                         self._controllers.close()
                         self._controllers_closed = True
                 self._event(ControlEventKind.EXECUTOR_CLOSED, context.runtime, details={"reason": context.reason.value})
+                self._close_succeeded = True
         finally:
             self._close_audit_hub()
             self._stop.set()
