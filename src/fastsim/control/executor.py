@@ -356,6 +356,7 @@ class ControlChunkExecutor(ChunkCompletionSink):
         self._closed = False
         self._close_failure: BaseException | None = None
         self._close_succeeded = False
+        self._ingress_closed = False
         self._lifecycle_lock = threading.Lock()
         self._completion_gate_lock = threading.Lock()
         self._completion_requested = threading.Event()
@@ -773,13 +774,29 @@ class ControlChunkExecutor(ChunkCompletionSink):
             cast(Future[object], future),
             abandon,
         )
-        try:
-            self._ingress.put_nowait(envelope)
-        except queue.Full:
-            queue_error = ControlQueueFullError(f"control ingress is full for {operation!r}")
-            if abandon is not None:
-                abandon(queue_error)
-            _settle_coordination_failure(future, queue_error, operation=operation)
+        admission_error: BaseException | None = None
+        # Publication and the final drain share one admission boundary. Never
+        # wait for Runtime or invoke abandonment callbacks while holding it.
+        with self._lifecycle_lock:
+            if self._closed or self._ingress_closed:
+                admission_error = ControlRuntimeClosedError("ControlChunkExecutor is closed")
+            else:
+                try:
+                    self._ingress.put_nowait(envelope)
+                except queue.Full:
+                    admission_error = ControlQueueFullError(f"control ingress is full for {operation!r}")
+        if admission_error is not None:
+            if (
+                operation == "executor.close"
+                and isinstance(admission_error, ControlRuntimeClosedError)
+                and self._close_succeeded
+                and self._close_failure is None
+            ):
+                _settle_coordination_result(future, cast(T, None))
+            else:
+                if abandon is not None:
+                    abandon(admission_error)
+                _settle_coordination_failure(future, admission_error, operation=operation)
         else:
             self._wake.set()
         return request
@@ -868,6 +885,8 @@ class ControlChunkExecutor(ChunkCompletionSink):
                 else:
                     _settle_coordination_result(envelope.future, result)
         finally:
+            with self._lifecycle_lock:
+                self._ingress_closed = True
             self._drain_completions()
             closed_error = ControlRuntimeClosedError("ControlChunkExecutor coordination loop stopped")
             self._fail_coordination_queue(closed_error)
