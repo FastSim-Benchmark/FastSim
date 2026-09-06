@@ -330,9 +330,15 @@ def _vector(value: Sequence[float], width: int, name: str) -> tuple[float, ...]:
 
 def _unit_vector(value: Sequence[float], name: str) -> tuple[float, float, float]:
     result = _vector(value, 3, name)
-    length = math.sqrt(sum(item * item for item in result))
+    length = math.hypot(*result)
     if length <= 1.0e-12:
         raise ValueError(f"{name} must be non-zero")
+    if math.isinf(length):
+        # Finite components can still have an unrepresentable total norm.
+        # Scale first so normalization never turns a valid direction into zero.
+        scale = max(abs(item) for item in result)
+        result = tuple(item / scale for item in result)
+        length = math.hypot(*result)
     return tuple(item / length for item in result)  # type: ignore[return-value]
 
 
