@@ -237,7 +237,7 @@ class RunManifestSnapshot:
 
 
 class ScopedRunLifecycleSubscription:
-    __slots__ = ("_instance", "_max_item_bytes", "_plan_digest", "_subscription", "_token")
+    __slots__ = ("_close_lock", "_instance", "_max_item_bytes", "_on_close", "_plan_digest", "_subscription", "_token")
 
     def __init__(
         self,
@@ -247,12 +247,15 @@ class ScopedRunLifecycleSubscription:
         instance: str,
         plan_digest: str,
         max_item_bytes: int,
+        on_close: Callable[[ScopedRunLifecycleSubscription], None] | None = None,
     ) -> None:
         self._subscription = subscription
         self._token = token
         self._instance = instance
         self._plan_digest = plan_digest
         self._max_item_bytes = max_item_bytes
+        self._on_close = on_close
+        self._close_lock = threading.Lock()
 
     @property
     def closed(self) -> bool:
@@ -267,7 +270,7 @@ class ScopedRunLifecycleSubscription:
         event = self._subscription.get(timeout)
         envelope = _lifecycle_envelope(event, self._plan_digest)
         if envelope.estimated_size_bytes > self._max_item_bytes:
-            self._subscription.close()
+            self.close()
             raise RuntimeError("lifecycle envelope exceeds max_item_bytes")
         return envelope
 
@@ -276,6 +279,10 @@ class ScopedRunLifecycleSubscription:
 
     def close(self) -> None:
         self._subscription.close()
+        with self._close_lock:
+            on_close, self._on_close = self._on_close, None
+        if on_close is not None:
+            on_close(self)
 
 
 class ScopedRunLifecycleGrant:
@@ -289,6 +296,7 @@ class ScopedRunLifecycleGrant:
         "_role",
         "_runtime",
         "_subscriptions",
+        "_subscriptions_lock",
         "_token",
     )
 
@@ -313,6 +321,7 @@ class ScopedRunLifecycleGrant:
         self._coordinator = coordinator
         self._application_state = application_state
         self._subscriptions: set[ScopedRunLifecycleSubscription] = set()
+        self._subscriptions_lock = threading.Lock()
 
     @property
     def service_id(self) -> str:
@@ -410,24 +419,30 @@ class ScopedRunLifecycleGrant:
         replay_history: bool = False,
         from_record_sequence: int | None = None,
     ) -> ScopedRunLifecycleSubscription:
-        self._token.require_active(self.service_id)
         capacity, max_item_bytes = _validate_subscription_limits(capacity, max_item_bytes)
-        runtime = self._runtime
-        if runtime is None:
-            raise self._token.revoked_error(self.service_id) from None
-        scoped = ScopedRunLifecycleSubscription(
-            runtime.subscribe_events(
-                capacity,
-                replay_history=replay_history,
-                from_record_sequence=from_record_sequence,
-            ),
-            self._token,
-            instance=self._instance,
-            plan_digest=self._plan_digest,
-            max_item_bytes=max_item_bytes,
-        )
-        self._subscriptions.add(scoped)
-        return scoped
+        with self._subscriptions_lock:
+            self._token.require_active(self.service_id)
+            runtime = self._runtime
+            if runtime is None:
+                raise self._token.revoked_error(self.service_id) from None
+            scoped = ScopedRunLifecycleSubscription(
+                runtime.subscribe_events(
+                    capacity,
+                    replay_history=replay_history,
+                    from_record_sequence=from_record_sequence,
+                ),
+                self._token,
+                instance=self._instance,
+                plan_digest=self._plan_digest,
+                max_item_bytes=max_item_bytes,
+                on_close=self._forget_subscription,
+            )
+            self._subscriptions.add(scoped)
+            return scoped
+
+    def _forget_subscription(self, subscription: ScopedRunLifecycleSubscription) -> None:
+        with self._subscriptions_lock:
+            self._subscriptions.discard(subscription)
 
     def _restrict_to_readonly(self) -> None:
         """Linearize terminal-observer mutation revocation without closing reads."""
@@ -438,10 +453,12 @@ class ScopedRunLifecycleGrant:
     async def _revoke(self, deadline: float) -> None:
         del deadline
         self._restrict_to_readonly()
-        for subscription in tuple(self._subscriptions):
+        with self._subscriptions_lock:
+            subscriptions = tuple(self._subscriptions)
+            self._subscriptions.clear()
+            self._runtime = None
+        for subscription in subscriptions:
             subscription.close()
-        self._subscriptions.clear()
-        self._runtime = None
         with self._mutation_lock:
             self._coordinator = None
 
@@ -561,11 +578,19 @@ class PluginEventSubscription:
 
 
 class ScopedPluginEventSubscription:
-    __slots__ = ("_subscription", "_token")
+    __slots__ = ("_close_lock", "_on_close", "_subscription", "_token")
 
-    def __init__(self, subscription: PluginEventSubscription, token: _RevocationPort) -> None:
+    def __init__(
+        self,
+        subscription: PluginEventSubscription,
+        token: _RevocationPort,
+        *,
+        on_close: Callable[[ScopedPluginEventSubscription], None] | None = None,
+    ) -> None:
         self._subscription = subscription
         self._token = token
+        self._on_close = on_close
+        self._close_lock = threading.Lock()
 
     @property
     def closed(self) -> bool:
@@ -585,6 +610,10 @@ class ScopedPluginEventSubscription:
 
     def close(self) -> None:
         self._subscription.close()
+        with self._close_lock:
+            on_close, self._on_close = self._on_close, None
+        if on_close is not None:
+            on_close(self)
 
 
 class _EventSubscribePort(Protocol):
@@ -601,7 +630,7 @@ class _EventSubscribePort(Protocol):
 
 
 class ScopedEventSubscribeGrant:
-    __slots__ = ("_instance", "_subscribe", "_subscriptions", "_token")
+    __slots__ = ("_instance", "_subscribe", "_subscriptions", "_subscriptions_lock", "_token")
 
     def __init__(
         self,
@@ -609,10 +638,11 @@ class ScopedEventSubscribeGrant:
         token: _RevocationPort,
         instance: str,
     ) -> None:
-        self._subscribe = subscribe
+        self._subscribe: _EventSubscribePort | None = subscribe
         self._token = token
         self._instance = instance
         self._subscriptions: set[ScopedPluginEventSubscription] = set()
+        self._subscriptions_lock = threading.Lock()
 
     @property
     def service_id(self) -> str:
@@ -628,26 +658,38 @@ class ScopedEventSubscribeGrant:
         replay_history: bool = False,
         from_record_sequence: int | None = None,
     ) -> ScopedPluginEventSubscription:
-        self._token.require_active(self.service_id)
-        scoped = ScopedPluginEventSubscription(
-            self._subscribe(
-                capacity,
-                max_item_bytes,
-                overload,
-                topics,
-                replay_history=replay_history,
-                from_record_sequence=from_record_sequence,
-            ),
-            self._token,
-        )
-        self._subscriptions.add(scoped)
-        return scoped
+        with self._subscriptions_lock:
+            self._token.require_active(self.service_id)
+            subscribe = self._subscribe
+            if subscribe is None:
+                raise self._token.revoked_error(self.service_id) from None
+            scoped = ScopedPluginEventSubscription(
+                subscribe(
+                    capacity,
+                    max_item_bytes,
+                    overload,
+                    topics,
+                    replay_history=replay_history,
+                    from_record_sequence=from_record_sequence,
+                ),
+                self._token,
+                on_close=self._forget_subscription,
+            )
+            self._subscriptions.add(scoped)
+            return scoped
+
+    def _forget_subscription(self, subscription: ScopedPluginEventSubscription) -> None:
+        with self._subscriptions_lock:
+            self._subscriptions.discard(subscription)
 
     async def _revoke(self, deadline: float) -> None:
         del deadline
-        for subscription in tuple(self._subscriptions):
+        with self._subscriptions_lock:
+            subscriptions = tuple(self._subscriptions)
+            self._subscriptions.clear()
+            self._subscribe = None
+        for subscription in subscriptions:
             subscription.close()
-        self._subscriptions.clear()
 
 
 class ScopedRunManifestGrant:
