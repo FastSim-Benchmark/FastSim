@@ -134,7 +134,10 @@ class ApplicationKinematicsService:
 
     __slots__ = (
         "_active",
+        "_cleanup_complete",
+        "_cleanup_lock",
         "_closed",
+        "_closing_solvers",
         "_completed",
         "_config",
         "_entry_points",
@@ -193,6 +196,9 @@ class ApplicationKinematicsService:
         self._completed: OrderedDict[tuple[int, str], _CompletedSolve] = OrderedDict()
         self._orphans: set[asyncio.Future[Any]] = set()
         self._closed = False
+        self._cleanup_complete = False
+        self._cleanup_lock = asyncio.Lock()
+        self._closing_solvers: dict[tuple[str, str], asyncio.Future[Any]] = {}
 
     @property
     def service_id(self) -> str:
@@ -350,9 +356,21 @@ class ApplicationKinematicsService:
         """Cancel, drain and close every solver under the ownership deadline."""
 
         self._require_owner()
-        if self._closed:
+        _remaining(deadline)
+        if self._cleanup_complete:
             return
         self._closed = True
+        try:
+            await asyncio.wait_for(self._cleanup_lock.acquire(), timeout=_remaining(deadline))
+        except TimeoutError:
+            raise TimeoutError("kinematics cleanup lock exceeded the application cleanup deadline") from None
+        try:
+            if not self._cleanup_complete:
+                await self._close_owned_solvers(deadline)
+        finally:
+            self._cleanup_lock.release()
+
+    async def _close_owned_solvers(self, deadline: float | None) -> None:
         for active_record in self._active.values():
             active_record.cancellation.cancel()
         timeout = _remaining(deadline)
@@ -362,17 +380,36 @@ class ApplicationKinematicsService:
             for item in done:
                 _consume_future(item)
             if still_pending:
-                self._shutdown_executor()
+                # Retain both workers and solver ownership until a later close
+                # can finish draining. Admission remains permanently closed.
                 raise TimeoutError("kinematics work did not stop before the application cleanup deadline")
         failures: list[BaseException] = []
         executor = self._executor
         if executor is not None:
-            for solver_record in self._solvers.values():
-                future = self._loop.run_in_executor(executor, _close_solver, solver_record.solver)
+            for key, solver_record in tuple(self._solvers.items()):
+                future = self._closing_solvers.get(key)
+                if future is None:
+                    if _remaining(deadline) == 0.0:
+                        failures.append(TimeoutError("kinematics cleanup deadline expired before solver close"))
+                        continue
+                    future = self._loop.run_in_executor(executor, _close_solver, solver_record.solver)
+                    future.add_done_callback(_consume_future)
+                    self._closing_solvers[key] = future
                 try:
                     await asyncio.wait_for(asyncio.shield(future), timeout=_remaining(deadline))
+                except asyncio.CancelledError:
+                    raise
                 except BaseException as error:
                     failures.append(error)
+                    if future.done() and (future.cancelled() or future.exception() is not None):
+                        # A completed failure may be retried; an in-flight
+                        # closer must be awaited, never invoked a second time.
+                        self._closing_solvers.pop(key, None)
+                else:
+                    self._closing_solvers.pop(key, None)
+                    self._solvers.pop(key, None)
+        if failures:
+            raise RuntimeError(f"kinematics provider close failed: {type(failures[0]).__name__}") from None
         self._solvers.clear()
         self._active.clear()
         self._completed.clear()
@@ -380,8 +417,7 @@ class ApplicationKinematicsService:
         self._factory = None
         self._solver_descriptor = None
         self._shutdown_executor()
-        if failures:
-            raise RuntimeError(f"kinematics provider close failed: {type(failures[0]).__name__}") from None
+        self._cleanup_complete = True
 
     async def _run_solve(
         self,
