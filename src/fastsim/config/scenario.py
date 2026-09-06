@@ -855,6 +855,15 @@ def _materialize_entity(
         source["static"] = copy.deepcopy(entity["static"])
     if entity.get("mount") is not None:
         source["mount"] = copy.deepcopy(entity["mount"])
+    for field in ("reservoirs", "emitters"):
+        if field in entity:
+            source[field] = copy.deepcopy(entity[field])
+    for emitter in source.get("emitters", {}).values():
+        if emitter["bind"] is None:
+            # Canonical world-frame declarations include attachment defaults,
+            # but authoring permits these two fields only with an entity bind.
+            emitter.pop("orientation_xyzw")
+            emitter.pop("inherit_velocity")
     return source
 
 
