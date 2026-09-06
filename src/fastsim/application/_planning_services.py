@@ -578,7 +578,6 @@ class _PlanningGrantBase:
         del deadline
         with self._lock:
             subscriptions = tuple(self._subscriptions)
-            self._subscriptions.clear()
         failures: list[Exception] = []
         for subscription in subscriptions:
             try:
@@ -605,7 +604,6 @@ class _PlanningGrantBase:
             self._provider.synchronize_generation(generation)
         with self._lock:
             subscriptions = tuple(self._subscriptions)
-            self._subscriptions.clear()
             self._generation = generation
         failures: list[Exception] = []
         for subscription in subscriptions:
@@ -1020,21 +1018,25 @@ class _SceneGeometryGrant(_PlanningGrantBase):
             failures.append(error)
         with self._lock:
             resources = tuple(self._resources)
-            self._resources.clear()
             batches = tuple(self._batches)
-            self._batches.clear()
         for resource in resources:
             try:
                 resource.close()
             except Exception as error:
                 _discard_exception(error)
                 failures.append(RuntimeError("planning geometry resource cleanup failed"))
+            else:
+                with self._lock:
+                    self._resources.discard(resource)
         for batch in batches:
             try:
                 batch.close()
             except Exception as error:
                 _discard_exception(error)
                 failures.append(RuntimeError("planning geometry resource batch cleanup failed"))
+            else:
+                with self._lock:
+                    self._batches.discard(batch)
         if failures:
             raise ExceptionGroup("scene geometry grant revocation failed", failures)
 
@@ -1046,13 +1048,25 @@ class _SceneGeometryGrant(_PlanningGrantBase):
             failures.append(error)
         with self._lock:
             resources = tuple(self._resources)
-            self._resources.clear()
+            batches = tuple(self._batches)
         for resource in resources:
             try:
                 resource.close()
             except Exception as error:
                 _discard_exception(error)
                 failures.append(RuntimeError("planning geometry resource cleanup failed"))
+            else:
+                with self._lock:
+                    self._resources.discard(resource)
+        for batch in batches:
+            try:
+                batch.close()
+            except Exception as error:
+                _discard_exception(error)
+                failures.append(RuntimeError("planning geometry resource batch cleanup failed"))
+            else:
+                with self._lock:
+                    self._batches.discard(batch)
         if failures:
             raise ExceptionGroup("scene geometry generation cleanup failed", failures)
 
