@@ -367,6 +367,15 @@ def validate_projection_binding(
 
 @dataclass(frozen=True, slots=True)
 class ProjectionOptions:
+    """Physical base feasibility options with explicit independent units.
+
+    ``feasibility_tolerance_m`` bounds each segment's absolute perpendicular
+    position error from its unicycle chord, not relative travel error. For
+    initial-heading displacement ``(f, l)`` and half heading change ``h``, the
+    distance is ``abs(l*cos(h) - f*sin(h))``. This is unrelated to
+    collision or stale-capture tolerances.
+    """
+
     model: BaseKinematicModel = BaseKinematicModel.HOLONOMIC
     feasibility_tolerance_m: float = 1e-5
     wheelbase_m: float | None = None
@@ -541,20 +550,20 @@ class VirtualJointProjection:
             dy = y[index] - y[index - 1]
             heading = yaw[index - 1]
             delta_yaw = yaw[index] - yaw[index - 1]
+            if not all(math.isfinite(value) for value in (dx, dy, delta_yaw)):
+                raise ControlValidationError("planning segment displacement must be representable and finite")
             forward = math.cos(heading) * dx + math.sin(heading) * dy
             lateral = -math.sin(heading) * dx + math.cos(heading) * dy
             distance = math.hypot(dx, dy)
             label = "differential" if self._options.model is BaseKinematicModel.DIFFERENTIAL else "Ackermann"
-            if abs(delta_yaw) <= 1e-9:
-                if abs(lateral) > tolerance:
+            half_yaw = delta_yaw / 2.0
+            residual = lateral * math.cos(half_yaw) - forward * math.sin(half_yaw)
+            if not all(math.isfinite(value) for value in (forward, lateral, distance, residual)):
+                raise ControlValidationError("planning segment kinematics must be representable and finite")
+            if abs(residual) > tolerance:
+                if delta_yaw == 0.0:
                     raise ControlValidationError(f"{label} base path contains infeasible lateral motion")
-            else:
-                sine = math.sin(delta_yaw)
-                one_minus_cosine = 1.0 - math.cos(delta_yaw)
-                residual = forward * one_minus_cosine - lateral * sine
-                scale = max(1.0, abs(forward), abs(lateral))
-                if abs(residual) > tolerance * scale:
-                    raise ControlValidationError(f"{label} base path violates unicycle arc kinematics")
+                raise ControlValidationError(f"{label} base path violates unicycle arc kinematics")
             if self._options.model is BaseKinematicModel.ACKERMANN:
                 if distance <= tolerance and abs(delta_yaw) > 1e-9:
                     raise ControlValidationError("Ackermann base cannot rotate in place")
