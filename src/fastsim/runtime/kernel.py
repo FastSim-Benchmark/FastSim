@@ -2191,9 +2191,11 @@ class RuntimeKernel:
                         evicted.record_sequence,
                     )
             self._events.append(event)
-            subscriptions = tuple(live_subscriptions)
-        for subscription in subscriptions:
-            subscription._publish(event)
+            # Allocation, history and live delivery are one ordered boundary.
+            # The subscription only acquires its own condition here; it never
+            # calls a user callback or re-enters the kernel while holding it.
+            for subscription in live_subscriptions:
+                subscription._publish(event)
         return event
 
     def _record_command_event(
