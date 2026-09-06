@@ -10,6 +10,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 
+from ._validation import normalize_timeout
 from .errors import RecordingHistoryUnavailableError
 from .observations import SubscriptionOverflowPolicy
 
@@ -165,6 +166,7 @@ class MediaSubscription:
     def get(self, timeout: float | None = None) -> EncodedMediaFrame:
         if timeout is not None and (type(timeout) not in {int, float} or timeout < 0):
             raise ValueError("media subscription timeout must be non-negative or None")
+        timeout = normalize_timeout(timeout, "media subscription timeout")
         with self._condition:
             available = self._condition.wait_for(lambda: bool(self._items) or self._closed, timeout)
             if not available:

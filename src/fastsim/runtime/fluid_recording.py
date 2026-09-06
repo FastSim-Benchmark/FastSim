@@ -11,6 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import cast, final
 
+from ._validation import normalize_timeout
 from .errors import RuntimeInvariantError
 
 FLUID_AUDIT_SERVICE_KEY = "fluid.audit"
@@ -420,9 +421,9 @@ def _nonnegative_int(value: object, label: str) -> int:
 
 
 def _timeout(value: float | None) -> float | None:
-    if value is None:
-        return None
-    return _nonnegative_float(value, "fluid audit timeout")
+    if value is not None and type(value) not in {int, float}:
+        raise TypeError("fluid audit timeout values must be exact numbers")
+    return normalize_timeout(value, "fluid audit timeout")
 
 
 __all__ = (
