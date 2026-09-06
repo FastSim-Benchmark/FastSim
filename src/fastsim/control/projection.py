@@ -579,9 +579,16 @@ def _unwrap(values: tuple[float, ...]) -> tuple[float, ...]:
     result = [values[0]]
     for value in values[1:]:
         previous = result[-1]
-        delta = (value - previous + math.pi) % (2.0 * math.pi) - math.pi
-        if delta == -math.pi and value - previous > 0.0:
-            delta = math.pi
+        raw_delta = value - previous
+        if not math.isfinite(raw_delta):
+            raise ControlValidationError("planning heading difference must be representable and finite")
+        # Adding pi before reduction destroys significant bits of tiny legal
+        # turns. Preserve an already-shortest delta exactly; reduce only wraps.
+        delta = raw_delta
+        if abs(delta) > math.pi:
+            delta = math.remainder(delta, 2.0 * math.pi)
+            if abs(delta) == math.pi:
+                delta = math.copysign(math.pi, raw_delta)
         result.append(previous + delta)
     return tuple(result)
 
