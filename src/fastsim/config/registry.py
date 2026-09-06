@@ -734,11 +734,6 @@ class ComponentRegistry:
                     )
                 ]
             )
-        self._releases[manifest.identity][manifest.version] = manifest
-        self._installed_resource_scopes.pop((manifest.identity, manifest.version), None)
-        self._manifest_resource_sources[(manifest.identity, manifest.version)] = resource_source
-        if provider not in self._providers:
-            self._providers.append(provider)
         if stable:
             current = self._stable.get(manifest.identity)
             if current is not None and current != (manifest.version, manifest.digest):
@@ -751,6 +746,12 @@ class ComponentRegistry:
                         )
                     ]
                 )
+        self._releases[manifest.identity][manifest.version] = manifest
+        self._installed_resource_scopes.pop((manifest.identity, manifest.version), None)
+        self._manifest_resource_sources[(manifest.identity, manifest.version)] = resource_source
+        if provider not in self._providers:
+            self._providers.append(provider)
+        if stable:
             self._stable[manifest.identity] = (manifest.version, manifest.digest)
         return manifest
 
