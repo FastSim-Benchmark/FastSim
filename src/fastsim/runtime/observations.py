@@ -1007,6 +1007,9 @@ class ObservationHub:
                 raise RuntimeError("observation providers are already prepared")
         for registration in providers:
             provider = registration.provider
+            # Entering prepare transfers partial-resource cleanup to the hub,
+            # just as entering a runtime authority participant's prepare does.
+            self._owned_providers.append(registration)
             try:
                 method = getattr(provider, "prepare", None)
                 if method is not None:
@@ -1016,7 +1019,6 @@ class ObservationHub:
                 raise ObservationError(
                     f"observation provider {registration.descriptor.provider!r} prepare failed: {message}"
                 ) from error
-            self._owned_providers.append(registration)
         with self._lock:
             self._prepared = True
 
@@ -1512,7 +1514,7 @@ class ObservationHub:
                 method = getattr(registration.provider, "close", None)
                 if method is not None:
                     method()
-            except Exception as error:
+            except BaseException as error:
                 identity = registration.descriptor.provider or registration.descriptor.key.value
                 errors.append((identity, error))
         if errors:
