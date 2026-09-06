@@ -1001,10 +1001,15 @@ class ControlChunkExecutor(ChunkCompletionSink):
             # The bounded Runtime mailbox is temporarily saturated.  No
             # liveness state was mutated; the next bounded poll retries.
             self._liveness_ticket = None
-        except (InvalidRuntimeStateError, RuntimeFailedError):
+        except (InvalidRuntimeStateError, RuntimeFailedError) as error:
+            self._liveness_ticket = None
+            if isinstance(error, InvalidRuntimeStateError) and error.current_state == RuntimeState.NEW.value:
+                # Application starts control before Runtime.prepare. A poll
+                # in that legal startup gap must retry at the normal cadence;
+                # Runtime still rejects every pre-prepare authority command.
+                return
             # Runtime terminal transition won the race.  Participant close is
             # authoritative; stopping coordination here prevents orphan polls.
-            self._liveness_ticket = None
             self._stop.set()
             self._wake.set()
 
