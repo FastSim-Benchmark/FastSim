@@ -1,0 +1,138 @@
+{
+  "provenance": {
+    "generator": "platform/modules/configuration/20260907-deep-audit/fluid_baseline_probe.py",
+    "note": "Trusted local test values; never deserialize external pickle input.",
+    "source_commit": "837321bdc3fae6d2e3f0929ca9e9c7fb0a5612cf"
+  },
+  "records": {
+    "FluidAttachment": {
+      "module": "fastsim.runtime.fluid_emitter",
+      "pickle_protocol_4_b64": "gASVuAAAAAAAAACMHWZhc3RzaW0ucnVudGltZS5mbHVpZF9lbWl0dGVylIwPRmx1aWRBdHRhY2htZW50lJOUKYGUXZQojA5vYmplY3RzLmtldHRsZZRHP8R64UeuFHtHAAAAAAAAAABHAAAAAAAAAACHlChHAAAAAAAAAABHAAAAAAAAAABHAAAAAAAAAABHP/AAAAAAAAB0lEc/4zMzMzMzM0c/6ZmZmZmZmkcAAAAAAAAAAIeUiIwFc3BvdXSUZWIu",
+      "repr": "FluidAttachment(parent='objects.kettle', position_m=(0.16, 0.0, 0.0), orientation_xyzw=(0.0, 0.0, 0.0, 1.0), direction_local=(0.6, 0.8, 0.0), inherit_velocity=True, link_name='spout')",
+      "signatures": {
+        "3.12": "(parent: 'str | None' = None, position_m: 'tuple[float, float, float]' = (0.0, 0.0, 0.0), orientation_xyzw: 'tuple[float, float, float, float]' = (0.0, 0.0, 0.0, 1.0), direction_local: 'tuple[float, float, float]' = (0.0, 0.0, -1.0), inherit_velocity: 'bool' = True, link_name: 'str | None' = None) -> None",
+        "3.11": "(parent: 'str | None' = None, position_m: 'tuple[float, float, float]' = (0.0, 0.0, 0.0), orientation_xyzw: 'tuple[float, float, float, float]' = (0.0, 0.0, 0.0, 1.0), direction_local: 'tuple[float, float, float]' = (0.0, 0.0, -1.0), inherit_velocity: 'bool' = True, link_name: 'str | None' = None) -> None"
+      },
+      "value": {
+        "direction_local": [
+          0.6,
+          0.8,
+          0
+        ],
+        "inherit_velocity": true,
+        "link_name": "spout",
+        "orientation_xyzw": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "parent": "objects.kettle",
+        "position_m": [
+          0.16,
+          0,
+          0
+        ]
+      }
+    },
+    "FluidEmitterRequest": {
+      "module": "fastsim.runtime.fluid_emitter",
+      "pickle_protocol_4_b64": "gASVwwEAAAAAAACMHWZhc3RzaW0ucnVudGltZS5mbHVpZF9lbWl0dGVylIwTRmx1aWRFbWl0dGVyUmVxdWVzdJSTlCmBlF2UKIwMZmx1aWRzLndhdGVylEcAAAAAAAAAAEcAAAAAAAAAAEcAAAAAAAAAAIeURwAAAAAAAAAARwAAAAAAAAAAR7/wAAAAAAAAh5RoAIwPRmx1aWRBdHRhY2htZW50lJOUKYGUXZQojA5vYmplY3RzLmtldHRsZZRHP8R64UeuFHtHAAAAAAAAAABHAAAAAAAAAACHlChHAAAAAAAAAABHAAAAAAAAAABHAAAAAAAAAABHP/AAAAAAAAB0lEc/4zMzMzMzM0c/6ZmZmZmZmkcAAAAAAAAAAIeUiIwFc3BvdXSUZWKMDGtldHRsZV93YXRlcpRHP+mZmZmZmZpOR0AuAAAAAAAATk5ORz+Ik3S8an76aACMDEZsdWlkVHJpZ2dlcpSTlCmBlF2UKGgAjBBGbHVpZFRyaWdnZXJNb2RllJOUjAxncmF2aXR5X3BvdXKUhZRSlEc/1lcYSudEh0c/4MFSOC1zZWViiEsXjAxrZXR0bGVfc3BvdXSURwAAAAAAAAAAZWIu",
+      "repr": "FluidEmitterRequest(fluid_id='fluids.water', position_m=(0.0, 0.0, 0.0), direction=(0.0, 0.0, -1.0), attachment=FluidAttachment(parent='objects.kettle', position_m=(0.16, 0.0, 0.0), orientation_xyzw=(0.0, 0.0, 0.0, 1.0), direction_local=(0.6, 0.8, 0.0), inherit_velocity=True, link_name='spout'), reservoir_id='kettle_water', speed_m_s=0.8, rate_particles_s=None, flow_rate_ml_s=15.0, particle_count=None, volume_ml=None, duration_s=None, spread_radius_m=0.012, trigger=FluidTrigger(mode=<FluidTriggerMode.GRAVITY_POUR: 'gravity_pour'>, start_angle_rad=0.3490658503988659, stop_angle_rad=0.5235987755982988), enabled=True, seed=23, emitter_id='kettle_spout', spray_half_angle_rad=0.0)",
+      "signatures": {
+        "3.12": "(fluid_id: 'str', position_m: 'tuple[float, float, float]' = (0.0, 0.0, 0.0), direction: 'tuple[float, float, float]' = (0.0, 0.0, -1.0), attachment: 'FluidAttachment | None' = None, reservoir_id: 'str | None' = None, speed_m_s: 'float' = 0.8, rate_particles_s: 'float | None' = None, flow_rate_ml_s: 'float | None' = None, particle_count: 'int | None' = None, volume_ml: 'float | None' = None, duration_s: 'float | None' = None, spread_radius_m: 'float' = 0.012, trigger: 'FluidTrigger' = <factory>, enabled: 'bool' = True, seed: 'int' = 0, emitter_id: 'str | None' = None, spray_half_angle_rad: 'float' = 0.0) -> None",
+        "3.11": "(fluid_id: 'str', position_m: 'tuple[float, float, float]' = (0.0, 0.0, 0.0), direction: 'tuple[float, float, float]' = (0.0, 0.0, -1.0), attachment: 'FluidAttachment | None' = None, reservoir_id: 'str | None' = None, speed_m_s: 'float' = 0.8, rate_particles_s: 'float | None' = None, flow_rate_ml_s: 'float | None' = None, particle_count: 'int | None' = None, volume_ml: 'float | None' = None, duration_s: 'float | None' = None, spread_radius_m: 'float' = 0.012, trigger: 'FluidTrigger' = <factory>, enabled: 'bool' = True, seed: 'int' = 0, emitter_id: 'str | None' = None, spray_half_angle_rad: 'float' = 0.0) -> None"
+      },
+      "value": {
+        "attachment": {
+          "direction_local": [
+            0.6,
+            0.8,
+            0
+          ],
+          "inherit_velocity": true,
+          "link_name": "spout",
+          "orientation_xyzw": [
+            0,
+            0,
+            0,
+            1
+          ],
+          "parent": "objects.kettle",
+          "position_m": [
+            0.16,
+            0,
+            0
+          ]
+        },
+        "direction": [
+          0,
+          0,
+          -1
+        ],
+        "duration_s": null,
+        "emitter_id": "kettle_spout",
+        "enabled": true,
+        "flow_rate_ml_s": 15,
+        "fluid_id": "fluids.water",
+        "particle_count": null,
+        "position_m": [
+          0,
+          0,
+          0
+        ],
+        "rate_particles_s": null,
+        "reservoir_id": "kettle_water",
+        "seed": 23,
+        "speed_m_s": 0.8,
+        "spray_half_angle_rad": 0,
+        "spread_radius_m": 0.012,
+        "trigger": {
+          "mode": "gravity_pour",
+          "start_angle_rad": 0.3490658503988659,
+          "stop_angle_rad": 0.5235987755982988
+        },
+        "volume_ml": null
+      }
+    },
+    "FluidReservoirSpec": {
+      "module": "fastsim.runtime.fluid_emitter",
+      "pickle_protocol_4_b64": "gASVcAAAAAAAAACMHWZhc3RzaW0ucnVudGltZS5mbHVpZF9lbWl0dGVylIwSRmx1aWRSZXNlcnZvaXJTcGVjlJOUKYGUXZQojAxrZXR0bGVfd2F0ZXKUjAxmbHVpZHMud2F0ZXKUR0BZAAAAAAAAR0A5AAAAAAAAZWIu",
+      "repr": "FluidReservoirSpec(reservoir_id='kettle_water', fluid_id='fluids.water', capacity_ml=100.0, initial_volume_ml=25.0)",
+      "signatures": {
+        "3.12": "(reservoir_id: 'str', fluid_id: 'str', capacity_ml: 'float', initial_volume_ml: 'float') -> None",
+        "3.11": "(reservoir_id: 'str', fluid_id: 'str', capacity_ml: 'float', initial_volume_ml: 'float') -> None"
+      },
+      "value": {
+        "capacity_ml": 100,
+        "fluid_id": "fluids.water",
+        "initial_volume_ml": 25,
+        "reservoir_id": "kettle_water"
+      }
+    },
+    "FluidTrigger": {
+      "module": "fastsim.runtime.fluid_emitter",
+      "pickle_protocol_4_b64": "gASVdgAAAAAAAACMHWZhc3RzaW0ucnVudGltZS5mbHVpZF9lbWl0dGVylIwMRmx1aWRUcmlnZ2VylJOUKYGUXZQoaACMEEZsdWlkVHJpZ2dlck1vZGWUk5SMDGdyYXZpdHlfcG91cpSFlFKURz/WVxhK50SHRz/gwVI4LXNlZWIu",
+      "repr": "FluidTrigger(mode=<FluidTriggerMode.GRAVITY_POUR: 'gravity_pour'>, start_angle_rad=0.3490658503988659, stop_angle_rad=0.5235987755982988)",
+      "signatures": {
+        "3.12": "(mode: 'FluidTriggerMode' = <FluidTriggerMode.MANUAL: 'manual'>, start_angle_rad: 'float' = 0.6108652381980153, stop_angle_rad: 'float' = 0.7853981633974483) -> None",
+        "3.11": "(mode: 'FluidTriggerMode' = <FluidTriggerMode.MANUAL: 'manual'>, start_angle_rad: 'float' = 0.6108652381980153, stop_angle_rad: 'float' = 0.7853981633974483) -> None"
+      },
+      "value": {
+        "mode": "gravity_pour",
+        "start_angle_rad": 0.3490658503988659,
+        "stop_angle_rad": 0.5235987755982988
+      }
+    },
+    "FluidTriggerMode": {
+      "module": "fastsim.runtime.fluid_emitter",
+      "pickle_protocol_4_b64": "gASVSQAAAAAAAACMHWZhc3RzaW0ucnVudGltZS5mbHVpZF9lbWl0dGVylIwQRmx1aWRUcmlnZ2VyTW9kZZSTlIwMZ3Jhdml0eV9wb3VylIWUUpQu",
+      "repr": "<FluidTriggerMode.GRAVITY_POUR: 'gravity_pour'>",
+      "signatures": {
+        "3.12": "(*values)",
+        "3.11": "(value, names=None, *, module=None, qualname=None, type=None, start=1, boundary=None)"
+      },
+      "value": "gravity_pour"
+    }
+  }
+}

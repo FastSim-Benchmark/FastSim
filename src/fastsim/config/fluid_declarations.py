@@ -14,7 +14,7 @@ from typing import Any
 
 from fastsim.diagnostics import Diagnostic
 from fastsim.plan import ResolvedComponent, thaw
-from fastsim.runtime import (
+from fastsim.plan.fluid import (
     FluidAttachment,
     FluidEmitterRequest,
     FluidReservoirSpec,
