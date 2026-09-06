@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from fastsim.runtime.errors import RuntimeGenerationChangedError
+
 _FAILURE_CHAIN_LIMIT = 16
 _FAILURE_TEXT_LIMIT = 4096
 _FAILURE_TYPE_TEXT_LIMIT = 256
@@ -67,7 +69,7 @@ class ControlLeaseError(ControlError):
 
 
 class ControlGenerationError(ControlError):
-    """A session or chunk belongs to another Runtime generation."""
+    """A session/chunk is stale or a queued operation crossed a Runtime reset."""
 
 
 class WorldDependencyError(ControlError):
@@ -155,6 +157,8 @@ def _portable_control_error(error: BaseException, *, operation: str) -> ControlE
         assert isinstance(error, ControlServiceError)
         return ControlServiceError(error.failure)
     message, _ = _bounded_exception_text(error)
+    if type(error) is RuntimeGenerationChangedError:
+        return ControlGenerationError(message)
     for error_type in _SIMPLE_PUBLIC_ERROR_TYPES:
         if type(error) is error_type:
             return error_type(message)
