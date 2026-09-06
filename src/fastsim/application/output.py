@@ -56,6 +56,7 @@ class RunOutputManager:
     """Application-owned output root and aggregate byte-accounting owner."""
 
     __slots__ = (
+        "_cleanup_complete",
         "_closed",
         "_lock",
         "_policy",
@@ -79,6 +80,7 @@ class RunOutputManager:
         self._transactions: dict[str, _PrimaryTransaction] = {}
         self._reserved_bytes = 0
         self._closed = False
+        self._cleanup_complete = False
         self._lock = threading.RLock()
 
     @property
@@ -182,8 +184,11 @@ class RunOutputManager:
         if type(deadline) is not float or (not math.isinf(deadline) and not math.isfinite(deadline)):
             raise TypeError("output close deadline must be a finite monotonic float or math.inf")
         with self._lock:
-            if self._closed:
+            if self._cleanup_complete:
                 return
+            # Close admission immediately, but let subsequent close calls retry
+            # transactions whose namespace or worker cleanup has not settled.
+            self._closed = True
             transactions = tuple(self._transactions.values())
         failures: list[Exception] = []
         for transaction in transactions:
@@ -192,16 +197,14 @@ class RunOutputManager:
             except Exception as error:
                 failures.append(error)
         with self._lock:
-            if not self._closed:
-                self._closed = True
-                root_fd = self._root_fd
-                self._root_fd = -1
-            else:
-                root_fd = -1
+            root_fd = self._root_fd
+            self._root_fd = -1
         if root_fd >= 0:
             os.close(root_fd)
         if failures:
             raise ExceptionGroup("one or more output transactions could not be closed", failures)
+        with self._lock:
+            self._cleanup_complete = True
 
     def __reduce__(self):
         raise TypeError("RunOutputManager is a process-local capability and cannot be pickled")
