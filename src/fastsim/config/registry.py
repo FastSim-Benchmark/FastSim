@@ -799,8 +799,17 @@ class ComponentRegistry:
             raise ConfigCompileError(
                 [Diagnostic(code="AMBIGUOUS_COMPONENT_ALIAS", message=f"alias already maps to {existing}", path=alias)]
             )
+        if self._resolve_alias(target_reference.identity) == alias_reference.identity:
+            raise ConfigCompileError(
+                [
+                    Diagnostic(
+                        code="COMPONENT_ALIAS_CYCLE",
+                        message="component alias cycle detected",
+                        path=alias_reference.identity,
+                    )
+                ]
+            )
         self._aliases[alias_reference.identity] = target_reference.identity
-        self._resolve_alias(alias_reference.identity)
 
     def resolve(self, requested: str, backend: str) -> ManifestSelection:
         if not isinstance(requested, str) or len(requested) > 1_024:
