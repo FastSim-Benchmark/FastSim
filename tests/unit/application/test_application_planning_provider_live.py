@@ -1558,7 +1558,7 @@ def test_canonical_resource_batch_caches_result_above_one_mib(monkeypatch) -> No
     asyncio.run(scenario())
 
 
-def test_resource_batch_explicit_subset_is_not_cached_and_rejects_duplicate_ids() -> None:
+def test_resource_batch_explicit_subset_is_cached_and_rejects_duplicate_ids() -> None:
     async def scenario() -> None:
         plan = _planning_plan()
         raw = _LiveRawRoot(_multi_entity_publication(plan_digest=plan.digest))
@@ -1569,25 +1569,26 @@ def test_resource_batch_explicit_subset_is_not_cached_and_rejects_duplicate_ids(
             assert raw.open_calls == 1
             assert raw.batch_open_calls == 1
             first.close()
-            assert raw.opened == {}
+            assert len(raw.opened) == 1
 
             second = await provider.resolve_geometry_many(requested)
-            assert raw.open_calls == 2
-            assert raw.batch_open_calls == 2
+            assert raw.open_calls == 1
+            assert raw.batch_open_calls == 1
             second.close()
-            assert raw.opened == {}
+            assert len(raw.opened) == 1
 
             with pytest.raises(ValueError, match="unique"):
                 await provider.resolve_geometry_many(requested + requested)
-            assert raw.open_calls == 2
-            assert raw.batch_open_calls == 2
+            assert raw.open_calls == 1
+            assert raw.batch_open_calls == 1
             with pytest.raises(SceneGeometryError) as missing:
                 await provider.resolve_geometry_many(("geometry.missing",))
             assert missing.value.code == SceneGeometryErrorCode.GEOMETRY_NOT_FOUND.value
-            assert raw.open_calls == 2
-            assert raw.batch_open_calls == 2
+            assert raw.open_calls == 1
+            assert raw.batch_open_calls == 1
         finally:
             provider.close()
+        assert raw.opened == {}
 
     asyncio.run(scenario())
 

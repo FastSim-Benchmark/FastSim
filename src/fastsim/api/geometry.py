@@ -1601,8 +1601,9 @@ class ResolvedGeometryResourceBatch(Protocol):
     callers split larger worlds into bounded batches.  High-rate callers should
     compile and retain one immutable request tuple per static catalog revision;
     providers may reuse its validated spans and immutable results by identity.
-    Rebuilding an equivalent tuple is a new public-boundary request and may
-    require O(N) validation again.
+    Rebuilding an equivalent tuple may reuse immutable results after O(N)
+    type/content validation. Every hit still enforces the caller's byte budget
+    and current resource validity; dynamic poses are obtained separately.
     """
 
     @property

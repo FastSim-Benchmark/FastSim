@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+from dataclasses import replace
 from types import MethodType
 
 import pytest
@@ -217,6 +219,143 @@ def test_reset_revokes_every_batch_handle_and_native_lease(plan_factory) -> None
             with pytest.raises(_RawPlanningResourceError, match="stale"):
                 root.read_resource(resource, generation=snapshot.generation, timeout=2)
     finally:
+        runtime.close(timeout=2)
+
+
+def test_validate_resources_has_no_authority_work_and_preserves_duplicate_handles(plan_factory) -> None:
+    runtime, root, _, _ = _resource_runtime(plan_factory, run_id="raw-batch-validate")
+    snapshot, request = _mesh_request(root)
+    try:
+        resources = root.open_resources(
+            (request, request),
+            generation=snapshot.generation,
+            catalog_revision=snapshot.catalog_revision,
+            timeout=2,
+        ).resources
+        operations = _trace_authority_operations(root)
+        assert resources[0] is resources[1]
+        root.validate_resources(resources, generation=snapshot.generation)
+        root.validate_resources((), generation=snapshot.generation)
+        assert operations == []
+
+        copied = replace(resources[0])
+        assert copied == resources[0] and copied is not resources[0]
+        with pytest.raises(_RawPlanningResourceError) as captured:
+            root.validate_resources((copied,), generation=snapshot.generation)
+        assert captured.value.kind == "stale_generation"
+        assert operations == []
+    finally:
+        runtime.close(timeout=2)
+
+
+@pytest.mark.parametrize("reason", ["reset", "token_close", "token_revoke", "root_close"])
+def test_validate_resources_rejects_revoked_handles_without_authority_work(plan_factory, reason) -> None:
+    runtime, root, _, _ = _resource_runtime(plan_factory, run_id=f"raw-batch-validate-{reason}")
+    snapshot, request = _mesh_request(root)
+    try:
+        resources = root.open_resources(
+            (request,),
+            generation=snapshot.generation,
+            catalog_revision=snapshot.catalog_revision,
+            timeout=2,
+        ).resources
+        root.validate_resources(resources, generation=snapshot.generation)
+        if reason == "reset":
+            runtime.reset(timeout=2)
+        elif reason == "token_close":
+            root.close_resources(resources, generation=snapshot.generation, timeout=2)
+        elif reason == "token_revoke":
+            root._revoke_resource_tokens()
+        else:
+            root.close(timeout=2)
+        operations = _trace_authority_operations(root)
+        with pytest.raises(_RawPlanningResourceError) as captured:
+            root.validate_resources(resources, generation=snapshot.generation)
+        assert captured.value.kind == "stale_generation"
+        assert operations == []
+    finally:
+        runtime.close(timeout=2)
+
+
+@pytest.mark.parametrize("field", ["catalog_revision", "catalog_content_sha256", "geometry_revision"])
+def test_validate_resources_checks_each_catalog_stamp_without_authority_work(plan_factory, field) -> None:
+    runtime, root, _, _ = _resource_runtime(plan_factory, run_id=f"raw-batch-validate-{field}")
+    snapshot, request = _mesh_request(root)
+    try:
+        resources = root.open_resources(
+            (request,),
+            generation=snapshot.generation,
+            catalog_revision=snapshot.catalog_revision,
+            timeout=2,
+        ).resources
+        value = getattr(snapshot, field)
+        # A detached publication can advance before the mapper consumes it.
+        # Retain the token here to test the stamp check independently of revocation.
+        root._publish(
+            replace(snapshot, sequence=snapshot.sequence + 1, **{field: "0" * 64 if type(value) is str else value + 1})
+        )
+        operations = _trace_authority_operations(root)
+        with pytest.raises(_RawPlanningResourceError) as captured:
+            root.validate_resources(resources, generation=snapshot.generation)
+        assert captured.value.kind == "stale_generation"
+        assert operations == []
+    finally:
+        runtime.close(timeout=2)
+
+
+@pytest.mark.parametrize("resources,generation", [([], 1), (("token",), 1), ((), True), ((), 0)])
+def test_validate_resources_rejects_invalid_inputs_without_authority_work(plan_factory, resources, generation) -> None:
+    runtime, root, _, _ = _resource_runtime(plan_factory, run_id="raw-batch-validate-input")
+    operations = _trace_authority_operations(root)
+    try:
+        with pytest.raises(_RawPlanningResourceError) as captured:
+            root.validate_resources(resources, generation=generation)
+        assert captured.value.kind == "lookup"
+        assert operations == []
+    finally:
+        runtime.close(timeout=2)
+
+
+@pytest.mark.parametrize("reason", ["reset", "catalog", "token_close"])
+def test_provider_cached_read_rechecks_real_raw_validity_before_mapper_refresh(tmp_path, reason) -> None:
+    from tests.unit.integrations.unirobosim.planning_public_geometry_benchmark import _public_projection
+
+    from fastsim.api.geometry import GeometryResourceReadRequest, SceneGeometryError, SceneGeometryErrorCode
+    from fastsim.application._planning_provider import create_planning_read_provider
+
+    plan, projection = _public_projection(1, tmp_path)
+    runtime, root, _, _ = _runtime(plan, projection, run_id=f"provider-raw-cache-{reason}")
+    provider = None
+    try:
+        provider = create_planning_read_provider(plan, root)
+        snapshot, request = _mesh_request(root)
+        batch = asyncio.run(provider.resolve_geometry_many((request.geometry_id,)))
+        reads = (GeometryResourceReadRequest(request.geometry_id, 0, 4),)
+        first = batch.read_many(reads)
+        operations = _trace_authority_operations(root)
+        assert batch.read_many(tuple(replace(item) for item in reads)) == first
+        assert operations == []
+        if reason == "reset":
+            runtime.reset(timeout=2)
+        elif reason == "catalog":
+            root._publish(
+                replace(snapshot, sequence=snapshot.sequence + 1, geometry_revision=snapshot.geometry_revision + 1)
+            )
+        else:
+            root.close_resources(
+                tuple(root._RawPlanningRoot__resources.values()),
+                generation=snapshot.generation,
+                timeout=2,
+            )
+        operations.clear()
+        with pytest.raises(SceneGeometryError) as captured:
+            batch.read_many(tuple(replace(item) for item in reads))
+        assert captured.value.code == SceneGeometryErrorCode.RESOURCE_LEASE_REVOKED.value
+        assert "planning_geometry.read_many" not in operations
+        assert "planning_geometry.open_many" not in operations
+    finally:
+        if provider is not None:
+            provider.close()
         runtime.close(timeout=2)
 
 

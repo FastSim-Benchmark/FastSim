@@ -849,6 +849,44 @@ class _RawPlanningRoot:
             resources=tuple(resources),
         )
 
+    def validate_resources(
+        self,
+        resources: tuple[_RawPlanningResource, ...],
+        *,
+        generation: int,
+    ) -> None:
+        """Validate retained handles without authority work or payload reads.
+
+        Provider result caches must perform this check before returning bytes:
+        their detached catalog can lag a reset or native token revocation.
+        Identity checks prevent a copied or replaced token descriptor from
+        borrowing the validity of another retained handle.
+        """
+
+        if (
+            type(resources) is not tuple
+            or type(generation) is not int
+            or generation <= 0
+            or any(type(resource) is not _RawPlanningResource for resource in resources)
+        ):
+            raise _RawPlanningResourceError("lookup", "raw planning resource batch is invalid") from None
+        with self.__lock:
+            current = self.__current
+            if (
+                self.__closed
+                or current is None
+                or current.generation != generation
+                or any(
+                    self.__resources.get(resource.token) is not resource
+                    or resource.generation != generation
+                    or current.catalog_revision != resource.catalog_revision
+                    or current.catalog_content_sha256 != resource.catalog_content_sha256
+                    or current.geometry_revision != resource.geometry_revision
+                    for resource in resources
+                )
+            ):
+                raise _RawPlanningResourceError("stale_generation", "raw planning resource is stale") from None
+
     def read_resource(
         self,
         resource: _RawPlanningResource | str,

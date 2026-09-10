@@ -145,6 +145,7 @@ _COMPILED_GEOMETRY_QUERY_CAPACITY = 4_096
 _RESOURCE_BINDING_PROOF_CAPACITY = 100_000
 _GEOMETRY_BATCH_CACHE_CAPACITY = 128
 _GEOMETRY_BATCH_CACHE_HANDLE_CAPACITY = 20_000
+_GEOMETRY_BATCH_CACHE_RESULT_CAPACITY_BYTES = 192 * 1024 * 1024
 _GEOMETRY_BATCH_READ_REQUEST_LIMIT = 100_000
 _GEOMETRY_BATCH_RESULT_CACHE_LIMIT_BYTES = 1024 * 1024
 _CANONICAL_GEOMETRY_BATCH_RESULT_CACHE_LIMIT_BYTES = (
@@ -1498,10 +1499,36 @@ class _SharedGeometryResourceBatch:
 
     @property
     def descriptors(self) -> tuple[GeometryResourceLeaseDescriptor, ...]:
+        self._validate()
         with self._lock:
             if self._closed:
                 self._raise_revoked()
             return self._descriptors
+
+    def _validate(self) -> None:
+        with self._lock:
+            if self._closed or self._resources is None:
+                self._raise_revoked()
+            resources = tuple(self._resources.values())
+        try:
+            validate = getattr(self._raw, "validate_resources", None)
+            if callable(validate):
+                validate(resources, generation=self._generation)
+            else:
+                # Compatibility for older private test doubles. Production
+                # also checks retained token membership without authority I/O.
+                current = self._raw.snapshot(generation=self._generation)
+                if self._raw.closed or any(
+                    resource.catalog_revision != current.catalog_revision
+                    or resource.catalog_content_sha256 != current.catalog_content_sha256
+                    or resource.geometry_revision != current.geometry_revision
+                    for resource in resources
+                ):
+                    raise _RawPlanningUnavailableError("geometry resource catalog is stale")
+        except (_RawPlanningResourceError, _RawPlanningUnavailableError) as error:
+            _scrub(error)
+            self.revoke()
+            self._raise_revoked()
 
     def read(self, geometry_id: str, offset: int = 0, length: int | None = None) -> bytes:
         if type(geometry_id) is not str or not geometry_id:
@@ -1515,6 +1542,7 @@ class _SharedGeometryResourceBatch:
                 generation=self._generation or None,
             ) from None
         span = descriptor.read_span(offset, length)
+        self._validate()
         with self._lock:
             resources = self._resources
             if self._closed or resources is None:
@@ -1538,6 +1566,7 @@ class _SharedGeometryResourceBatch:
                 run_id=descriptor.run_id,
                 generation=self._generation,
             ) from None
+        self._validate()
         with self._lock:
             if self._closed:
                 self._raise_revoked()
@@ -1556,12 +1585,19 @@ class _SharedGeometryResourceBatch:
         if not 1 <= max_total_bytes <= GEOMETRY_RESOURCE_BATCH_READ_LIMIT_BYTES:
             raise ValueError("max_total_bytes must be within the 64 MiB batch limit")
 
+        self._validate()
         with self._lock:
             resources = self._resources
             if self._closed or resources is None:
                 self._raise_revoked()
             compiled = self._last_read
-            if compiled is not None and compiled.requests is requests:
+            # Preserve the O(1) identity fast path. Equivalent fresh tuples
+            # require O(N) exact-type validation before invoking equality.
+            if (compiled is None or compiled.requests is not requests) and any(
+                type(request) is not GeometryResourceReadRequest for request in requests
+            ):
+                raise TypeError("geometry resource reads must contain exact request values")
+            if compiled is not None and (compiled.requests is requests or compiled.requests == requests):
                 if compiled.logical_bytes > max_total_bytes:
                     raise ValueError("geometry resource batch read exceeds max_total_bytes")
                 cached_results = self._last_results
@@ -1596,10 +1632,8 @@ class _SharedGeometryResourceBatch:
                     tuple(raw_spans),
                     logical_bytes,
                 )
-                # One identity-keyed plan is deliberately enough: it makes
-                # the common repeated planner read O(1), retains the exact raw
-                # spans tuple, and bounds metadata/payload retention to one
-                # public request (at most the public 64 MiB limit).
+                # Retain only the last plan/result: identity or equivalent
+                # request values reuse its raw spans without growing a map.
                 self._last_read = compiled
                 self._last_results = None
         try:
@@ -1634,6 +1668,7 @@ class _SharedGeometryResourceBatch:
             GeometryResourceReadResult(request, payload)
             for (request, _), payload in zip(compiled.prepared, payloads, strict=True)
         )
+        self._validate()
         with self._lock:
             if self._closed:
                 self._raise_revoked()
@@ -1714,7 +1749,11 @@ class _ProviderGeometryResourceBatch:
         with self._lock:
             if self._closed:
                 self._raise_revoked()
-        return self._shared.read(geometry_id, offset, length)
+        result = self._shared.read(geometry_id, offset, length)
+        with self._lock:
+            if self._closed:
+                self._raise_revoked()
+        return result
 
     @_contain_public_planning_errors
     def read_many(
@@ -1726,7 +1765,11 @@ class _ProviderGeometryResourceBatch:
         with self._lock:
             if self._closed:
                 self._raise_revoked()
-        return self._shared.read_many(requests, max_total_bytes=max_total_bytes)
+        result = self._shared.read_many(requests, max_total_bytes=max_total_bytes)
+        with self._lock:
+            if self._closed:
+                self._raise_revoked()
+        return result
 
     def close(self) -> None:
         with self._lock:
@@ -2168,7 +2211,7 @@ class ApplicationPlanningReadProvider:
                 if retained_stamp is not None and shared.static_stamp == retained_stamp
             }
             self._geometry_batch_cache_handle_count = sum(
-                len(shared.descriptors) for shared in self._geometry_batch_cache.values()
+                len(shared._descriptors) for shared in self._geometry_batch_cache.values()
             )
             self._geometry_batch_selections = {
                 key: selection
@@ -2195,11 +2238,20 @@ class ApplicationPlanningReadProvider:
             )
             shared = self._geometry_batch_cache.get(batch_key)
             if shared is not None and not shared.closed:
-                return _ProviderGeometryResourceBatch(
-                    shared,
-                    owns_shared=False,
-                    discard=self._discard_batch_content,
-                )
+                try:
+                    shared._validate()
+                except SceneGeometryError:
+                    pass  # A revoked token is reopened against this catalog.
+                else:
+                    return _ProviderGeometryResourceBatch(
+                        shared,
+                        owns_shared=False,
+                        discard=self._discard_batch_content,
+                    )
+            if shared is not None:
+                self._geometry_batch_cache.pop(batch_key)
+                self._geometry_batch_cache_handle_count -= len(shared._descriptors)
+                self._geometry_batch_contents.discard(shared)
 
             canonical_all = selection.cache_key == ("all",)
             shared = self._open_geometry_batch(
@@ -2228,22 +2280,23 @@ class ApplicationPlanningReadProvider:
                     generation=_composite_generation(current),
                 ) from None
 
-            explicit_subset = bool(selection.cache_key and selection.cache_key[0] == "explicit")
             cacheable = bool(
-                not explicit_subset
-                and (
-                    canonical_all
-                    or (
-                        len(self._geometry_batch_cache) < _GEOMETRY_BATCH_CACHE_CAPACITY
-                        and self._geometry_batch_cache_handle_count + len(selection.geometry_ids)
-                        <= _GEOMETRY_BATCH_CACHE_HANDLE_CAPACITY
-                    )
-                )
+                len(self._geometry_batch_cache) < _GEOMETRY_BATCH_CACHE_CAPACITY
+                and self._geometry_batch_cache_handle_count + len(selection.geometry_ids)
+                <= _GEOMETRY_BATCH_CACHE_HANDLE_CAPACITY
+                # Reserve worst-case payload retention at admission, including
+                # catalogs briefly overlapping a concurrent revision change.
+                and sum(item._result_cache_limit_bytes for item in self._geometry_batch_cache.values())
+                + shared._result_cache_limit_bytes <= _GEOMETRY_BATCH_CACHE_RESULT_CAPACITY_BYTES
             )
             self._geometry_batch_contents.add(shared)
             if cacheable:
                 self._geometry_batch_cache[batch_key] = shared
                 self._geometry_batch_cache_handle_count += len(selection.geometry_ids)
+            else:
+                # Caller-owned fallback leases do not reserve provider payload
+                # cache space; their reads remain correct without retention.
+                shared._result_cache_limit_bytes = 0
             return _ProviderGeometryResourceBatch(
                 shared,
                 owns_shared=not cacheable,
