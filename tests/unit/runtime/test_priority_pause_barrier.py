@@ -321,3 +321,45 @@ def test_public_pause_rejects_an_already_paused_runtime_without_side_effects() -
     assert runtime.event_history == before_events
     assert backend.step_count == 0
     runtime.close(1.0)
+
+
+def test_pause_during_mailbox_drain_preserves_later_mutations_25_times() -> None:
+    """A post-pause mutation already dequeued while RUNNING must run PAUSED."""
+    for iteration in range(25):
+        entered = threading.Event()
+        release = threading.Event()
+
+        class GatedKernel(RuntimeKernel):
+            gated = False
+
+            def _next_mailbox_envelope(self, entered=entered, release=release):
+                if self.state is RuntimeState.RUNNING and not self.gated:
+                    self.gated = True
+                    entered.set()
+                    if not release.wait(2.0):
+                        raise TimeoutError("test did not release mailbox drain")
+                return super()._next_mailbox_envelope()
+
+        backend = _Backend()
+        runtime = GatedKernel(
+            {"runtime": {"seed": 3, "physics_hz": 100.0}}, backend,
+            run_id=f"pause-mailbox-race-{iteration}",
+            options=RuntimeOptions(mailbox_batch_limit=1, step_pacing_seconds=None),
+        )
+        trace = []
+        try:
+            runtime.prepare(1.0)
+            runtime.start(1.0)
+            assert entered.wait(1.0)
+            pause = runtime.request_pause()
+            later = runtime.submit_authority(_Marker("after-pause", trace))
+            release.set()
+            paused = pause.result(1.0)
+            later.result(0.2)
+            assert paused.state is RuntimeState.PAUSED
+            assert runtime.state is RuntimeState.PAUSED
+            assert trace == [("after-pause", paused.tick)]
+            assert backend.step_count == paused.tick
+        finally:
+            release.set()
+            runtime.close(1.0)

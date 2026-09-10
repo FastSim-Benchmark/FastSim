@@ -1324,6 +1324,13 @@ class RuntimeKernel:
                 pause.ticket._fail(RuntimeFailedError("runtime failed before the pause barrier"))
                 return
         self._execute_envelope(pause, terminal=False)
+        if self.state is RuntimeState.PAUSED:
+            # A pause can arrive while the mailbox batch is being drained.
+            # Mutations accepted after its fence may already be in the pending
+            # queue; return them ahead of newer mailbox work so they execute at
+            # the paused boundary without needing another physics tick.
+            while self._pending_mutations:
+                self._deferred_mailbox.appendleft(self._pending_mutations.pop())
 
     def _settle_pending_terminal_after_failure(self) -> None:
         """Resolve an accepted terminal that a winning runtime failure bypassed."""

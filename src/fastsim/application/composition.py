@@ -1469,6 +1469,29 @@ class CompositionRoot:
         return tuple(failures)
 
     async def _settle_control_completion_boundary(self, deadline: float) -> object:
+        # Pause and both Control tickets wait on other threads. Keep the owner
+        # loop available for plugin work and snapshot delivery throughout the
+        # boundary, while retaining one absolute deadline for every wait.
+        worker = asyncio.create_task(
+            asyncio.to_thread(self._settle_control_completion_boundary_blocking, deadline),
+        )
+        cancelled: asyncio.CancelledError | None = None
+        while True:
+            try:
+                receipt = await asyncio.shield(worker)
+                break
+            except asyncio.CancelledError as error:
+                if worker.cancelled():
+                    raise
+                # Cancelling a thread wait cannot cancel the authority work.
+                # Keep ownership until it settles (or its original deadline
+                # expires), so plugin cleanup cannot overtake HOLD/audit.
+                cancelled = error
+        if cancelled is not None:
+            raise cancelled
+        return receipt
+
+    def _settle_control_completion_boundary_blocking(self, deadline: float) -> object:
         remaining = _semantic_remaining(deadline, self._terminal_policy.cleanup_reserve_s)
         runtime = self._bundle.runtime
         if runtime.state is RuntimeState.RUNNING:
