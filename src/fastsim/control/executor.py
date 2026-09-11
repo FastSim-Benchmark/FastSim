@@ -1034,6 +1034,30 @@ class ControlChunkExecutor(ChunkCompletionSink):
             return
         if self._stop.is_set():
             return
+        # The coordination poll also drains tickets and abandoned sessions. Its
+        # wall-clock cadence must not create authority commands (and three
+        # lifecycle records per command) when there is no expiry work to do.
+        # Read under the same lock as heartbeat renewal and lease acquisition;
+        # authority rechecks deadlines when the submitted command executes.
+        with self._state_lock:
+            now = self._monotonic_ns()
+            heartbeat_due = any(
+                not session.closed
+                and session.policy.heartbeat_timeout_wall_s is not None
+                and now >= session.heartbeat_monotonic_ns + int(session.policy.heartbeat_timeout_wall_s * 1_000_000_000)
+                for session in self._sessions.values()
+            )
+            control_due = any(
+                state.termination is not None
+                or (
+                    state.lease is not None
+                    and state.lease.expires_monotonic_ns is not None
+                    and now >= state.lease.expires_monotonic_ns
+                )
+                for state in self._active.values()
+            )
+            if not heartbeat_due and not control_due:
+                return
         try:
             self._liveness_ticket = self._submit_authority(_ExpireLivenessCommand(self))
         except MailboxFullError:

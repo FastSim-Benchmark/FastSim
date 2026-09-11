@@ -5,13 +5,14 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from itertools import pairwise
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 from tests.unit.control.test_executor_faults import (
     DependencyProvider,
     DeterministicBackend,
+    LivenessClock,
     RecordingActuation,
     _chunk,
     _policy,
@@ -21,12 +22,11 @@ from tests.unit.control.test_executor_faults import (
 from fastsim.control import ControlService
 from fastsim.control.authority import ControlAuthorityDriver
 from fastsim.control.controllers import default_passthrough_registry
-from fastsim.control.errors import ControlRuntimeClosedError, ControlServiceError
+from fastsim.control.errors import ControlGenerationError, ControlRuntimeClosedError, ControlServiceError
 from fastsim.control.executor import ControlChunkExecutor
 from fastsim.runtime import (
     InvalidRuntimeStateError,
     MailboxFullError,
-    RuntimeFailedError,
     RuntimeKernel,
     RuntimeOptions,
 )
@@ -34,6 +34,7 @@ from fastsim.runtime import (
 
 def _vertical(
     *, backend=None, observer=None, runtime_options=None, plan=None, run_id="prepare-tests", capabilities=None,
+    monotonic_ns=time.monotonic_ns, start_observer=None,
 ):
     holder = {}
 
@@ -54,6 +55,7 @@ def _vertical(
         dependency_provider=DependencyProvider(),
         authority_submitter=submit,
         capability_provider=capabilities,
+        monotonic_ns=monotonic_ns,
     )
     actuation = RecordingActuation()
     runtime = RuntimeKernel(
@@ -64,7 +66,14 @@ def _vertical(
         authority_participants=(ControlAuthorityDriver(executor, actuation).participant_spec(),),
     )
     holder["runtime"] = runtime
-    return runtime, ControlService(executor), executor, actuation
+    class ObservedControlService(ControlService):
+        def start(self, timeout=None):
+            result = super().start(timeout)
+            if start_observer is not None:
+                start_observer()
+            return result
+
+    return runtime, ObservedControlService(executor), executor, actuation
 
 
 def _open_and_execute(runtime, service, actuation):
@@ -99,7 +108,7 @@ def test_new_rejection_keeps_coordination_until_prepare_and_real_execution(poll_
 
     def observe(operation, result):
         if (
-            operation == "control.expire_liveness"
+            operation == "control.open_session"
             and isinstance(result, InvalidRuntimeStateError)
             and result.current_state == "new"
         ):
@@ -107,13 +116,17 @@ def test_new_rejection_keeps_coordination_until_prepare_and_real_execution(poll_
             if len(failures) >= poll_count:
                 reached.set()
 
-    runtime, service, _executor, actuation = _vertical(observer=observe)
+    runtime, service, executor, actuation = _vertical(observer=observe)
     try:
         service.start(1.0)
-        # An observed real NEW rejection, not a probabilistic startup sleep,
-        # establishes that the liveness poll ran before Runtime.prepare.
-        assert reached.wait(1.0), "coordination stopped after its first NEW rejection"
-        assert all(later - earlier >= 0.008 for earlier, later in pairwise(failures))
+        # Idle liveness polls are now silent. Explicit session requests still
+        # exercise Runtime's real NEW rejection and leave coordination usable.
+        for _ in range(poll_count):
+            admission = executor.request_open_session(_policy("early", _resource("robots.franka"))).result(1.0)
+            with pytest.raises(ControlServiceError):
+                admission.result(1.0)
+        assert reached.is_set(), "coordination stopped after its first NEW rejection"
+        assert not any(event.details.get("operation") == "control.expire_liveness" for event in runtime.event_history)
         runtime.prepare(timeout=1.0)
         _open_and_execute(runtime, service, actuation)
     finally:
@@ -123,7 +136,7 @@ def test_new_rejection_keeps_coordination_until_prepare_and_real_execution(poll_
 
 @pytest.mark.parametrize("fail_prepare", [False, True])
 def test_slow_preparing_and_prepare_failure_preserve_runtime_admission_rules(fail_prepare):
-    entered, release, accepted, failed = (threading.Event() for _ in range(4))
+    entered, release, accepted = (threading.Event() for _ in range(3))
 
     class Backend(DeterministicBackend):
         def prepare(self, plan, *, seed):
@@ -134,11 +147,8 @@ def test_slow_preparing_and_prepare_failure_preserve_runtime_admission_rules(fai
             return super().prepare(plan, seed=seed)
 
     def observe(operation, result):
-        if operation == "control.expire_liveness":
-            if isinstance(result, RuntimeFailedError):
-                failed.set()
-            elif not isinstance(result, BaseException):
-                accepted.set()
+        if operation == "control.open_session" and not isinstance(result, BaseException):
+            accepted.set()
 
     runtime, service, executor, actuation = _vertical(backend=Backend(), observer=observe)
     try:
@@ -146,17 +156,27 @@ def test_slow_preparing_and_prepare_failure_preserve_runtime_admission_rules(fai
             prepare = workers.submit(runtime.prepare, timeout=2.0)
             assert entered.wait(1.0)
             service.start(1.0)
+            admission = executor.request_open_session(_policy("preparing", _resource("robots.franka"))).result(1.0)
             try:
-                assert accepted.wait(1.0), "PREPARING must still use Runtime's normal queue admission"
+                assert accepted.is_set(), "PREPARING must still use Runtime's normal queue admission"
+                assert not admission.done
             finally:
                 release.set()
             if fail_prepare:
                 with pytest.raises(RuntimeError, match="real backend prepare failure"):
                     prepare.result(2.0)
-                assert failed.wait(1.0)
+                with pytest.raises(ControlServiceError):
+                    admission.result(1.0)
+                # A failed prepare never attached the control participant;
+                # composition must close the service it started independently.
+                service.close(1.0)
                 _assert_coordination_stopped(executor)
             else:
                 prepare.result(2.0)
+                # This mutation entered in generation 0. Preparing advances to
+                # generation 1; the normal generation fence must still reject it.
+                with pytest.raises(ControlGenerationError, match="generation 0"):
+                    admission.result(1.0)
                 _open_and_execute(runtime, service, actuation)
     finally:
         release.set()
@@ -181,13 +201,16 @@ def test_explicit_control_close_before_prepare_still_terminates():
     rejected = threading.Event()
 
     def observe(operation, result):
-        if operation == "control.expire_liveness" and isinstance(result, InvalidRuntimeStateError):
+        if operation == "control.open_session" and isinstance(result, InvalidRuntimeStateError):
             rejected.set()
 
     runtime, service, executor, _actuation = _vertical(observer=observe)
     try:
         service.start(1.0)
-        assert rejected.wait(1.0)
+        admission = executor.request_open_session(_policy("early-close", _resource("robots.franka"))).result(1.0)
+        with pytest.raises(ControlServiceError):
+            admission.result(1.0)
+        assert rejected.is_set()
         service.close(1.0)
         with pytest.raises(ControlRuntimeClosedError):
             executor.request_start().result(1.0)
@@ -222,15 +245,19 @@ def test_full_runtime_mailbox_retains_retry_and_real_close_failure(close_while_f
                 retries.append(result)
                 retried.set()
 
+    clock = LivenessClock()
     runtime, service, executor, _actuation = _vertical(
-        observer=observe, runtime_options=RuntimeOptions(mailbox_capacity=1),
+        observer=observe, runtime_options=RuntimeOptions(mailbox_capacity=1), monotonic_ns=clock,
     )
     try:
         runtime.prepare(timeout=1.0)
+        service.start(1.0)
+        policy = replace(_policy("expiring", _resource("robots.franka")), heartbeat_timeout_wall_s=1.0)
+        session = service.bind_session_factory(policy).open_session()
         blocked = runtime.submit_authority(BlockingCommand())
         assert entered.wait(1.0)
         filler = runtime.submit_authority(Filler())
-        service.start(1.0)
+        clock.now_ns += 1_000_000_000  # A real acquired session deadline is due.
         assert full.wait(1.0)
         if close_while_full:
             with pytest.raises(ControlServiceError, match="MailboxFullError"):
@@ -241,6 +268,12 @@ def test_full_runtime_mailbox_retains_retry_and_real_close_failure(close_while_f
         if not close_while_full:
             assert retried.wait(1.0)
             retries[0].result(1.0)
+            assert any(
+                event.kind.value == "session_closed" and event.session_id == session.session_id
+                and event.details.get("reason") == "heartbeat_expired"
+                for event in executor.events
+            )
+            session.close(1.0)
             assert not executor.closed
             service.start(1.0)
     finally:
@@ -256,11 +289,11 @@ def test_actual_application_prepare_then_public_control_state_survives_new_barri
     from fastsim.control import ActuatorResource
     from fastsim.runtime import RuntimeService
 
-    rejected = threading.Event()
+    started = threading.Event()
 
     class DelayedRuntime(RuntimeService):
         def prepare(self, timeout=None):
-            assert rejected.wait(1.0), "Application did not start control before calling Runtime.prepare"
+            assert started.is_set(), "Application did not start control before calling Runtime.prepare"
             return super().prepare(timeout)
 
     class Capabilities(_EasyVerticalCapabilities):
@@ -273,16 +306,8 @@ def test_actual_application_prepare_then_public_control_state_survives_new_barri
         def __init__(self, plan, run_id):
             self.diagnostics = {}
 
-            def observe(operation, result):
-                if (
-                    operation == "control.expire_liveness"
-                    and isinstance(result, InvalidRuntimeStateError)
-                    and result.current_state == "new"
-                ):
-                    rejected.set()
-
             kernel, self.control, _executor, _actuation = _vertical(
-                plan=plan, run_id=run_id, observer=observe, capabilities=Capabilities(),
+                plan=plan, run_id=run_id, capabilities=Capabilities(), start_observer=started.set,
             )
             self.runtime = DelayedRuntime(kernel)
 

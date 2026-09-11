@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -51,13 +52,14 @@ from fastsim.control.errors import (
     UnsupportedControlError,
 )
 from fastsim.control.executor import ControlChunkExecutor, ControlChunkExecutorOptions
-from fastsim.control.service import ControlService
+from fastsim.control.service import ControlService, ControlSession
 from fastsim.control.spaces import CommandSpaceDefinition, CommandSpaceRegistry, FrameRequirement, UnitRule
 from fastsim.control.tickets import ChunkTicket
 from fastsim.runtime import (
     AuthorityParticipantExecutionError,
     BackendTick,
     EntityId,
+    RecordingSequencer,
     RuntimeKernel,
     RuntimeOptions,
     RuntimeState,
@@ -209,6 +211,9 @@ class ControlHarness:
         controller_registry: ControllerRegistry | None = None,
         backend: DeterministicBackend | None = None,
         actuation: AuthorityActuationPort | None = None,
+        monotonic_ns: Callable[[], int] = time.monotonic_ns,
+        record_sequence_allocator: Callable[[], int] | None = None,
+        start_paused: bool = False,
     ) -> None:
         self.backend = backend or DeterministicBackend(1.0 / physics_hz)
         self.dependency = DependencyProvider()
@@ -221,6 +226,7 @@ class ControlHarness:
             capability_provider=capability_provider,
             authority_submitter=lambda command, **kwargs: runtime_holder["runtime"].submit_authority(command, **kwargs),
             options=options,
+            monotonic_ns=monotonic_ns,
         )
         self.driver = ControlAuthorityDriver(self.executor, self.actuation)
         self.runtime = RuntimeKernel(
@@ -229,6 +235,9 @@ class ControlHarness:
             run_id="run-fault-tests",
             options=RuntimeOptions(step_pacing_seconds=0.001, mailbox_batch_limit=1),
             authority_participants=(self.driver.participant_spec(),),
+            record_sequence_allocator=record_sequence_allocator,
+            observation_record_sequence_allocator=None,
+            start_paused=start_paused,
         )
         runtime_holder["runtime"] = self.runtime
         self.executor.request_start().result(1.0)
@@ -1849,4 +1858,167 @@ def test_reset_reclaims_active_lease_and_session_continues_in_new_generation() -
         assert terminal_leases["after-reset"].status is LeaseStatus.RELEASED
         assert terminal_leases["before-reset"].event_sequence < terminal_leases["after-reset"].event_sequence
     finally:
+        harness.close()
+
+
+class LivenessClock:
+    def __init__(self) -> None:
+        self.now_ns = 1_000_000_000
+
+    def __call__(self) -> int:
+        return self.now_ns
+
+
+def _liveness_events(harness: ControlHarness):
+    return [
+        event for event in harness.runtime.event_history
+        if event.details.get("operation") == "control.expire_liveness"
+    ]
+
+
+def _poll_liveness(harness: ControlHarness, count: int = 1) -> None:
+    for _ in range(count):
+        harness.executor._enqueue("tests.poll_liveness", harness.executor._submit_liveness_scan).result(1.0)
+        ticket = harness.executor._liveness_ticket
+        if ticket is not None:
+            ticket.result(1.0)
+
+
+def _assert_expired_session_cleanup(harness: ControlHarness, handle) -> None:
+    # Expiry is proved by the public audit event; a close request alone could
+    # initiate fresh cleanup and hide a missing deadline action.
+    assert any(
+        event.kind.value == "session_closed"
+        and event.session_id == handle.session_id
+        and event.details.get("reason") == "heartbeat_expired"
+        for event in harness.executor.events
+    )
+    cleanup = harness.executor.request_close_session(handle).result(1.0)
+    assert cleanup.result(1.0) is None
+    assert cleanup.done
+
+
+@pytest.mark.parametrize("session_kind", ["none", "unlimited", "future_heartbeat", "lease_without_chunk"])
+def test_liveness_poll_without_due_work_has_no_runtime_records(session_kind: str) -> None:
+    clock = LivenessClock()
+    sequencer = RecordingSequencer()
+    harness = ControlHarness(monotonic_ns=clock, record_sequence_allocator=sequencer.allocate)
+    try:
+        if session_kind != "none":
+            policy = _policy("idle-poll", _resource("robots.idle"))
+            if session_kind == "future_heartbeat":
+                policy = replace(policy, heartbeat_timeout_wall_s=10.0)
+            elif session_kind == "lease_without_chunk":
+                policy = replace(policy, lease_timeout_wall_s=0.1)
+            harness.executor.request_open_session(policy).result(1.0).result(1.0)
+        for _ in range(100):
+            clock.now_ns += 10_000_000
+            _poll_liveness(harness)
+        assert _liveness_events(harness) == []
+        assert harness.runtime.snapshot.tick == 0
+        sequences = [event.record_sequence for event in harness.runtime.event_history]
+        assert sequences == list(range(1, sequencer.last_sequence + 1))
+    finally:
+        harness.close()
+
+
+@pytest.mark.parametrize("paused", [False, True])
+def test_liveness_heartbeat_renewal_and_expiry_without_physics(paused: bool) -> None:
+    clock = LivenessClock()
+    harness = ControlHarness(monotonic_ns=clock, start_paused=paused)
+    try:
+        if paused:
+            harness.runtime.start(1.0)
+        policy = replace(_policy("heartbeat", _resource("robots.heartbeat")), heartbeat_timeout_wall_s=1.0)
+        handle = harness.executor.request_open_session(policy).result(1.0).result(1.0)
+        clock.now_ns += 500_000_000
+        harness.executor.request_heartbeat(handle).result(1.0).result(1.0)
+        clock.now_ns += 500_000_000  # Original deadline; renewal moved it forward.
+        _poll_liveness(harness, 20)
+        assert ControlSession(harness.executor, handle).observe(1.0).generation == 1
+        assert _liveness_events(harness) == []
+        clock.now_ns += 500_000_000  # Renewed deadline is inclusive.
+        _poll_liveness(harness)
+        _assert_expired_session_cleanup(harness, handle)
+        assert [event.kind.value for event in _liveness_events(harness)] == [
+            "command_accepted", "command_started", "command_terminated",
+        ]
+        _poll_liveness(harness, 100)
+        assert len(_liveness_events(harness)) == 3
+        assert harness.runtime.snapshot.tick == 0
+        assert harness.runtime.state is (RuntimeState.PAUSED if paused else RuntimeState.READY)
+        assert harness.runtime.failure is None
+    finally:
+        harness.close()
+
+
+def test_liveness_lease_expires_at_wall_deadline_while_paused_and_drains_once() -> None:
+    clock = LivenessClock()
+    harness = ControlHarness(monotonic_ns=clock, start_paused=True)
+    try:
+        harness.runtime.start(1.0)
+        resource = _resource("robots.leased")
+        policy = replace(_policy("leased", resource), lease_timeout_wall_s=1.0)
+        session = ControlService(harness.executor).bind_session_factory(policy).open_session()
+        submission = session.submit(_chunk(
+            session=session, context=session.observe(1.0), resource=resource, chunk_id="leased-long",
+            frames=(ControlFrame(0.0, ("joint1",), (0.0,), ("rad",)),
+                    ControlFrame(100.0, ("joint1",), (1.0,), ("rad",))),
+        ))
+        submission.wait_admitted(1.0)
+        harness.runtime.single_step(1.0)
+        assert harness.runtime.state is RuntimeState.PAUSED
+        assert harness.executor.lease_count == 1
+        tick = harness.runtime.snapshot.tick
+        clock.now_ns += 999_999_999
+        _poll_liveness(harness, 20)
+        assert _liveness_events(harness) == []
+        clock.now_ns += 1
+        _poll_liveness(harness)
+        result = submission.wait_result(1.0)
+        assert result.status is ChunkStatus.EXPIRED
+        assert result.reason_code == "control.lease_expired"
+        assert harness.executor.lease_count == 0
+        assert len(harness.actuation.terminals) == 1
+        _poll_liveness(harness, 100)
+        assert len(_liveness_events(harness)) == 3
+        assert harness.runtime.snapshot.tick == tick
+        assert harness.runtime.failure is None
+    finally:
+        harness.close()
+
+
+def test_liveness_pending_scan_is_deduplicated_and_rechecks_heartbeat_on_authority() -> None:
+    clock = LivenessClock()
+    harness = ControlHarness(monotonic_ns=clock)
+    entered = threading.Event()
+    release = threading.Event()
+    try:
+        policy = replace(_policy("renew-race", _resource("robots.renew")), heartbeat_timeout_wall_s=1.0)
+        handle = harness.executor.request_open_session(policy).result(1.0).result(1.0)
+        clock.now_ns += 500_000_000
+        blocker = harness.runtime.submit_authority(BlockingAuthorityCommand(entered, release))
+        assert entered.wait(1.0)
+        # The renewal is accepted before the expiry scan, but neither can run yet.
+        renewal = harness.executor.request_heartbeat(handle).result(1.0)
+        clock.now_ns += 500_000_000
+        for _ in range(25):
+            harness.executor._enqueue("tests.poll_liveness", harness.executor._submit_liveness_scan).result(1.0)
+        assert [event.kind.value for event in _liveness_events(harness)] == ["command_accepted"]
+        release.set()
+        blocker.result(1.0)
+        renewal.result(1.0)
+        harness.executor._liveness_ticket.result(1.0)
+        assert ControlSession(harness.executor, handle).observe(1.0).generation == 1
+        assert len(_liveness_events(harness)) == 3
+        # The old deadline is no longer actionable after the in-flight renewal.
+        _poll_liveness(harness, 25)
+        assert len(_liveness_events(harness)) == 3
+        clock.now_ns += 1_000_000_000
+        _poll_liveness(harness)
+        _assert_expired_session_cleanup(harness, handle)
+        assert len(_liveness_events(harness)) == 6
+        assert harness.runtime.failure is None
+    finally:
+        release.set()
         harness.close()
