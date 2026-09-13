@@ -2,6 +2,11 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a38
+
+- Ship `fastsim run --data-service` and the lightweight client in the standard wheel, without requiring the data-server package.
+- Support launch-time data binding, direct asset downloads and recording uploads, and batch result prefixes.
+
 ## 0.1.0a37
 
 - Add `runtime.physics_profile` with `balanced` as the generated default and

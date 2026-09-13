@@ -52,6 +52,19 @@ def _doctor_payload() -> dict[str, Any]:
     }
 
 
+def _results_prefix(value: str) -> str:
+    normalized = value.rstrip("/")
+    if (
+        len(value) > 1024
+        or value.startswith("/")
+        or any(c in value for c in "\\:%?#")
+        or any(ord(c) <= 32 or ord(c) == 127 for c in value)
+        or (normalized and any(not part or part.startswith(".") for part in normalized.split("/")))
+    ):
+        raise argparse.ArgumentTypeError("results prefix must be a relative directory without traversal or URI syntax")
+    return normalized
+
+
 def _add_context_options(parser: argparse.ArgumentParser, *, backend: bool = True) -> None:
     parser.add_argument("--project", type=Path, help="Explicit .fastsim/project.yaml")
     parser.add_argument("--registry", action="append", default=[], type=Path, help="Additional registry index")
@@ -166,6 +179,15 @@ def _parser() -> argparse.ArgumentParser:
         type=Path,
         help="Trusted recording output directory (default: ./outputs when a plugin requests run.output)",
     )
+    run.add_argument("--data-service", help="Data service address; uses its default assets and recording destination")
+    run.add_argument(
+        "--results-prefix",
+        type=_results_prefix,
+        default="",
+        help="Batch subdirectory beneath results/ (or local output root); each run stays isolated",
+    )
+    run.add_argument("--asset-library", help="Assets library ID, or a local library path without --data-service")
+    run.add_argument("--result-library", help="Direct-storage destination library for finalized recordings")
     run.add_argument("--gpus", type=_gpu_ids, help="Visible GPU IDs, for example 0 or 0,1")
     _add_context_options(run)
     add_settings_parser(commands)
@@ -475,6 +497,23 @@ def _plugin_record(plan: ExecutionPlan, instance: str) -> dict[str, Any]:
 
 
 def _run_application(args: argparse.Namespace) -> int:
+    asset_report = None
+    upload_session = None
+    # Keep the optional network integration entirely absent from ordinary local runs.
+    bind_requested = any(getattr(args, key, None) for key in ("data_service", "asset_library", "result_library"))
+    if not bind_requested and args.run.is_file():
+        bind_requested = "asset://" in args.run.read_text(encoding="utf-8")
+    if bind_requested:
+        from fastsim.integrations.data_service.cli import prepare_cli
+
+        asset_report = prepare_cli(args)
+    if getattr(args, "result_library", None) or getattr(args, "results_prefix", ""):
+        import uuid
+
+        base = _cli_output_root(args)
+        if not getattr(args, "result_library", None):
+            base = base / args.results_prefix
+        args.output_root = base / ("data-" + uuid.uuid4().hex)
     plan = _compile_for_command(args)
     timeout = args.timeout
     duration = args.duration
@@ -485,6 +524,10 @@ def _run_application(args: argparse.Namespace) -> int:
     terminal_state: ApplicationState | None = None
     started_at = time.monotonic()
     run = None
+    if getattr(args, "result_library", None) and output_root is not None:
+        from fastsim.integrations.data_service.cli import result_session
+
+        upload_session = result_session(args, Path(output_root), asset_report=asset_report)
     try:
         open_options: dict[str, object] = {"timeout": timeout}
         if args.checkpoint is not None:
@@ -492,6 +535,8 @@ def _run_application(args: argparse.Namespace) -> int:
         if output_policy is not None:
             open_options["output_policy"] = output_policy
         with open_plan(plan, **open_options) as run:
+            if upload_session is not None:
+                upload_session.associate_run(run.run_id, plan_digest=plan.digest)
             snapshot = run.start(timeout=timeout)
             final_state = snapshot.state
             started_at = time.monotonic()
@@ -514,6 +559,8 @@ def _run_application(args: argparse.Namespace) -> int:
     finally:
         if output_policy is not None:
             output_policy.close()
+        if upload_session is not None:
+            upload_session.finish(wait_seconds=30)
     if run is not None:
         terminal_state = run.snapshot().state
     payload = {
@@ -525,10 +572,16 @@ def _run_application(args: argparse.Namespace) -> int:
         "state": final_state.value,
         "terminal_state": None if terminal_state is None else terminal_state.value,
     }
+    if asset_report is not None:
+        payload["assets"] = asset_report
+    if upload_session is not None:
+        payload["result_upload"] = upload_session.status()
+        if payload["result_upload"]["state"] != "complete":
+            payload["ok"] = False
     _print_payload(payload, as_json=args.as_json)
     if interrupted:
         return 130
-    return 3 if final_state is ApplicationState.FAILED else 0
+    return 3 if not payload["ok"] else 0
 
 
 def _cli_output_policy(args: argparse.Namespace, plan: ExecutionPlan) -> RunOutputPolicy | None:

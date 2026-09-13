@@ -170,6 +170,22 @@ seconds:
 fastsim run examples/quickstart/run.yaml --duration 2 --json
 ```
 
+FastSim includes the lightweight data-service client. Simulation users do not need to install the
+`fastsim-assets` server package. In an environment with the backend and plugins required by the task:
+
+```bash
+export FASTSIM_DATA_TOKEN='your-data-service-token'
+fastsim run 1e.yaml --data-service http://10.0.0.8:8003 --launch-profile visible --timeout 180
+```
+
+`--data-service` selects the service at launch and uses its default asset and result destinations.
+Components and assets are materialized into the local cache before configuration compilation;
+recordings upload directly to the returned storage endpoints. Use `--results-prefix batch-001`
+to group results while keeping each run in a separate directory. Without a data service, local
+components and direct URI configurations still work; `--asset-library /path/to/assets_lib` can
+select a local component library explicitly. `--timeout` bounds lifecycle operations, not the
+full task duration.
+
 The top-level fields are intentionally small:
 
 | Field | Meaning |

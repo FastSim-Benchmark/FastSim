@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 from dataclasses import dataclass, replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -235,9 +236,10 @@ def test_run_checkpoint_is_forwarded_to_application_open(monkeypatch, tmp_path, 
 
     monkeypatch.setattr(cli, "open_plan", open_with_checkpoint)
 
-    assert cli.main(
-        ["run", "run.yaml", "--checkpoint", str(checkpoint), "--duration", "0", "--timeout", "2", "--json"]
-    ) == 0
+    assert (
+        cli.main(["run", "run.yaml", "--checkpoint", str(checkpoint), "--duration", "0", "--timeout", "2", "--json"])
+        == 0
+    )
     payload = json.loads(capsys.readouterr().out)
     assert observed == {"plan": plan, "timeout": 2.0, "checkpoint": checkpoint}
     assert payload["ok"] is True
@@ -245,10 +247,7 @@ def test_run_checkpoint_is_forwarded_to_application_open(monkeypatch, tmp_path, 
 
 def test_run_injects_local_output_policy_when_plugin_requests_output(monkeypatch, tmp_path, capsys) -> None:
     plan = _plan()
-    plugins = {
-        key: dict(value)
-        for key, value in plan.plugins.items()
-    }
+    plugins = {key: dict(value) for key, value in plan.plugins.items()}
     reader = plugins["reader"]
     reader["requirements"] = {
         **dict(reader["requirements"]),
@@ -380,3 +379,127 @@ def test_plugin_record_rejects_component_join_ambiguity() -> None:
     ambiguous = replace(plan, components=(duplicate, duplicate))
     with pytest.raises(PluginContractError, match="exactly one"):
         cli._plugin_record(ambiguous, "reader")
+
+
+def test_results_prefix_groups_repeated_local_runs_without_mutating_plan(monkeypatch, tmp_path, capsys):
+    plan = _plan()
+    plugins = {key: dict(value) for key, value in plan.plugins.items()}
+    plugins["reader"]["requirements"] = {"services": ["run.output"]}
+    plan = replace(plan, plugins=freeze(plugins))
+    monkeypatch.setattr(cli, "_compile_for_command", lambda args: plan)
+    monkeypatch.setattr(cli, "open_plan", lambda *args, **kwargs: _Run())
+    destinations = []
+    for _ in range(2):
+        assert (
+            cli.main(
+                [
+                    "run",
+                    str(tmp_path / "run.yaml"),
+                    "--results-prefix",
+                    "coffee/batch-001/",
+                    "--output-root",
+                    str(tmp_path / "outputs"),
+                    "--duration",
+                    "0",
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        result = json.loads(capsys.readouterr().out)
+        destinations.append(result["output_root"])
+        assert result["plan_digest"] == plan.digest
+    assert destinations[0] != destinations[1]
+    assert all(Path(value).parent == tmp_path / "outputs" / "coffee" / "batch-001" for value in destinations)
+
+
+@pytest.mark.parametrize(
+    "prefix", ["/tmp/escape", "../escape", "x/../escape", "x//y", "x/.private", "s3://bucket", "a\\b", "%2e%2e", "x\n"]
+)
+def test_results_prefix_rejected_before_compilation(prefix, monkeypatch):
+    monkeypatch.setattr(cli, "_compile_for_command", lambda args: pytest.fail("must reject before compiling"))
+    with pytest.raises(SystemExit) as error:
+        cli.main(["run", "run.yaml", "--results-prefix", prefix])
+    assert error.value.code == 2
+
+
+@pytest.mark.parametrize("upload_state,exit_code", [("complete", 0), ("failed", 3)])
+def test_builtin_data_binding_precedes_compile_and_reports_upload(
+    monkeypatch, tmp_path, capsys, upload_state, exit_code
+):
+    from fastsim.integrations.data_service import cli as data_cli
+
+    plan = _plan()
+    plugins = {key: dict(value) for key, value in plan.plugins.items()}
+    plugins["reader"]["requirements"] = {"services": ["run.output"]}
+    plan = replace(plan, plugins=freeze(plugins))
+    events = []
+    run = _Run()
+    run.run_id = "runtime-id"
+    bound = tmp_path / "materialized.yaml"
+
+    def prepare(args):
+        assert args.data_service == "10.0.0.8:8003"
+        assert args.launch_profile == "visible"
+        args.run = bound
+        args.result_library = "results"
+        events.append("bind")
+        return {"library_id": "assets", "version": "v1"}
+
+    def compile_bound(args):
+        assert args.run == bound
+        assert events == ["bind"]
+        events.append("compile")
+        return plan
+
+    class Upload:
+        def associate_run(self, run_id, *, plan_digest):
+            assert run_id == "runtime-id" and plan_digest == plan.digest
+            events.append("associate")
+
+        def finish(self, *, wait_seconds):
+            assert run.closed
+            events.append("finish")
+
+        def status(self):
+            return {"state": upload_state}
+
+    monkeypatch.setattr(data_cli, "prepare_cli", prepare)
+    monkeypatch.setattr(data_cli, "result_session", lambda *args, **kwargs: Upload())
+    monkeypatch.setattr(cli, "_compile_for_command", compile_bound)
+    monkeypatch.setattr(cli, "open_plan", lambda *args, **kwargs: run)
+    assert (
+        cli.main(
+            [
+                "run",
+                "1e.yaml",
+                "--data-service",
+                "10.0.0.8:8003",
+                "--launch-profile",
+                "visible",
+                "--output-root",
+                str(tmp_path / "outputs"),
+                "--duration",
+                "0",
+                "--json",
+            ]
+        )
+        == exit_code
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["assets"]["library_id"] == "assets"
+    assert payload["result_upload"]["state"] == upload_state
+    assert payload["ok"] is (exit_code == 0)
+    assert events == ["bind", "compile", "associate", "finish"]
+
+
+def test_local_run_does_not_contact_data_service(monkeypatch, tmp_path, capsys):
+    from fastsim.integrations.data_service import cli as data_cli
+
+    source = tmp_path / "run.yaml"
+    source.write_text("schema: fastsim/2\n")
+    monkeypatch.setattr(data_cli, "prepare_cli", lambda args: pytest.fail("local run contacted data service"))
+    monkeypatch.setattr(cli, "_compile_for_command", lambda args: _plan())
+    monkeypatch.setattr(cli, "open_plan", lambda *args, **kwargs: _Run())
+    assert cli.main(["run", str(source), "--duration", "0", "--json"]) == 0
+    assert "assets" not in json.loads(capsys.readouterr().out)

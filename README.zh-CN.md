@@ -154,6 +154,20 @@ fastsim config verify-lock quickstart.lock --json
 fastsim run examples/quickstart/run.yaml --duration 2 --json
 ```
 
+FastSim 内置数据服务客户端，正常安装即可使用；仿真端不需要安装 `fastsim-assets` 服务端。
+在已安装任务所需后端和插件的环境中：
+
+```bash
+export FASTSIM_DATA_TOKEN='你的数据服务令牌'
+fastsim run 1e.yaml --data-service http://10.0.0.8:8003 --launch-profile visible --timeout 180
+```
+
+`--data-service` 在启动时选择数据服务，自动使用服务的默认资产和结果目录。
+组件及资产会先解析到本地缓存，再交给配置编译器；录制文件直接上传到服务返回的存储地址。
+用 `--results-prefix batch-001` 指定结果批次目录，每次运行仍有独立子目录。
+省略数据服务时，原有本地组件库和直接 URI 配置继续使用；`--asset-library /path/to/assets_lib`
+可显式选择本地组件库。`--timeout` 是生命周期操作超时，不是整个任务的时长上限。
+
 顶层字段刻意保持精简：
 
 | 字段 | 含义 |

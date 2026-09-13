@@ -2,6 +2,11 @@
 
 [English](CHANGELOG.md) | 简体中文
 
+## 0.1.0a38
+
+- 将 `fastsim run --data-service` 和轻量客户端纳入普通安装包，不再要求仿真端安装数据服务端。
+- 支持启动时选择数据服务、资产直读与录制结果直传，以及结果批次目录。
+
 ## 0.1.0a37
 
 - 新增 `runtime.physics_profile`，默认生成 `balanced`；需要保留资产原始物理解算
