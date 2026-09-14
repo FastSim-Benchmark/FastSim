@@ -179,6 +179,17 @@ fastsim run 1e.yaml --data-service http://10.0.0.8:8003 --launch-profile visible
 ```
 
 `--data-service` selects the service at launch and uses its default asset and result destinations.
+When the executable configuration is stored in the service, launch its library path directly
+without distributing a local YAML file:
+
+```bash
+fastsim run asset://run_configs/1e-swiftpicker/run_demo.yaml --data-service http://10.0.0.8:8003 --launch-profile visible
+```
+
+The entry YAML and assets share the verified snapshot and local cache; no separate client is needed.
+Plain paths always select local files, while `asset://` selects files in the chosen library and
+fails if the entry is missing.
+
 Components and assets are materialized into the local cache before configuration compilation;
 recordings upload directly to the returned storage endpoints. Use `--results-prefix batch-001`
 to group results while keeping each run in a separate directory. Without a data service, local

@@ -387,8 +387,17 @@ def resolve_asset_references(value, root: Path):
     return value
 
 
+def asset_run_reference(source: Path | str) -> str | None:
+    """Recognize explicit library-relative Run sources without Path normalization."""
+    if not isinstance(source, str) or not source.startswith("asset:"):
+        return None
+    if not source.startswith("asset://") or "?" in source or "#" in source:
+        raise AssetsError("Run asset reference must be asset://relative/path.yaml without a query or fragment")
+    return safe_relative(source[len("asset://") :])
+
+
 def bind_assets(
-    config_path: Path,
+    config_path: Path | str,
     *,
     service_url: str | None,
     asset_library: str | None,
@@ -399,6 +408,11 @@ def bind_assets(
     """Prepare an immutable library and a private Run copy for the normal compiler."""
     started = time.monotonic()
     prepared = None
+    reference = asset_run_reference(config_path)
+    if reference is not None and not (service_url or asset_library or project_file):
+        raise AssetsError("An asset:// Run requires --data-service or an explicit local asset library")
+    if reference is None:
+        config_path = Path(config_path)
     if service_url:
         if not asset_library:
             raise AssetsError("An asset library is required with a data service")
@@ -415,7 +429,16 @@ def bind_assets(
             if asset_library
             else (project_file.parent if project_file else config_path.parent / "assets_lib").resolve()
         )
-    text = config_path.read_text() if config_text is None else config_text
+    if reference is not None:
+        try:
+            config_path = (root / reference).resolve(strict=True)
+        except (FileNotFoundError, NotADirectoryError):
+            raise AssetsError(f"Run configuration not found in the selected asset library: {reference}") from None
+        if not config_path.is_relative_to(root.resolve()):
+            raise AssetsError("Run configuration escapes its asset library")
+        if not config_path.is_file():
+            raise AssetsError(f"Run configuration is not a file: {reference}")
+    text = config_path.read_text(encoding="utf-8") if config_text is None else config_text
     value = resolve_asset_references(yaml.safe_load(text), root)
     # Keep remote Run copies alongside their immutable snapshot in the trusted cache.
     run_dir = root.parent / ".runs" if prepared else cache_root() / "local-runs"
@@ -433,4 +456,6 @@ def bind_assets(
         "cache_check_seconds": prepared.cache_check_seconds if prepared else 0,
         "download_seconds": prepared.download_seconds if prepared else 0,
     }
+    if reference is not None:
+        report["run_source"] = "asset://" + reference
     return run_path, project_file, report

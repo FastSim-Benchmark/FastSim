@@ -163,6 +163,15 @@ fastsim run 1e.yaml --data-service http://10.0.0.8:8003 --launch-profile visible
 ```
 
 `--data-service` 在启动时选择数据服务，自动使用服务的默认资产和结果目录。
+如果可执行配置已保存在数据服务中，可以直接用库内路径启动，无需传递本地 YAML：
+
+```bash
+fastsim run asset://run_configs/1e-swiftpicker/run_demo.yaml --data-service http://10.0.0.8:8003 --launch-profile visible
+```
+
+入口 YAML 与资产使用同一份已验证快照和本地缓存；无需另装客户端。
+普通路径始终表示本地文件，`asset://` 始终表示所选库内文件，找不到时直接报错。
+
 组件及资产会先解析到本地缓存，再交给配置编译器；录制文件直接上传到服务返回的存储地址。
 用 `--results-prefix batch-001` 指定结果批次目录，每次运行仍有独立子目录。
 省略数据服务时，原有本地组件库和直接 URI 配置继续使用；`--asset-library /path/to/assets_lib`

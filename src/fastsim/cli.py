@@ -83,6 +83,11 @@ def _add_context_options(parser: argparse.ArgumentParser, *, backend: bool = Tru
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit stable JSON")
 
 
+def _run_source(value: str) -> Path | str:
+    # Path would normalize asset:// to asset:/ before the data client sees it.
+    return value if value.startswith("asset:") else Path(value)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="fastsim")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -156,7 +161,7 @@ def _parser() -> argparse.ArgumentParser:
     _add_context_options(plugin_diagnose)
 
     run = commands.add_parser("run", help="Compile and run one FastSim application")
-    run.add_argument("run", type=Path)
+    run.add_argument("run", type=_run_source, help="Local Run YAML or asset:// path in the selected asset library")
     run.add_argument("--lock", type=Path, help="Verify and use this content-addressed Run lock")
     run.add_argument(
         "--checkpoint",
@@ -500,7 +505,10 @@ def _run_application(args: argparse.Namespace) -> int:
     asset_report = None
     upload_session = None
     # Keep the optional network integration entirely absent from ordinary local runs.
-    bind_requested = any(getattr(args, key, None) for key in ("data_service", "asset_library", "result_library"))
+    bind_requested = isinstance(args.run, str) and args.run.startswith("asset:")
+    bind_requested = bind_requested or any(
+        getattr(args, key, None) for key in ("data_service", "asset_library", "result_library")
+    )
     if not bind_requested and args.run.is_file():
         bind_requested = "asset://" in args.run.read_text(encoding="utf-8")
     if bind_requested:

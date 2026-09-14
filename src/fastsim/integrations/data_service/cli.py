@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from .client import AssetsError, bind_assets, create_run_binding, normalize_results_prefix
+from .client import AssetsError, asset_run_reference, bind_assets, create_run_binding, normalize_results_prefix
 from .outputs import ResultUploadSession
 
 
@@ -11,6 +11,11 @@ def prepare_cli(args):
         raise AssetsError("Asset binding must be compiled before creating a Run lock; a local lock cannot be rebound")
     if getattr(args, "result_library", None) and not getattr(args, "data_service", None):
         raise AssetsError("A result library requires --data-service")
+    reference = asset_run_reference(args.run)
+    if reference is not None and not any(
+        getattr(args, key, None) for key in ("data_service", "asset_library", "project")
+    ):
+        raise AssetsError("An asset:// Run requires --data-service or an explicit local asset library")
     prefix = normalize_results_prefix(getattr(args, "results_prefix", "") or "")
     binding = None
     if getattr(args, "data_service", None):
