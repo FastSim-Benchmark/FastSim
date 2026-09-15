@@ -20,6 +20,7 @@ from fastsim.plan import (
     content_digest,
     thaw,
 )
+from fastsim.plan._planning_capture_tolerances import validate_locked_planning_capture_tolerances
 from fastsim.runtime import (
     BackendObservationProvider,
     EncodedMediaDescriptor,
@@ -1881,7 +1882,13 @@ def _articulation_drive_profile(
         raise _lowering_error(f"entity {entity_id!r} params must be an immutable mapping")
     if not params:
         return None
-    if set(params) - {"articulation_drive", "contact_compliance"}:
+    policy_problems = validate_locked_planning_capture_tolerances(
+        thaw(params), entity_kind=entity_kind, component_semantics=thaw(component.semantics),
+        component_config_schema=thaw(component.config_schema), path=f"entity {entity_id!r} params",
+    )
+    if policy_problems:
+        raise _lowering_error("; ".join(policy_problems))
+    if set(params) - {"articulation_drive", "contact_compliance", "planning_capture_tolerances"}:
         raise _lowering_error(f"entity {entity_id!r} params contain unsupported physical fields")
     if "articulation_drive" not in params:
         return None

@@ -49,6 +49,7 @@ from fastsim.control._planning_submission import (
 from fastsim.plan import content_digest
 from fastsim.plugins.spi import PluginBinding
 
+from ._planning_capture_tolerances import ResolvedCaptureTolerances, RobotCaptureTolerance, resolve_capture_tolerances
 from ._planning_physical import _PhysicalPatch, _PhysicalRevisionToken
 from ._planning_services import PlanningReadProvider
 
@@ -245,7 +246,9 @@ def _vector_within_absolute_tolerance(
     )
 
 
-def _pose_equivalent(first: Pose, second: Pose) -> bool:
+def _pose_equivalent(
+    first: Pose, second: Pose, angular_tolerance: float = _ANGULAR_POSITION_TOLERANCE_RAD
+) -> bool:
     if first == second:
         return True
     if first.frame_id != second.frame_id or not _vector_within_absolute_tolerance(
@@ -256,9 +259,11 @@ def _pose_equivalent(first: Pose, second: Pose) -> bool:
         return False
     # Pose canonicalization already chooses a stable quaternion sign, but the
     # absolute dot keeps this comparison correct for equivalent q/-q inputs.
+    if angular_tolerance == 0.0:
+        return first.quat_xyzw == second.quat_xyzw
     dot = abs(sum(left * right for left, right in zip(first.quat_xyzw, second.quat_xyzw, strict=True)))
     angular_distance = 2.0 * math.acos(min(1.0, max(0.0, dot)))
-    return angular_distance <= _ANGULAR_POSITION_TOLERANCE_RAD
+    return angular_distance <= angular_tolerance
 
 
 def _entity_state_equivalent(first: EntityState, second: EntityState) -> bool:
@@ -273,10 +278,17 @@ def _entity_state_equivalent(first: EntityState, second: EntityState) -> bool:
     )
 
 
-def _link_state_equivalent(first: LinkState, second: LinkState) -> bool:
+def _link_state_equivalent(
+    first: LinkState, second: LinkState, tolerances: ResolvedCaptureTolerances | None = None
+) -> bool:
     return first == second or (
         first.link_id == second.link_id
-        and _pose_equivalent(first.pose, second.pose)
+        and _pose_equivalent(
+            first.pose,
+            second.pose,
+            tolerances.link_angles.get(first.link_id, _ANGULAR_POSITION_TOLERANCE_RAD)
+            if tolerances else _ANGULAR_POSITION_TOLERANCE_RAD,
+        )
         and first.twist.frame_id == second.twist.frame_id
     )
 
@@ -285,7 +297,9 @@ def _joint_position_tolerance(unit: str) -> float:
     return _LINEAR_POSITION_TOLERANCE_M if unit == "m" else _ANGULAR_POSITION_TOLERANCE_RAD
 
 
-def _articulation_state_equivalent(first: ArticulationState, second: ArticulationState) -> bool:
+def _articulation_state_equivalent(
+    first: ArticulationState, second: ArticulationState, tolerances: ResolvedCaptureTolerances | None = None
+) -> bool:
     if first == second:
         return True
     if (
@@ -305,8 +319,13 @@ def _articulation_state_equivalent(first: ArticulationState, second: Articulatio
     # motion; velocity-only changes are retained in the validated publication
     # for observation/audit without making the capture stale.
     return all(
-        abs(left - right) <= _joint_position_tolerance(unit)
-        for left, right, unit in zip(first.positions, second.positions, first.position_units, strict=True)
+        abs(left - right) <= (
+            tolerances.joint_values.get((first.entity_id, joint_id, unit), _joint_position_tolerance(unit))
+            if tolerances else _joint_position_tolerance(unit)
+        )
+        for left, right, unit, joint_id in zip(
+            first.positions, second.positions, first.position_units, first.joint_ids, strict=True
+        )
     )
 
 
@@ -344,7 +363,9 @@ def _ordered_values_equivalent(
     return len(first) == len(second) and all(comparator(left, right) for left, right in zip(first, second, strict=True))
 
 
-def _scene_state_equivalent(first: SceneStateSnapshot, second: SceneStateSnapshot) -> bool:
+def _scene_state_equivalent(
+    first: SceneStateSnapshot, second: SceneStateSnapshot, tolerances: ResolvedCaptureTolerances | None = None
+) -> bool:
     if (
         first.run_id,
         first.generation,
@@ -359,17 +380,21 @@ def _scene_state_equivalent(first: SceneStateSnapshot, second: SceneStateSnapsho
         return False
     return (
         _ordered_values_equivalent(first.entity_states, second.entity_states, _entity_state_equivalent)
-        and _ordered_values_equivalent(first.link_states, second.link_states, _link_state_equivalent)
+        and _ordered_values_equivalent(
+            first.link_states, second.link_states, lambda left, right: _link_state_equivalent(left, right, tolerances)
+        )
         and _ordered_values_equivalent(
             first.articulation_states,
             second.articulation_states,
-            _articulation_state_equivalent,
+            lambda left, right: _articulation_state_equivalent(left, right, tolerances),
         )
         and _ordered_values_equivalent(first.attachments, second.attachments, _attachment_state_equivalent)
     )
 
 
-def _frame_transform_equivalent(first: TransformStamped, second: TransformStamped) -> bool:
+def _frame_transform_equivalent(
+    first: TransformStamped, second: TransformStamped, tolerances: ResolvedCaptureTolerances | None = None
+) -> bool:
     if first == second:
         return True
     return (
@@ -386,12 +411,24 @@ def _frame_transform_equivalent(first: TransformStamped, second: TransformStampe
         second.catalog_content_sha256,
         second.target_frame,
         second.source_frame,
-    ) and _pose_equivalent(first.target_T_source, second.target_T_source)
+    ) and _pose_equivalent(
+        first.target_T_source,
+        second.target_T_source,
+        tolerances.frame_angle(first.target_frame, first.source_frame)
+        if tolerances else _ANGULAR_POSITION_TOLERANCE_RAD,
+    )
 
 
-def _geometry_transform_equivalent(first: GeometryTransform, second: GeometryTransform) -> bool:
+def _geometry_transform_equivalent(
+    first: GeometryTransform, second: GeometryTransform, tolerances: ResolvedCaptureTolerances | None = None
+) -> bool:
     return first == second or (
-        first.geometry_id == second.geometry_id and _pose_equivalent(first.world_pose, second.world_pose)
+        first.geometry_id == second.geometry_id and _pose_equivalent(
+            first.world_pose,
+            second.world_pose,
+            tolerances.geometry_angles.get(first.geometry_id, _ANGULAR_POSITION_TOLERANCE_RAD)
+            if tolerances else _ANGULAR_POSITION_TOLERANCE_RAD,
+        )
     )
 
 
@@ -424,6 +461,7 @@ def _geometry_attachment_equivalent(first: GeometryAttachmentRecord, second: Geo
 def _geometry_transforms_equivalent(
     first: GeometryTransformSnapshot,
     second: GeometryTransformSnapshot,
+    tolerances: ResolvedCaptureTolerances | None = None,
 ) -> bool:
     if (
         first.run_id,
@@ -444,7 +482,7 @@ def _geometry_transforms_equivalent(
     return _ordered_values_equivalent(
         first.transforms,
         second.transforms,
-        _geometry_transform_equivalent,
+        lambda left, right: _geometry_transform_equivalent(left, right, tolerances),
     ) and _ordered_values_equivalent(
         first.attachments,
         second.attachments,
@@ -452,7 +490,9 @@ def _geometry_transforms_equivalent(
     )
 
 
-def _planning_world_equivalent(first: _Composite, second: _Composite, *, profile: str) -> bool:
+def _planning_world_equivalent(
+    first: _Composite, second: _Composite, *, profile: str, tolerances: ResolvedCaptureTolerances | None = None
+) -> bool:
     """Compare planner-visible facts without hashing stationary solver noise.
 
     Dynamic envelope counters intentionally do not participate. Static
@@ -497,10 +537,10 @@ def _planning_world_equivalent(first: _Composite, second: _Composite, *, profile
         second.frame_catalog.content_sha256,
     ):
         return False
-    if not _scene_state_equivalent(first.scene_state, second.scene_state) or not _ordered_values_equivalent(
+    if not _scene_state_equivalent(first.scene_state, second.scene_state, tolerances) or not _ordered_values_equivalent(
         first.frame_transforms,
         second.frame_transforms,
-        _frame_transform_equivalent,
+        lambda left, right: _frame_transform_equivalent(left, right, tolerances),
     ):
         return False
     if profile == "static":
@@ -521,7 +561,7 @@ def _planning_world_equivalent(first: _Composite, second: _Composite, *, profile
         second.geometry_catalog.content_sha256,
     ):
         return False
-    return _geometry_transforms_equivalent(first.geometry_transforms, second.geometry_transforms)
+    return _geometry_transforms_equivalent(first.geometry_transforms, second.geometry_transforms, tolerances)
 
 
 def _target_catalog_digest(targets: tuple[ControlTargetDescriptor, ...]) -> str:
@@ -835,11 +875,14 @@ class ScopedPlanningCaptureGrant:
         "_owns_session",
         "_profile",
         "_provider",
+        "_resolved_tolerances",
         "_resource_ref_catalog",
         "_resource_refs_cache",
         "_target_digest",
         "_targets",
         "_token",
+        "_tolerance_catalogs",
+        "_tolerance_profiles",
     )
 
     def __init__(
@@ -851,6 +894,7 @@ class ScopedPlanningCaptureGrant:
         *,
         owns_session: Callable[[str], bool],
         profile: str = "collision-aware",
+        tolerance_profiles: tuple[RobotCaptureTolerance, ...] = (),
     ) -> None:
         capture_composite = getattr(provider, "capture_composite", None)
         if not callable(capture_composite):
@@ -875,6 +919,9 @@ class ScopedPlanningCaptureGrant:
         self._target_digest = _target_catalog_digest(self._targets)
         self._owns_session = owns_session
         self._profile = profile
+        self._tolerance_profiles = tolerance_profiles
+        self._tolerance_catalogs: tuple[object, ...] = ()
+        self._resolved_tolerances: ResolvedCaptureTolerances | None = None
         self._resource_ref_catalog: GeometryCatalogSnapshot | None = None
         self._resource_refs_cache: tuple[PlanningGeometryResourceRef, ...] = ()
         self._counter = 0
@@ -890,6 +937,18 @@ class ScopedPlanningCaptureGrant:
     @property
     def service_id(self) -> str:
         return PLANNING_CAPTURE_SERVICE_ID
+
+    def _capture_tolerances(self, composite: _Composite) -> ResolvedCaptureTolerances | None:
+        if not self._tolerance_profiles:
+            return None
+        catalogs = (composite.scene_catalog, composite.frame_catalog, composite.geometry_catalog)
+        with self._lock:
+            if len(self._tolerance_catalogs) != len(catalogs) or any(
+                left is not right for left, right in zip(self._tolerance_catalogs, catalogs, strict=False)
+            ):
+                self._resolved_tolerances = resolve_capture_tolerances(self._tolerance_profiles, *catalogs)
+                self._tolerance_catalogs = catalogs
+            return self._resolved_tolerances
 
     @property
     def counters(self) -> Mapping[str, int]:
@@ -930,6 +989,7 @@ class ScopedPlanningCaptureGrant:
                     raise PlanningCaptureError("CAPTURE_REVOKED", "planning capture service was revoked") from None
                 self._counter += 1
                 capture_ordinal = self._counter
+            self._capture_tolerances(composite)
             view = self._build_view(
                 composite,
                 session_id=session_id,
@@ -1322,6 +1382,7 @@ class ScopedPlanningCaptureGrant:
                     lease._composite,
                     composite,
                     profile=planned.profile,
+                    tolerances=self._capture_tolerances(lease._composite),
                 )
             ):
                 raise PlanningCaptureError("CAPTURE_STALE", "planning dependency changed during planning") from None
@@ -1444,6 +1505,8 @@ class ScopedPlanningCaptureGrant:
             self._dependency_authorizations.clear()
             self._resource_ref_catalog = None
             self._resource_refs_cache = ()
+            self._tolerance_catalogs = ()
+            self._resolved_tolerances = None
         for capture in captures:
             await capture._revoke()
 

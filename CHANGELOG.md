@@ -2,6 +2,12 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a40
+
+- Support opt-in per-robot and authored-joint planning capture tolerances, validated during compilation, lock verification and catalog binding.
+- Apply angular bounds to owned descendant link, frame and collision-geometry checks; preserve pose translation limits, robot-root checks, capture identity and expiry rules.
+- Cache tolerance ownership per immutable catalog and compare against the original capture to prevent accumulated drift. See [configuration and limits](docs/planning-capture-tolerances.md).
+
 ## 0.1.0a39
 
 - Add opt-in component `params.contact_compliance`, strict validation and lock verification, projected to the new UniRoboSim force-spring contract.

@@ -8,7 +8,7 @@ starts one simulator through UniRoboSim, and gives independently installed plugi
 scoped access to observations, scene queries, planning geometry, and asynchronous
 control.
 
-FastSim `0.1.0a39` is an alpha release. This repository is the clean vNext
+FastSim `0.1.0a40` is an alpha release. This repository is the clean vNext
 implementation: it intentionally does not accept legacy FastSim configuration or
 provide legacy import aliases.
 
@@ -53,7 +53,7 @@ backend provider.
 
 | Package | Current compatible version | Python | Notes |
 | --- | ---: | ---: | --- |
-| `fastsim` | `0.1.0a39` | 3.11, 3.12 | Pins `unirobosim==0.10.6`; kinematics remains optional |
+| `fastsim` | `0.1.0a40` | 3.11, 3.12 | Pins `unirobosim==0.10.6`; kinematics remains optional |
 | `unirobosim` | `0.10.6` | 3.11, 3.12 | Portable core; no simulator is bundled |
 | `unirobosim-isaaclab` | `0.10.19` | 3.12 | Requires a compatible Isaac Lab 3.0 / Isaac Sim 6.0 installation |
 | `unirobosim-mujoco` | `0.9.4` | 3.12 | Provider currently pins MuJoCo 3.11.0 |
@@ -61,7 +61,7 @@ backend provider.
 | `fastsim-kinematics-solver-spi` | `0.1.0` | 3.11, 3.12 | Optional provider contract |
 | `fastsim-kinematics-solver-portable` | `0.1.0` | 3.11, 3.12 | Optional deterministic URDF provider |
 
-FastSim `0.1.0a39` retains the opt-in, independently stamped observation-channel
+FastSim `0.1.0a40` retains the opt-in, independently stamped observation-channel
 stream introduced in `0.1.0a12` and used for camera recording. Pure numeric Record capture is snapshot-atomic, so one
 simulation tick creates one queue item regardless of channel count. The existing snapshot query and subscription API
 is preserved, while direct application state reads now return the WorldState and
@@ -907,3 +907,7 @@ Before publishing an alpha revision:
 ## Optional compliant contact
 
 FastSim 0.1.0a39 adds opt-in `params.contact_compliance` for standalone Isaac rigid objects. Configure force-spring stiffness in N/m and damping in N s/m through an explicitly declared component parameter. Omission preserves existing contacts; unsupported backends and USD material bindings fail explicitly. See the [complete component example](examples/compliant-contact/README.md). This models equivalent contact compression without deforming the mesh; it does not claim improved grasp retention or calibrated real-object material properties.
+
+## Planning capture tolerances
+
+Robot components can configure per-robot and per-joint planning freshness limits with `params.planning_capture_tolerances`. See the [configuration and comparison boundaries](docs/planning-capture-tolerances.md).

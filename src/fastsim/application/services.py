@@ -148,6 +148,7 @@ from fastsim.runtime import (
 )
 
 from ._planning_capture import ScopedPlanningCaptureGrant
+from ._planning_capture_tolerances import planning_capture_tolerances_from_plan
 from ._planning_services import (
     PlanningReadProvider,
     application_planning_service_grants,
@@ -1852,6 +1853,7 @@ class ServiceBroker:
         "_observations",
         "_output",
         "_plan",
+        "_planning_capture_tolerances",
         "_planning_reads",
         "_policy_factory",
         "_recording_capture",
@@ -1948,6 +1950,7 @@ class ServiceBroker:
         )
 
         self._plan = plan
+        self._planning_capture_tolerances = planning_capture_tolerances_from_plan(plan)
         self._runtime = runtime
         self._terminal_coordinator = terminal_coordinator
         self._application_state = application_state
@@ -2249,6 +2252,7 @@ class ServiceBroker:
                         binding,
                         target_descriptors,
                         owns_session=control_grant._owns_session,
+                        tolerance_profiles=self._planning_capture_tolerances,
                     )
                 except Exception as error:
                     raise PluginServiceAccessError(

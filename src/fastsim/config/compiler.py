@@ -49,6 +49,11 @@ from fastsim.plan.immutable import (
 from fastsim.plan.immutable import validate_portable_value as validate_portable_graph
 from fastsim.plan.models import plugin_records_to_dict
 
+from ._planning_capture_tolerances import (
+    PLANNING_CAPTURE_TOLERANCES_PARAM,
+    compile_planning_capture_tolerances,
+    validate_locked_planning_capture_tolerances,
+)
 from .codecs import (
     _detached_config_diagnostics,
     _parse_bounded_config_text,
@@ -1663,6 +1668,14 @@ class ConfigCompiler:
             diagnostics,
             component=component.identity,
         )
+        compiled_capture_tolerances = compile_planning_capture_tolerances(
+            params, entity_kind=expected_kind,
+            component_semantics=thaw(component.semantics),
+            component_config_schema=thaw(component.config_schema),
+            path=f"{path}.params", diagnostics=diagnostics,
+        )
+        if compiled_capture_tolerances is not None:
+            params[PLANNING_CAPTURE_TOLERANCES_PARAM] = compiled_capture_tolerances
         compiled_compliance = _compile_contact_compliance(
             params, entity_kind=expected_kind, run_backend=backend,
             component_config_schema=thaw(component.config_schema),
@@ -7149,6 +7162,10 @@ def _validate_locked_scene_entity(
             component=component_identity if isinstance(component_identity, str) else "<locked-component>",
         )
         problems.extend(f"{item.code} [{item.path}]: {item.message}" for item in config_diagnostics)
+        problems.extend(validate_locked_planning_capture_tolerances(
+            params, entity_kind=expected_kind, component_semantics=semantics,
+            component_config_schema=config_schema, path=f"{path}.params",
+        ))
         compliance_diagnostics: list[Diagnostic] = []
         canonical_compliance = _compile_contact_compliance(
             params, entity_kind=expected_kind,
