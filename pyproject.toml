@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "fastsim"
-version = "0.1.0a38"
+version = "0.1.0a39"
 description = "Configuration-driven robotics simulation application runtime"
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
@@ -26,7 +26,7 @@ dependencies = [
   "numpy>=1.26,<3",
   "PyYAML>=6.0.2,<7",
   "tomli-w>=1.2,<2",
-  "unirobosim==0.10.5",
+  "unirobosim==0.10.6",
 ]
 
 [project.optional-dependencies]
@@ -83,6 +83,7 @@ include = [
 packages = ["src/fastsim"]
 
 [tool.hatch.build.targets.wheel.shared-data]
+"examples/compliant-contact" = "share/fastsim/examples/compliant-contact"
 "demo" = "share/fastsim/demo"
 "examples/quickstart/assets/cube.urdf" = "share/fastsim/examples/quickstart/assets/cube.urdf"
 

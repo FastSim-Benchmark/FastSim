@@ -2,6 +2,12 @@
 
 [English](CHANGELOG.md) | 简体中文
 
+## 0.1.0a39
+
+- 新增可选组件参数 `params.contact_compliance`，接通严格校验、锁文件验证和 UniRoboSim 力弹簧接触接口。
+- 固定依赖 UniRoboSim 0.10.6；Isaac 适配器 0.10.19 支持物体独立材质覆盖，其他后端明确拒绝此参数。
+- 提供完整 USD 组件示例；固定频率夹压实验证实参数影响物理响应，不宣称网格变形或抓取成功率提高。
+
 ## 0.1.0a38
 
 - 将 `fastsim run --data-service` 和轻量客户端纳入普通安装包，不再要求仿真端安装数据服务端。

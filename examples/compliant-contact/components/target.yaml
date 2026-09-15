@@ -1,0 +1,47 @@
+schema: fastsim-component/1
+id: object://compliant-contact/target
+version: 1.0.0
+kind: object
+capabilities: []
+requires: []
+defaults: {}
+semantics: {}
+config_schema:
+  type: object
+  additionalProperties: false
+  properties:
+    contact_compliance:
+      type: object
+      additionalProperties: false
+      required:
+      - stiffness_n_m
+      - damping_n_s_m
+      properties:
+        stiffness_n_m:
+          type: number
+          exclusiveMinimum: 0
+        damping_n_s_m:
+          type: number
+          minimum: 0
+        stiffness_combine_mode:
+          type: string
+          enum:
+          - average
+          - min
+          - multiply
+          - max
+        damping_combine_mode:
+          type: string
+          enum:
+          - average
+          - min
+          - multiply
+          - max
+variants:
+  isaaclab:
+    resources:
+      model:
+        uri: ../assets/specimen.usda
+        sha256: f6c85cd12acf47d29f73c9cf448480dba23bf0c47e069777d23e28439c03b25c
+        role: simulation
+        format: model/vnd.usd

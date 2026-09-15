@@ -1,0 +1,27 @@
+schema: fastsim/2
+name: compliant-contact-example
+backend: isaaclab
+runtime:
+  physics_hz: 60.0
+  control_hz: 60.0
+  seed: 7
+  launch_profile: headless-physics
+scenario:
+  scene:
+    objects:
+      target:
+        use: object://compliant-contact/target
+        params:
+          contact_compliance:
+            stiffness_n_m: 1000.0
+            damping_n_s_m: 2.0
+        pose:
+          xyz_m:
+          - 0
+          - 0
+          - 0.05
+          quat_xyzw:
+          - 0
+          - 0
+          - 0
+          - 1

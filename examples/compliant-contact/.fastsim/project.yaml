@@ -1,0 +1,5 @@
+schema: fastsim-project/1
+installed_packages: false
+registries:
+  - name: compliant-contact
+    path: components/index.yaml

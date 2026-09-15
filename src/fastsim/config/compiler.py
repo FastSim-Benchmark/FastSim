@@ -1598,6 +1598,15 @@ class ConfigCompiler:
             )
         _merge_resolved_component(resolved_components, component)
         user_values = {field: copy.deepcopy(value) for field, value in raw.items() if field not in {"use", "asset"}}
+        authored_params = user_values.get("params")
+        if isinstance(authored_params, dict) and "contact_compliance" in authored_params:
+            authored_compliance = authored_params["contact_compliance"]
+            if authored_compliance is None or authored_compliance == {}:
+                diagnostics.append(Diagnostic(
+                    code="CONTACT_COMPLIANCE_MAPPING_REQUIRED",
+                    message="explicit contact_compliance must be a non-empty, non-null mapping; omit to inherit",
+                    path=f"{path}.params.contact_compliance",
+                ))
         merged = _deep_merge(defaults, user_values)
         allowed_merged_fields = allowed_instance_fields - {"use", "asset"}
         _unknown_fields(merged, allowed_merged_fields, path, diagnostics, locations, source)
@@ -1654,6 +1663,13 @@ class ConfigCompiler:
             diagnostics,
             component=component.identity,
         )
+        compiled_compliance = _compile_contact_compliance(
+            params, entity_kind=expected_kind, run_backend=backend,
+            component_config_schema=thaw(component.config_schema),
+            path=f"{path}.params", diagnostics=diagnostics,
+        )
+        if compiled_compliance is not None:
+            params["contact_compliance"] = compiled_compliance
         compiled_drive = _compile_articulation_drive_profile(
             params,
             entity_kind=expected_kind,
@@ -4780,6 +4796,68 @@ def _validate_finite_tree(value: Any, path: str, diagnostics: list[Diagnostic]) 
         diagnostics.append(Diagnostic(code="FINITE_NUMBER_REQUIRED", message="numeric state must be finite", path=path))
 
 
+def _compile_contact_compliance(
+    params: dict[str, Any],
+    *,
+    entity_kind: str,
+    run_backend: str,
+    component_config_schema: dict[str, Any],
+    path: str,
+    diagnostics: list[Diagnostic],
+) -> dict[str, Any] | None:
+    """Canonical, opt-in force-spring contact; never reinterpret on other backends."""
+    if "contact_compliance" not in params:
+        return None
+    profile_path = join_path(path, "contact_compliance")
+    profile = params["contact_compliance"]
+    start = len(diagnostics)
+
+    def invalid(code: str, message: str, field: str | None = None) -> None:
+        diagnostics.append(Diagnostic(
+            code=code, message=message,
+            path=profile_path if field is None else join_path(profile_path, field),
+        ))
+
+    properties = component_config_schema.get("properties")
+    if not (component_config_schema.get("type") == "object"
+            and type(properties) is dict and "contact_compliance" in properties):
+        invalid("CONTACT_COMPLIANCE_SCHEMA_DECLARATION_REQUIRED",
+                "component config_schema must explicitly declare properties.contact_compliance")
+    if entity_kind != "object":
+        invalid("CONTACT_COMPLIANCE_ENTITY_KIND_REQUIRED", "contact_compliance is valid only for rigid object entities")
+    if run_backend != "isaaclab":
+        invalid("CONTACT_COMPLIANCE_BACKEND_UNSUPPORTED", "contact_compliance requires the isaaclab backend")
+    if type(profile) is not dict:
+        invalid("CONTACT_COMPLIANCE_MAPPING_REQUIRED", "contact_compliance must be a non-null mapping")
+        return None
+    required = {"stiffness_n_m", "damping_n_s_m"}
+    modes = {"stiffness_combine_mode", "damping_combine_mode"}
+    for key in sorted(set(profile) - required - modes):
+        invalid("UNKNOWN_CONTACT_COMPLIANCE_FIELD", "unsupported contact_compliance field", key)
+    result: dict[str, Any] = {}
+    for key in sorted(required):
+        if key not in profile:
+            invalid("CONTACT_COMPLIANCE_FIELD_REQUIRED", "required contact_compliance field is missing", key)
+            continue
+        value = profile[key]
+        try:
+            number = float(value) if type(value) in (int, float) else math.nan
+        except (OverflowError, ValueError):
+            number = math.nan
+        if not math.isfinite(number) or number < 0.0 or (key == "stiffness_n_m" and number == 0.0):
+            invalid("CONTACT_COMPLIANCE_NUMBER_INVALID",
+                    "expected finite numeric stiffness > 0 or damping >= 0; bool is not a number", key)
+        else:
+            result[key] = 0.0 if number == 0.0 else number
+    for key in sorted(modes):
+        value = profile.get(key, "max")
+        if type(value) is not str or value not in {"average", "min", "multiply", "max"}:
+            invalid("CONTACT_COMPLIANCE_COMBINE_MODE_INVALID", "expected average, min, multiply, or max", key)
+        else:
+            result[key] = value
+    return result if len(diagnostics) == start else None
+
+
 def _compile_articulation_drive_profile(
     params: dict[str, Any],
     *,
@@ -7071,6 +7149,17 @@ def _validate_locked_scene_entity(
             component=component_identity if isinstance(component_identity, str) else "<locked-component>",
         )
         problems.extend(f"{item.code} [{item.path}]: {item.message}" for item in config_diagnostics)
+        compliance_diagnostics: list[Diagnostic] = []
+        canonical_compliance = _compile_contact_compliance(
+            params, entity_kind=expected_kind,
+            run_backend=backend if isinstance(backend, str) else "",
+            component_config_schema=config_schema, path=f"{path}.params", diagnostics=compliance_diagnostics,
+        )
+        problems.extend(f"{item.code} [{item.path}]: {item.message}" for item in compliance_diagnostics)
+        if canonical_compliance is not None and not _articulation_drive_profile_is_canonical(
+            params.get("contact_compliance"), canonical_compliance,
+        ):
+            problems.append(f"{path}.params.contact_compliance must use canonical fields and floating-point values")
         profile_diagnostics: list[Diagnostic] = []
         canonical_profile = _compile_articulation_drive_profile(
             params,

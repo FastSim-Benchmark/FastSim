@@ -596,6 +596,8 @@ def project_execution_plan(
     uses_camera_mount = any(target is not None for target in camera_mounts.values())
     uses_physical_schema = uses_physical_axis_units or uses_physical_scale or uses_static_scene or uses_camera_mount
     required_capabilities = ["profile.core-robotics@1"]
+    if any(entity.contact_compliance is not None for entity in entity_specs):
+        required_capabilities.append("physics.contact.compliant@1")
     if uses_composite_scene:
         required_capabilities.append("scene.composite@1")
     if uses_composite_unbound_rigid_mode:
@@ -1879,8 +1881,10 @@ def _articulation_drive_profile(
         raise _lowering_error(f"entity {entity_id!r} params must be an immutable mapping")
     if not params:
         return None
-    if set(params) != {"articulation_drive"}:
+    if set(params) - {"articulation_drive", "contact_compliance"}:
         raise _lowering_error(f"entity {entity_id!r} params contain unsupported physical fields")
+    if "articulation_drive" not in params:
+        return None
     if entity_kind not in {"articulation", "robot"}:
         raise _lowering_error(f"entity {entity_id!r} articulation_drive requires an articulation kind")
 
@@ -1951,6 +1955,29 @@ def _articulation_drive_profile(
     }
 
 
+def _project_contact_compliance(
+    api: Any, alias: BackendAlias, entity_id: str, entity_kind: str, params: object,
+) -> object:
+    if not isinstance(params, FrozenDict):
+        raise _lowering_error(f"entity {entity_id!r} params must be an immutable mapping")
+    if "contact_compliance" not in params:
+        return None
+    if entity_kind != "object":
+        raise _lowering_error(f"entity {entity_id!r} contact_compliance requires a rigid object")
+    if alias.alias != "isaaclab":
+        raise _lowering_error(f"entity {entity_id!r} contact_compliance requires the isaaclab backend")
+    profile = params["contact_compliance"]
+    fields = {"stiffness_n_m", "damping_n_s_m", "stiffness_combine_mode", "damping_combine_mode"}
+    if not isinstance(profile, FrozenDict) or set(profile) != fields:
+        raise _lowering_error(f"entity {entity_id!r} contact_compliance has an unsupported canonical shape")
+    if any(type(profile[name]) is not float for name in ("stiffness_n_m", "damping_n_s_m")):
+        raise _lowering_error(f"entity {entity_id!r} contact_compliance numbers must be canonical floats")
+    try:
+        return api.ContactComplianceSpec(**profile)
+    except Exception as error:
+        raise _lowering_error(f"entity {entity_id!r} invalid contact_compliance: {error}") from error
+
+
 def _project_physical_entity(
     api: Any,
     alias: BackendAlias,
@@ -1974,6 +2001,7 @@ def _project_physical_entity(
         raise _lowering_error(f"entity {entity_id!r} component requirements are not mapped by the physical projection")
     if entity["mount"] is not None:
         raise _lowering_error(f"entity {entity_id!r} mount cannot be represented")
+    contact_compliance = _project_contact_compliance(api, alias, entity_id, entity_kind, entity["params"])
     articulation_drive_profile = _articulation_drive_profile(
         alias=alias,
         component=component,
@@ -2129,6 +2157,7 @@ def _project_physical_entity(
             pose=native_pose,
             asset_uri=resource_path.as_uri(),
             scale_xyz=scale,
+            contact_compliance=contact_compliance,
             metadata=api.FrozenMap(metadata),
         )
     except Exception as error:

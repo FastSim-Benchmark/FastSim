@@ -1,0 +1,8 @@
+schema: fastsim-registry-index/1
+components:
+  object://compliant-contact/target:
+    stable: 1.0.0
+    releases:
+      1.0.0:
+        manifest: target.yaml
+        sha256: fff11af51e16a113b9c5110373c2cf5d17c142fa2846ee4f640ce06da0e98873

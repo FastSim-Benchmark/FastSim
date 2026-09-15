@@ -2,6 +2,12 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a39
+
+- Add opt-in component `params.contact_compliance`, strict validation and lock verification, projected to the new UniRoboSim force-spring contract.
+- Pin UniRoboSim 0.10.6; Isaac adapter 0.10.19 implements object-scoped material overrides. Other backends reject this option.
+- Ship a complete USD component example. Fixed-frequency native squeeze verifies physical response; no mesh-deformation or improved-grasp guarantee.
+
 ## 0.1.0a38
 
 - Ship `fastsim run --data-service` and the lightweight client in the standard wheel, without requiring the data-server package.
