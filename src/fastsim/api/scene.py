@@ -107,6 +107,14 @@ def _actual_base(value: object, allowed_bases: tuple[type, ...]) -> object:
     """Classify by the real type MRO without consulting an instance's ``__class__``."""
 
     actual_type = type(value)
+    # Exact built-ins cannot invoke subclass hooks. Preserve allowed-base order
+    # (including an earlier object) and leave all subclasses on the real-MRO path.
+    if actual_type is str or actual_type is int or actual_type is float:
+        for allowed_base in allowed_bases:
+            if allowed_base is object:
+                break
+            if actual_type is allowed_base:
+                return allowed_base
     inspection_failed = False
     mro: list[type] = []
     try:
