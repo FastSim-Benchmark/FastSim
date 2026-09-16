@@ -10,6 +10,7 @@ import threading
 import time
 import uuid
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from importlib import import_module
 from types import MappingProxyType
@@ -241,6 +242,31 @@ class _RawRoot(Protocol):
     ) -> None: ...
 
 
+_DeferredT = TypeVar("_DeferredT")
+
+
+class _DeferredProjection(Generic[_DeferredT]):
+    """Memoize one immutable projection without retaining a history of raw states."""
+
+    __slots__ = ("_factory", "_lock", "value")
+
+    def __init__(self, factory: Callable[[], _DeferredT]) -> None:
+        self._factory: Callable[[], _DeferredT] | None = factory
+        self._lock = threading.Lock()
+        self.value: _DeferredT | None = None
+
+    def get(self) -> _DeferredT:
+        with self._lock:
+            if self._factory is not None:
+                self.value = self._factory()
+                self._factory = None
+            return cast(_DeferredT, self.value)
+
+
+def _project(value: _DeferredT | _DeferredProjection[_DeferredT]) -> _DeferredT:
+    return value.get() if isinstance(value, _DeferredProjection) else value
+
+
 @dataclass(frozen=True, slots=True)
 class _MappedPlanningComposite:
     provider_id: str
@@ -249,18 +275,37 @@ class _MappedPlanningComposite:
     scene_catalog: SceneCatalogSnapshot
     scene_state: SceneStateSnapshot
     frame_catalog: FrameCatalogSnapshot
-    frame_transforms: tuple[TransformStamped, ...]
+    _frame_transforms: tuple[TransformStamped, ...] | _DeferredProjection[tuple[TransformStamped, ...]]
     geometry_catalog: GeometryCatalogSnapshot
-    geometry_transforms: GeometryTransformSnapshot
+    _geometry_transforms: GeometryTransformSnapshot | _DeferredProjection[GeometryTransformSnapshot]
     world_frame_id: str
-    frame_world_poses: MappingProxyType[str, Pose]
+    _frame_world_poses: MappingProxyType[str, Pose] | _DeferredProjection[MappingProxyType[str, Pose]]
     raw_catalog_content_sha256: str
     raw_entity_ids: MappingProxyType[str, str]
     scene_entity_ids: frozenset[str]
     geometry_by_id: MappingProxyType[str, GeometryCatalogEntry]
-    geometry_transform_by_id: MappingProxyType[str, GeometryTransform]
+    _geometry_transform_by_id: (
+        MappingProxyType[str, GeometryTransform] | _DeferredProjection[MappingProxyType[str, GeometryTransform]]
+    )
     resource_geometry_ids: tuple[str, ...]
     physical_revision_token: object = field(default_factory=_PhysicalRevisionToken, compare=False, repr=False)
+    transform_revision: int | None = None
+
+    @property
+    def frame_transforms(self) -> tuple[TransformStamped, ...]:
+        return _project(self._frame_transforms)
+
+    @property
+    def geometry_transforms(self) -> GeometryTransformSnapshot:
+        return _project(self._geometry_transforms)
+
+    @property
+    def frame_world_poses(self) -> MappingProxyType[str, Pose]:
+        return _project(self._frame_world_poses)
+
+    @property
+    def geometry_transform_by_id(self) -> MappingProxyType[str, GeometryTransform]:
+        return _project(self._geometry_transform_by_id)
 
 
 _PERSISTENT_VECTOR_BRANCH_BITS = 6
@@ -863,6 +908,8 @@ def _composite_world_revision(current: _MappedPlanningComposite | _PatchedPlanni
 
 def _composite_transform_revision(current: _MappedPlanningComposite | _PatchedPlanningComposite) -> int:
     if type(current) is _PatchedPlanningComposite:
+        return current.transform_revision
+    if current.transform_revision is not None:
         return current.transform_revision
     return current.geometry_transforms.transform_revision
 
@@ -2075,7 +2122,7 @@ class ApplicationPlanningReadProvider:
             self._planning_frame_intents,
             previous=previous,
         )
-        current = self._install_mapped(mapped, dynamic=_dynamic_store_from_mapped(mapped))
+        current = self._install_mapped(mapped)
         if _composite_generation(current) != generation:
             raise RuntimeError("planning mapper advanced beyond the requested generation") from None
 
@@ -2655,7 +2702,7 @@ class ApplicationPlanningReadProvider:
                 self._plan,
                 self._planning_frame_intents,
             )
-            self._install_mapped(mapped, dynamic=_dynamic_store_from_mapped(mapped))
+            self._install_mapped(mapped)
         except BaseException as error:
             _scrub(error)
             self.close()
@@ -2709,7 +2756,7 @@ class ApplicationPlanningReadProvider:
                             self._planning_frame_intents,
                             previous=cast(_MappedPlanningComposite, previous),
                         )
-                        self._install_mapped(mapped, dynamic=_dynamic_store_from_mapped(mapped))
+                        self._install_mapped(mapped)
                         continue
                     if _changed_update_kind(update) == "resync":
                         if type(update) is _RawPlanningChangedUpdate and update.native_change_only is not True:
@@ -2722,7 +2769,7 @@ class ApplicationPlanningReadProvider:
                                 self._planning_frame_intents,
                                 previous=cast(_MappedPlanningComposite, previous),
                             )
-                            self._install_mapped(mapped, dynamic=_dynamic_store_from_mapped(mapped))
+                            self._install_mapped(mapped)
                             break
                         self._invalidate_for_resync()
                         break
@@ -2740,7 +2787,7 @@ class ApplicationPlanningReadProvider:
                             self._planning_frame_intents,
                             previous=cast(_MappedPlanningComposite, previous),
                         )
-                        self._install_mapped(mapped, dynamic=_dynamic_store_from_mapped(mapped))
+                        self._install_mapped(mapped)
                         if legacy_changed_update:
                             break
             except _RawPlanningUnavailableError as error:
@@ -2802,7 +2849,7 @@ class ApplicationPlanningReadProvider:
         except BaseException as error:
             _scrub(error)
             raise RuntimeError("planning publication could not be refreshed") from None
-        return self._install_mapped(mapped, dynamic=_dynamic_store_from_mapped(mapped))
+        return self._install_mapped(mapped)
 
     def _consume_changed_update(
         self,
@@ -2860,7 +2907,7 @@ class ApplicationPlanningReadProvider:
                 self._planning_frame_intents,
                 previous=cast(_MappedPlanningComposite, previous),
             )
-            return self._install_mapped(mapped, dynamic=_dynamic_store_from_mapped(mapped))
+            return self._install_mapped(mapped)
 
         if update.native_change_only is not True:
             # Legacy delta implementations may produce a K-looking patch only
@@ -3168,8 +3215,9 @@ class ApplicationPlanningReadProvider:
                     self._resources.clear()
                     self._history.clear()
             self._current = mapped
-            if dynamic is not None:
-                self._dynamic = dynamic
+            # Full publications seed the changed-only store only if it is demanded.
+            # Clear an older store here so a later patch cannot apply to stale state.
+            self._dynamic = dynamic
             self._history.append(mapped)
             scoped_subscriptions = tuple(self._subscriptions)
             self._condition.notify_all()
@@ -3521,9 +3569,44 @@ def _map_planning_snapshot(
     if not reuse_static:
         validate_scene_state_against(scene_catalog, scene_state)
 
-    frame_world_poses = {item.frame_id: _map_pose(item.world_pose, world_frame_id) for item in state.frames}
-    frame_transforms = tuple(
-        TransformStamped(
+    # These immutable raw values already passed the authority's validate_against
+    # check. Keep the mapper's world-frame rejection eager even when no consumer
+    # needs the frame/geometry DTOs in this publication.
+    for item in state.frames:
+        if item.world_pose.frame_id != world_frame_id:
+            raise RuntimeError("raw planning world pose uses a non-world frame")
+    for item in state.geometry_transforms:
+        if item.world_pose.frame_id != world_frame_id:
+            raise RuntimeError("raw planning world pose uses a non-world frame")
+
+    frame_world_poses = _DeferredProjection(
+        lambda: MappingProxyType({item.frame_id: _map_pose(item.world_pose, world_frame_id) for item in state.frames})
+    )
+
+    def map_frame_transforms() -> tuple[TransformStamped, ...]:
+        poses = frame_world_poses.get()
+        return tuple(
+            TransformStamped(
+                raw.run_id,
+                raw.generation,
+                raw.sim_tick,
+                raw.sim_time_s,
+                raw.sequence,
+                captured_ns,
+                raw.world_revision,
+                raw.catalog_revision,
+                catalog_sha256,
+                raw.transform_revision,
+                world_frame_id,
+                frame.frame_id,
+                poses[frame.frame_id],
+            )
+            for frame in frame_catalog.frames
+        )
+
+    frame_transforms = _DeferredProjection(map_frame_transforms)
+    geometry_transforms = _DeferredProjection(
+        lambda: GeometryTransformSnapshot(
             raw.run_id,
             raw.generation,
             raw.sim_tick,
@@ -3532,43 +3615,30 @@ def _map_planning_snapshot(
             captured_ns,
             raw.world_revision,
             raw.catalog_revision,
+            raw.geometry_revision,
             catalog_sha256,
             raw.transform_revision,
+            raw.attachment_revision,
             world_frame_id,
-            frame.frame_id,
-            frame_world_poses[frame.frame_id],
+            tuple(
+                sorted(
+                    (
+                        GeometryTransform(item.geometry_id, _map_pose(item.world_pose, world_frame_id))
+                        for item in state.geometry_transforms
+                    ),
+                    key=lambda item: item.geometry_id,
+                )
+            ),
+            tuple(
+                sorted(
+                    (_map_geometry_attachment(item, entity_ids) for item in state.attachments),
+                    key=lambda item: item.attachment_id,
+                )
+            ),
         )
-        for frame in frame_catalog.frames
     )
-    geometry_transforms = GeometryTransformSnapshot(
-        raw.run_id,
-        raw.generation,
-        raw.sim_tick,
-        raw.sim_time_s,
-        raw.sequence,
-        captured_ns,
-        raw.world_revision,
-        raw.catalog_revision,
-        raw.geometry_revision,
-        catalog_sha256,
-        raw.transform_revision,
-        raw.attachment_revision,
-        world_frame_id,
-        tuple(
-            sorted(
-                (
-                    GeometryTransform(item.geometry_id, _map_pose(item.world_pose, world_frame_id))
-                    for item in state.geometry_transforms
-                ),
-                key=lambda item: item.geometry_id,
-            )
-        ),
-        tuple(
-            sorted(
-                (_map_geometry_attachment(item, entity_ids) for item in state.attachments),
-                key=lambda item: item.attachment_id,
-            )
-        ),
+    geometry_transform_by_id = _DeferredProjection(
+        lambda: MappingProxyType({item.geometry_id: item for item in geometry_transforms.get().transforms})
     )
     if not reuse_static:
         validate_geometry_projection(
@@ -3576,12 +3646,9 @@ def _map_planning_snapshot(
             scene_state,
             frame_catalog,
             geometry_catalog,
-            geometry_transforms,
-            frame_transforms=frame_transforms,
+            geometry_transforms.get(),
+            frame_transforms=frame_transforms.get(),
         )
-    geometry_transform_by_id = MappingProxyType(
-        {item.geometry_id: item for item in geometry_transforms.transforms}
-    )
     return _MappedPlanningComposite(
         raw.provider_id,
         raw.world_id,
@@ -3593,13 +3660,14 @@ def _map_planning_snapshot(
         geometry_catalog,
         geometry_transforms,
         world_frame_id,
-        MappingProxyType(frame_world_poses),
+        frame_world_poses,
         raw.catalog_content_sha256,
         raw_entity_ids,
         scene_entity_ids,
         geometry_by_id,
         geometry_transform_by_id,
         resource_geometry_ids,
+        transform_revision=raw.transform_revision,
     )
 
 
