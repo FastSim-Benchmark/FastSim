@@ -27,9 +27,11 @@ from fastsim.api.planning import (
     PlanningCaptureError,
     PlanningCaptureView,
     PlanningGeometryResourceRef,
+    PlanningMotionContract,
     PlanningPublicationIdentity,
     PlanningRevalidation,
     PlanningSubmissionHandle,
+    _motion_contract,
 )
 from fastsim.api.scene import (
     ArticulationState,
@@ -51,6 +53,7 @@ from fastsim.plugins.spi import PluginBinding
 
 from ._planning_capture_tolerances import ResolvedCaptureTolerances, RobotCaptureTolerance, resolve_capture_tolerances
 from ._planning_closures import closure_submission_validator
+from ._planning_joint_limits import physical_joint_submission_validator
 from ._planning_physical import _PhysicalPatch, _PhysicalRevisionToken
 from ._planning_services import PlanningReadProvider
 
@@ -1329,6 +1332,7 @@ class ScopedPlanningCaptureGrant:
         self,
         lease: _PlanningCaptureLease,
         expected_motion_entities: tuple[str, ...],
+        motion_contract: PlanningMotionContract,
         timeout: float | None,
     ) -> _PlanningRevalidationLease:
         timeout = _positive_timeout(timeout)
@@ -1405,6 +1409,7 @@ class ScopedPlanningCaptureGrant:
                         "generation": planned.generation,
                         "session_id": planned.session_id,
                         "profile": planned.profile,
+                        "motion_contract": motion_contract,
                         "authorization_digest": planned.authorization_digest,
                         "planned_publication": planned.publication,
                         "validated_publication": validated.publication,
@@ -1433,6 +1438,7 @@ class ScopedPlanningCaptureGrant:
                 validated_observation_ref=validated.observation_ref,
                 target_catalog_digest=target_digest,
                 expected_motion_entities=expected_motion_entities,
+                motion_contract=motion_contract,
             )
             # Both profiles originate from the coherent planning publication
             # plane, whose observation identity is intentionally separate from
@@ -1448,26 +1454,32 @@ class ScopedPlanningCaptureGrant:
                 plugin_instance_id=planned.plugin_instance_id,
                 session_id=planned.session_id,
                 expires_at_monotonic_ns=expires,
+                motion_contract=motion_contract,
             )
 
-            validate_closures = closure_submission_validator(
-                planned.scene_catalog, planned.scene_state, planned.targets,
-            )
+            validate_motion = (
+                closure_submission_validator if motion_contract == "tree-planned"
+                else physical_joint_submission_validator
+            )(planned.scene_catalog, planned.scene_state, planned.targets)
+            # Freeze facts before exposing the public result to the caller.
+            expected_provenance = dict(result.provenance_details)
+            expected_dependency = result.dependency
+            expected_observation = result.validated_observation_ref
 
             def validate_chunk(chunk: ControlChunk) -> None:
                 details = chunk.provenance.details.get("fastsim.planning_dependency")
-                if not isinstance(details, Mapping) or dict(details) != dict(result.provenance_details):
+                if not isinstance(details, Mapping) or dict(details) != expected_provenance:
                     raise PlanningCaptureError(
                         "PLANNING_SUBMISSION_MISMATCH",
                         "control chunk planning provenance does not match revalidation",
                     ) from None
-                if chunk.dependency != result.dependency or chunk.observation != result.validated_observation_ref:
+                if chunk.dependency != expected_dependency or chunk.observation != expected_observation:
                     raise PlanningCaptureError(
                         "PLANNING_SUBMISSION_MISMATCH",
                         "control chunk planning facts do not match revalidation",
                     ) from None
 
-                validate_closures(chunk)
+                validate_motion(chunk)
 
             register_planning_submission(submission, planned.plan_digest, validate_chunk)
             with self._lock:
@@ -1528,6 +1540,7 @@ class _PlanningCaptureLease:
         "_expires",
         "_grant",
         "_lock",
+        "_motion_contract",
         "_resources",
         "_revalidations",
         "_revoked",
@@ -1552,6 +1565,7 @@ class _PlanningCaptureLease:
         self._resources: list[ResolvedGeometryResource] = []
         self._same_composite_revalidation_digests: dict[tuple[str, ...], str] = {}
         self._revalidations: set[_PlanningRevalidationLease] = set()
+        self._motion_contract: PlanningMotionContract | None = None
 
     @property
     def view(self) -> PlanningCaptureView:
@@ -1594,13 +1608,24 @@ class _PlanningCaptureLease:
         self,
         *,
         expected_motion_entities: tuple[str, ...] = (),
+        motion_contract: PlanningMotionContract = "tree-planned",
         timeout: float | None = None,
     ) -> _PlanningRevalidationLease:
         with self._lock:
             if self._closed:
                 code = "CAPTURE_REVOKED" if self._revoked else "CAPTURE_CLOSED"
                 raise PlanningCaptureError(code, "planning capture lease is closed") from None
-        return await self._grant._revalidate(self, expected_motion_entities, timeout)
+            try:
+                selected = _motion_contract(motion_contract)
+            except ValueError:
+                raise PlanningCaptureError("PLANNING_MOTION_CONTRACT_INVALID", "invalid motion contract") from None
+            if self._motion_contract is not None and self._motion_contract != selected:
+                raise PlanningCaptureError(
+                    "PLANNING_MOTION_CONTRACT_MISMATCH",
+                    "capture lease motion contract is already sealed; capture again for a different contract",
+                ) from None
+            self._motion_contract = selected
+        return await self._grant._revalidate(self, expected_motion_entities, selected, timeout)
 
     async def _revoke(self) -> None:
         with self._lock:

@@ -2,6 +2,12 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a42
+
+- Separate ordinary physical joint execution from tree-model planning through an explicit motion contract shared by capture revalidation and all Easy control entries; omitted calls retain strict closure protection.
+- Seal the selected contract in one-shot submission authority and record it in control audit/results; ordinary physical position tracks retain advertised-axis and joint-limit checks.
+- Document caller migration, recapture requirements, and the distinction from collision validation in the [motion contract guide](docs/planning-motion-contracts.md).
+
 ## 0.1.0a41
 
 - Preserve point closures, SI anchors, coupled tree joints and hashes through public scene reads, scoped captures and resynchronization.

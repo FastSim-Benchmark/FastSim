@@ -21,7 +21,9 @@ from fastsim.api.planning import (
     PlanningCaptureLease,
     PlanningCaptureService,
     PlanningGeometryResourceRef,
+    PlanningMotionContract,
     PlanningRevalidationLease,
+    _motion_contract,
 )
 from fastsim.api.services import (
     ControlTargetDescriptor,
@@ -53,6 +55,7 @@ from fastsim.control import (
     ResourceGroupId,
     UnsupportedControlError,
 )
+from fastsim.control._joint_limits import CAPTURED_START_LIMIT_TOLERANCE
 from fastsim.plugins.errors import PluginServiceRevokedError
 from fastsim.plugins.spi import PluginRuntimeContext
 from fastsim.runtime import EntityId
@@ -77,10 +80,7 @@ _MAX_DURATION_S = 300.0
 _MAX_EXPECTED_MOTION = 4096
 _HEARTBEAT_PERIOD_S = 0.25
 _CLEANUP_TIMEOUT_S = 5.0
-_CAPTURED_START_LIMIT_TOLERANCE = {
-    "m": 1.0e-5,
-    "rad": 1.0e-5,
-}
+
 
 
 def _timeout(value: float | None) -> float | None:
@@ -301,6 +301,7 @@ class PluginControlClient:
         source: PluginCapture,
         dt: float,
         expected_motion_entities: Sequence[str] = (),
+        motion_contract: PlanningMotionContract = "tree-planned",
         wait_until_settled: bool = False,
         timeout: float | None = None,
     ) -> ControlResult:
@@ -321,6 +322,7 @@ class PluginControlClient:
             source=source,
             dt=dt,
             expected_motion_entities=expected_motion_entities,
+            motion_contract=motion_contract,
             wait_until_settled=wait_until_settled,
             timeout=timeout,
         )
@@ -332,6 +334,7 @@ class PluginControlClient:
         source: PluginCapture,
         dt: float | None = None,
         expected_motion_entities: Sequence[str] = (),
+        motion_contract: PlanningMotionContract = "tree-planned",
         wait_until_settled: bool = False,
         timeout: float | None = None,
     ) -> ControlResult:
@@ -359,6 +362,7 @@ class PluginControlClient:
         return await self._execute(
             source,
             expected=expected,
+            motion_contract=motion_contract,
             deadline=deadline,
             encode=lambda revalidation: self._client._encode_joint_chunk(
                 canonical_paths,
@@ -375,6 +379,7 @@ class PluginControlClient:
         *,
         source: PluginCapture,
         expected_motion_entities: Sequence[str] = (),
+        motion_contract: PlanningMotionContract = "tree-planned",
         timeout: float | None = None,
     ) -> ControlResult:
         """Submit validated physical tracks while FastSim owns the Chunk envelope."""
@@ -394,6 +399,7 @@ class PluginControlClient:
         return await self._execute(
             source,
             expected=expected,
+            motion_contract=motion_contract,
             deadline=deadline,
             encode=lambda revalidation: self._client._encode_physical_chunk(
                 canonical_tracks,
@@ -409,6 +415,7 @@ class PluginControlClient:
         source: _PluginCapture,
         *,
         expected: tuple[str, ...],
+        motion_contract: PlanningMotionContract,
         deadline: float | None,
         encode: Callable[[PlanningRevalidationLease], ControlChunk],
         result_targets: Mapping[ActuatorResource, tuple[str, str]],
@@ -416,6 +423,10 @@ class PluginControlClient:
     ) -> ControlResult:
         """Run the shared revalidate/submit/wait/reconcile transaction."""
 
+        try:
+            _motion_contract(motion_contract)
+        except ValueError as error:
+            raise PluginClientError("INVALID_INPUT", str(error)) from None
         lock_acquired = False
         if admission_lock is not None:
             try:
@@ -444,9 +455,16 @@ class PluginControlClient:
         cleanup_delegated = False
         try:
             try:
+                # Keep the legacy call shape for the strict default. Explicit
+                # physical execution never falls back to an older service.
+                contract_options = (
+                    {} if motion_contract == "tree-planned"
+                    else {"motion_contract": motion_contract}
+                )
                 revalidation = await lease.revalidate(
                     expected_motion_entities=expected,
                     timeout=_remaining(deadline),
+                    **contract_options,
                 )
             except PlanningCaptureError as error:
                 if error.code == "CAPTURE_TIMEOUT":
@@ -1217,7 +1235,7 @@ def _validate_paths(paths: tuple[JointPath, ...], source: PluginCaptureView) -> 
                 if not math.isfinite(value):
                     raise PluginClientError("NONFINITE_WAYPOINT", "waypoint contains a non-finite value") from None
                 if lower is not None and (value < lower or value > cast(float, upper)):
-                    tolerance = _CAPTURED_START_LIMIT_TOLERANCE[unit]
+                    tolerance = CAPTURED_START_LIMIT_TOLERANCE[unit]
                     if captured_start and lower - tolerance <= value <= cast(float, upper) + tolerance:
                         continue
                     raise PluginClientError("LIMIT_EXCEEDED", "waypoint exceeds a physical joint limit") from None

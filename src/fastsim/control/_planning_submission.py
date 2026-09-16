@@ -16,7 +16,7 @@ import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from fastsim.api.planning import PlanningSubmissionHandle
+from fastsim.api.planning import PlanningMotionContract, PlanningSubmissionHandle, _motion_contract
 
 from .contracts import ControlChunk
 from .errors import ControlValidationError
@@ -27,6 +27,9 @@ class _Record:
     reference: weakref.ReferenceType[PlanningSubmissionHandle]
     plan_digest: str
     validate: Callable[[ControlChunk], None]
+    motion_contract: PlanningMotionContract
+    identity: tuple[str, int, str, str, str]
+    expires_at_monotonic_ns: int
 
 
 _LOCK = threading.Lock()
@@ -50,6 +53,7 @@ def register_planning_submission(
         raise TypeError("planning submission registration requires a lowercase SHA-256 plan digest")
     if not callable(validate):
         raise TypeError("planning submission registration requires a validator")
+    motion_contract = _motion_contract(handle.motion_contract)
     identity = id(handle)
 
     def discard(reference: weakref.ReferenceType[PlanningSubmissionHandle]) -> None:
@@ -62,7 +66,11 @@ def register_planning_submission(
     with _LOCK:
         if identity in _RECORDS:
             raise RuntimeError("planning submission handle identity is already registered")
-        _RECORDS[identity] = _Record(reference, plan_digest, validate)
+        _RECORDS[identity] = _Record(
+            reference, plan_digest, validate, motion_contract,
+            (handle.run_id, handle.generation, handle.session_id, handle.plugin_instance_id, handle.handle_id),
+            handle.expires_at_monotonic_ns,
+        )
 
 
 def revoke_planning_submission(handle: PlanningSubmissionHandle) -> None:
@@ -81,7 +89,7 @@ def consume_planning_submission(
     chunk: ControlChunk,
     *,
     plan_digest: str,
-) -> None:
+) -> PlanningMotionContract:
     """Consume and validate one handle before executor admission side effects."""
 
     if type(handle) is not PlanningSubmissionHandle:
@@ -95,14 +103,19 @@ def consume_planning_submission(
         if record is None or record.reference() is not handle:
             raise ControlValidationError("planning submission handle is unknown or already consumed")
         _RECORDS.pop(id(handle), None)
-    if time.monotonic_ns() >= handle.expires_at_monotonic_ns:
+    if (
+        handle.motion_contract != record.motion_contract
+        or (handle.run_id, handle.generation, handle.session_id, handle.plugin_instance_id, handle.handle_id)
+        != record.identity
+        or handle.expires_at_monotonic_ns != record.expires_at_monotonic_ns
+    ):
+        raise ControlValidationError("planning submission handle contract or identity was altered")
+    if time.monotonic_ns() >= record.expires_at_monotonic_ns:
         raise ControlValidationError("planning submission handle expired")
     if record.plan_digest != plan_digest:
         raise ControlValidationError("planning submission belongs to a different ExecutionPlan")
     if (chunk.run_id, chunk.generation, chunk.session_id) != (
-        handle.run_id,
-        handle.generation,
-        handle.session_id,
+        *record.identity[:3],
     ):
         raise ControlValidationError("planning submission does not match chunk authority identity")
     try:
@@ -114,6 +127,7 @@ def consume_planning_submission(
         # implementation-specific exception type or traceback to pierce the
         # portable control boundary.
         raise ControlValidationError("planning submission validation failed") from None
+    return record.motion_contract
 
 
 def planning_submission_record_count() -> int:

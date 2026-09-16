@@ -261,6 +261,7 @@ class _ChunkState:
     session: _SessionState
     command_rate_hz: Mapping[ActuatorResource, float] = field(default_factory=dict)
     planning_submission_authorized: bool = False
+    motion_contract: str | None = None
     bound: BoundChunkSchedule | None = None
     start_sim_time_s: float | None = None
     lease: ControlLease | None = None
@@ -1489,6 +1490,7 @@ class ControlChunkExecutor(ChunkCompletionSink):
                 validate_chunk_limits(chunk, self._limits)
                 session = self._require_session_locked(handle)
                 planning_observation_authorized = False
+                motion_contract = None
                 if planning_submission is not None:
                     # Lazy import keeps the legacy/no-planning process graph
                     # unchanged and pays for the registry only on demand.
@@ -1498,7 +1500,7 @@ class ControlChunkExecutor(ChunkCompletionSink):
                         raise ControlValidationError(
                             "planning submission is unavailable without a bound ExecutionPlan digest"
                         )
-                    consume_planning_submission(  # type: ignore[arg-type]
+                    motion_contract = consume_planning_submission(  # type: ignore[arg-type]
                         planning_submission,
                         chunk,
                         plan_digest=self._plan_digest,
@@ -1542,6 +1544,7 @@ class ControlChunkExecutor(ChunkCompletionSink):
                 session,
                 command_rate_hz=command_rate_hz,
                 planning_submission_authorized=planning_observation_authorized,
+                motion_contract=motion_contract,
             )
             self._retain_ticket_locked(session.handle.session_id, chunk.chunk_id, ticket)
             self._queued.append(state)
@@ -1560,6 +1563,7 @@ class ControlChunkExecutor(ChunkCompletionSink):
                 details={
                     "accepted_sequence": accepted_sequence,
                     "received_monotonic_ns": received_monotonic_ns,
+                    **({"motion_contract": motion_contract} if motion_contract is not None else {}),
                 },
             )
             self._event(
@@ -2446,7 +2450,10 @@ class ControlChunkExecutor(ChunkCompletionSink):
             ),
             final_observation=final_observation,
             reason_code=reason_code,
-            diagnostics={} if diagnostics is None else diagnostics,
+            diagnostics={
+                **({} if diagnostics is None else diagnostics),
+                **({"motion_contract": state.motion_contract} if state.motion_contract is not None else {}),
+            },
         )
         if not state.ticket._finish(result):
             return

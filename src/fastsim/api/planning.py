@@ -12,7 +12,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Literal, Protocol, runtime_checkable
+from typing import Literal, Protocol, cast, runtime_checkable
 
 from fastsim.control import ControlObservationRef, WorldDependencyStamp
 
@@ -27,6 +27,15 @@ from .geometry import (
 )
 from .scene import SceneCatalogSnapshot, SceneStateSnapshot
 from .services import ControlTargetDescriptor
+
+PlanningMotionContract = Literal["tree-planned", "physical-joints"]
+
+
+def _motion_contract(value: object) -> PlanningMotionContract:
+    if type(value) is not str or value not in ("tree-planned", "physical-joints"):
+        raise ValueError("motion_contract must be tree-planned or physical-joints")
+    return cast(PlanningMotionContract, value)
+
 
 PLANNING_CAPTURE_SERVICE_KEY = "planning.capture"
 PLANNING_CAPTURE_SERVICE_ID = "fastsim.planning.capture@1"
@@ -239,8 +248,10 @@ class PlanningSubmissionHandle:
     plugin_instance_id: str
     session_id: str
     expires_at_monotonic_ns: int
+    motion_contract: PlanningMotionContract = "tree-planned"
 
     def __post_init__(self) -> None:
+        _motion_contract(self.motion_contract)
         if self.schema_version != "fastsim-planning-submission/1":
             raise ValueError("unsupported planning submission schema")
         for name in ("handle_id", "run_id", "plugin_instance_id", "session_id"):
@@ -271,8 +282,10 @@ class PlanningRevalidation:
     validated_observation_ref: ControlObservationRef
     target_catalog_digest: str
     expected_motion_entities: tuple[str, ...]
+    motion_contract: PlanningMotionContract = "tree-planned"
 
     def __post_init__(self) -> None:
+        _motion_contract(self.motion_contract)
         if self.schema_version != "fastsim-planning-revalidation/1":
             raise ValueError("unsupported planning revalidation schema")
         for name in ("planned_from_capture_id", "validated_at_capture_id", "run_id", "session_id"):
@@ -326,6 +339,7 @@ class PlanningRevalidation:
                 "planned_from_capture_id": self.planned_from_capture_id,
                 "planned_publication_sha256": self.planned_publication.publication_sha256,
                 "profile": self.profile,
+                "motion_contract": self.motion_contract,
                 "provider_id": self.validated_publication.provider_id,
                 "revalidation_digest": self.revalidation_digest,
                 "run_id": self.run_id,
@@ -415,6 +429,7 @@ class PlanningCaptureLease(Protocol):
         self,
         *,
         expected_motion_entities: tuple[str, ...] = (),
+        motion_contract: PlanningMotionContract = "tree-planned",
         timeout: float | None = None,
     ) -> PlanningRevalidationLease: ...
 
@@ -457,6 +472,7 @@ __all__ = (
     "PlanningGeometryBatchCaptureLease",
     "PlanningGeometryBatchRevalidationLease",
     "PlanningGeometryResourceRef",
+    "PlanningMotionContract",
     "PlanningPublicationIdentity",
     "PlanningRevalidation",
     "PlanningRevalidationLease",
