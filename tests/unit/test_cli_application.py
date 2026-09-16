@@ -10,11 +10,21 @@ import pytest
 
 from fastsim import cli
 from fastsim.api import ApplicationState
+from fastsim.config.user_settings import set_user_setting
 from fastsim.diagnostics import ConfigCompileError
 from fastsim.plan import ExecutionPlan, FrozenDict, ResolvedComponent, ScenarioPlan, content_digest, freeze
 from fastsim.plugins import PluginContractError
 
 _FORGED_TYPE_NAME = "CLI_FORGED_TYPE_NAME_MUST_NOT_ESCAPE"
+
+
+@pytest.fixture(autouse=True)
+def isolated_user_settings(tmp_path: Path, monkeypatch) -> Path:
+    """CLI unit tests must not consume the operator's real output settings."""
+    selected = tmp_path / "user-settings.toml"
+    monkeypatch.setenv("FASTSIM_SETTINGS_FILE", str(selected))
+    monkeypatch.delenv("FASTSIM_OUTPUT_ROOT", raising=False)
+    return selected
 
 
 class _ForgedNameMeta(type):
@@ -245,7 +255,9 @@ def test_run_checkpoint_is_forwarded_to_application_open(monkeypatch, tmp_path, 
     assert payload["ok"] is True
 
 
-def test_run_injects_local_output_policy_when_plugin_requests_output(monkeypatch, tmp_path, capsys) -> None:
+def test_run_injects_local_output_policy_when_plugin_requests_output(
+    monkeypatch, tmp_path, capsys, isolated_user_settings
+) -> None:
     plan = _plan()
     plugins = {key: dict(value) for key, value in plan.plugins.items()}
     reader = plugins["reader"]
@@ -275,9 +287,13 @@ def test_run_injects_local_output_policy_when_plugin_requests_output(monkeypatch
     assert observed["policy"].closed is True
     assert (tmp_path / "outputs").is_dir()
     assert payload["output_root"] == str((tmp_path / "outputs").resolve())
+    assert not isolated_user_settings.exists()
 
 
-def test_run_output_root_override_is_forwarded_to_policy(monkeypatch, tmp_path, capsys) -> None:
+@pytest.mark.parametrize("selected_source", ["user_config", "environment", "command_line"])
+def test_run_output_root_precedence_is_forwarded_to_policy(
+    monkeypatch, tmp_path, capsys, isolated_user_settings, selected_source
+) -> None:
     plan = _plan()
     plugins = {key: dict(value) for key, value in plan.plugins.items()}
     reader = plugins["reader"]
@@ -287,28 +303,27 @@ def test_run_output_root_override_is_forwarded_to_policy(monkeypatch, tmp_path, 
     }
     output_plan = replace(plan, plugins=freeze(plugins))
     run = _Run()
-    selected_root = tmp_path / "recordings"
+    roots = {source: tmp_path / source for source in ("user_config", "environment", "command_line")}
+    set_user_setting("outputs.root", (str(roots["user_config"]),), path=isolated_user_settings)
+    settings_before = isolated_user_settings.read_bytes()
+    if selected_source in {"environment", "command_line"}:
+        monkeypatch.setenv("FASTSIM_OUTPUT_ROOT", str(roots["environment"]))
+    selected_root = roots[selected_source]
+    arguments = ["run", "run.yaml", "--duration", "0", "--json"]
+    if selected_source == "command_line":
+        arguments.extend(["--output-root", str(selected_root)])
 
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "_compile_for_command", lambda _args: output_plan)
     monkeypatch.setattr(cli, "open_plan", lambda _plan, *, timeout, output_policy: run)
 
-    assert (
-        cli.main(
-            [
-                "run",
-                "run.yaml",
-                "--duration",
-                "0",
-                "--output-root",
-                str(selected_root),
-                "--json",
-            ]
-        )
-        == 0
-    )
+    assert cli.main(arguments) == 0
     payload = json.loads(capsys.readouterr().out)
     assert selected_root.is_dir()
     assert payload["output_root"] == str(selected_root.resolve())
+    assert all(not root.exists() for root in roots.values() if root != selected_root)
+    assert not (tmp_path / "outputs").exists()
+    assert isolated_user_settings.read_bytes() == settings_before
 
 
 def test_run_failed_state_returns_nonzero_after_clean_close(monkeypatch, capsys) -> None:

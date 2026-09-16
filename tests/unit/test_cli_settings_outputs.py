@@ -8,9 +8,18 @@ from argparse import Namespace
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
+import pytest
+
 from fastsim import cli, cli_outputs
 from fastsim.cli_outputs import OutputCommandError
 from fastsim.config.user_settings import load_user_settings, set_user_setting
+
+
+@pytest.fixture(autouse=True)
+def isolated_user_settings(tmp_path: Path, monkeypatch) -> None:
+    """Keep ambient user settings and output overrides out of CLI tests."""
+    monkeypatch.setenv("FASTSIM_SETTINGS_FILE", str(tmp_path / "user-settings.toml"))
+    monkeypatch.delenv("FASTSIM_OUTPUT_ROOT", raising=False)
 
 
 def test_settings_cli_absence_does_not_create_state(tmp_path: Path, monkeypatch, capsys) -> None:
