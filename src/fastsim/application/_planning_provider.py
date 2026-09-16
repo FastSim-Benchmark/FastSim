@@ -84,6 +84,7 @@ from fastsim.api.scene import (
     JointDescriptor,
     LinkDescriptor,
     LinkState,
+    PointClosureDescriptor,
     Pose,
     SceneCatalogSnapshot,
     SceneDelta,
@@ -3424,6 +3425,11 @@ def _map_planning_snapshot(
             entities,
             links,
             articulations,
+            tuple(PointClosureDescriptor(
+                item.closure_id, mutable_entity_ids[item.entity_id], item.authored_name,
+                item.link_a_id, item.link_b_id, item.anchor_a_m, item.anchor_b_m,
+                item.constraint_sha256, item.coupled_joint_ids,
+            ) for item in catalog.point_closures),
         )
         frame_catalog = FrameCatalogSnapshot(
             raw.run_id,
@@ -4051,6 +4057,10 @@ def _filter_scene(
     else:
         selected_link_ids = {item.link_id for item in catalog.links if item.entity_id in selected_entity_ids}
 
+    # A link-filtered read must not erase an incident closed-loop dependency.
+    closure_entities = {item.entity_id for item in catalog.point_closures} & selected_entity_ids
+    selected_link_ids.update(item.link_id for item in catalog.links if item.entity_id in closure_entities)
+
     articulation_by_id = {item.entity_id: item for item in catalog.articulations}
     selected_articulations: list[ArticulationDescriptor] = []
     selected_articulation_states: list[ArticulationState] = []
@@ -4135,6 +4145,7 @@ def _filter_scene(
         tuple(selected_entities),
         selected_links,
         tuple(selected_articulations),
+        tuple(item for item in catalog.point_closures if item.entity_id in selected_entity_id_set),
     )
     entity_states = tuple(item for item in state.entity_states if item.entity_id in selected_entity_id_set)
     link_states = tuple(item for item in state.link_states if item.link_id in selected_link_id_set)
@@ -4436,6 +4447,8 @@ def _scene_delta(
     if previous_state.generation != current_state.generation:
         return cast(SceneDelta, _resync_delta("scene", previous))
     if current_state.sequence <= previous_state.sequence:
+        return cast(SceneDelta, _resync_delta("scene", previous))
+    if current_catalog.point_closures != previous_catalog.point_closures:
         return cast(SceneDelta, _resync_delta("scene", previous))
     if current_catalog.content_sha256 != previous_catalog.content_sha256:
         if current_catalog.catalog_revision <= previous_catalog.catalog_revision:

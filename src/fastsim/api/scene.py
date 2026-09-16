@@ -8,6 +8,8 @@ inferred from an entity or resource-group name.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import re
 from dataclasses import dataclass
@@ -539,6 +541,88 @@ class ArticulationDescriptor:
 
 
 @dataclass(frozen=True, slots=True)
+class PointClosureDescriptor:
+    """Tree-external point constraint; anchors use scale-free link frames in metres.
+
+    Coupled scalar joints must remain at captured positions in tree-only planning.
+    This descriptor advertises constraint facts, not a closed-loop solver.
+    """
+
+    closure_id: str
+    entity_id: str
+    authored_name: str
+    link_a_id: str
+    link_b_id: str
+    anchor_a_m: tuple[float, float, float]
+    anchor_b_m: tuple[float, float, float]
+    constraint_sha256: str
+    coupled_joint_ids: tuple[str, ...]
+    content_sha256: str = ""
+
+    def __post_init__(self) -> None:
+        for name in ("closure_id", "entity_id", "link_a_id", "link_b_id"):
+            object.__setattr__(self, name, _text(getattr(self, name), name, identifier=True))
+        object.__setattr__(self, "authored_name", _text(self.authored_name, "closure authored_name"))
+        if self.link_a_id == self.link_b_id:
+            raise ValueError("point closure endpoints must differ")
+        for name in ("anchor_a_m", "anchor_b_m"):
+            object.__setattr__(self, name, _finite_vector(getattr(self, name), 3, name))
+        object.__setattr__(self, "constraint_sha256", _sha256(self.constraint_sha256, "constraint_sha256"))
+        object.__setattr__(self, "coupled_joint_ids", _canonical_identifiers(self.coupled_joint_ids, "coupled joints"))
+        payload = {name: getattr(self, name) for name in (
+            "closure_id", "entity_id", "authored_name", "link_a_id", "link_b_id",
+            "anchor_a_m", "anchor_b_m", "constraint_sha256", "coupled_joint_ids",
+        )}
+        digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                                           ensure_ascii=False, allow_nan=False).encode("utf-8")).hexdigest()
+        if type(self.content_sha256) is not str:
+            raise TypeError("closure content_sha256 must be text")
+        if self.content_sha256 and _sha256(self.content_sha256, "closure content_sha256") != digest:
+            raise ValueError("point closure content digest differs from its facts")
+        object.__setattr__(self, "content_sha256", digest)
+
+
+def _validate_point_closures(
+    closures: tuple[PointClosureDescriptor, ...],
+    entities: tuple[EntityDescriptor, ...],
+    links: tuple[LinkDescriptor, ...],
+    articulations: tuple[ArticulationDescriptor, ...],
+) -> None:
+    _require_sorted_unique(closures, "closure_id", "point closures")
+    if not closures:
+        return
+    entity_ids = {item.entity_id for item in entities}
+    link_by_id = {item.link_id: item for item in links}
+    joint_by_child = {
+        joint.child_link_id: joint for articulation in articulations for joint in articulation.joints
+    }
+    for closure in closures:
+        if closure.entity_id not in entity_ids or any(
+            link_id not in link_by_id or link_by_id[link_id].entity_id != closure.entity_id
+            for link_id in (closure.link_a_id, closure.link_b_id)
+        ):
+            raise ValueError("point closure endpoints must belong to its known entity")
+        def ancestors(link_id: str | None) -> dict[str, frozenset[str]]:
+            result: dict[str, frozenset[str]] = {}
+            path: set[str] = set()
+            while link_id is not None:
+                result[link_id] = frozenset(path)
+                joint = joint_by_child.get(link_id)
+                if joint is not None and joint.joint_type != "fixed":
+                    path.add(joint.joint_id)
+                link_id = link_by_id[link_id].parent_link_id
+            return result
+        left = ancestors(closure.link_a_id)
+        right = ancestors(closure.link_b_id)
+        common = next((link_id for link_id in right if link_id in left), None)
+        if common is None:
+            raise ValueError("point closure endpoints must share a joint tree")
+        expected = tuple(sorted(left[common] | right[common]))
+        if closure.coupled_joint_ids != expected:
+            raise ValueError("point closure coupled joints must exactly match its non-fixed tree path")
+
+
+@dataclass(frozen=True, slots=True)
 class SceneQuery:
     """A bounded, deterministic intersection filter for scene reads."""
 
@@ -574,6 +658,7 @@ class SceneCatalogSnapshot:
     entities: tuple[EntityDescriptor, ...]
     links: tuple[LinkDescriptor, ...]
     articulations: tuple[ArticulationDescriptor, ...]
+    point_closures: tuple[PointClosureDescriptor, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "run_id", _text(self.run_id, "scene catalog run_id"))
@@ -650,6 +735,8 @@ class SceneCatalogSnapshot:
         # These exact membership indexes are validation-local and can be released before articulation checks.
         del entity_frame_ids, entity_geometry_ids, entity_link_ids
         _validate_articulation_set(articulations, links, "scene catalog")
+        closures = _typed_tuple(self.point_closures, PointClosureDescriptor, "scene catalog point closures")
+        _validate_point_closures(closures, entities, links, articulations)
 
 
 def _require_sorted_unique(values: tuple[object, ...], attribute: str, label: str) -> None:
@@ -1487,6 +1574,7 @@ __all__ = (
     "JointDescriptor",
     "LinkDescriptor",
     "LinkState",
+    "PointClosureDescriptor",
     "Pose",
     "SceneCatalogSnapshot",
     "SceneDelta",

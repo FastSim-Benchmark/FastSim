@@ -50,6 +50,7 @@ from fastsim.plan import content_digest
 from fastsim.plugins.spi import PluginBinding
 
 from ._planning_capture_tolerances import ResolvedCaptureTolerances, RobotCaptureTolerance, resolve_capture_tolerances
+from ._planning_closures import closure_submission_validator
 from ._planning_physical import _PhysicalPatch, _PhysicalRevisionToken
 from ._planning_services import PlanningReadProvider
 
@@ -516,6 +517,7 @@ def _planning_world_equivalent(
         first.scene_catalog.generation,
         first.scene_catalog.catalog_revision,
         first.scene_catalog.content_sha256,
+        first.scene_catalog.point_closures,
         first.frame_catalog.run_id,
         first.frame_catalog.plan_digest,
         first.frame_catalog.generation,
@@ -530,6 +532,7 @@ def _planning_world_equivalent(
         second.scene_catalog.generation,
         second.scene_catalog.catalog_revision,
         second.scene_catalog.content_sha256,
+        second.scene_catalog.point_closures,
         second.frame_catalog.run_id,
         second.frame_catalog.plan_digest,
         second.frame_catalog.generation,
@@ -1447,6 +1450,10 @@ class ScopedPlanningCaptureGrant:
                 expires_at_monotonic_ns=expires,
             )
 
+            validate_closures = closure_submission_validator(
+                planned.scene_catalog, planned.scene_state, planned.targets,
+            )
+
             def validate_chunk(chunk: ControlChunk) -> None:
                 details = chunk.provenance.details.get("fastsim.planning_dependency")
                 if not isinstance(details, Mapping) or dict(details) != dict(result.provenance_details):
@@ -1459,6 +1466,8 @@ class ScopedPlanningCaptureGrant:
                         "PLANNING_SUBMISSION_MISMATCH",
                         "control chunk planning facts do not match revalidation",
                     ) from None
+
+                validate_closures(chunk)
 
             register_planning_submission(submission, planned.plan_digest, validate_chunk)
             with self._lock:

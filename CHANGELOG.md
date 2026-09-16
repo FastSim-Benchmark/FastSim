@@ -2,6 +2,12 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a41
+
+- Preserve point closures, SI anchors, coupled tree joints and hashes through public scene reads, scoped captures and resynchronization.
+- Restrict sealed tree-planner commands to captured closure coordinates; independent arm motion and ordinary manual control remain supported. This is not a closed-loop solver.
+- Pin UniRoboSim 0.10.7 and Isaac adapter 0.10.20 for coordinated closure-aware scene admission.
+
 ## 0.1.0a40
 
 - Support opt-in per-robot and authored-joint planning capture tolerances, validated during compilation, lock verification and catalog binding.

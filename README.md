@@ -8,7 +8,7 @@ starts one simulator through UniRoboSim, and gives independently installed plugi
 scoped access to observations, scene queries, planning geometry, and asynchronous
 control.
 
-FastSim `0.1.0a40` is an alpha release. This repository is the clean vNext
+FastSim `0.1.0a41` is an alpha release. This repository is the clean vNext
 implementation: it intentionally does not accept legacy FastSim configuration or
 provide legacy import aliases.
 
@@ -53,15 +53,15 @@ backend provider.
 
 | Package | Current compatible version | Python | Notes |
 | --- | ---: | ---: | --- |
-| `fastsim` | `0.1.0a40` | 3.11, 3.12 | Pins `unirobosim==0.10.6`; kinematics remains optional |
-| `unirobosim` | `0.10.6` | 3.11, 3.12 | Portable core; no simulator is bundled |
-| `unirobosim-isaaclab` | `0.10.19` | 3.12 | Requires a compatible Isaac Lab 3.0 / Isaac Sim 6.0 installation |
+| `fastsim` | `0.1.0a41` | 3.11, 3.12 | Pins `unirobosim==0.10.7`; kinematics remains optional |
+| `unirobosim` | `0.10.7` | 3.11, 3.12 | Portable core; no simulator is bundled |
+| `unirobosim-isaaclab` | `0.10.20` | 3.12 | Requires a compatible Isaac Lab 3.0 / Isaac Sim 6.0 installation |
 | `unirobosim-mujoco` | `0.9.4` | 3.12 | Provider currently pins MuJoCo 3.11.0 |
 | `unirobosim-pybullet` | `0.9.4` | 3.11 | Provider currently pins PyBullet 3.2.7 |
 | `fastsim-kinematics-solver-spi` | `0.1.0` | 3.11, 3.12 | Optional provider contract |
 | `fastsim-kinematics-solver-portable` | `0.1.0` | 3.11, 3.12 | Optional deterministic URDF provider |
 
-FastSim `0.1.0a40` retains the opt-in, independently stamped observation-channel
+FastSim `0.1.0a41` retains the opt-in, independently stamped observation-channel
 stream introduced in `0.1.0a12` and used for camera recording. Pure numeric Record capture is snapshot-atomic, so one
 simulation tick creates one queue item regardless of channel count. The existing snapshot query and subscription API
 is preserved, while direct application state reads now return the WorldState and
@@ -911,3 +911,7 @@ FastSim 0.1.0a39 adds opt-in `params.contact_compliance` for standalone Isaac ri
 ## Planning capture tolerances
 
 Robot components can configure per-robot and per-joint planning freshness limits with `params.planning_capture_tolerances`. See the [configuration and comparison boundaries](docs/planning-capture-tolerances.md).
+
+## Point-closure planning
+
+FastSim 0.1.0a41, UniRoboSim 0.10.7 and Isaac adapter 0.10.20 form the coordinated version set. Public `SceneCatalogSnapshot.point_closures` retains anchors, constraint hashes and coupled tree-joint IDs through mapping, scoped reads and captures. Tree-planner sealed submissions must retain the original captured coordinates for coupled joints; revalidation still uses configured physical settling tolerances. Independent arm joints may move. Opaque affected command spaces and closure-changing trajectories fail explicitly. Ordinary manual gripper control is unchanged. Passive omitted joints need no invented actuator; this does not actively hold them throughout execution or add closed-loop solving. Existing planner profiles must lock every exported coupled joint to its captured value.
