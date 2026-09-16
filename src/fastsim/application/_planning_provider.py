@@ -2019,7 +2019,7 @@ class ApplicationPlanningReadProvider:
         current = self._refresh_current("geometry")
         if query is None:
             return current.geometry_catalog
-        return _filter_geometry(current, query)[0]
+        return _filter_geometry_catalog(current, query)
 
     @_contain_public_planning_errors
     def geometry_transforms(self, query: GeometryQuery | None = None) -> GeometryTransformSnapshot:
@@ -4146,20 +4146,29 @@ def _filter_scene(
                 if joint.parent_link_id in selected_link_ids and joint.child_link_id in selected_link_ids
             )
             if joints:
-                selected_articulation = ArticulationDescriptor(entity_id, joints)
+                selected_articulation = (
+                    articulation if joints == articulation.joints else ArticulationDescriptor(entity_id, joints)
+                )
                 selected_articulations.append(selected_articulation)
                 original_state = state_by_articulation[entity_id]
-                indices = tuple(original_state.joint_ids.index(joint.joint_id) for joint in joints)
-                selected_articulation_states.append(
-                    ArticulationState(
-                        entity_id,
-                        tuple(original_state.joint_ids[index] for index in indices),
-                        tuple(original_state.positions[index] for index in indices),
-                        tuple(original_state.velocities[index] for index in indices),
-                        tuple(original_state.position_units[index] for index in indices),
-                        tuple(original_state.velocity_units[index] for index in indices),
+                joint_ids = tuple(joint.joint_id for joint in joints)
+                if joint_ids == original_state.joint_ids:
+                    selected_articulation_states.append(original_state)
+                else:
+                    # A partial selection must preserve catalog joint order,
+                    # even when the captured articulation orders them differently.
+                    index_by_joint = {joint_id: index for index, joint_id in enumerate(original_state.joint_ids)}
+                    indices = tuple(index_by_joint[joint_id] for joint_id in joint_ids)
+                    selected_articulation_states.append(
+                        ArticulationState(
+                            entity_id,
+                            joint_ids,
+                            tuple(original_state.positions[index] for index in indices),
+                            tuple(original_state.velocities[index] for index in indices),
+                            tuple(original_state.position_units[index] for index in indices),
+                            tuple(original_state.velocity_units[index] for index in indices),
+                        )
                     )
-                )
         if link_ids == entity.link_ids:
             frame_ids = entity.frame_ids
             geometry_ids = entity.geometry_ids
@@ -4170,7 +4179,7 @@ def _filter_scene(
             )
             geometry_ids = tuple(sorted({geometry_id for item in selected_links for geometry_id in item.geometry_ids}))
         selected_entities.append(
-            EntityDescriptor(
+            entity if link_ids == entity.link_ids else EntityDescriptor(
                 entity.entity_id,
                 entity.authored_name,
                 entity.kind,
@@ -4290,14 +4299,13 @@ def _filter_frames(catalog: FrameCatalogSnapshot, query: FrameQuery | None) -> F
     )
 
 
-def _filter_geometry(
+def _filter_geometry_catalog(
     current: _MappedPlanningComposite,
     query: GeometryQuery | None,
-) -> tuple[GeometryCatalogSnapshot, GeometryTransformSnapshot]:
+) -> GeometryCatalogSnapshot:
     catalog = current.geometry_catalog
-    transforms = current.geometry_transforms
     if query is None:
-        return catalog, transforms
+        return catalog
     if type(query) is not GeometryQuery:
         raise TypeError("geometry query must be an exact GeometryQuery or None")
     if set(query.entity_ids) - current.scene_entity_ids:
@@ -4316,14 +4324,41 @@ def _filter_geometry(
         and (not query.purposes or item.purpose in query.purposes)
         and (not query.representations or item.representation in query.representations)
     )
-    transform_by_id = current.geometry_transform_by_id
     if query.aabb is not None:
+        transform_by_id = current.geometry_transform_by_id
         world_aabb = _aabb_in_world(query.aabb, current)
         entries = tuple(
             item
             for item in entries
             if _geometry_intersects_aabb(item, transform_by_id[item.geometry_id].world_pose, world_aabb)
         )
+    digest = _scoped_digest(
+        "geometry",
+        catalog.content_sha256,
+        query,
+        tuple(item.geometry_id for item in entries),
+    )
+    return GeometryCatalogSnapshot(
+        catalog.run_id,
+        catalog.plan_digest,
+        catalog.generation,
+        catalog.world_revision,
+        catalog.catalog_revision,
+        catalog.geometry_revision,
+        digest,
+        entries,
+    )
+
+
+def _filter_geometry(
+    current: _MappedPlanningComposite,
+    query: GeometryQuery | None,
+) -> tuple[GeometryCatalogSnapshot, GeometryTransformSnapshot]:
+    if query is None:
+        return current.geometry_catalog, current.geometry_transforms
+    scoped_catalog = _filter_geometry_catalog(current, query)
+    transforms = current.geometry_transforms
+    entries = scoped_catalog.entries
     selected_ids = frozenset(item.geometry_id for item in entries)
     selected_entities = frozenset(item.entity_id for item in entries)
     selected_transforms = tuple(item for item in transforms.transforms if item.geometry_id in selected_ids)
@@ -4333,22 +4368,6 @@ def _filter_geometry(
         if set(item.geometry_ids).issubset(selected_ids)
         and item.parent_entity_id in selected_entities
         and item.child_entity_id in selected_entities
-    )
-    digest = _scoped_digest(
-        "geometry",
-        catalog.content_sha256,
-        query,
-        tuple(item.geometry_id for item in entries),
-    )
-    scoped_catalog = GeometryCatalogSnapshot(
-        catalog.run_id,
-        catalog.plan_digest,
-        catalog.generation,
-        catalog.world_revision,
-        catalog.catalog_revision,
-        catalog.geometry_revision,
-        digest,
-        entries,
     )
     scoped_transforms = GeometryTransformSnapshot(
         transforms.run_id,
@@ -4360,7 +4379,7 @@ def _filter_geometry(
         transforms.world_revision,
         transforms.catalog_revision,
         transforms.geometry_revision,
-        digest,
+        scoped_catalog.content_sha256,
         transforms.transform_revision,
         transforms.attachment_revision,
         transforms.world_frame_id,

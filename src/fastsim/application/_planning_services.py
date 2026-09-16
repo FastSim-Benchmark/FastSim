@@ -1146,10 +1146,12 @@ def _scene_query_for_scope(
 ) -> SceneQuery | None:
     if scope is None:
         return query
-    full = provider.scene_catalog()
-    entities = {item.entity_id for item in full.entities}
-    links = {item.link_id: item.entity_id for item in full.links}
-    if query is not None:
+    # The locked grant scope needs no second capture when the caller supplies
+    # no IDs. The final provider read still validates scope against fresh state.
+    if query is not None and (query.entity_ids or query.link_ids):
+        full = provider.scene_catalog()
+        entities = {item.entity_id for item in full.entities}
+        links = {item.link_id: item.entity_id for item in full.links}
         if set(query.entity_ids) - entities or set(query.link_ids) - set(links):
             raise SceneQueryError(
                 SceneQueryErrorCode.ENTITY_NOT_FOUND,
@@ -1179,10 +1181,10 @@ def _frame_query_for_scope(
 ) -> FrameQuery | None:
     if scope is None:
         return query
-    full = provider.frame_catalog()
-    frames = {item.frame_id: item.owner_entity_id for item in full.frames}
-    known_entities = {owner for owner in frames.values() if owner is not None}
-    if query is not None:
+    if query is not None and (query.entity_ids or query.frame_ids):
+        full = provider.frame_catalog()
+        frames = {item.frame_id: item.owner_entity_id for item in full.frames}
+        known_entities = {owner for owner in frames.values() if owner is not None}
         if set(query.frame_ids) - set(frames):
             raise FrameQueryError(
                 FrameQueryErrorCode.FRAME_NOT_FOUND,
@@ -1225,15 +1227,18 @@ def _geometry_query_for_scope(
         # created.  Re-reading and scanning the full scene catalog on every
         # unqualified access adds no protection.
         return GeometryQuery(entity_ids=scope)
-    full = provider.scene_catalog()
-    known_entities = {item.entity_id for item in full.entities}
-    if set(query.entity_ids) - known_entities:
-        raise SceneGeometryError(
-            SceneGeometryErrorCode.ENTITY_NOT_FOUND,
-            "geometry query references an unknown entity",
-            run_id=provider.run_id,
-            generation=provider.generation,
-        ) from None
+    # Filter-only queries inherit the already compiled scope. Explicit IDs
+    # still require the current catalog for existence-before-scope errors.
+    if query.entity_ids:
+        full = provider.scene_catalog()
+        known_entities = {item.entity_id for item in full.entities}
+        if set(query.entity_ids) - known_entities:
+            raise SceneGeometryError(
+                SceneGeometryErrorCode.ENTITY_NOT_FOUND,
+                "geometry query references an unknown entity",
+                run_id=provider.run_id,
+                generation=provider.generation,
+            ) from None
     if set(query.entity_ids) - set(scope):
         raise SceneGeometryError(
             SceneGeometryErrorCode.ENTITY_OUT_OF_SCOPE,
