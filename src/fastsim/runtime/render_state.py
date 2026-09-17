@@ -37,6 +37,7 @@ RENDER_STATE_WRITE_PORT = "World.apply_render_state"
 _RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,255}$")
 _ENTITY_ID = re.compile(r"^(?:robots|articulations|objects|fluids)\.[A-Za-z][A-Za-z0-9_-]{0,127}$")
 _JOINT_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_.:/-]{0,127}$")
+_GEOMETRY_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,511}$")
 _MAX_ITEMS = 65_536
 _MAX_FLUID_BYTES = 64 * 1024 * 1024
 _MAX_FRAME_BYTES = 256 * 1024 * 1024
@@ -218,8 +219,22 @@ class ParticleFluidRenderState:
 
 
 @dataclass(frozen=True, slots=True)
+class GeometryRenderState:
+    """Actual world pose of one catalogued geometry at the frame's commit."""
+
+    geometry_id: str
+    position_m: tuple[float, float, float]
+    orientation_xyzw: tuple[float, float, float, float]
+
+    def __post_init__(self) -> None:
+        _geometry_ids((self.geometry_id,))
+        object.__setattr__(self, "position_m", _vector(self.position_m, 3, "geometry position"))
+        object.__setattr__(self, "orientation_xyzw", _unit_quaternion(self.orientation_xyzw, "geometry orientation"))
+
+
+@dataclass(frozen=True, slots=True)
 class RecordedRenderStateEnvelope:
-    """One coherent post-commit visual frame independent of planning geometry."""
+    """One coherent post-commit visual frame, with optional sampled geometry."""
 
     sequence: int
     record_sequence: int | None
@@ -231,6 +246,7 @@ class RecordedRenderStateEnvelope:
     rigids: tuple[RigidRenderState, ...]
     particle_fluids: tuple[ParticleFluidRenderState, ...]
     estimated_size_bytes: int
+    geometry_states: tuple[GeometryRenderState, ...] | None = None
     schema_version: str = field(default=RECORDED_RENDER_STATE_SCHEMA_VERSION, init=False)
 
     def __post_init__(self) -> None:
@@ -244,6 +260,9 @@ class RecordedRenderStateEnvelope:
         _exact_tuple(self.articulations, ArticulationRenderState, "recorded render-state articulations")
         _exact_tuple(self.rigids, RigidRenderState, "recorded render-state rigids")
         _exact_tuple(self.particle_fluids, ParticleFluidRenderState, "recorded render-state particle_fluids")
+        if self.geometry_states is not None:
+            _exact_tuple(self.geometry_states, GeometryRenderState, "recorded render-state geometry")
+            _geometry_ids(tuple(item.geometry_id for item in self.geometry_states))
         ids = tuple(
             state.entity_id
             for states in (self.articulations, self.rigids, self.particle_fluids)
@@ -292,18 +311,39 @@ class RenderStateApplyResult:
 class RenderStateSubscription:
     """Bounded lossless capture subscription."""
 
-    __slots__ = ("_capacity", "_closed", "_condition", "_items", "_on_close", "_rate_hz")
+    __slots__ = (
+        "_capacity",
+        "_closed",
+        "_condition",
+        "_geometry_generation",
+        "_geometry_ids",
+        "_geometry_index",
+        "_geometry_rate",
+        "_items",
+        "_on_close",
+        "_rate_hz",
+    )
 
     def __init__(
         self,
         capacity: int,
         rate_hz: float,
         on_close: Callable[[RenderStateSubscription], None],
+        geometry_ids: tuple[str, ...] | None = None,
+        geometry_rate_hz: float | None = None,
     ) -> None:
         if type(capacity) is not int or not 1 <= capacity <= _MAX_ITEMS:
             raise ValueError(f"render-state capacity must be an exact integer in [1, {_MAX_ITEMS}]")
         self._capacity = capacity
         self._rate_hz = _capture_rate(rate_hz)
+        if (geometry_ids is None) != (geometry_rate_hz is None):
+            raise ValueError("geometry_ids and geometry_rate_hz must be supplied together")
+        self._geometry_ids = None if geometry_ids is None else _geometry_ids(geometry_ids)
+        self._geometry_rate = None if geometry_rate_hz is None else Fraction(str(_capture_rate(geometry_rate_hz)))
+        if self._geometry_rate is not None and self._geometry_rate > Fraction(str(self._rate_hz)):
+            raise ValueError("geometry capture rate must not exceed the source rate")
+        self._geometry_generation: int | None = None
+        self._geometry_index = -1
         self._on_close = on_close
         self._items: deque[RecordedRenderStateEnvelope] = deque()
         self._closed = False
@@ -342,9 +382,9 @@ class RenderStateSubscription:
         if notify:
             self._on_close(self)
 
-    def _has_capacity(self) -> bool:
+    def _is_full(self) -> bool:
         with self._condition:
-            return not self._closed and len(self._items) < self._capacity
+            return not self._closed and len(self._items) >= self._capacity
 
     def _publish(self, envelope: RecordedRenderStateEnvelope) -> bool:
         with self._condition:
@@ -360,10 +400,31 @@ class RenderStateSubscription:
         rate = Fraction(str(self._rate_hz))
         return (tick * rate) // physics_hz > (previous_tick * rate) // physics_hz
 
+    def _geometry_due(self, generation: int, tick: int, physics_hz: Fraction) -> bool:
+        return self._geometry_rate is not None and (
+            self._geometry_generation != generation
+            or (tick * self._geometry_rate) // physics_hz > self._geometry_index
+        )
+
     def _close_from_hub(self) -> None:
         with self._condition:
             self._closed = True
             self._condition.notify_all()
+
+
+@dataclass(frozen=True, slots=True)
+class _RenderCaptureSelection:
+    """Authority-owned selection frozen before native reads, never recomputed at publish."""
+
+    owner: object
+    epoch: int
+    sequence: int
+    generation: int
+    previous_tick: int
+    tick: int
+    subscriptions: tuple[RenderStateSubscription, ...]
+    geometry_samples: tuple[tuple[RenderStateSubscription, int], ...]
+    geometry_ids: tuple[str, ...] | None
 
 
 class RenderStateHub:
@@ -372,6 +433,8 @@ class RenderStateHub:
     __slots__ = (
         "_allocator",
         "_closed",
+        "_epoch",
+        "_generation",
         "_lock",
         "_physics_hz",
         "_publish_lock",
@@ -394,6 +457,8 @@ class RenderStateHub:
         self._allocator = record_sequence_allocator
         self._subscriptions: tuple[RenderStateSubscription, ...] = ()
         self._sequence = 0
+        self._epoch = 0
+        self._generation: int | None = None
         self._closed = False
         self._lock = threading.Lock()
         self._publish_lock = threading.Lock()
@@ -411,8 +476,11 @@ class RenderStateHub:
         with self._publish_lock:
             return self._sequence
 
-    def subscribe(self, *, capacity: int = 8, rate_hz: float = 30.0) -> RenderStateSubscription:
-        subscription = RenderStateSubscription(capacity, rate_hz, self._remove)
+    def subscribe(
+        self, *, capacity: int = 8, rate_hz: float = 30.0,
+        geometry_ids: tuple[str, ...] | None = None, geometry_rate_hz: float | None = None,
+    ) -> RenderStateSubscription:
+        subscription = RenderStateSubscription(capacity, rate_hz, self._remove, geometry_ids, geometry_rate_hz)
         with self._lock:
             if self._closed:
                 raise RuntimeError("render-state hub is closed")
@@ -432,6 +500,52 @@ class RenderStateHub:
             for subscription in subscriptions
         )
 
+    def begin_capture(self, generation: int, previous_tick: int, tick: int) -> _RenderCaptureSelection | None:
+        """Freeze subscribers and geometry due clocks before any native read."""
+        _positive_int(generation, "render-state generation")
+        _nonnegative_int(previous_tick, "render-state previous tick")
+        _nonnegative_int(tick, "render-state tick")
+        if tick <= previous_tick:
+            raise ValueError("render-state sampling tick must advance")
+        with self._publish_lock:
+            if self._closed or (self._generation is not None and generation < self._generation):
+                return None
+            if generation != self._generation:
+                self._generation = generation
+                self._epoch += 1
+            with self._lock:
+                subscriptions = tuple(
+                    subscription for subscription in self._subscriptions
+                    if not subscription.closed and subscription._is_due(previous_tick, tick, self._physics_hz)
+                )
+            if not subscriptions:
+                return None
+            samples = tuple(
+                (subscription, int((tick * subscription._geometry_rate) // self._physics_hz))
+                for subscription in subscriptions
+                if subscription._geometry_rate is not None
+                and subscription._geometry_due(generation, tick, self._physics_hz)
+            )
+            ids = None if not samples else tuple(sorted({
+                item for subscription, _ in samples for item in subscription._geometry_ids or ()
+            }))
+            return _RenderCaptureSelection(
+                self, self._epoch, self._sequence, generation, previous_tick, tick, subscriptions, samples, ids,
+            )
+
+    def geometry_capture_ids(self, generation: int, previous_tick: int, tick: int) -> tuple[str, ...] | None:
+        """Preview due geometry; producers must retain begin_capture() through publish()."""
+        capture = self.begin_capture(generation, previous_tick, tick)
+        return None if capture is None else capture.geometry_ids
+
+    def invalidate_captures(self) -> None:
+        """Retire pending selections at reset, restore, failure or terminal cut."""
+        with self._publish_lock:
+            self._epoch += 1
+            for subscription in self._subscriptions:
+                subscription._geometry_generation = None
+                subscription._geometry_index = -1
+
     def publish(
         self,
         *,
@@ -442,19 +556,32 @@ class RenderStateHub:
         articulations: tuple[ArticulationRenderState, ...],
         rigids: tuple[RigidRenderState, ...],
         particle_fluids: tuple[ParticleFluidRenderState, ...],
+        geometry_states: tuple[GeometryRenderState, ...] | None = None,
+        capture: _RenderCaptureSelection | None = None,
     ) -> RecordedRenderStateEnvelope | None:
-        if not self._subscriptions:
-            return None
+        if capture is None:
+            capture = self.begin_capture(generation, previous_sim_tick, sim_tick)
+            if capture is None:
+                return None
+        if type(capture) is not _RenderCaptureSelection or capture.owner is not self:
+            raise RuntimeInvariantError("render-state capture selection belongs to a different hub")
+        if (generation, previous_sim_tick, sim_tick) != (capture.generation, capture.previous_tick, capture.tick):
+            raise RuntimeInvariantError("render-state capture selection clock changed")
         with self._publish_lock:
-            subscriptions = tuple(
-                subscription
-                for subscription in self._subscriptions
-                if not subscription.closed
-                and subscription._is_due(previous_sim_tick, sim_tick, self._physics_hz)
-            )
+            if self._closed or capture.epoch != self._epoch or capture.generation != self._generation:
+                return None
+            if capture.sequence != self._sequence:
+                raise RuntimeInvariantError("render-state capture selection was already consumed or superseded")
+            # Validation uses the original selection even if a subscriber closed
+            # while native data was being read. A newly joined subscriber waits.
+            due_ids = capture.geometry_ids
+            actual_ids = None if geometry_states is None else tuple(item.geometry_id for item in geometry_states)
+            if actual_ids != due_ids:
+                raise RuntimeInvariantError("recorded geometry does not close the due capture selection")
+            subscriptions = tuple(subscription for subscription in capture.subscriptions if not subscription.closed)
             if not subscriptions:
                 return None
-            if any(not subscription._has_capacity() for subscription in subscriptions):
+            if any(subscription._is_full() for subscription in subscriptions):
                 raise RuntimeInvariantError("required render-state subscription overflowed")
             self._sequence += 1
             record_sequence = None if self._allocator is None else self._allocator()
@@ -468,21 +595,28 @@ class RenderStateHub:
                 articulations=articulations,
                 rigids=rigids,
                 particle_fluids=particle_fluids,
-                estimated_size_bytes=_estimated_size(articulations, rigids, particle_fluids),
+                geometry_states=geometry_states,
+                estimated_size_bytes=_estimated_size(articulations, rigids, particle_fluids)
+                + 128 * len(geometry_states or ()),
             )
             detached = tuple(subscription for subscription in subscriptions if not subscription._publish(envelope))
+            for subscription, index in capture.geometry_samples:
+                subscription._geometry_generation = generation
+                subscription._geometry_index = index
         if detached:
             self._remove_many(detached)
         return envelope
 
     def close(self) -> None:
-        with self._lock:
-            if self._closed:
-                return
-            self._closed = True
-            subscriptions, self._subscriptions = self._subscriptions, ()
-        for subscription in subscriptions:
-            subscription._close_from_hub()
+        with self._publish_lock:
+            with self._lock:
+                if self._closed:
+                    return
+                self._closed = True
+                self._epoch += 1
+                subscriptions, self._subscriptions = self._subscriptions, ()
+            for subscription in subscriptions:
+                subscription._close_from_hub()
 
     def _remove(self, subscription: RenderStateSubscription) -> None:
         self._remove_many((subscription,))
@@ -522,8 +656,14 @@ class RenderStateCaptureService:
     def last_sequence(self) -> int:
         return self.__last_sequence()
 
-    def subscribe(self, *, capacity: int = 8, rate_hz: float = 30.0) -> RenderStateSubscription:
-        return self.__subscribe(capacity=capacity, rate_hz=rate_hz)
+    def subscribe(
+        self, *, capacity: int = 8, rate_hz: float = 30.0,
+        geometry_ids: tuple[str, ...] | None = None, geometry_rate_hz: float | None = None,
+    ) -> RenderStateSubscription:
+        if geometry_ids is None and geometry_rate_hz is None:
+            return self.__subscribe(capacity=capacity, rate_hz=rate_hz)
+        return self.__subscribe(capacity=capacity, rate_hz=rate_hz,
+                                geometry_ids=geometry_ids, geometry_rate_hz=geometry_rate_hz)
 
 
 @final
@@ -613,6 +753,16 @@ def _float_tuple(value: object, label: str) -> tuple[float, ...]:
     return result
 
 
+def _geometry_ids(value: tuple[str, ...]) -> tuple[str, ...]:
+    if type(value) is not tuple or len(value) > _MAX_ITEMS:
+        raise ValueError("geometry_ids must be a bounded immutable tuple")
+    if any(type(item) is not str or not _GEOMETRY_ID.fullmatch(item) for item in value):
+        raise ValueError("geometry_ids must contain bounded identifiers")
+    if value != tuple(sorted(set(value))):
+        raise ValueError("geometry_ids must be unique and sorted")
+    return value
+
+
 def _vector(value: object, width: int, label: str):
     result = _float_tuple(value, label)
     if len(result) != width:
@@ -688,6 +838,7 @@ __all__ = (
     "RENDER_STATE_WRITE_PORT",
     "RIGID_RENDER_STATE_SCHEMA_VERSION",
     "ArticulationRenderState",
+    "GeometryRenderState",
     "ParticleFluidRenderState",
     "RecordedRenderStateEnvelope",
     "RenderStateApplyResult",

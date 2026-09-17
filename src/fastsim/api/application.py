@@ -82,6 +82,7 @@ from fastsim.control import (
     PreemptionPolicy,
 )
 from fastsim.plan import ExecutionPlan, FrozenDict, ScenarioPlan
+from fastsim.plugins.errors import PluginServiceRevokedError
 from fastsim.plugins.events import PluginHostSnapshot
 from fastsim.runtime import (
     FluidEmitterRequest,
@@ -312,6 +313,7 @@ class _ApplicationControlManager:
         self._session = None
         self._session_lock = asyncio.Lock()
         self._heartbeat: asyncio.Task[None] | None = None
+        self._heartbeat_failure: ApplicationControlError | None = None
         self._operations: dict[str, _OwnedOperation] = {}
         self._counter = 0
         self._closed = False
@@ -515,14 +517,31 @@ class _ApplicationControlManager:
             with suppress(Exception):
                 await session.close(_remaining(deadline))
 
-    async def _ensure_session(self, timeout: float | None) -> Any:
+    def _require_active(self) -> None:
         if self._closed:
             raise ApplicationControlError("CLOSED", "application control is closed") from None
+        if self._heartbeat_failure is not None:
+            failure = self._heartbeat_failure
+            raise ApplicationControlError(failure.code, failure.message) from None
+
+    async def _ensure_session(self, timeout: float | None) -> Any:
+        self._require_active()
         if self._grant.control is None:
             raise ApplicationControlError("NO_CONTROL_TARGETS", "this Run has no actuator resources") from None
         async with self._session_lock:
-            if self._session is None or self._session.closed:
-                self._session = await self._grant.control.open_session(timeout)
+            self._require_active()
+            if self._session is not None and self._session.closed:
+                self._heartbeat_failure = ApplicationControlError("HEARTBEAT_FAILED", "owned control session is closed")
+                self._require_active()
+            if self._session is None:
+                opened = await self._grant.control.open_session(timeout)
+                try:
+                    self._require_active()
+                except ApplicationControlError:
+                    with suppress(Exception):
+                        await opened.close(_CLEANUP_TIMEOUT_SECONDS)
+                    raise
+                self._session = opened
                 self._heartbeat = asyncio.create_task(
                     self._heartbeat_loop(),
                     name=f"fastsim-application-heartbeat:{self._run_id}",
@@ -534,13 +553,22 @@ class _ApplicationControlManager:
             while not self._closed:
                 await asyncio.sleep(_HEARTBEAT_PERIOD_SECONDS)
                 session = self._session
-                if session is not None and not session.closed:
-                    ticket = await session.heartbeat(_CLEANUP_TIMEOUT_SECONDS)
-                    await ticket.async_result(_CLEANUP_TIMEOUT_SECONDS)
+                if session is not None:
+                    if session.closed:
+                        raise ApplicationControlError("HEARTBEAT_FAILED", "owned control session is closed")
+                    # Authority liveness/termination owns maintenance waits;
+                    # close() independently cancels them before bounded cleanup.
+                    ticket = await session.heartbeat()
+                    await ticket.async_result()
         except asyncio.CancelledError:
             raise
-        except Exception:
-            return
+        except PluginServiceRevokedError:
+            self._heartbeat_failure = ApplicationControlError("SERVICE_REVOKED", "control service was revoked")
+        except Exception as error:
+            self._heartbeat_failure = ApplicationControlError(
+                "HEARTBEAT_FAILED",
+                f"control session heartbeat failed: {type(error).__name__}",
+            )
 
     async def _watch_submission(self, submission: Any, terminal: asyncio.Future[ChunkResult]) -> None:
         try:

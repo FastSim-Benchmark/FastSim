@@ -90,6 +90,7 @@ from fastsim.api.scene import (
     SceneCatalogSnapshot,
     SceneDelta,
     SceneDeltaKind,
+    ScenePoseSnapshot,
     SceneQuery,
     SceneQueryError,
     SceneQueryErrorCode,
@@ -108,6 +109,7 @@ from fastsim.integrations.unirobosim._planning_raw import (
     _RawPlanningSubscriptionClosedError,
     _RawPlanningUnavailableError,
     _RawPlanningUpdate,
+    _RawScenePoseSnapshot,
 )
 from fastsim.plan import ExecutionPlan, FrozenDict, content_digest
 
@@ -184,6 +186,8 @@ class _RawRoot(Protocol):
         generation: int | None = None,
         timeout: float | None = None,
     ) -> _RawPlanningSnapshot: ...
+
+    def capture_poses(self, *, generation: int, timeout: float | None = None) -> _RawScenePoseSnapshot: ...
 
     def subscribe(self, *, capacity: int) -> _RawSubscription: ...
 
@@ -1966,6 +1970,90 @@ class ApplicationPlanningReadProvider:
     def scene_state(self, query: SceneQuery | None = None) -> SceneStateSnapshot:
         current = self._refresh_current("scene")
         return _filter_scene(current.scene_catalog, current.scene_state, query)[1]
+
+    def _pose_catalog_for_scope(self) -> SceneCatalogSnapshot:
+        """Read immutable admitted topology, without refreshing dynamic planning."""
+        with self._condition:
+            if self._closed or self._failure is not None or self._current is None:
+                raise SceneQueryError(SceneQueryErrorCode.SERVICE_REVOKED, "scene pose provider is unavailable")
+            return self._current.scene_catalog
+
+    @_contain_public_planning_errors
+    def scene_pose_state(self, query: SceneQuery | None = None) -> ScenePoseSnapshot:
+        with self._condition:
+            current = self._current
+            closed = self._closed
+            failed = self._failure is not None
+        if current is None or closed or failed:
+            raise SceneQueryError(SceneQueryErrorCode.SERVICE_REVOKED, "scene pose provider is closed or unavailable")
+        try:
+            reader = getattr(self._raw, "capture_poses", None)
+            if not callable(reader):
+                raise _RawPlanningUnavailableError("pose extension is unavailable")
+            raw = reader(generation=current.scene_catalog.generation)
+        except _RawPlanningUnavailableError:
+            raise SceneQueryError(SceneQueryErrorCode.SERVICE_ACCESS_DENIED,
+                                  "backend scene pose capture is unavailable") from None
+        if type(raw) is not _RawScenePoseSnapshot:
+            raise SceneQueryError(SceneQueryErrorCode.SERVICE_ACCESS_DENIED, "invalid scene pose envelope")
+        state = cast(Any, raw.state)
+        try:
+            identity = (raw.run_id, raw.generation, state.catalog_revision, state.catalog_content_sha256,
+                        state.provider_id, state.world_id, state.generation, state.environment_index,
+                        state.world_frame_id, state.tick.step_index, state.tick.sim_time_seconds)
+        except (AttributeError, TypeError):
+            raise SceneQueryError(SceneQueryErrorCode.SERVICE_ACCESS_DENIED, "invalid scene pose identity") from None
+        if identity != (
+            self.run_id, current.scene_catalog.generation,
+            current.scene_catalog.catalog_revision, current.raw_catalog_content_sha256,
+            current.provider_id, current.world_id, current.scene_catalog.generation, current.environment_index,
+            current.world_frame_id, raw.sim_tick, raw.sim_time_s,
+        ):
+            raise SceneQueryError(
+                SceneQueryErrorCode.STALE_GENERATION, "scene pose catalog changed or identity is stale",
+            )
+        if (
+            tuple(item.entity_id for item in state.entities) != tuple(sorted(current.raw_entity_ids))
+            or tuple(item.link_id for item in state.links)
+            != tuple(item.link_id for item in current.scene_catalog.links)
+        ):
+            raise SceneQueryError(SceneQueryErrorCode.SERVICE_ACCESS_DENIED, "scene pose coverage is incomplete")
+        selected, _ = _filter_scene(current.scene_catalog, current.scene_state, query)
+        entities = frozenset(item.entity_id for item in selected.entities)
+        links = frozenset(item.link_id for item in selected.links)
+        entity_states = tuple(sorted((
+            EntityState(current.raw_entity_ids[item.entity_id],
+                        _map_pose(item.pose, current.world_frame_id), _map_twist(item.twist, current.world_frame_id))
+            for item in state.entities if current.raw_entity_ids[item.entity_id] in entities
+        ), key=lambda item: item.entity_id))
+        link_states = tuple(
+            LinkState(item.link_id, _map_pose(item.pose, current.world_frame_id),
+                      _map_twist(item.twist, current.world_frame_id))
+            for item in state.links if item.link_id in links
+        )
+        if tuple(item.entity_id for item in entity_states) != tuple(item.entity_id for item in selected.entities) or (
+            tuple(item.link_id for item in link_states) != tuple(item.link_id for item in selected.links)
+        ):
+            raise SceneQueryError(SceneQueryErrorCode.SERVICE_ACCESS_DENIED, "scene pose coverage is incomplete")
+        result = ScenePoseSnapshot(raw.run_id, raw.generation, raw.sim_tick, raw.sim_time_s,
+                                   raw.captured_monotonic_ns, selected.catalog_revision, selected.content_sha256,
+                                   entity_states, link_states)
+        current_generation = self.generation
+        with self._condition:
+            latest = self._current
+            if self._closed or self._failure is not None or latest is None:
+                raise SceneQueryError(SceneQueryErrorCode.SERVICE_REVOKED,
+                                      "scene pose provider became unavailable during the read")
+            if current_generation != raw.generation or (
+                latest.scene_catalog.generation, latest.scene_catalog.catalog_revision,
+                latest.raw_catalog_content_sha256,
+            ) != (
+                current.scene_catalog.generation, current.scene_catalog.catalog_revision,
+                current.raw_catalog_content_sha256,
+            ):
+                raise SceneQueryError(SceneQueryErrorCode.STALE_GENERATION,
+                                      "scene pose provider changed catalog during the read")
+        return result
 
     @_contain_public_planning_errors
     def frame_catalog(self, query: FrameQuery | None = None) -> FrameCatalogSnapshot:

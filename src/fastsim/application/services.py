@@ -458,14 +458,18 @@ class _RenderStateCaptureGrant:
         self._lock = threading.Lock()
         self._subscriptions: set[_ScopedRenderStateSubscription] = set()
 
-    def subscribe(self, *, capacity: int = 8, rate_hz: float = 30.0) -> _ScopedRenderStateSubscription:
+    def subscribe(
+        self, *, capacity: int = 8, rate_hz: float = 30.0,
+        geometry_ids: tuple[str, ...] | None = None, geometry_rate_hz: float | None = None,
+    ) -> _ScopedRenderStateSubscription:
         self._token.require_active(self.service_id)
         with self._lock:
             root = self._root
             if root is None:
                 raise self._token.revoked_error(self.service_id) from None
             scoped = _ScopedRenderStateSubscription(
-                root.subscribe(capacity=capacity, rate_hz=rate_hz),
+                root.subscribe(capacity=capacity, rate_hz=rate_hz,
+                               geometry_ids=geometry_ids, geometry_rate_hz=geometry_rate_hz),
                 self._token,
                 self,
             )

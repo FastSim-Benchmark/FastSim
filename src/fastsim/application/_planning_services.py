@@ -36,6 +36,7 @@ from fastsim.api.scene import (
     SCENE_QUERY_SERVICE_ID,
     SceneCatalogSnapshot,
     SceneDeltaSubscription,
+    ScenePoseSnapshot,
     SceneQuery,
     SceneQueryError,
     SceneQueryErrorCode,
@@ -687,6 +688,39 @@ class _SceneQueryGrant(_PlanningGrantBase):
         return result
 
     @_contain_public_planning_errors
+    def pose_state(self, query: SceneQuery | None = None) -> ScenePoseSnapshot:
+        if query is not None and type(query) is not SceneQuery:
+            raise TypeError("scene query must be an exact SceneQuery or None")
+        with self._lock:
+            expected_generation = self._generation
+        self._active()
+        catalog_reader = getattr(self._provider, "_pose_catalog_for_scope", self._provider.scene_catalog)
+        catalog = catalog_reader()
+        scoped = _scene_query_for_scope(query, self._entity_scope, self._provider, catalog=catalog)
+        reader = getattr(self._provider, "scene_pose_state", None)
+        if not callable(reader):
+            raise SceneQueryError(SceneQueryErrorCode.SERVICE_ACCESS_DENIED, "scene pose extension is unavailable")
+        result = reader(scoped)
+        if type(result) is not ScenePoseSnapshot:
+            raise SceneQueryError(SceneQueryErrorCode.SERVICE_ACCESS_DENIED, "invalid scene pose response")
+        self._active()
+        if self._entity_scope is not None:
+            owners = {item.link_id: item.entity_id for item in catalog.links}
+            allowed = frozenset(self._entity_scope)
+            if any(item.entity_id not in allowed for item in result.entity_states) or any(
+                owners.get(item.link_id) not in allowed for item in result.link_states
+            ):
+                raise SceneQueryError(
+                    SceneQueryErrorCode.ENTITY_OUT_OF_SCOPE, "scene pose response exceeds grant scope",
+                )
+        with self._lock:
+            if (result.run_id != self._run_id or result.generation != expected_generation
+                    or self._generation != expected_generation):
+                raise SceneQueryError(SceneQueryErrorCode.STALE_GENERATION,
+                                      "scene pose grant changed generation during the read")
+        return result
+
+    @_contain_public_planning_errors
     def subscribe(self, query: SceneQuery | None = None, capacity: int = 16) -> SceneDeltaSubscription:
         if query is not None and type(query) is not SceneQuery:
             raise TypeError("scene query must be an exact SceneQuery or None")
@@ -1143,13 +1177,15 @@ def _scene_query_for_scope(
     query: SceneQuery | None,
     scope: tuple[str, ...] | None,
     provider: PlanningReadProvider,
+    *,
+    catalog: SceneCatalogSnapshot | None = None,
 ) -> SceneQuery | None:
     if scope is None:
         return query
     # The locked grant scope needs no second capture when the caller supplies
     # no IDs. The final provider read still validates scope against fresh state.
     if query is not None and (query.entity_ids or query.link_ids):
-        full = provider.scene_catalog()
+        full = provider.scene_catalog() if catalog is None else catalog
         entities = {item.entity_id for item in full.entities}
         links = {item.link_id: item.entity_id for item in full.links}
         if set(query.entity_ids) - entities or set(query.link_ids) - set(links):

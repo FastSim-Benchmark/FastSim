@@ -137,39 +137,32 @@ class _RenderStateRoot:
 
     def generation_started(self, context: AuthorityGenerationStarted) -> None:
         del context
+        if self.__hub is not None:
+            self.__hub.invalidate_captures()
 
     def before_physics(self, context: AuthorityTickStart) -> None:
         del context
 
     def after_commit(self, context: AuthorityTickCommit) -> None:
         hub = self.__hub
+        frame = None
         if context.start.mode is AuthorityStepMode.RENDER_FRAME:
             frame, self.__pending_applied_frame = self.__pending_applied_frame, None
-            if (
-                hub is None
-                or not hub.has_subscribers
-                or not hub.capture_due(context.start.runtime.tick, context.runtime.tick)
-            ):
-                return
+        if hub is None:
+            return
+        capture = hub.begin_capture(context.runtime.generation, context.start.runtime.tick, context.runtime.tick)
+        if capture is None:
+            return
+        if context.start.mode is AuthorityStepMode.RENDER_FRAME:
             if frame is None or frame.sim_tick != context.runtime.tick:
                 raise RuntimeError("render-frame commit has no matching immutable applied source frame")
-            hub.publish(
-                previous_sim_tick=context.start.runtime.tick,
-                generation=context.runtime.generation,
-                sim_tick=context.runtime.tick,
-                sim_time_s=context.runtime.sim_time_seconds,
-                articulations=frame.articulations,
-                rigids=frame.rigids,
-                particle_fluids=frame.particle_fluids,
-            )
-            return
-        if (
-            hub is None
-            or not hub.has_subscribers
-            or not hub.capture_due(context.start.runtime.tick, context.runtime.tick)
-        ):
-            return
-        articulations, rigids, particle_fluids = self.__adapter._capture_recorded_render_state(context.runtime)
+            articulations, rigids, particle_fluids = frame.articulations, frame.rigids, frame.particle_fluids
+        else:
+            articulations, rigids, particle_fluids = self.__adapter._capture_recorded_render_state(context.runtime)
+        geometry_ids = capture.geometry_ids
+        geometry_states = None if geometry_ids is None else self.__adapter._capture_recorded_geometry(
+            context.runtime, geometry_ids, rigids,
+        )
         hub.publish(
             previous_sim_tick=context.start.runtime.tick,
             generation=context.runtime.generation,
@@ -178,6 +171,8 @@ class _RenderStateRoot:
             articulations=articulations,
             rigids=rigids,
             particle_fluids=particle_fluids,
+            geometry_states=geometry_states,
+            capture=capture,
         )
 
     def _stage_applied(self, frame: RecordedRenderStateEnvelope) -> None:
@@ -190,6 +185,9 @@ class _RenderStateRoot:
 
     def generation_ending(self, context: AuthorityGenerationEnding) -> None:
         del context
+        self.__pending_applied_frame = None
+        if self.__hub is not None:
+            self.__hub.invalidate_captures()
 
     def close(self, context: AuthorityParticipantClose) -> None:
         del context

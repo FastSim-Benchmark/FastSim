@@ -1154,6 +1154,33 @@ class SceneStateSnapshot:
         _validate_articulation_state_set(self.articulation_states, "scene state")
 
 
+@dataclass(frozen=True, slots=True)
+class ScenePoseSnapshot:
+    """Complete scoped entity/link poses, independent of planning publication sequences."""
+
+    run_id: str
+    generation: int
+    sim_tick: int
+    sim_time_s: float
+    captured_monotonic_ns: int
+    catalog_revision: int
+    catalog_content_sha256: str
+    entity_states: tuple[EntityState, ...]
+    link_states: tuple[LinkState, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "run_id", _text(self.run_id, "pose state run_id"))
+        for name in ("generation", "catalog_revision"):
+            object.__setattr__(self, name, _positive_int(getattr(self, name), name))
+        for name in ("sim_tick", "captured_monotonic_ns"):
+            object.__setattr__(self, name, _positive_int(getattr(self, name), name, allow_zero=True))
+        object.__setattr__(self, "sim_time_s", _finite_float(self.sim_time_s, "sim_time_s", non_negative=True))
+        object.__setattr__(self, "catalog_content_sha256", _sha256(self.catalog_content_sha256, "catalog digest"))
+        for name, kind, key in (("entity_states", EntityState, "entity_id"), ("link_states", LinkState, "link_id")):
+            values = _typed_tuple(getattr(self, name), kind, name)
+            _require_sorted_unique(values, key, name)
+
+
 class SceneDeltaKind(StrEnum):
     STRUCTURAL = "structural"
     STATE = "state"
@@ -1558,6 +1585,16 @@ class SceneQueryService(Protocol):
     def subscribe(self, query: SceneQuery | None = None, capacity: int = 16) -> SceneDeltaSubscription: ...
 
 
+@runtime_checkable
+class ScenePoseQueryService(Protocol):
+    """Optional fresh pose-only extension to a capability-scoped scene grant."""
+
+    @property
+    def service_id(self) -> str: ...
+
+    def pose_state(self, query: SceneQuery | None = None) -> ScenePoseSnapshot: ...
+
+
 guard_value_constructor(SceneQueryError)
 install_module_dataclass_guards(globals(), __name__)
 
@@ -1588,6 +1625,8 @@ __all__ = (
     "SceneDelta",
     "SceneDeltaKind",
     "SceneDeltaSubscription",
+    "ScenePoseQueryService",
+    "ScenePoseSnapshot",
     "SceneQuery",
     "SceneQueryError",
     "SceneQueryErrorCode",

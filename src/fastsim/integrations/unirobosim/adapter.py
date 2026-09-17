@@ -48,6 +48,7 @@ from fastsim.runtime import (
     DeformableSnapshot,
     EncodedMediaPayload,
     Freshness,
+    GeometryRenderState,
     ObservationMissingError,
     ParticleFluidRenderState,
     ParticleFluidSnapshot,
@@ -249,6 +250,15 @@ class _PlanningStaticView:
 
 
 @dataclass(frozen=True, slots=True)
+class _RecordedGeometryLayout:
+    static_key: tuple[int, int, int, str]
+    geometry_ids: tuple[str, ...]
+    entries: tuple[Any, ...]
+    targets: tuple[Any, ...]
+    rigid_by_link: Mapping[str, str]
+
+
+@dataclass(frozen=True, slots=True)
 class _PlanningResourceOpen:
     """Detached resource metadata returned across the authority mailbox."""
 
@@ -426,6 +436,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._world_close_attempts = 0
         self._session_close_attempts = 0
         self._planning_static_view: _PlanningStaticView | None = None
+        self._recorded_geometry_layout: _RecordedGeometryLayout | None = None
         self._planning_world_attested = False
         self._planning_native_batch_supported: bool | None = None
         self._planning_native_update_supported: bool | None = None
@@ -628,6 +639,30 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             generation=self._generation,
             tick=local_tick,
         )
+
+    def _planning_pose_capture(self) -> _PlanningSceneCapture:
+        """Read every actual entity/link without refreshing geometry or planning history."""
+        self._require_prepared("scene.poses")
+        api = _api()
+        world = cast(Any, self._required_world())
+        self._attest_planning_world(world, api)
+        if not isinstance(world, api.PlanningScenePoseWorld):
+            raise RuntimeInvariantError("backend does not expose the pose-only scene extension")
+        before = self._native_tick("scene.poses")
+        state = _invoke("scene.poses", self._projection.backend.alias, lambda: world.planning_scene_pose_state(0))
+        catalog = world.planning_scene_catalog(0)
+        if type(state) is not api.PlanningScenePoseState or state.tick != before:
+            raise RuntimeInvariantError("scene pose capture is invalid or stale")
+        state.validate_against(catalog)
+        if (state.provider_id, state.world_id, state.generation, state.environment_index) != (
+            self._provider_id, world.world_id, self._generation, 0,
+        ):
+            raise RuntimeInvariantError("scene pose capture belongs to a different world or generation")
+        if self._native_tick("scene.poses") != before:
+            raise RuntimeInvariantError("scene pose capture advanced native physics")
+        local_tick = api.Tick(self._local_tick, self._local_tick * self._projection.physics_dt_seconds)
+        return _PlanningSceneCapture(catalog, replace(state, tick=local_tick), self._provider_id,
+                                     world.world_id, self._generation, local_tick)
 
     def _planning_delta(self, base_sequence: int) -> _PlanningSceneDeltaCapture:
         """Capture one exact Uni delta without releasing the native World."""
@@ -2665,6 +2700,101 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             raise RuntimeInvariantError("render-state capture advanced the native physics clock")
         return articulations, tuple(rigids), tuple(particle_fluids)
 
+    def _capture_recorded_geometry(
+        self,
+        context: RuntimeSnapshot,
+        geometry_ids: tuple[str, ...],
+        rigids: tuple[RigidRenderState, ...],
+    ) -> tuple[GeometryRenderState, ...]:
+        """Project selected actual body poses in the render capture transaction.
+
+        The immutable planning catalog supplies ownership/local geometry only.
+        No planning state is read, mapped, published or revalidated here.
+        """
+        self._require_prepared("render.state.capture.geometry")
+        if context.generation != self._generation or context.tick != self._local_tick:
+            raise RuntimeInvariantError("recorded geometry Runtime identity is stale")
+        if not geometry_ids:
+            return ()
+        api = _api()
+        world = self._required_world()
+        static = self._planning_static_view
+        if static is None:
+            raise RuntimeInvariantError("recorded geometry requires an admitted scene.geometry catalog")
+        before = self._native_tick("render.state.capture.geometry")
+        catalog = _invoke(
+            "render.state.capture.geometry.catalog", self._projection.backend.alias,
+            lambda: cast(Any, world).planning_scene_catalog(0),
+        )
+        if _planning_catalog_static_key(catalog) != static.key:
+            self._recorded_geometry_layout = None
+            raise RuntimeInvariantError("recorded geometry catalog changed before capture")
+        cached = self._recorded_geometry_layout
+        if cached is None or cached.static_key != static.key or cached.geometry_ids != geometry_ids:
+            entities = {item.entity_id: item for item in static.catalog.entities}
+            links = {item.link_id: item for item in static.catalog.links}
+            projected_by_path = {item.path.value: item.entity_id for item in self._projection.entities}
+            targets_by_link: dict[str, Any] = {}
+            rigid_by_link: dict[str, str] = {}
+            selected_entries: list[Any] = []
+            for geometry_id in geometry_ids:
+                entry = static.geometry_by_id.get(geometry_id)
+                if entry is None or entry.owner_link_id is None:
+                    raise RuntimeInvariantError("recorded geometry must name a catalogued physical-link geometry")
+                link = links[entry.owner_link_id]
+                entity = entities[link.entity_id]
+                logical_id = projected_by_path.get(entity.path)
+                if logical_id is not None and logical_id in self._live_rigids:
+                    if entity.link_ids != (link.link_id,):
+                        raise RuntimeInvariantError("recorded rigid geometry must have one physical body")
+                    rigid_by_link[link.link_id] = logical_id
+                elif logical_id is not None and logical_id in self._live:
+                    targets_by_link[link.link_id] = api.KinematicTarget(
+                        link.link_id, self._live[logical_id].projected.path, link.authored_name
+                    )
+                else:
+                    raise RuntimeInvariantError("recorded geometry body is absent from the active render-state scope")
+                selected_entries.append(entry)
+            if targets_by_link and "state.kinematics.selected@1" not in self._declared_capabilities:
+                raise RuntimeInvariantError("recorded geometry requires state.kinematics.selected@1")
+            cached = _RecordedGeometryLayout(
+                static.key, geometry_ids, tuple(selected_entries), tuple(targets_by_link.values()),
+                MappingProxyType(rigid_by_link),
+            )
+            self._recorded_geometry_layout = cached
+        targets = cached.targets
+        states = () if not targets else _invoke(
+            "render.state.capture.geometry",
+            self._projection.backend.alias,
+            lambda: cast(Any, world).read_selected_kinematics(targets, 0),
+        )
+        if type(states) is not tuple or len(states) != len(targets):
+            raise RuntimeInvariantError("recorded geometry selected body batch is invalid")
+        poses: dict[str, tuple[tuple[float, ...], tuple[float, ...]]] = {}
+        for target, state in zip(targets, states, strict=True):
+            if (type(state) is not api.KinematicState or state.tick != before
+                or state.target_id != target.target_id or state.entity_path != target.entity_path
+                or state.link_name != target.link_name):
+                raise RuntimeInvariantError("recorded geometry selected body is invalid or stale")
+            poses[target.target_id] = (state.pose.position, state.pose.orientation_xyzw)
+        rigid_states = {item.entity_id: item for item in rigids}
+        for link_id, logical_id in cached.rigid_by_link.items():
+            rigid = rigid_states[logical_id]
+            poses[link_id] = (rigid.position_m, rigid.orientation_xyzw)
+        if self._native_tick("render.state.capture.geometry") != before:
+            raise RuntimeInvariantError("recorded geometry capture advanced the native physics clock")
+        result: list[GeometryRenderState] = []
+        for entry in cached.entries:
+            position, orientation = poses[entry.owner_link_id]
+            local = entry.parent_frame_T_geometry
+            offset = _rotate_vector(orientation, local.position_m)
+            result.append(GeometryRenderState(
+                entry.geometry_id,
+                cast(tuple[float, float, float], tuple(position[i] + offset[i] for i in range(3))),
+                _quaternion_multiply(orientation, local.orientation_xyzw),
+            ))
+        return tuple(result)
+
     def _apply_recorded_render_state(
         self,
         frame: RecordedRenderStateEnvelope,
@@ -4357,6 +4487,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
 
     def _invalidate_planning_static_view(self) -> None:
         self._planning_static_view = None
+        self._recorded_geometry_layout = None
 
     def _attest_planning_world(self, world: Any, api: Any) -> None:
         if self._planning_world_attested:

@@ -553,6 +553,16 @@ class _RawPlanningRoot:
             raise _RawPlanningUnavailableError("raw planning snapshot generation is stale") from None
         return captured
 
+    def capture_poses(self, *, generation: int, timeout: float | None = None) -> _RawScenePoseSnapshot:
+        """Always read authority, including same-tick scene mutations."""
+        current = self.snapshot(generation=generation)
+        request = _CaptureScenePosesRequest(self, self.__run_id, self.__plan_digest,
+                                           current.provider_id, current.world_id, generation)
+        result = self._capture_authority_call(request, timeout=_subscription_timeout(timeout))
+        if type(result) is not _RawScenePoseSnapshot or result.generation != generation:
+            raise _RawPlanningUnavailableError("scene poses are invalid or stale")
+        return result
+
     def _mark_scene_mutated(self, generation: int) -> None:
         """Force the next on-demand capture after a same-tick scene mutation."""
 
@@ -1116,6 +1126,31 @@ class _RawPlanningRoot:
                 raise RuntimeInvariantError("raw planning authority-read binding lifecycle is invalid")
             self.__submit_read = submit_read
             self.__runtime_snapshot = runtime_snapshot
+
+    def _capture_poses_on_authority(
+        self, backend: RuntimeBackend, context: RuntimeSnapshot, *, provider_id: str, world_id: str, generation: int,
+    ) -> _RawScenePoseSnapshot:
+        current = self.snapshot(generation=generation)
+        if (context.run_id, context.generation, current.provider_id, current.world_id) != (
+            self.__run_id, generation, provider_id, world_id,
+        ):
+            _raise_read_failure("stale_generation", "pose capture generation is stale")
+        try:
+            captured = _authority_adapter(backend)._planning_pose_capture()
+            catalog = cast(Any, captured.catalog)
+            tick = cast(Any, captured.tick)
+            if (captured.provider_id, captured.world_id, captured.generation,
+                tick.step_index, tick.sim_time_seconds,
+                catalog.catalog_revision, catalog.content_sha256) != (
+                provider_id, world_id, generation, context.tick, context.sim_time_seconds,
+                current.catalog_revision, current.catalog_content_sha256,
+            ):
+                raise RuntimeInvariantError("scene pose capture identity changed")
+            return _RawScenePoseSnapshot(self.__run_id, generation, context.tick, context.sim_time_seconds,
+                                         time.monotonic_ns(), captured.state)
+        except BaseException as error:
+            _scrub(error)
+            _raise_read_failure("unavailable", "scene pose capture is unavailable")
 
     def _capture_on_authority(
         self,
@@ -1788,6 +1823,34 @@ class _RawPlanningBridge:
         except BaseException as error:
             _scrub(error)
             raise RuntimeInvariantError(_CAPTURE_FAILURE) from None
+
+
+@dataclass(frozen=True, slots=True)
+class _RawScenePoseSnapshot:
+    run_id: str
+    generation: int
+    sim_tick: int
+    sim_time_s: float
+    captured_monotonic_ns: int
+    state: object
+
+
+@dataclass(frozen=True, slots=True)
+class _CaptureScenePosesRequest:
+    operation: ClassVar[str] = "scene.capture_poses"
+    root: _RawPlanningRoot
+    run_id: str
+    plan_digest: str
+    provider_id: str
+    world_id: str
+    generation: int
+
+    def execute(self, backend: RuntimeBackend, context: RuntimeSnapshot) -> _RawScenePoseSnapshot:
+        if self.root.run_id != self.run_id or self.root.plan_digest != self.plan_digest:
+            _raise_read_failure("integrity", "pose capture identity is invalid")
+        return self.root._capture_poses_on_authority(
+            backend, context, provider_id=self.provider_id, world_id=self.world_id, generation=self.generation,
+        )
 
 
 @dataclass(frozen=True, slots=True)

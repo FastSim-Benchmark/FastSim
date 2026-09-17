@@ -423,6 +423,7 @@ class PluginControlClient:
     ) -> ControlResult:
         """Run the shared revalidate/submit/wait/reconcile transaction."""
 
+        self._client._require_active()
         try:
             _motion_contract(motion_contract)
         except ValueError as error:
@@ -512,6 +513,10 @@ class PluginControlClient:
                 return _control_timeout(chunk, admission)
             except PluginServiceRevokedError:
                 return _empty_result(PluginControlStatus.SERVICE_REVOKED, "control service was revoked", chunk)
+            except PluginClientError:
+                # A failed session maintainer must remain an explicit client
+                # failure, including when it fails during revalidation.
+                raise
             except Exception:
                 terminal = await _terminal_if_ready(submission)
                 if submission is not None and terminal is None:
@@ -630,6 +635,7 @@ class PluginClient:
         "_control_service",
         "_counter",
         "_counter_lock",
+        "_heartbeat_failure",
         "_heartbeat_task",
         "_planning_service",
         "_retained",
@@ -658,6 +664,7 @@ class PluginClient:
         self._session_lock = asyncio.Lock()
         self._session_value: ScopedControlSession | None = None
         self._heartbeat_task: asyncio.Task[None] | None = None
+        self._heartbeat_failure: PluginClientError | None = None
         self._captures: set[_PluginCapture] = set()
         self._retained: set[asyncio.Task[None]] = set()
         self._cleanup_failure: PluginClientError | None = None
@@ -682,6 +689,7 @@ class PluginClient:
         geometry: bool | None = None,
         timeout: float | None = None,
     ) -> PluginCapture:
+        self._require_active()
         descriptors = self._target_service.descriptors
         selected = _select_one(descriptors, actor, group)
         return await self.capture_many(
@@ -697,8 +705,7 @@ class PluginClient:
         geometry: bool | None = None,
         timeout: float | None = None,
     ) -> PluginCapture:
-        if self._closed:
-            raise PluginClientError("SERVICE_REVOKED", "plugin client is closed") from None
+        self._require_active()
         normalized_timeout = _timeout(timeout)
         deadline = _deadline(normalized_timeout)
         values = _snapshot_sequence(targets, "capture targets")
@@ -750,15 +757,32 @@ class PluginClient:
             await lease.close()
             raise
 
-    async def _session(self, timeout: float | None = None) -> ScopedControlSession:
+    def _require_active(self) -> None:
         if self._closed:
             raise PluginClientError("SERVICE_REVOKED", "plugin client is closed") from None
+        if self._heartbeat_failure is not None:
+            failure = self._heartbeat_failure
+            raise PluginClientError(failure.code, failure.message) from None
+
+    async def _session(self, timeout: float | None = None) -> ScopedControlSession:
+        self._require_active()
         async with self._session_lock:
-            if self._session_value is None or self._session_value.closed:
+            self._require_active()
+            if self._session_value is not None and self._session_value.closed:
+                self._heartbeat_failure = PluginClientError("HEARTBEAT_FAILED", "owned control session is closed")
+                self._require_active()
+            if self._session_value is None:
                 try:
-                    self._session_value = await self._control_service.open_session(timeout)
+                    opened = await self._control_service.open_session(timeout)
                 except PluginServiceRevokedError:
                     raise PluginClientError("SERVICE_REVOKED", "control service was revoked") from None
+                try:
+                    self._require_active()
+                except PluginClientError:
+                    with suppress(Exception):
+                        await opened.close(_CLEANUP_TIMEOUT_S)
+                    raise
+                self._session_value = opened
                 self._heartbeat_task = asyncio.create_task(
                     self._heartbeat_loop(),
                     name=f"fastsim-plugin-heartbeat:{self._context.binding.instance}",
@@ -787,19 +811,26 @@ class PluginClient:
             while not self._closed:
                 await asyncio.sleep(_HEARTBEAT_PERIOD_S)
                 session = self._session_value
-                if session is not None and not session.closed:
-                    ticket = await session.heartbeat(_CLEANUP_TIMEOUT_S)
-                    await ticket.async_result(_CLEANUP_TIMEOUT_S)
+                if session is not None:
+                    if session.closed:
+                        raise PluginClientError("HEARTBEAT_FAILED", "owned control session is closed")
+                    # Maintenance follows authority liveness and shutdown.
+                    # The bounded cleanup budget is not a heartbeat deadline.
+                    ticket = await session.heartbeat()
+                    await ticket.async_result()
                 captures = tuple(self._captures)
                 for capture in captures:
                     with suppress(Exception):
                         await capture._heartbeat()
         except asyncio.CancelledError:
             raise
-        except Exception:
-            # The next public operation receives the typed service failure;
-            # the maintenance task never drives simulation or crashes Runtime.
-            return
+        except PluginServiceRevokedError:
+            self._heartbeat_failure = PluginClientError("SERVICE_REVOKED", "control service was revoked")
+        except Exception as error:
+            self._heartbeat_failure = PluginClientError(
+                "HEARTBEAT_FAILED",
+                f"control session heartbeat failed: {_exception_type_name(error)}",
+            )
 
     def _next_counter(self) -> int:
         with self._counter_lock:
@@ -977,8 +1008,7 @@ class PluginClient:
             raise self._cleanup_failure from None
 
     async def __aenter__(self) -> PluginClient:
-        if self._closed:
-            raise PluginClientError("SERVICE_REVOKED", "plugin client is closed") from None
+        self._require_active()
         return self
 
     async def __aexit__(

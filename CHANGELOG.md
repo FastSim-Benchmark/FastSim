@@ -2,6 +2,13 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a43
+
+- Add fresh scoped scene pose/twist queries without refreshing full planning state; preserve authority, catalog, generation and revocation checks.
+- Share actual geometry with recorded state frames at independent sample rates; freeze subscriptions and deadlines across native capture and publication, including reset and close.
+- Keep control heartbeats alive through normal authority waits, latch failures, and close sessions returned after owner shutdown instead of reopening them.
+- Pin UniRoboSim 0.10.8 and Isaac adapter 0.10.21. See [pose reads](docs/scene-pose-reads.md), [recorded geometry](docs/render-state-geometry.md), and [heartbeat lifecycle](docs/control-heartbeat-lifecycle.md).
+
 ## 0.1.0a42
 
 - Separate ordinary physical joint execution from tree-model planning through an explicit motion contract shared by capture revalidation and all Easy control entries; omitted calls retain strict closure protection.

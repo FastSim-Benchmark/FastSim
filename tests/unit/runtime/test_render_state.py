@@ -3,15 +3,18 @@ from __future__ import annotations
 import asyncio
 
 import numpy as np
+import pytest
 
 from fastsim.runtime import (
     ArticulationRenderState,
+    GeometryRenderState,
     ParticleFluidRenderState,
     RenderStateApplyResult,
     RenderStateApplyService,
     RenderStateApplyStatus,
     RenderStateHub,
     RigidRenderState,
+    RuntimeInvariantError,
 )
 
 
@@ -118,3 +121,58 @@ def test_render_state_apply_service_async_uses_cancellable_port() -> None:
     service = RenderStateApplyService(apply, apply_async)
     assert asyncio.run(service.load_async(frame, timeout=1.0)) is expected
     assert async_calls == 1
+
+
+@pytest.mark.parametrize("geometry_hz", [5.0, 7.0, 30.0])
+def test_geometry_capture_shares_commit_and_keeps_independent_cadence(geometry_hz) -> None:
+    hub = RenderStateHub("capture", physics_hz=60.0)
+    subscription = hub.subscribe(capacity=32, rate_hz=30.0,
+                                 geometry_ids=("geometry.box",), geometry_rate_hz=geometry_hz)
+    states = _states()
+    samples = []
+    for tick in range(1, 61):
+        if not hub.capture_due(tick - 1, tick):
+            continue
+        ids = hub.geometry_capture_ids(1, tick - 1, tick)
+        geometry = None if ids is None else (GeometryRenderState(ids[0], (tick, 0., 0.), (0., 0., 0., 1.)),)
+        frame = hub.publish(previous_sim_tick=tick - 1, generation=1, sim_tick=tick, sim_time_s=tick / 60,
+                            articulations=states[0], rigids=states[1], particle_fluids=states[2],
+                            geometry_states=geometry)
+        assert subscription.get(timeout=0) is frame
+        if geometry is not None:
+            samples.append(tick)
+            assert frame.geometry_states[0].position_m[0] == frame.sim_tick
+    expected = [2, *(next(tick for tick in range(2, 61, 2) if tick / 60 >= index / geometry_hz)
+                     for index in range(1, int(geometry_hz) + 1))]
+    assert samples == sorted(set(expected))
+
+
+def test_geometry_capture_rejects_missing_sample_and_resets_generation() -> None:
+    hub = RenderStateHub("capture")
+    sub = hub.subscribe(rate_hz=30., geometry_ids=("geometry.box",), geometry_rate_hz=5.)
+    states = _states()
+    args = dict(previous_sim_tick=0, generation=1, sim_tick=2, sim_time_s=2 / 60,
+                articulations=states[0], rigids=states[1], particle_fluids=states[2])
+    with pytest.raises(RuntimeInvariantError, match="selection"):
+        hub.publish(**args)
+    assert hub.last_sequence == 0
+    geometry = (GeometryRenderState("geometry.box", (0., 0., 0.), (0., 0., 0., 1.)),)
+    hub.publish(**args, geometry_states=geometry)
+    sub.get(timeout=0)
+    assert hub.geometry_capture_ids(1, 3, 4) is None
+    assert hub.geometry_capture_ids(2, 0, 2) == ("geometry.box",)
+    sub.close()
+    assert hub.geometry_capture_ids(2, 0, 2) is None
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"geometry_ids": ("geometry.box",)},
+    {"geometry_rate_hz": 5.},
+    {"geometry_ids": ("geometry.box",), "geometry_rate_hz": 60.},
+    {"geometry_ids": ("geometry.box", "geometry.box"), "geometry_rate_hz": 5.},
+])
+def test_geometry_capture_rejects_invalid_selection_before_subscription(kwargs) -> None:
+    hub = RenderStateHub("capture")
+    with pytest.raises(ValueError):
+        hub.subscribe(**kwargs)
+    assert hub.subscriber_count == 0
