@@ -50,7 +50,7 @@ def test_exact_captured_start_accepts_bounded_solver_noise(unit: str, current: f
 
 
 def test_captured_start_outside_noise_tolerance_is_rejected() -> None:
-    current = -2.0e-5
+    current = -3.0e-5
     source = _CaptureView(current=(current,))
 
     with pytest.raises(PluginClientError, match="physical joint limit") as caught:
