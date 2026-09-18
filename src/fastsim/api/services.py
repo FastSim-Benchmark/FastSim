@@ -12,7 +12,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
 from fastsim.control import (
     ChunkTicket,
@@ -321,12 +321,18 @@ class ControlTargetDescriptor:
 
 @dataclass(frozen=True, slots=True)
 class RunInfoSnapshot:
-    """Small immutable run identity safe to expose outside the core."""
+    """Immutable run identity and frozen Plan clock metadata.
+
+    Clock fields are available from Core 0.1.0a44. ``None`` means unavailable,
+    never a default frequency or scheduling policy.
+    """
 
     run_id: str
     plan_digest: str
     name: str
     backend: str
+    physics_hz: float | None = None
+    rate_policy: Literal["exact", "accumulate"] | None = None
 
     def __post_init__(self) -> None:
         for field_name in ("run_id", "name", "backend"):
@@ -335,6 +341,20 @@ class RunInfoSnapshot:
                 raise TypeError(f"run info {field_name} must be an exact non-empty string")
         if type(self.plan_digest) is not str or _SHA256.fullmatch(self.plan_digest) is None:
             raise TypeError("run info plan_digest must be a lowercase SHA-256 string")
+        if self.physics_hz is not None:
+            if type(self.physics_hz) not in (int, float):
+                raise TypeError("run info physics_hz must be a positive finite number or None")
+            try:
+                physics_hz = float(self.physics_hz)
+            except OverflowError:
+                raise ValueError("run info physics_hz must be positive and finite") from None
+            if not math.isfinite(physics_hz) or physics_hz <= 0:
+                raise ValueError("run info physics_hz must be positive and finite")
+            object.__setattr__(self, "physics_hz", physics_hz)
+        if self.rate_policy is not None and (
+            type(self.rate_policy) is not str or self.rate_policy not in ("exact", "accumulate")
+        ):
+            raise ValueError("run info rate_policy must be exact, accumulate or None")
 
 
 @dataclass(frozen=True, slots=True)

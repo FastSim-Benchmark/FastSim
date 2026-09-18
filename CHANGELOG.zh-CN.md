@@ -2,6 +2,10 @@
 
 [English](CHANGELOG.md) | 简体中文
 
+## 0.1.0a44
+
+- 通过只读 run.info 与 application.run_info 公开冻结 Plan 的 physics_hz 和 rate_policy，保留调度校验和旧快照构造兼容性。见[时钟契约](docs/run-info-clock.zh-CN.md)。
+
 ## 0.1.0a43
 
 - 新增授权范围内的新鲜场景位姿及速度读取，不刷新完整规划状态，保留权威线程、目录、代际及撤权检查。

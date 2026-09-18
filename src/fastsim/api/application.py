@@ -15,7 +15,7 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from fastsim.api.authority import ApplicationAuthority, normalize_application_authority
 from fastsim.api.frames import FrameQuery, FrameQueryError
@@ -1744,6 +1744,8 @@ class FastSimApplication:
             plan_digest=self._plan.digest,
             name=self._plan.name,
             backend=self._plan.backend,
+            physics_hz=cast(float | None, self._plan.runtime.get("physics_hz")),
+            rate_policy=cast(Literal["exact", "accumulate"] | None, self._plan.runtime.get("rate_policy")),
         )
 
     async def state(self) -> ApplicationStateSnapshot:

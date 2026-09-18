@@ -2,6 +2,10 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a44
+
+- Expose frozen Plan `physics_hz` and `rate_policy` through read-only run.info and application.run_info; preserve scheduling validation and legacy snapshot construction. See [clock metadata](docs/run-info-clock.md).
+
 ## 0.1.0a43
 
 - Add fresh scoped scene pose/twist queries without refreshing full planning state; preserve authority, catalog, generation and revocation checks.

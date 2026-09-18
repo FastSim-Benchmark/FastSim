@@ -14,7 +14,7 @@ from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Protocol, cast
+from typing import Any, Literal, Protocol, cast
 
 from fastsim._visualization_contract import (
     VISUALIZATION_SERVICE_ID,
@@ -1980,6 +1980,8 @@ class ServiceBroker:
             plan_digest=plan.digest,
             name=plan.name,
             backend=plan.backend,
+            physics_hz=cast(float | None, plan.runtime.get("physics_hz")),
+            rate_policy=cast(Literal["exact", "accumulate"] | None, plan.runtime.get("rate_policy")),
         )
         self._journal = _EventJournal(
             run_id=run_id,

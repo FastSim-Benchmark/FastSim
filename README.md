@@ -11,7 +11,7 @@ starts one simulator through UniRoboSim, and gives independently installed plugi
 scoped access to observations, scene queries, planning geometry, and asynchronous
 control.
 
-FastSim `0.1.0a43` is an alpha release. This repository is the clean vNext
+FastSim `0.1.0a44` is an alpha release. This repository is the clean vNext
 implementation: it intentionally does not accept legacy FastSim configuration or
 provide legacy import aliases.
 
@@ -56,7 +56,7 @@ backend provider.
 
 | Package | Current compatible version | Python | Notes |
 | --- | ---: | ---: | --- |
-| `fastsim` | `0.1.0a43` | 3.11, 3.12 | Pins `unirobosim==0.10.8`; kinematics remains optional |
+| `fastsim` | `0.1.0a44` | 3.11, 3.12 | Pins `unirobosim==0.10.8`; kinematics remains optional |
 | `unirobosim` | `0.10.8` | 3.11, 3.12 | Portable core; no simulator is bundled |
 | `unirobosim-isaaclab` | `0.10.21` | 3.12 | Requires a compatible Isaac Lab 3.0 / Isaac Sim 6.0 installation |
 | `unirobosim-mujoco` | `0.9.4` | 3.12 | Provider currently pins MuJoCo 3.11.0 |
@@ -64,7 +64,7 @@ backend provider.
 | `fastsim-kinematics-solver-spi` | `0.1.0` | 3.11, 3.12 | Optional provider contract |
 | `fastsim-kinematics-solver-portable` | `0.1.0` | 3.11, 3.12 | Optional deterministic URDF provider |
 
-FastSim `0.1.0a43` retains the opt-in, independently stamped observation-channel
+FastSim `0.1.0a44` retains the opt-in, independently stamped observation-channel
 stream introduced in `0.1.0a12` and used for camera recording. Pure numeric Record capture is snapshot-atomic, so one
 simulation tick creates one queue item regardless of channel count. The existing snapshot query and subscription API
 is preserved, while direct application state reads now return the WorldState and
@@ -917,4 +917,4 @@ Robot components can configure per-robot and per-joint planning freshness limits
 
 ## Point-closure planning
 
-FastSim 0.1.0a43, UniRoboSim 0.10.8 and Isaac adapter 0.10.21 form the coordinated version set. Public `SceneCatalogSnapshot.point_closures` retains anchors, constraint hashes and coupled tree-joint IDs through mapping, scoped reads and captures. The default `motion_contract="tree-planned"` retains original captured coordinates for coupled joints and rejects opaque affected commands or closure-changing trajectories; independent arm joints may move. Explicit `motion_contract="physical-joints"` allows ordinary physical joint motion through the same capture/control transaction while retaining target authorization and physical position limits. Revalidation still uses configured physical settling tolerances. Neither contract certifies collision checking; see the [motion contract migration guide](docs/planning-motion-contracts.md). Passive omitted joints need no invented actuator; this does not actively hold them throughout execution or add closed-loop solving. Existing planner profiles must lock every exported coupled joint to its captured value.
+FastSim 0.1.0a44, UniRoboSim 0.10.8 and Isaac adapter 0.10.21 form the coordinated version set. Public `SceneCatalogSnapshot.point_closures` retains anchors, constraint hashes and coupled tree-joint IDs through mapping, scoped reads and captures. The default `motion_contract="tree-planned"` retains original captured coordinates for coupled joints and rejects opaque affected commands or closure-changing trajectories; independent arm joints may move. Explicit `motion_contract="physical-joints"` allows ordinary physical joint motion through the same capture/control transaction while retaining target authorization and physical position limits. Revalidation still uses configured physical settling tolerances. Neither contract certifies collision checking; see the [motion contract migration guide](docs/planning-motion-contracts.md). Passive omitted joints need no invented actuator; this does not actively hold them throughout execution or add closed-loop solving. Existing planner profiles must lock every exported coupled joint to its captured value.
