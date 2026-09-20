@@ -41,6 +41,45 @@ def test_progress_prints_failure(capsys):
     assert 'ValueError: no path' in capsys.readouterr().err
 
 
+def test_run_result_separates_simulation_from_pending_upload(capsys):
+    cli._print_run_result(
+        {
+            "ok": False,
+            "state": "stopped",
+            "terminal_state": "closed",
+            "interrupted": False,
+            "elapsed_wall_seconds": 12.5,
+            "output_root": "/tmp/output",
+            "plan_digest": "abc",
+            "result_upload": {"state": "watching"},
+        }
+    )
+    output = capsys.readouterr().out
+    assert "simulation finished; upload watching" in output
+    assert "stopped normally" in output
+    assert "data service has not confirmed completion" in output
+    assert "Result     False" not in output
+
+
+def test_plugin_activity_rows_hide_idle_closed_plugins_and_keep_working_plugins():
+    plugins = SimpleNamespace(
+        instances=(
+            SimpleNamespace(
+                instance="record", state=SimpleNamespace(value="started"), active_task_count=1, failure=None
+            ),
+            SimpleNamespace(
+                instance="mission", state=SimpleNamespace(value="started"), active_task_count=7, failure=None
+            ),
+            SimpleNamespace(
+                instance="replay", state=SimpleNamespace(value="closed"), active_task_count=0, failure=None
+            ),
+        )
+    )
+    rows = cli._plugin_activity_rows(plugins)
+    assert [instance.instance for instance, _detail in rows] == ["record", "mission"]
+    assert cli._plugin_purpose(rows[0][0]) == "recording simulation output"
+
+
 def test_terminal_status_handles_native_output_and_restores_streams():
     import os
     import pty

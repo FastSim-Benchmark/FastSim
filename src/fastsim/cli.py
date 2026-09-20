@@ -830,19 +830,39 @@ class _TerminalProgress:
         description = f"{snapshot.state.value}  sim={runtime.sim_time_seconds:.3f}s  tick={runtime.tick}"
         wall = max(0.0, now - self._started_at)
         self.message(f"{description}  wall={wall:.1f}s")
-        if plugins is not None:
-            if plugin_changed:
-                self._last_plugins_signature = plugin_signature
+        if plugins is not None and plugin_changed:
+            self._last_plugins_signature = plugin_signature
+            rows = _plugin_activity_rows(plugins)
+            if rows:
+                from rich.box import SIMPLE_HEAD
                 from rich.table import Table
 
-                table = Table(title=f"Plugins  active={plugins.active_task_count}", box=None, pad_edge=False)
-                table.add_column("Plugin", style="cyan", no_wrap=True)
-                table.add_column("State", no_wrap=True)
-                table.add_column("Tasks", justify="right")
-                table.add_column("Activity / failure", overflow="fold")
-                for instance in plugins.instances:
-                    detail = instance.failure.message if instance.failure else ""
-                    table.add_row(instance.instance, instance.state.value, str(instance.active_task_count), detail)
+                table = Table(
+                    title="Plugin activity | active work and lifecycle",
+                    box=SIMPLE_HEAD,
+                    pad_edge=False,
+                    header_style="bold cyan",
+                )
+                table.add_column("Plugin", no_wrap=True)
+                table.add_column("Purpose", overflow="fold")
+                table.add_column("Lifecycle", no_wrap=True)
+                table.add_column("Active work", justify="right")
+                table.add_column("Status", overflow="fold")
+                for instance, detail in rows:
+                    state = instance.state.value
+                    state_style = {
+                        "failed": "bold red",
+                        "degraded": "yellow",
+                        "started": "green",
+                        "running": "green",
+                    }.get(state, "")
+                    table.add_row(
+                        instance.instance,
+                        _plugin_purpose(instance),
+                        f"[{state_style}]{state}[/{state_style}]" if state_style else state,
+                        f"{instance.active_task_count} task" + ("" if instance.active_task_count == 1 else "s"),
+                        f"error: {detail}" if detail else "working" if instance.active_task_count else "ready",
+                    )
                 self.console.print(table)
 
     def finish(self, snapshot) -> None:
@@ -873,6 +893,38 @@ def _print_run_progress(snapshot) -> None:
     print(line, file=sys.stderr, flush=True)
 
 
+def _plugin_activity_rows(plugins) -> list[tuple[object, str]]:
+    """Return only plugin rows that carry live work or actionable information."""
+
+    rows = []
+    for instance in plugins.instances:
+        detail = instance.failure.message.strip() if instance.failure and instance.failure.message else ""
+        state = instance.state.value
+        if state in {"closed", "stopped"} and instance.active_task_count == 0 and not detail:
+            continue
+        rows.append((instance, detail))
+    return rows
+
+
+def _plugin_purpose(instance: object) -> str:
+    """Give first-party plugin names an operator-facing description."""
+
+    name = str(getattr(instance, "instance", "")).lower()
+    purposes = (
+        ("mission-evaluation", "evaluating mission results"),
+        ("mission", "executing tasks and motions"),
+        ("record", "recording simulation output"),
+        ("replay", "replaying recorded data"),
+        ("model", "serving model operations"),
+        ("server", "serving control requests"),
+    )
+    for key, purpose in purposes:
+        if key in name:
+            return purpose
+    role = getattr(instance, "role", None)
+    return f"{role} plugin" if role else "plugin work"
+
+
 def _format_bytes(value: object) -> str:
     size = float(value or 0)
     for unit in ("B", "KiB", "MiB", "GiB"):
@@ -887,10 +939,40 @@ def _print_run_result(payload: dict) -> None:
     from rich.table import Table
 
     console = Console()
+    upload = payload.get("result_upload") or {}
+    upload_state = str(upload.get("state", ""))
+    simulation_state = str(payload.get("state", "unknown"))
+    interrupted = bool(payload.get("interrupted"))
+    simulation_failed = interrupted or simulation_state == "failed"
+    if simulation_failed:
+        overall = "simulation failed" if not interrupted else "interrupted"
+        title = "FastSim run failed"
+        border_style = "red"
+    elif upload and upload_state != "complete":
+        overall = f"simulation finished; upload {upload_state or 'pending'}"
+        title = "FastSim run finished | upload pending"
+        border_style = "yellow"
+    else:
+        overall = "simulation finished"
+        title = "FastSim run complete"
+        border_style = "green"
+    if simulation_failed:
+        simulation = "failed"
+    elif simulation_state in {"stopped", "closed"}:
+        simulation = "stopped normally"
+    else:
+        simulation = simulation_state
+
     summary = Table(show_header=False, box=None, pad_edge=False)
     summary.add_column("Field", style="cyan", no_wrap=True)
     summary.add_column("Value")
-    for key, label in (("ok", "Result"), ("state", "State"), ("terminal_state", "Terminal"), ("elapsed_wall_seconds", "Wall time"), ("output_root", "Output")):
+    summary.add_row("Overall", overall)
+    summary.add_row("Simulation", simulation)
+    for key, label in (
+        ("terminal_state", "Terminal"),
+        ("elapsed_wall_seconds", "Wall time"),
+        ("output_root", "Output"),
+    ):
         value = payload.get(key)
         if key == "elapsed_wall_seconds" and value is not None:
             value = f"{float(value):.1f} s"
@@ -901,11 +983,19 @@ def _print_run_result(payload: dict) -> None:
     runtime.add_row("Plan", str(payload.get("plan_digest")))
     assets = payload.get("assets")
     if assets:
-        runtime.add_row("Assets", f"{assets.get('cached_files', 0)} cache hits, {_format_bytes(assets.get('downloaded_bytes', 0))} downloaded")
-    upload = payload.get("result_upload")
+        runtime.add_row(
+            "Assets",
+            f"{assets.get('cached_files', 0)} cache hits, "
+            f"{_format_bytes(assets.get('downloaded_bytes', 0))} downloaded",
+        )
     if upload:
-        runtime.add_row("Result upload", str(upload.get("state", "unknown")))
-    console.print(Panel(Group(summary, runtime), title="FastSim run complete" if payload.get("ok") else "FastSim run stopped", border_style="green" if payload.get("ok") else "yellow", expand=False))
+        upload_label = upload_state or "unknown"
+        if upload_state == "watching":
+            upload_label = "watching | data service has not confirmed completion"
+        elif upload_state != "complete":
+            upload_label = f"{upload_label} | incomplete"
+        runtime.add_row("Result upload", upload_label)
+    console.print(Panel(Group(summary, runtime), title=title, border_style=border_style, expand=False))
 
 
 def _cli_output_policy(args: argparse.Namespace, plan: ExecutionPlan) -> RunOutputPolicy | None:
