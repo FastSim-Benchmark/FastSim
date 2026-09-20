@@ -554,12 +554,19 @@ def _run_application(args: argparse.Namespace) -> int:
 
         upload_session = result_session(args, Path(output_root), asset_report=asset_report)
     backend_stdout = None
+    backend_stdout_fd = None
+    backend_devnull_fd = None
     if args.backend_output == "quiet":
-        # Isaac Lab writes verbose startup diagnostics directly to stdout. Keep
-        # FastSim progress and the final payload on stderr/stdout respectively,
-        # while allowing callers to opt into a quiet backend stream.
+        # Isaac Lab/Kit often writes from native code, bypassing Python's
+        # sys.stdout object. Redirect the underlying stdout descriptor for the
+        # complete open/start/run lifetime. Restore it before the final payload
+        # is printed, so FastSim's result remains visible.
+        sys.stdout.flush()
         backend_stdout = sys.stdout
         sys.stdout = open(os.devnull, "w", encoding="utf-8")
+        backend_stdout_fd = os.dup(1)
+        backend_devnull_fd = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(backend_devnull_fd, 1)
     try:
         open_options: dict[str, object] = {"timeout": timeout}
         if args.checkpoint is not None:
@@ -610,6 +617,11 @@ def _run_application(args: argparse.Namespace) -> int:
         if backend_stdout is not None:
             sys.stdout.close()
             sys.stdout = backend_stdout
+        if backend_stdout_fd is not None:
+            os.dup2(backend_stdout_fd, 1)
+            os.close(backend_stdout_fd)
+        if backend_devnull_fd is not None:
+            os.close(backend_devnull_fd)
         if output_policy is not None:
             output_policy.close()
         if upload_session is not None:
