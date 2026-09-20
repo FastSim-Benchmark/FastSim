@@ -514,7 +514,11 @@ def _plugin_record(plan: ExecutionPlan, instance: str) -> dict[str, Any]:
 
 
 def _run_application(args: argparse.Namespace) -> int:
-    reporter = _TerminalProgress(enabled=args.progress, duration=args.duration)
+    reporter = _TerminalProgress(
+        enabled=args.progress,
+        duration=args.duration,
+        backend_quiet=args.backend_output == "quiet",
+    )
     if args.progress:
         reporter.message("Preparing assets and compiling configuration")
     asset_report = None
@@ -529,7 +533,10 @@ def _run_application(args: argparse.Namespace) -> int:
     if bind_requested:
         from fastsim.integrations.data_service.cli import prepare_cli
 
+        args._asset_progress = reporter.asset_event if args.progress else None
         asset_report = prepare_cli(args)
+        if args.progress and asset_report is not None:
+            reporter.asset_summary(asset_report)
     if getattr(args, "result_library", None) or getattr(args, "results_prefix", ""):
         import uuid
 
@@ -555,6 +562,7 @@ def _run_application(args: argparse.Namespace) -> int:
         upload_session = result_session(args, Path(output_root), asset_report=asset_report)
     backend_stdout = None
     backend_stdout_fd = None
+    backend_stderr_fd = None
     backend_devnull_fd = None
     if args.backend_output == "quiet":
         # Isaac Lab/Kit often writes from native code, bypassing Python's
@@ -565,8 +573,10 @@ def _run_application(args: argparse.Namespace) -> int:
         backend_stdout = sys.stdout
         sys.stdout = open(os.devnull, "w", encoding="utf-8")
         backend_stdout_fd = os.dup(1)
+        backend_stderr_fd = os.dup(2)
         backend_devnull_fd = os.open(os.devnull, os.O_WRONLY)
         os.dup2(backend_devnull_fd, 1)
+        os.dup2(backend_devnull_fd, 2)
     try:
         open_options: dict[str, object] = {"timeout": timeout}
         if args.checkpoint is not None:
@@ -620,6 +630,9 @@ def _run_application(args: argparse.Namespace) -> int:
         if backend_stdout_fd is not None:
             os.dup2(backend_stdout_fd, 1)
             os.close(backend_stdout_fd)
+        if backend_stderr_fd is not None:
+            os.dup2(backend_stderr_fd, 2)
+            os.close(backend_stderr_fd)
         if backend_devnull_fd is not None:
             os.close(backend_devnull_fd)
         if output_policy is not None:
@@ -655,19 +668,28 @@ def _run_application(args: argparse.Namespace) -> int:
 class _TerminalProgress:
     """Rich terminal reporting kept entirely on stderr and optional."""
 
-    def __init__(self, *, enabled: bool, duration: float | None) -> None:
+    def __init__(self, *, enabled: bool, duration: float | None, backend_quiet: bool = False) -> None:
         self.enabled = enabled
         self.duration = duration
         self.console = None
         self._last_line_at = 0.0
         self._last_state = None
         self._last_snapshot = None
+        self._asset_started = None
+        self._asset_bytes = 0
         if enabled:
             try:
                 from rich.console import Console
             except ImportError:
                 return
-            self.console = Console(stderr=True, soft_wrap=True)
+            if backend_quiet:
+                self.console = Console(
+                    file=os.fdopen(os.dup(2), "w", buffering=1, encoding="utf-8"),
+                    soft_wrap=True,
+                    force_terminal=sys.stderr.isatty(),
+                )
+            else:
+                self.console = Console(stderr=True, soft_wrap=True)
 
     def message(self, text: str) -> None:
         if not self.enabled:
@@ -676,6 +698,51 @@ class _TerminalProgress:
             print(f"[fastsim] {text}", file=sys.stderr, flush=True)
         else:
             self.console.print(f"[bold cyan]FastSim[/bold cyan] {text}")
+
+    def asset_event(self, event: dict) -> None:
+        if not self.enabled:
+            return
+        kind = event.get("event")
+        if kind == "resolved":
+            self._asset_started = time.monotonic()
+            self._asset_bytes = 0
+            size = _format_bytes(event.get("bytes", 0))
+            source = "cache snapshot" if event.get("cached_snapshot") else "remote snapshot"
+            self.message(f"Assets resolved from {source}: {event.get('files', 0)} files, {size}")
+        elif kind == "cache":
+            self.message(
+                f"Asset cache checked: {event.get('cached_files', 0)} hit, "
+                f"{event.get('pending_files', 0)} to fetch"
+            )
+        elif kind == "downloaded":
+            self._asset_bytes += int(event.get("bytes", 0) or 0)
+            elapsed = max(0.001, time.monotonic() - (self._asset_started or time.monotonic()))
+            rate = _format_bytes(self._asset_bytes / elapsed) + "/s"
+            self.message(
+                f"Asset fetched: {event.get('path', '')} ({_format_bytes(event.get('bytes', 0))}) "
+                f"total={_format_bytes(self._asset_bytes)} rate={rate}"
+            )
+
+    def asset_summary(self, report: dict) -> None:
+        if not self.enabled or self.console is None:
+            return
+        from rich.table import Table
+        from rich.panel import Panel
+
+        table = Table(show_header=False, box=None, pad_edge=False)
+        table.add_column("Field", style="cyan", no_wrap=True)
+        table.add_column("Value")
+        table.add_row("Source", "remote data service" if report.get("version") else "local asset library")
+        table.add_row("Library", str(report.get("library_id") or "local"))
+        if report.get("version"):
+            table.add_row("Snapshot", str(report["version"]))
+        table.add_row("Cache hits", str(report.get("cached_files", 0)))
+        table.add_row("Downloaded", _format_bytes(report.get("downloaded_bytes", 0)))
+        seconds = float(report.get("download_seconds", 0) or 0)
+        rate = _format_bytes(float(report.get("downloaded_bytes", 0) or 0) / seconds) + "/s" if seconds else "n/a"
+        table.add_row("Download time / rate", f"{seconds:.2f} s / {rate}")
+        table.add_row("Asset preparation", f"{float(report.get('prepare_seconds', 0) or 0):.2f} s")
+        self.console.print(Panel(table, title="Assets", border_style="blue", expand=False))
 
     def wait_for(self, operation, label: str):
         if not self.enabled or self.console is None:
@@ -765,6 +832,14 @@ def _print_run_progress(snapshot) -> None:
         failure = snapshot.failures[-1]
         line += f" failure={failure.error_type}: {failure.message}"
     print(line, file=sys.stderr, flush=True)
+
+
+def _format_bytes(value: object) -> str:
+    size = float(value or 0)
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if size < 1024 or unit == "GiB":
+            return f"{size:.1f} {unit}"
+        size /= 1024
 
 
 def _cli_output_policy(args: argparse.Namespace, plan: ExecutionPlan) -> RunOutputPolicy | None:

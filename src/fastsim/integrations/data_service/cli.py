@@ -35,6 +35,7 @@ def prepare_cli(args):
         asset_library=getattr(args, "asset_library", None),
         project_file=getattr(args, "project", None),
         token=binding["job_token"] if binding else None,
+        progress=getattr(args, "_asset_progress", None),
     )
     args.run = run_path
     args.project = project_file

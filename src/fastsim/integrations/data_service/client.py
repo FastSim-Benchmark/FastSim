@@ -206,7 +206,7 @@ class AssetsClient:
         except (httpx.HTTPError, ValueError) as error:
             raise AssetsError(f"Data service unavailable ({type(error).__name__})") from None
 
-    def prepare(self, library_id: str, *, version: str | None = None) -> PreparedAssets:
+    def prepare(self, library_id: str, *, version: str | None = None, progress=None) -> PreparedAssets:
         started = time.monotonic()
         scope = hashlib.sha256((self.service_url + "\0" + library_id).encode()).hexdigest()
         scope_root = cache_root() / "libraries" / scope
@@ -215,9 +215,9 @@ class AssetsClient:
 
         with (scope_root / "prepare.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            return self._prepare_locked(library_id, version, scope_root, started)
+            return self._prepare_locked(library_id, version, scope_root, started, progress)
 
-    def _prepare_locked(self, library_id, version, scope_root, started):
+    def _prepare_locked(self, library_id, version, scope_root, started, progress=None):
         latest_path = scope_root / "inventory.json"
         try:
             inventory = json.loads(latest_path.read_text())
@@ -232,6 +232,8 @@ class AssetsClient:
         unchanged = snapshot.get("unchanged", False)
         version = str(snapshot["version"])
         files = inventory["files"] if unchanged else snapshot["files"]
+        if progress:
+            progress({"event": "resolved", "files": len(files), "bytes": sum(item["size"] for item in files), "cached_snapshot": unchanged})
         root = scope_root / hashlib.sha256(version.encode()).hexdigest() / "assets_lib"
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         records_path = root.parent / "verified.json"
@@ -282,6 +284,8 @@ class AssetsClient:
                 raise AssetsError("Cache directories cannot be symlinks")
             directory.mkdir(exist_ok=True, mode=0o700)
         cache_check_seconds = time.monotonic() - checking
+        if progress:
+            progress({"event": "cache", "files": len(files), "cached_files": cached, "pending_files": len(pending)})
         if pending and unchanged:
             resolving = time.monotonic()
             snapshot = self.request("POST", f"libraries/{quote(library_id, safe='')}/resolve", {"version": version})
@@ -339,6 +343,8 @@ class AssetsClient:
                     "sha256": item["sha256"],
                     "identity": [stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino],
                 }
+                if progress:
+                    progress({"event": "downloaded", "path": item["path"], "bytes": item["size"]})
                 return item["path"], record, transferred
             except httpx.HTTPError as error:
                 raise AssetsError(f"Direct storage unavailable ({type(error).__name__})") from None
@@ -404,6 +410,7 @@ def bind_assets(
     project_file: Path | None = None,
     config_text: str | None = None,
     token: str | None = None,
+    progress=None,
 ):
     """Prepare an immutable library and a private Run copy for the normal compiler."""
     started = time.monotonic()
@@ -418,7 +425,7 @@ def bind_assets(
             raise AssetsError("An asset library is required with a data service")
         client = AssetsClient(service_url, token=token)
         try:
-            prepared = client.prepare(asset_library)
+            prepared = client.prepare(asset_library, progress=progress)
         finally:
             client.close()
         root = prepared.root
