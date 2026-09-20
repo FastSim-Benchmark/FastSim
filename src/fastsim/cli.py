@@ -186,6 +186,12 @@ def _parser() -> argparse.ArgumentParser:
         help="Stream run state and simulation progress to stderr while the Run is active",
     )
     run.add_argument(
+        "--backend-output",
+        choices=("inherit", "quiet"),
+        default="inherit",
+        help="Backend output policy (default: inherit; quiet suppresses Isaac Lab stdout during the run)",
+    )
+    run.add_argument(
         "--output-root",
         type=Path,
         help="Trusted recording output directory (default: ./outputs when a plugin requests run.output)",
@@ -547,6 +553,13 @@ def _run_application(args: argparse.Namespace) -> int:
         from fastsim.integrations.data_service.cli import result_session
 
         upload_session = result_session(args, Path(output_root), asset_report=asset_report)
+    backend_stdout = None
+    if args.backend_output == "quiet":
+        # Isaac Lab writes verbose startup diagnostics directly to stdout. Keep
+        # FastSim progress and the final payload on stderr/stdout respectively,
+        # while allowing callers to opt into a quiet backend stream.
+        backend_stdout = sys.stdout
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
     try:
         open_options: dict[str, object] = {"timeout": timeout}
         if args.checkpoint is not None:
@@ -594,6 +607,9 @@ def _run_application(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         interrupted = True
     finally:
+        if backend_stdout is not None:
+            sys.stdout.close()
+            sys.stdout = backend_stdout
         if output_policy is not None:
             output_policy.close()
         if upload_session is not None:
@@ -631,29 +647,14 @@ class _TerminalProgress:
         self.enabled = enabled
         self.duration = duration
         self.console = None
-        self.progress = None
-        self.task_id = None
+        self._last_line_at = 0.0
         self._last_snapshot = None
         if enabled:
             try:
                 from rich.console import Console
-                from rich.progress import (
-                    BarColumn,
-                    Progress,
-                    SpinnerColumn,
-                    TaskProgressColumn,
-                    TextColumn,
-                    TimeElapsedColumn,
-                    TimeRemainingColumn,
-                )
             except ImportError:
                 return
             self.console = Console(stderr=True, soft_wrap=True)
-            self.progress = Progress(
-                SpinnerColumn(), TextColumn("[bold cyan]{task.description}"), BarColumn(),
-                TaskProgressColumn(), TimeElapsedColumn(), TimeRemainingColumn(),
-                console=self.console, transient=False,
-            )
 
     def message(self, text: str) -> None:
         if not self.enabled:
@@ -678,10 +679,18 @@ class _TerminalProgress:
         thread = threading.Thread(target=worker, name="fastsim-cli-operation", daemon=True)
         thread.start()
         started = time.monotonic()
-        with self.console.status(f"[bold yellow]{label}[/bold yellow] 0.0s", spinner="dots") as status:
-            while thread.is_alive():
-                status.update(f"[bold yellow]{label}[/bold yellow] {time.monotonic() - started:.1f}s")
-                thread.join(0.2)
+        # Do not use Rich Live/status here. Isaac Lab writes directly to stdout
+        # while startup is in progress; carriage-return redraws would otherwise
+        # splice its lines onto the FastSim spinner. Newline records are robust
+        # when stdout and stderr are merged by a terminal or log collector.
+        self.message(f"{label} 0.0s")
+        last_report = -1
+        while thread.is_alive():
+            elapsed = int(time.monotonic() - started)
+            if elapsed != last_report:
+                self.message(f"{label} {elapsed:.1f}s")
+                last_report = elapsed
+            thread.join(0.2)
         if error:
             raise error[0]
         return result[0]
@@ -689,12 +698,10 @@ class _TerminalProgress:
     def begin(self, snapshot) -> None:
         if not self.enabled:
             return
-        if self.progress is None:
+        if self.console is None:
             _print_run_progress(snapshot)
             return
-        total = self.duration if self.duration and self.duration > 0 else 0
-        self.task_id = self.progress.add_task("Running", total=total)
-        self.progress.start()
+        self.message("Run started")
         self.update(snapshot)
 
     def update(self, snapshot) -> None:
@@ -702,19 +709,17 @@ class _TerminalProgress:
             return
         self._last_snapshot = snapshot
         runtime = snapshot.runtime
-        if self.progress is None or self.task_id is None:
+        if self.console is None:
             _print_run_progress(snapshot)
             return
         description = f"{snapshot.state.value}  sim={runtime.sim_time_seconds:.3f}s  tick={runtime.tick}"
-        elapsed = max(0.0, float(getattr(runtime, "wall_time_seconds", 0.0)))
-        self.progress.update(self.task_id, description=description, completed=min(elapsed, self.duration or elapsed))
+        wall = max(0.0, float(getattr(runtime, "wall_time_seconds", 0.0)))
+        self.message(f"{description}  wall={wall:.1f}s")
 
     def finish(self, snapshot) -> None:
         if not self.enabled:
             return
         self.update(snapshot)
-        if self.progress is not None:
-            self.progress.stop()
 
 
 def _print_run_progress(snapshot) -> None:
