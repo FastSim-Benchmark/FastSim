@@ -659,7 +659,10 @@ def _run_application(args: argparse.Namespace) -> int:
         payload["result_upload"] = upload_session.status()
         if payload["result_upload"]["state"] != "complete":
             payload["ok"] = False
-    _print_payload(payload, as_json=args.as_json)
+    if args.progress and not args.as_json:
+        _print_run_result(payload)
+    else:
+        _print_payload(payload, as_json=args.as_json)
     if interrupted:
         return 130
     return 3 if not payload["ok"] else 0
@@ -679,6 +682,7 @@ class _TerminalProgress:
         self._asset_started = None
         self._asset_bytes = 0
         self._started_at = time.monotonic()
+        self._last_plugins_signature = None
         if enabled:
             try:
                 from rich.console import Console
@@ -808,7 +812,13 @@ class _TerminalProgress:
         if not self.enabled:
             return
         now = time.monotonic()
-        if snapshot.state == self._last_state and now - self._last_line_at < 30:
+        plugins = snapshot.plugins
+        plugin_signature = None if plugins is None else tuple(
+            (p.instance, p.state.value, p.active_task_count, p.failure.message if p.failure else "")
+            for p in plugins.instances
+        )
+        plugin_changed = plugin_signature != self._last_plugins_signature
+        if snapshot.state == self._last_state and now - self._last_line_at < 30 and not plugin_changed:
             return
         self._last_state = snapshot.state
         self._last_line_at = now
@@ -820,6 +830,20 @@ class _TerminalProgress:
         description = f"{snapshot.state.value}  sim={runtime.sim_time_seconds:.3f}s  tick={runtime.tick}"
         wall = max(0.0, float(getattr(runtime, "wall_time_seconds", 0.0)))
         self.message(f"{description}  wall={wall:.1f}s")
+        if plugins is not None:
+            if plugin_changed:
+                self._last_plugins_signature = plugin_signature
+                from rich.table import Table
+
+                table = Table(title=f"Plugins  active={plugins.active_task_count}", box=None, pad_edge=False)
+                table.add_column("Plugin", style="cyan", no_wrap=True)
+                table.add_column("State", no_wrap=True)
+                table.add_column("Tasks", justify="right")
+                table.add_column("Activity / failure", overflow="fold")
+                for instance in plugins.instances:
+                    detail = instance.failure.message if instance.failure else ""
+                    table.add_row(instance.instance, instance.state.value, str(instance.active_task_count), detail)
+                self.console.print(table)
 
     def finish(self, snapshot) -> None:
         if not self.enabled:
@@ -855,6 +879,33 @@ def _format_bytes(value: object) -> str:
         if size < 1024 or unit == "GiB":
             return f"{size:.1f} {unit}"
         size /= 1024
+
+
+def _print_run_result(payload: dict) -> None:
+    from rich.console import Console, Group
+    from rich.panel import Panel
+    from rich.table import Table
+
+    console = Console()
+    summary = Table(show_header=False, box=None, pad_edge=False)
+    summary.add_column("Field", style="cyan", no_wrap=True)
+    summary.add_column("Value")
+    for key, label in (("ok", "Result"), ("state", "State"), ("terminal_state", "Terminal"), ("elapsed_wall_seconds", "Wall time"), ("output_root", "Output")):
+        value = payload.get(key)
+        if key == "elapsed_wall_seconds" and value is not None:
+            value = f"{float(value):.1f} s"
+        summary.add_row(label, str(value))
+    runtime = Table(show_header=False, box=None, pad_edge=False)
+    runtime.add_column("Field", style="cyan", no_wrap=True)
+    runtime.add_column("Value")
+    runtime.add_row("Plan", str(payload.get("plan_digest")))
+    assets = payload.get("assets")
+    if assets:
+        runtime.add_row("Assets", f"{assets.get('cached_files', 0)} cache hits, {_format_bytes(assets.get('downloaded_bytes', 0))} downloaded")
+    upload = payload.get("result_upload")
+    if upload:
+        runtime.add_row("Result upload", str(upload.get("state", "unknown")))
+    console.print(Panel(Group(summary, runtime), title="FastSim run complete" if payload.get("ok") else "FastSim run stopped", border_style="green" if payload.get("ok") else "yellow", expand=False))
 
 
 def _cli_output_policy(args: argparse.Namespace, plan: ExecutionPlan) -> RunOutputPolicy | None:
