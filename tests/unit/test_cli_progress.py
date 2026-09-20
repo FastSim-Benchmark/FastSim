@@ -28,9 +28,8 @@ def test_progress_keeps_json_stdout_clean_and_reports_waiting(monkeypatch, capsy
     assert cli.main(['run', 'run.yaml', '--progress', '--json']) == 0
     output = capsys.readouterr()
     assert json.loads(output.out)['ok']
-    assert output.err.count('state=running') >= 2
-    assert 'state=stopped' in output.err
-    assert 'state=closed' in output.err
+    assert 'FastSim Preparing assets' in output.err
+    assert 'closed' in output.err
     assert 'tick=12' in output.err
     assert 'Preparing assets' in output.err
 

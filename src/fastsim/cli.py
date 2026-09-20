@@ -10,6 +10,7 @@ import os
 import platform
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 from collections.abc import Sequence
@@ -507,8 +508,9 @@ def _plugin_record(plan: ExecutionPlan, instance: str) -> dict[str, Any]:
 
 
 def _run_application(args: argparse.Namespace) -> int:
+    reporter = _TerminalProgress(enabled=args.progress, duration=args.duration)
     if args.progress:
-        print("[fastsim] Preparing assets and compiling configuration", file=sys.stderr, flush=True)
+        reporter.message("Preparing assets and compiling configuration")
     asset_report = None
     upload_session = None
     # Keep the optional network integration entirely absent from ordinary local runs.
@@ -552,15 +554,18 @@ def _run_application(args: argparse.Namespace) -> int:
         if output_policy is not None:
             open_options["output_policy"] = output_policy
         if args.progress:
-            print("[fastsim] Opening simulator and starting plugins", file=sys.stderr, flush=True)
+            reporter.message("Opening simulator and starting plugins")
         with open_plan(plan, **open_options) as run:
             if upload_session is not None:
                 upload_session.associate_run(run.run_id, plan_digest=plan.digest)
-            snapshot = run.start(timeout=timeout)
+            snapshot = reporter.wait_for(
+                lambda: run.start(timeout=timeout),
+                "Starting simulator and plugins",
+            )
             final_state = snapshot.state
             started_at = time.monotonic()
             if args.progress:
-                _print_run_progress(snapshot)
+                reporter.begin(snapshot)
                 last_progress_at = started_at
                 last_progress_state = snapshot.state
             while final_state not in {
@@ -583,7 +588,7 @@ def _run_application(args: argparse.Namespace) -> int:
                         snapshot.state is not last_progress_state
                         or now - last_progress_at >= 1.0
                     ):
-                        _print_run_progress(snapshot)
+                        reporter.update(snapshot)
                         last_progress_at = now
                         last_progress_state = snapshot.state
     except KeyboardInterrupt:
@@ -597,7 +602,7 @@ def _run_application(args: argparse.Namespace) -> int:
         terminal_snapshot = run.snapshot()
         terminal_state = terminal_snapshot.state
         if args.progress:
-            _print_run_progress(terminal_snapshot)
+            reporter.finish(terminal_snapshot)
     payload = {
         "elapsed_wall_seconds": max(0.0, time.monotonic() - started_at),
         "interrupted": interrupted,
@@ -619,14 +624,102 @@ def _run_application(args: argparse.Namespace) -> int:
     return 3 if not payload["ok"] else 0
 
 
-def _print_run_progress(snapshot) -> None:
-    """Print a bounded human-readable progress line without corrupting JSON stdout."""
+class _TerminalProgress:
+    """Rich terminal reporting kept entirely on stderr and optional."""
 
+    def __init__(self, *, enabled: bool, duration: float | None) -> None:
+        self.enabled = enabled
+        self.duration = duration
+        self.console = None
+        self.progress = None
+        self.task_id = None
+        self._last_snapshot = None
+        if enabled:
+            try:
+                from rich.console import Console
+                from rich.progress import (
+                    BarColumn,
+                    Progress,
+                    SpinnerColumn,
+                    TaskProgressColumn,
+                    TextColumn,
+                    TimeElapsedColumn,
+                    TimeRemainingColumn,
+                )
+            except ImportError:
+                return
+            self.console = Console(stderr=True, soft_wrap=True)
+            self.progress = Progress(
+                SpinnerColumn(), TextColumn("[bold cyan]{task.description}"), BarColumn(),
+                TaskProgressColumn(), TimeElapsedColumn(), TimeRemainingColumn(),
+                console=self.console, transient=False,
+            )
+
+    def message(self, text: str) -> None:
+        if not self.enabled:
+            return
+        if self.console is None:
+            print(f"[fastsim] {text}", file=sys.stderr, flush=True)
+        else:
+            self.console.print(f"[bold cyan]FastSim[/bold cyan] {text}")
+
+    def wait_for(self, operation, label: str):
+        if not self.enabled or self.console is None:
+            return operation()
+        result = []
+        error = []
+
+        def worker() -> None:
+            try:
+                result.append(operation())
+            except BaseException as exc:
+                error.append(exc)
+
+        thread = threading.Thread(target=worker, name="fastsim-cli-operation", daemon=True)
+        thread.start()
+        started = time.monotonic()
+        with self.console.status(f"[bold yellow]{label}[/bold yellow] 0.0s", spinner="dots") as status:
+            while thread.is_alive():
+                status.update(f"[bold yellow]{label}[/bold yellow] {time.monotonic() - started:.1f}s")
+                thread.join(0.2)
+        if error:
+            raise error[0]
+        return result[0]
+
+    def begin(self, snapshot) -> None:
+        if not self.enabled:
+            return
+        if self.progress is None:
+            _print_run_progress(snapshot)
+            return
+        total = self.duration if self.duration and self.duration > 0 else 0
+        self.task_id = self.progress.add_task("Running", total=total)
+        self.progress.start()
+        self.update(snapshot)
+
+    def update(self, snapshot) -> None:
+        if not self.enabled:
+            return
+        self._last_snapshot = snapshot
+        runtime = snapshot.runtime
+        if self.progress is None or self.task_id is None:
+            _print_run_progress(snapshot)
+            return
+        description = f"{snapshot.state.value}  sim={runtime.sim_time_seconds:.3f}s  tick={runtime.tick}"
+        elapsed = max(0.0, float(getattr(runtime, "wall_time_seconds", 0.0)))
+        self.progress.update(self.task_id, description=description, completed=min(elapsed, self.duration or elapsed))
+
+    def finish(self, snapshot) -> None:
+        if not self.enabled:
+            return
+        self.update(snapshot)
+        if self.progress is not None:
+            self.progress.stop()
+
+
+def _print_run_progress(snapshot) -> None:
     runtime = snapshot.runtime
-    line = (
-        f"[fastsim] state={snapshot.state.value} "
-        f"sim_time={runtime.sim_time_seconds:.3f}s tick={runtime.tick}"
-    )
+    line = f"[fastsim] state={snapshot.state.value} sim_time={runtime.sim_time_seconds:.3f}s tick={runtime.tick}"
     if snapshot.failures:
         failure = snapshot.failures[-1]
         line += f" failure={failure.error_type}: {failure.message}"
