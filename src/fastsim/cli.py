@@ -838,7 +838,7 @@ class _TerminalProgress:
                 from rich.table import Table
 
                 table = Table(
-                    title="Plugin activity | active work and lifecycle",
+                    title="Plugin runtime activity | background tasks",
                     box=SIMPLE_HEAD,
                     pad_edge=False,
                     header_style="bold cyan",
@@ -846,7 +846,7 @@ class _TerminalProgress:
                 table.add_column("Plugin", no_wrap=True)
                 table.add_column("Purpose", overflow="fold")
                 table.add_column("Lifecycle", no_wrap=True)
-                table.add_column("Active work", justify="right")
+                table.add_column("Runtime tasks", justify="right")
                 table.add_column("Status", overflow="fold")
                 for instance, detail in rows:
                     state = instance.state.value
@@ -860,7 +860,8 @@ class _TerminalProgress:
                         instance.instance,
                         _plugin_purpose(instance),
                         f"[{state_style}]{state}[/{state_style}]" if state_style else state,
-                        f"{instance.active_task_count} task" + ("" if instance.active_task_count == 1 else "s"),
+                        f"{instance.active_task_count} runtime task"
+                        + ("" if instance.active_task_count == 1 else "s"),
                         f"error: {detail}" if detail else "working" if instance.active_task_count else "ready",
                     )
                 self.console.print(table)
