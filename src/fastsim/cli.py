@@ -828,7 +828,7 @@ class _TerminalProgress:
             _print_run_progress(snapshot)
             return
         description = f"{snapshot.state.value}  sim={runtime.sim_time_seconds:.3f}s  tick={runtime.tick}"
-        wall = max(0.0, float(getattr(runtime, "wall_time_seconds", 0.0)))
+        wall = max(0.0, now - self._started_at)
         self.message(f"{description}  wall={wall:.1f}s")
         if plugins is not None:
             if plugin_changed:
