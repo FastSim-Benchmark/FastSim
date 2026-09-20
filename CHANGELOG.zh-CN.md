@@ -11,7 +11,7 @@
 - 新增授权范围内的新鲜场景位姿及速度读取，不刷新完整规划状态，保留权威线程、目录、代际及撤权检查。
 - 录制状态帧共享实际几何并独立按频率采样；在原生读取和发布之间冻结订阅与截止时钟，处理 reset、关闭及订阅变更。
 - 正常控制心跳等待不再套用清理超时，锁存维护故障，关闭客户端停止后迟到返回的会话，不静默重开。
-- 固定依赖 UniRoboSim 0.10.8 与 Isaac 适配器 0.10.21，详见[位姿读取](docs/scene-pose-reads.zh-CN.md)、[几何录制](docs/render-state-geometry.zh-CN.md)和[心跳生命周期](docs/control-heartbeat-lifecycle.zh-CN.md)。
+- 固定依赖 UniRoboSim 0.10.8 与 Isaac 适配器 0.10.22，详见[位姿读取](docs/scene-pose-reads.zh-CN.md)、[几何录制](docs/render-state-geometry.zh-CN.md)和[心跳生命周期](docs/control-heartbeat-lifecycle.zh-CN.md)。
 
 ## 0.1.0a42
 

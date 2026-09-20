@@ -11,7 +11,7 @@ English | [简体中文](CHANGELOG.zh-CN.md)
 - Add fresh scoped scene pose/twist queries without refreshing full planning state; preserve authority, catalog, generation and revocation checks.
 - Share actual geometry with recorded state frames at independent sample rates; freeze subscriptions and deadlines across native capture and publication, including reset and close.
 - Keep control heartbeats alive through normal authority waits, latch failures, and close sessions returned after owner shutdown instead of reopening them.
-- Pin UniRoboSim 0.10.8 and Isaac adapter 0.10.21. See [pose reads](docs/scene-pose-reads.md), [recorded geometry](docs/render-state-geometry.md), and [heartbeat lifecycle](docs/control-heartbeat-lifecycle.md).
+- Pin UniRoboSim 0.10.8 and Isaac adapter 0.10.22. See [pose reads](docs/scene-pose-reads.md), [recorded geometry](docs/render-state-geometry.md), and [heartbeat lifecycle](docs/control-heartbeat-lifecycle.md).
 
 ## 0.1.0a42
 
