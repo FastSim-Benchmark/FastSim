@@ -671,12 +671,14 @@ class _TerminalProgress:
     def __init__(self, *, enabled: bool, duration: float | None, backend_quiet: bool = False) -> None:
         self.enabled = enabled
         self.duration = duration
+        self._backend_quiet = backend_quiet
         self.console = None
         self._last_line_at = 0.0
         self._last_state = None
         self._last_snapshot = None
         self._asset_started = None
         self._asset_bytes = 0
+        self._started_at = time.monotonic()
         if enabled:
             try:
                 from rich.console import Console
@@ -694,10 +696,12 @@ class _TerminalProgress:
     def message(self, text: str) -> None:
         if not self.enabled:
             return
+        elapsed = time.monotonic() - self._started_at
+        formatted = f"[+{elapsed:.1f}s] {text}"
         if self.console is None:
-            print(f"[fastsim] {text}", file=sys.stderr, flush=True)
+            print(f"[fastsim] {formatted}", file=sys.stderr, flush=True)
         else:
-            self.console.print(f"[bold cyan]FastSim[/bold cyan] {text}")
+            self.console.print(f"[bold cyan]FastSim[/bold cyan] [dim]+{elapsed:.1f}s[/dim] {text}")
 
     def asset_event(self, event: dict) -> None:
         if not self.enabled:
@@ -758,7 +762,18 @@ class _TerminalProgress:
 
         thread = threading.Thread(target=worker, name="fastsim-cli-operation", daemon=True)
         started = time.monotonic()
-        if self.console.is_terminal:
+        if self.console.is_terminal and self._backend_quiet:
+            with self.console.status(
+                f"[bold yellow]{label}[/bold yellow] 0.0s", spinner="dots", refresh_per_second=10
+            ) as status:
+                thread.start()
+                while thread.is_alive():
+                    status.update(
+                        f"[bold yellow]{label}[/bold yellow] "
+                        f"[cyan]{time.monotonic() - started:.1f}s[/cyan]"
+                    )
+                    thread.join(0.1)
+        elif self.console.is_terminal:
             from fastsim._terminal_live import terminal_status
 
             with terminal_status(self.console, label) as status:
@@ -772,7 +787,7 @@ class _TerminalProgress:
             last_report = started
             while thread.is_alive():
                 now = time.monotonic()
-                if now - last_report >= 30:
+                if now - last_report >= 5:
                     self.message(f"{label} {now - started:.1f}s")
                     last_report = now
                 thread.join(0.2)
