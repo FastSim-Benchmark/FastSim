@@ -180,6 +180,11 @@ def _parser() -> argparse.ArgumentParser:
         help="Lifecycle operation timeout in seconds (default: 30)",
     )
     run.add_argument(
+        "--progress",
+        action="store_true",
+        help="Stream run state and simulation progress to stderr while the Run is active",
+    )
+    run.add_argument(
         "--output-root",
         type=Path,
         help="Trusted recording output directory (default: ./outputs when a plugin requests run.output)",
@@ -502,6 +507,8 @@ def _plugin_record(plan: ExecutionPlan, instance: str) -> dict[str, Any]:
 
 
 def _run_application(args: argparse.Namespace) -> int:
+    if args.progress:
+        print("[fastsim] Preparing assets and compiling configuration", file=sys.stderr, flush=True)
     asset_report = None
     upload_session = None
     # Keep the optional network integration entirely absent from ordinary local runs.
@@ -531,6 +538,8 @@ def _run_application(args: argparse.Namespace) -> int:
     final_state = ApplicationState.NEW
     terminal_state: ApplicationState | None = None
     started_at = time.monotonic()
+    last_progress_at = 0.0
+    last_progress_state = None
     run = None
     if getattr(args, "result_library", None) and output_root is not None:
         from fastsim.integrations.data_service.cli import result_session
@@ -542,12 +551,18 @@ def _run_application(args: argparse.Namespace) -> int:
             open_options["checkpoint"] = args.checkpoint
         if output_policy is not None:
             open_options["output_policy"] = output_policy
+        if args.progress:
+            print("[fastsim] Opening simulator and starting plugins", file=sys.stderr, flush=True)
         with open_plan(plan, **open_options) as run:
             if upload_session is not None:
                 upload_session.associate_run(run.run_id, plan_digest=plan.digest)
             snapshot = run.start(timeout=timeout)
             final_state = snapshot.state
             started_at = time.monotonic()
+            if args.progress:
+                _print_run_progress(snapshot)
+                last_progress_at = started_at
+                last_progress_state = snapshot.state
             while final_state not in {
                 ApplicationState.FAILED,
                 ApplicationState.STOPPED,
@@ -562,6 +577,15 @@ def _run_application(args: argparse.Namespace) -> int:
                     time.sleep(wait_seconds)
                 snapshot = run.snapshot()
                 final_state = snapshot.state
+                if args.progress:
+                    now = time.monotonic()
+                    if (
+                        snapshot.state is not last_progress_state
+                        or now - last_progress_at >= 1.0
+                    ):
+                        _print_run_progress(snapshot)
+                        last_progress_at = now
+                        last_progress_state = snapshot.state
     except KeyboardInterrupt:
         interrupted = True
     finally:
@@ -570,7 +594,10 @@ def _run_application(args: argparse.Namespace) -> int:
         if upload_session is not None:
             upload_session.finish(wait_seconds=30)
     if run is not None:
-        terminal_state = run.snapshot().state
+        terminal_snapshot = run.snapshot()
+        terminal_state = terminal_snapshot.state
+        if args.progress:
+            _print_run_progress(terminal_snapshot)
     payload = {
         "elapsed_wall_seconds": max(0.0, time.monotonic() - started_at),
         "interrupted": interrupted,
@@ -590,6 +617,20 @@ def _run_application(args: argparse.Namespace) -> int:
     if interrupted:
         return 130
     return 3 if not payload["ok"] else 0
+
+
+def _print_run_progress(snapshot) -> None:
+    """Print a bounded human-readable progress line without corrupting JSON stdout."""
+
+    runtime = snapshot.runtime
+    line = (
+        f"[fastsim] state={snapshot.state.value} "
+        f"sim_time={runtime.sim_time_seconds:.3f}s tick={runtime.tick}"
+    )
+    if snapshot.failures:
+        failure = snapshot.failures[-1]
+        line += f" failure={failure.error_type}: {failure.message}"
+    print(line, file=sys.stderr, flush=True)
 
 
 def _cli_output_policy(args: argparse.Namespace, plan: ExecutionPlan) -> RunOutputPolicy | None:
