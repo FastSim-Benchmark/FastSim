@@ -648,6 +648,7 @@ class _TerminalProgress:
         self.duration = duration
         self.console = None
         self._last_line_at = 0.0
+        self._last_state = None
         self._last_snapshot = None
         if enabled:
             try:
@@ -677,20 +678,25 @@ class _TerminalProgress:
                 error.append(exc)
 
         thread = threading.Thread(target=worker, name="fastsim-cli-operation", daemon=True)
-        thread.start()
         started = time.monotonic()
-        # Do not use Rich Live/status here. Isaac Lab writes directly to stdout
-        # while startup is in progress; carriage-return redraws would otherwise
-        # splice its lines onto the FastSim spinner. Newline records are robust
-        # when stdout and stderr are merged by a terminal or log collector.
-        self.message(f"{label} 0.0s")
-        last_report = -1
-        while thread.is_alive():
-            elapsed = int(time.monotonic() - started)
-            if elapsed != last_report:
-                self.message(f"{label} {elapsed:.1f}s")
-                last_report = elapsed
-            thread.join(0.2)
+        if self.console.is_terminal:
+            from fastsim._terminal_live import terminal_status
+
+            with terminal_status(self.console, label) as status:
+                thread.start()
+                while thread.is_alive():
+                    status.update(f"{label}  [cyan]{time.monotonic() - started:.1f}s[/cyan]")
+                    thread.join(0.1)
+        else:
+            thread.start()
+            self.message(f"{label} (waiting)")
+            last_report = started
+            while thread.is_alive():
+                now = time.monotonic()
+                if now - last_report >= 30:
+                    self.message(f"{label} {now - started:.1f}s")
+                    last_report = now
+                thread.join(0.2)
         if error:
             raise error[0]
         return result[0]
@@ -707,6 +713,11 @@ class _TerminalProgress:
     def update(self, snapshot) -> None:
         if not self.enabled:
             return
+        now = time.monotonic()
+        if snapshot.state == self._last_state and now - self._last_line_at < 30:
+            return
+        self._last_state = snapshot.state
+        self._last_line_at = now
         self._last_snapshot = snapshot
         runtime = snapshot.runtime
         if self.console is None:
@@ -720,6 +731,19 @@ class _TerminalProgress:
         if not self.enabled:
             return
         self.update(snapshot)
+        if self.console is not None:
+            from rich.table import Table
+            from rich.text import Text
+
+            table = Table(title="FastSim run summary", show_header=False)
+            table.add_column("Field", style="cyan")
+            table.add_column("Value")
+            table.add_row("State", snapshot.state.value)
+            table.add_row("Simulation time", f"{snapshot.runtime.sim_time_seconds:.3f} s")
+            table.add_row("Ticks", str(snapshot.runtime.tick))
+            for failure in snapshot.failures:
+                table.add_row("Failure", Text(f"{failure.error_type}: {failure.message}", style="red"))
+            self.console.print(table)
 
 
 def _print_run_progress(snapshot) -> None:
@@ -895,7 +919,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         if getattr(args, "as_json", False):
             print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
         else:
-            print(f"{payload['error_type']}: {payload['message']}", file=sys.stderr)
+            if args.command == "run":
+                try:
+                    from fastsim._terminal_error import render_error
+                    render_error(payload)
+                except ImportError:
+                    print(f"{payload['error_type']}: {payload['message']}", file=sys.stderr)
+            else:
+                print(f"{payload['error_type']}: {payload['message']}", file=sys.stderr)
         return 3
 
 

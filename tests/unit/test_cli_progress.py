@@ -39,3 +39,44 @@ def test_progress_prints_failure(capsys):
         runtime=SimpleNamespace(tick=1, sim_time_seconds=0.1),
         failures=(SimpleNamespace(error_type='ValueError', message='no path'),)))
     assert 'ValueError: no path' in capsys.readouterr().err
+
+
+def test_terminal_status_handles_native_output_and_restores_streams():
+    import os
+    import pty
+    import subprocess
+    import sys
+
+    master, slave = pty.openpty()
+    script = '''
+import os, time
+from rich.console import Console
+from fastsim._terminal_live import terminal_status
+with terminal_status(Console(stderr=True), "Starting simulator") as status:
+    os.write(1, b"[INFO] native stdout\\n")
+    os.write(2, b"[WARN] native stderr\\n")
+    time.sleep(.15)
+    status.update("Starting simulator 0.2s")
+print("RESTORED")
+'''
+    process = subprocess.Popen([sys.executable, '-c', script], stdout=slave, stderr=slave,
+                               env={**os.environ, 'TERM': 'xterm-256color'})
+    os.close(slave)
+    chunks = []
+    try:
+        while True:
+            try:
+                block = os.read(master, 65536)
+            except OSError:
+                break
+            if not block:
+                break
+            chunks.append(block)
+    finally:
+        os.close(master)
+    assert process.wait(timeout=10) == 0
+    output = b''.join(chunks)
+    assert b'[INFO] native stdout' in output
+    assert b'[WARN] native stderr' in output
+    assert b'RESTORED' in output
+    assert b'\x1b[' in output  # Interactive animation, not periodic plain lines.
