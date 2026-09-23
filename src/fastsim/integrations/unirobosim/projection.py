@@ -270,6 +270,18 @@ class ProjectedCameraChannel:
 
 
 @dataclass(frozen=True, slots=True)
+class ProjectedFrameObservation:
+    entity_id: str
+    name: str
+    owner_link: str
+    source_name: str
+
+    @property
+    def prefix(self) -> str:
+        return f"{self.entity_id}.frames.{self.name}"
+
+
+@dataclass(frozen=True, slots=True)
 class ProjectedEmbeddedBaseJoints:
     """Locked manifest declaration projected onto one physical control group."""
 
@@ -347,6 +359,7 @@ class UniRoboSimProjection:
     observation_demand: tuple[str, ...]
     observation_once_channels: tuple[str, ...]
     media_demand: tuple[EncodedMediaDescriptor, ...] = ()
+    frame_observations: tuple[ProjectedFrameObservation, ...] = ()
 
     def articulation(self, entity_id: str) -> ProjectedArticulation:
         for articulation in self.articulations:
@@ -455,6 +468,22 @@ def project_execution_plan(
     physics_activation = _project_physics_activation(plan.runtime.get("physics_activation"), physics_hz=physics_hz)
 
     physical_inputs = _preflight_physical_entities(plan)
+    frame_observations = tuple(
+        ProjectedFrameObservation(entity_id, name, entry["owner_link"], entry["source"]["name"])
+        for entity_id, _, raw, _ in physical_inputs
+        for declaration in (raw["semantics"].get("planning_frames"),)
+        if isinstance(declaration, FrozenDict) and isinstance(declaration.get("entries"), FrozenDict)
+        for name, entry in declaration["entries"].items()
+        if isinstance(entry, FrozenDict) and isinstance(entry.get("source"), FrozenDict)
+        if entry.get("kind") == "ee"
+        and entry.get("owner_link")
+        and entry.get("source", {}).get("kind") == "native_named"
+        and any(
+            f"{entity_id}.frames.{name}.{suffix}" in observation_demand.channels
+            for suffix in ("position", "quaternion_xyzw")
+        )
+    )
+    planning_reads_demanded = planning_reads_demanded or bool(frame_observations)
     embedded_containers = _preflight_composite_entities(physical_inputs)
     camera_mounts = _preflight_camera_mounts(physical_inputs)
     api = import_module("unirobosim.api")
@@ -618,6 +647,8 @@ def project_execution_plan(
         required_capabilities.append("control.articulation.position.axis-units@1")
     if planning_reads_demanded:
         required_capabilities.append(_PLANNING_SCENE_CAPABILITY)
+    if frame_observations:
+        required_capabilities.append("state.kinematics.selected@1")
     if deformables:
         required_capabilities.append("state.deformable.surface@1")
     if fluids:
@@ -711,6 +742,7 @@ def project_execution_plan(
         planning_reads_demanded=planning_reads_demanded,
         observation_demand=effective_observation_demand,
         media_demand=media_demand,
+        frame_observations=frame_observations,
         observation_once_channels=observation_once_channels,
     )
 
@@ -1010,6 +1042,37 @@ def observation_providers(projection: UniRoboSimProjection) -> tuple[BackendObse
             for provider in _articulation_observation_providers(projection)
             if not demanded or provider.descriptor.key.value in demanded
         )
+    for frame in projection.frame_observations:
+        for suffix, size, unit in (("position", 3, "m"), ("quaternion_xyzw", 4, "dimensionless")):
+            key = f"{frame.prefix}.{suffix}"
+            if key not in demanded:
+                continue
+            providers.append(
+                BackendObservationProvider(
+                    ObservationDescriptor(
+                        key=ObservationKey(key),
+                        entity_id=EntityId(frame.entity_id),
+                        schema=f"frame.{suffix}@1",
+                        shape=(size,),
+                        dtype="float64",
+                        frame="world",
+                        unit=unit,
+                        provider=projection.backend.provider_id,
+                        provider_version=projection.backend.provider_version,
+                        required=True,
+                        failure_policy=ProviderFailurePolicy.FAIL_RUNTIME,
+                        max_age_ticks=0,
+                        provenance={
+                            "plan_digest": projection.plan_digest,
+                            "owner_link": frame.owner_link,
+                            "frame_name": frame.name,
+                            "source_kind": "native_named",
+                            "source_name": frame.source_name,
+                            "quaternion_order": "xyzw",
+                        },
+                    )
+                )
+            )
     for camera in projection.cameras:
         calibration_provenance = _camera_calibration_provenance(camera)
         for channel in camera.channels:

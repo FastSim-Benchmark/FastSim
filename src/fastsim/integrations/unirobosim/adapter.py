@@ -444,6 +444,9 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._world_close_attempts = 0
         self._session_close_attempts = 0
         self._planning_static_view: _PlanningStaticView | None = None
+        self._frame_observation_offsets: dict[str, tuple[tuple[float, ...], tuple[float, ...]]] = {}
+        self._frame_observation_cache: dict[str, np.ndarray[Any, Any]] = {}
+        self._frame_observation_generation: int | None = None
         self._recorded_geometry_layout: _RecordedGeometryLayout | None = None
         self._planning_world_attested = False
         self._planning_native_batch_supported: bool | None = None
@@ -2273,6 +2276,12 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
 
     def read_observation(self, entity_id: str, provider_key: str) -> object:
         self._require_prepared("read_observation")
+        if any(
+            frame.entity_id == entity_id
+            and provider_key in {f"{frame.prefix}.position", f"{frame.prefix}.quaternion_xyzw"}
+            for frame in self._projection.frame_observations
+        ):
+            return self._read_frame_observation(provider_key)
         live_camera = self._live_cameras.get(entity_id)
         if live_camera is not None:
             return self._read_camera_observation(live_camera, provider_key)
@@ -2302,6 +2311,89 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         if axis_index is None:
             return values.copy()
         return values[axis_index : axis_index + 1].copy()
+
+    def _read_frame_observation(self, provider_key: str) -> np.ndarray[Any, Any]:
+        """Read fixed native EE frames through selected owner links, never per-frame geometry."""
+        if self._frame_observation_generation != self._generation:
+            self._frame_observation_offsets.clear()
+            self._frame_observation_cache.clear()
+            self._frame_observation_generation = self._generation
+        if provider_key in self._frame_observation_cache:
+            return self._frame_observation_cache[provider_key].copy()
+        frames = self._projection.frame_observations
+        if not self._frame_observation_offsets:
+            capture = self._planning_capture()
+            offsets = {}
+            for frame in frames:
+                path = self._live[frame.entity_id].projected.path.value
+                entities = [entity for entity in capture.catalog.entities if entity.path == path]
+                if len(entities) != 1:
+                    raise RuntimeInvariantError("EE observation entity is missing or ambiguous")
+                links = [
+                    link
+                    for link in capture.catalog.links
+                    if link.entity_id == entities[0].entity_id and link.authored_name == frame.owner_link
+                ]
+                if len(links) != 1:
+                    raise RuntimeInvariantError("EE observation owner link is missing or ambiguous")
+                named = [
+                    item
+                    for item in capture.catalog.frames
+                    if item.owner_entity_id == entities[0].entity_id
+                    and item.owner_link_id == links[0].link_id
+                    and item.name == frame.name
+                ]
+                if len(named) != 1:
+                    raise RuntimeInvariantError("EE observation named frame is missing or ambiguous")
+                owner = next(item.pose for item in capture.state.links if item.link_id == links[0].link_id)
+                tcp = next(item.world_pose for item in capture.state.frames if item.frame_id == named[0].frame_id)
+                inverse = (*(-v for v in owner.orientation_xyzw[:3]), owner.orientation_xyzw[3])
+                offset = _rotate_vector(inverse, tuple(tcp.position_m[i] - owner.position_m[i] for i in range(3)))
+                rotation = _quaternion_multiply(inverse, tcp.orientation_xyzw)
+                offsets[frame.prefix] = (offset, rotation)
+            self._frame_observation_offsets.update(offsets)
+        api = _api()
+        world = cast(Any, self._required_world())
+        # A single owner link can supply several named TCPs.
+        owners = tuple(dict.fromkeys((frame.entity_id, frame.owner_link) for frame in frames))
+        targets = tuple(
+            api.KinematicTarget(f"ee-{index}", self._live[entity].projected.path, link)
+            for index, (entity, link) in enumerate(owners)
+        )
+        before = self._native_tick("frame.observation")
+        states = _invoke(
+            "frame.observation.read_selected_kinematics",
+            self._projection.backend.alias,
+            lambda: world.read_selected_kinematics(targets, 0),
+        )
+        if type(states) is not tuple or len(states) != len(targets):
+            raise RuntimeInvariantError("EE observation selected state batch is invalid")
+        poses = {}
+        for owner_key, target, state in zip(owners, targets, states, strict=True):
+            if (
+                type(state) is not api.KinematicState
+                or state.tick != before
+                or state.target_id != target.target_id
+                or state.entity_path != target.entity_path
+                or state.link_name != target.link_name
+            ):
+                raise RuntimeInvariantError("EE observation owner state is invalid or stale")
+            poses[owner_key] = state.pose
+        if self._native_tick("frame.observation") != before:
+            raise RuntimeInvariantError("EE observation changed tick during capture")
+        staged = {}
+        for frame in frames:
+            pose = poses[(frame.entity_id, frame.owner_link)]
+            offset, rotation = self._frame_observation_offsets[frame.prefix]
+            rotated = _rotate_vector(pose.orientation_xyzw, offset)
+            staged[f"{frame.prefix}.position"] = np.asarray(
+                tuple(pose.position[i] + rotated[i] for i in range(3)), dtype=np.float64
+            )
+            staged[f"{frame.prefix}.quaternion_xyzw"] = np.asarray(
+                _quaternion_multiply(pose.orientation_xyzw, rotation), dtype=np.float64
+            )
+        self._frame_observation_cache.update(staged)
+        return self._frame_observation_cache[provider_key].copy()
 
     def _read_camera_observation(self, live: _LiveCamera, provider_key: str) -> np.ndarray[Any, Any]:
         prefix = f"{live.projected.entity_id}."
@@ -4729,10 +4821,13 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._state_cache.clear()
         self._camera_rgb_cache.clear()
         self._camera_pose_cache.clear()
+        self._frame_observation_cache.clear()
         self._encoded_media_cache.clear()
 
     def _invalidate_planning_static_view(self) -> None:
         self._planning_static_view = None
+        self._frame_observation_offsets.clear()
+        self._frame_observation_cache.clear()
         self._recorded_geometry_layout = None
 
     def _attest_planning_world(self, world: Any, api: Any) -> None:

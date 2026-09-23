@@ -3563,6 +3563,21 @@ def _scene_observation_channel_descriptors(
             if not isinstance(entity, dict) or not entity.get("enabled", True):
                 continue
             semantics = entity.get("semantics")
+            frames = semantics.get("planning_frames", {}) if isinstance(semantics, dict) else {}
+            entries = frames.get("entries", {}) if isinstance(frames, dict) else {}
+            for name, entry in entries.items():
+                if not isinstance(entry, dict) or entry.get("kind") != "ee" or not entry.get("owner_link"):
+                    continue
+                if entry.get("source", {}).get("kind") != "native_named":
+                    continue
+                for suffix, size, unit in (("position", 3, "m"), ("quaternion_xyzw", 4, "dimensionless")):
+                    descriptors[f"{qualified}.frames.{name}.{suffix}"] = {
+                        "shape": [size],
+                        "dtype": "float64",
+                        "frame": "world",
+                        "unit": unit,
+                        "schema": f"frame.{suffix}@1",
+                    }
             declared = semantics.get("channels") if isinstance(semantics, dict) else None
             if not isinstance(declared, dict):
                 continue
