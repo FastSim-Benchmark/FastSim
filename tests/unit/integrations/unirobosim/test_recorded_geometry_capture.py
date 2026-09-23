@@ -34,6 +34,8 @@ def _fixture():
 
     world.read_selected_kinematics = read
     adapter = object.__new__(_UniRoboSimAdapter)
+    adapter._frame_observation_offsets = {}
+    adapter._frame_observation_cache = {}
     adapter._guard = AuthorityGuard()
     adapter._guard.bind()
     adapter._state = "prepared"

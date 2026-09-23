@@ -56,6 +56,7 @@ def probe():
     adapter._projection = NS(backend=NS(alias="isaaclab"))
     adapter._declared_capabilities = {"state.kinematics.selected@1", "render.state.apply@1"}
     adapter._camera_pose_cache = {}
+    adapter._frame_observation_cache = {}
     adapter._camera_rgb_cache = {}
     adapter._encoded_media_cache = {}
     adapter._state_cache = {}
