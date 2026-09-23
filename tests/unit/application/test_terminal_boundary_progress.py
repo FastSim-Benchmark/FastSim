@@ -53,6 +53,7 @@ def test_terminal_boundary_waits_allow_owner_loop_progress(phase: str) -> None:
 
         root = CompositionRoot.__new__(CompositionRoot)
         root._terminal_policy = RunTerminalPolicy()
+        root._terminal_coordinator = None
         root._bundle = SimpleNamespace(
             runtime=Runtime(), control=SimpleNamespace(request_completion_boundary=Request),
         )
@@ -109,6 +110,7 @@ def test_real_completion_command_queued_after_pause_settles_without_physics(monk
         root = CompositionRoot.__new__(CompositionRoot)
         root._bundle = SimpleNamespace(runtime=harness.runtime, control=harness.service)
         root._terminal_policy = RunTerminalPolicy()
+        root._terminal_coordinator = None
         task = None
         try:
             session = harness.bound.open_session()

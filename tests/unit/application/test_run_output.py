@@ -6,6 +6,7 @@ import os
 import pickle
 import threading
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -145,6 +146,245 @@ def test_successful_primary_transaction_publishes_exact_bytes(tmp_path: Path) ->
     assert not tuple((tmp_path / "records").glob("*.part"))
     manager.close()
     policy.close()
+
+
+def _freeze_output_time(monkeypatch: pytest.MonkeyPatch, moment: datetime) -> list[object]:
+    calls: list[object] = []
+
+    class FrozenDatetime:
+        @staticmethod
+        def now(tz):
+            calls.append(tz)
+            return moment.astimezone(tz)
+
+    monkeypatch.setattr(output_module, "datetime", FrozenDatetime)
+    return calls
+
+
+def test_auto_name_uses_recording_start_in_beijing_and_stays_fixed_through_commit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Manager creation must not choose the recording timestamp.
+    calls = _freeze_output_time(monkeypatch, datetime(2026, 9, 11, 15, 59, 59, 999999, tzinfo=UTC))
+    policy, manager, _, grant = _output(tmp_path)
+    assert calls == []
+    calls = _freeze_output_time(monkeypatch, datetime(2026, 9, 11, 16, 0, 0, 123999, tzinfo=UTC))
+    transaction = grant.begin_primary("auto", "fastsim-recording/1", "primary")
+    assert transaction.logical_name == "20260912_000000_123.fsr"
+    assert len(calls) == 1
+    calls = _freeze_output_time(monkeypatch, datetime(2026, 9, 12, 9, 30, 0, tzinfo=UTC))
+    assert grant.begin_primary("auto", "fastsim-recording/1", "primary") is transaction
+    assert calls == []
+    assert list(tmp_path.glob("*.fsr")) == []
+    lease = transaction.open_stream()
+    worker = threading.Thread(target=_write_and_close, args=(lease, b"FSR payload"))
+    worker.start()
+    worker.join(2.0)
+    assert not worker.is_alive()
+    transaction.seal(lease)
+    _readback_validate_and_confirm(transaction, b"FSR payload")
+    receipt = transaction.commit()
+    assert transaction.commit() is receipt
+    assert grant.begin_primary("auto", "fastsim-recording/1", "primary") is transaction
+    assert receipt.logical_name == "20260912_000000_123.fsr"
+    assert (tmp_path / receipt.logical_name).read_bytes() == b"FSR payload"
+    assert sorted(path.name for path in tmp_path.iterdir()) == [receipt.logical_name]
+    assert calls == []
+    manager.close()
+    policy.close()
+
+
+def test_auto_name_allocates_millisecond_collisions_across_managers_and_instances(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _freeze_output_time(monkeypatch, datetime(2026, 9, 11, 1, 2, 3, 4000, tzinfo=UTC))
+    stem = "20260911_090203_004"
+    (tmp_path / f"{stem}.fsr").write_bytes(b"existing recording")
+    # Even a dangling symlink counts as an occupied final filename.
+    (tmp_path / f"{stem}_01.fsr").symlink_to("absent")
+    policy, manager, token, grant = _output(tmp_path)
+    second_policy, second_manager, _, second_grant = _output(tmp_path)
+    try:
+        first = grant.begin_primary("auto", "fastsim-recording/1", "primary")
+        second = second_grant.begin_primary("auto", "fastsim-recording/1", "primary")
+        third = manager.scoped_grant("record-other", token).begin_primary(
+            "auto",
+            "fastsim-recording/1",
+            "primary",
+        )
+        assert [first.logical_name, second.logical_name, third.logical_name] == [
+            f"{stem}_02.fsr",
+            f"{stem}_03.fsr",
+            f"{stem}_04.fsr",
+        ]
+        assert grant.begin_primary("auto", "fastsim-recording/1", "primary") is first
+        assert len(list(tmp_path.glob(".*.reserved"))) == 3
+        first.abort()
+        assert len(list(tmp_path.glob(".*.reserved"))) == 2
+        assert (tmp_path / f"{stem}.fsr").read_bytes() == b"existing recording"
+    finally:
+        manager.close()
+        second_manager.close()
+        policy.close()
+        second_policy.close()
+    assert list(tmp_path.glob(".*.reserved")) == []
+
+
+def test_auto_name_exclusive_reservation_resolves_concurrent_managers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _freeze_output_time(monkeypatch, datetime(2026, 9, 11, tzinfo=UTC))
+    # Keep every reservation alive until all contenders have selected a name.
+    barrier = threading.Barrier(8)
+    names: list[str] = []
+    errors: list[BaseException] = []
+
+    def record() -> None:
+        policy, manager, _, grant = _output(tmp_path)
+        try:
+            barrier.wait(timeout=5)
+            names.append(grant.begin_primary("auto", "fastsim-recording/1", "primary").logical_name)
+            barrier.wait(timeout=5)
+        except BaseException as error:
+            errors.append(error)
+        finally:
+            manager.close()
+            policy.close()
+
+    workers = [threading.Thread(target=record) for _ in range(8)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(10)
+        assert not worker.is_alive()
+    assert errors == []
+    assert sorted(names) == ["20260911_080000_000.fsr"] + [
+        f"20260911_080000_000_{index:02d}.fsr" for index in range(1, 8)
+    ]
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_auto_reservation_cleanup_preserves_replaced_entry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _freeze_output_time(monkeypatch, datetime(2026, 9, 11, tzinfo=UTC))
+    policy, manager, _, grant = _output(tmp_path)
+    try:
+        transaction = grant.begin_primary("auto", "fastsim-recording/1", "primary")
+        reservation = tmp_path / f".{transaction.logical_name}.reserved"
+        # Keep the original inode alive so the replacement cannot reuse it.
+        reservation.rename(tmp_path / "original-reservation")
+        reservation.write_bytes(b"belongs to another caller")
+        transaction.abort()
+        assert reservation.read_bytes() == b"belongs to another caller"
+    finally:
+        manager.close()
+        policy.close()
+
+
+def test_explicit_output_name_does_not_read_clock_or_acquire_auto_reservation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = _freeze_output_time(monkeypatch, datetime(2026, 9, 11, tzinfo=UTC))
+    policy, manager, _, grant, transaction, _ = _sealed_output(
+        tmp_path,
+        b"manual recording",
+        logical_name="user-chosen.fsr",
+    )
+    try:
+        assert calls == []
+        assert list(tmp_path.glob(".*.reserved")) == []
+        assert grant.begin_primary("user-chosen.fsr", "fastsim-recording/1", "sealed-primary") is transaction
+        with pytest.raises(RunOutputError) as error:
+            grant.begin_primary("auto", "fastsim-recording/1", "sealed-primary")
+        assert error.value.code == "OUTPUT_IDEMPOTENCY_CONFLICT"
+        _readback_validate_and_confirm(transaction, b"manual recording")
+        assert transaction.commit().logical_name == "user-chosen.fsr"
+        assert (tmp_path / "user-chosen.fsr").read_bytes() == b"manual recording"
+    finally:
+        manager.close()
+        policy.close()
+
+
+def test_auto_reservation_is_removed_when_transaction_construction_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    policy, manager, _, grant = _output(tmp_path)
+
+    def fail_construction(**kwargs):
+        raise RuntimeError("transaction construction failed")
+
+    monkeypatch.setattr(output_module, "_PrimaryTransaction", fail_construction)
+    try:
+        with pytest.raises(RuntimeError, match="transaction construction failed"):
+            grant.begin_primary("auto", "fastsim-recording/1", "primary")
+        assert list(tmp_path.iterdir()) == []
+    finally:
+        manager.close()
+        policy.close()
+
+
+def test_auto_reservation_abort_cleanup_retries_without_leaking_marker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    policy, manager, _, grant = _output(tmp_path)
+    transaction = grant.begin_primary("auto", "fastsim-recording/1", "primary")
+    reservation = f".{transaction.logical_name}.reserved"
+    original_unlink = os.unlink
+    failures = 0
+
+    def fail_once(path, *, dir_fd=None):
+        nonlocal failures
+        if path == reservation and failures == 0:
+            failures += 1
+            raise OSError("temporary reservation cleanup failure")
+        return original_unlink(path, dir_fd=dir_fd)
+
+    monkeypatch.setattr(output_module.os, "unlink", fail_once)
+    try:
+        with pytest.raises(RunOutputError) as error:
+            transaction.abort()
+        assert error.value.code == "OUTPUT_ABORT_FAILED"
+        assert (tmp_path / reservation).exists()
+        transaction.abort()
+        assert list(tmp_path.iterdir()) == []
+    finally:
+        manager.close()
+        policy.close()
+
+
+def test_auto_commit_collision_preserves_existing_file_and_removes_reservation(tmp_path: Path) -> None:
+    policy, manager, _, _, transaction, _ = _sealed_output(tmp_path, b"recording", logical_name="auto")
+    try:
+        _readback_validate_and_confirm(transaction, b"recording")
+        (tmp_path / transaction.logical_name).write_bytes(b"external file")
+        with pytest.raises(RunOutputError) as error:
+            transaction.commit()
+        assert error.value.code == "OUTPUT_FINAL_EXISTS"
+        assert (tmp_path / transaction.logical_name).read_bytes() == b"external file"
+        assert sorted(path.name for path in tmp_path.iterdir()) == [transaction.logical_name]
+    finally:
+        manager.close()
+        policy.close()
+
+
+@pytest.mark.parametrize("preserve_incomplete", [False, True])
+def test_auto_manager_close_removes_reservation_after_stream_open(tmp_path: Path, preserve_incomplete: bool) -> None:
+    policy, manager, _, grant = _output(tmp_path, preserve_incomplete=preserve_incomplete)
+    transaction = grant.begin_primary("auto", "fastsim-recording/1", "primary")
+    transaction.open_stream()
+    manager.close()
+    policy.close()
+    assert list(tmp_path.glob(".*.reserved")) == []
+    assert list(tmp_path.glob("*.fsr")) == []
+    assert len(list(tmp_path.glob(".*.incomplete"))) == int(preserve_incomplete)
 
 
 def test_structural_default_performs_zero_payload_hashes(

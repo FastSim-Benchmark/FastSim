@@ -276,9 +276,11 @@ from .simulation import (
     CameraRgbFrame,
     DeformableSnapshot,
     ParticleFluidSnapshot,
+    SimulationPerformanceSnapshot,
     SimulationQueryError,
     SimulationQueryErrorCode,
     SimulationQueryService,
+    SimulationTimingCounter,
 )
 from .snapshots import (
     ApplicationFailureRecord,
@@ -559,9 +561,11 @@ __all__ = (
     "ScopedResourceLocator",
     "SdfResourceSchema",
     "SignedGeometryAxis",
+    "SimulationPerformanceSnapshot",
     "SimulationQueryError",
     "SimulationQueryErrorCode",
     "SimulationQueryService",
+    "SimulationTimingCounter",
     "TerminalSemanticCut",
     "TransformStamped",
     "Twist",

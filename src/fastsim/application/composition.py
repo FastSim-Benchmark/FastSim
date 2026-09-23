@@ -13,7 +13,7 @@ import uuid
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Protocol
@@ -57,6 +57,10 @@ from fastsim.runtime import (
     RuntimeService,
     RuntimeSnapshot,
     RuntimeState,
+    SimulationPerformanceSnapshot,
+    SimulationQueryError,
+    SimulationQueryErrorCode,
+    SimulationQueryService,
     WorldStateSnapshot,
 )
 
@@ -77,6 +81,7 @@ from .ownership import (
     CleanupOrder,
     OwnershipLedger,
 )
+from .performance import _PerformanceObservationLeases
 from .services import ApplicationServiceGrant, ServiceBroker
 from .terminal import RunTerminalCoordinator
 
@@ -291,6 +296,7 @@ class CompositionRoot:
         "_lifecycle_lock",
         "_loop",
         "_output_manager",
+        "_performance_observation",
         "_plan",
         "_public_state",
         "_recording_capture",
@@ -355,6 +361,7 @@ class CompositionRoot:
         self._runtime_monitor_task: asyncio.Task[None] | None = None
         self._bundle = bundle
         self._ledger = ledger
+        self._performance_observation: _PerformanceObservationLeases | None = None
         self._kinematics = (
             ApplicationKinematicsService(
                 plan,
@@ -663,7 +670,7 @@ class CompositionRoot:
             raise CompositionStateError("direct application services require a prepared Run")
         return grant
 
-    async def simulation_query_async(self) -> object:
+    async def simulation_query_async(self) -> SimulationQueryService:
         """Return only the portable SimulationQueryService held by the bundle."""
 
         self._require_owner_loop()
@@ -671,11 +678,93 @@ class CompositionRoot:
             service = self._bundle.simulation
         except BaseException as error:
             raise RuntimeError("simulation query capability is unavailable") from error
-        from fastsim.runtime import SimulationQueryService
-
         if not isinstance(service, SimulationQueryService):
             raise RuntimeError("simulation query capability is unavailable")
         return service
+
+    async def performance_async(self, timeout: float | None = None) -> SimulationPerformanceSnapshot:
+        """Read authority-owned timings plus owner-loop shared capture/fanout counters."""
+
+        self._require_owner_loop()
+        try:
+            service = await self.simulation_query_async()
+        except RuntimeError:
+            raise SimulationQueryError(
+                SimulationQueryErrorCode.UNSUPPORTED,
+                "simulation performance query capability is unavailable",
+                run_id=self._run_id,
+            ) from None
+        value = service.performance(timeout)
+        current = self._bundle.runtime.snapshot
+        if value.run_id != current.run_id or value.generation != current.generation:
+            raise SimulationQueryError(
+                SimulationQueryErrorCode.STALE_GENERATION,
+                "simulation performance generation changed while reading counters",
+                run_id=current.run_id,
+                generation=current.generation,
+            ) from None
+        broker = self._camera_rgb_broker
+        if broker is None or not value.enabled:
+            return value
+        counters = broker.performance_counters(value.generation, value.epoch)
+        return replace(value, counters=value.counters + counters)
+
+    async def observe_performance_async(
+        self, observer_id: str, lease_seconds: float, timeout: float | None = None
+    ) -> None:
+        self._require_owner_loop()
+        current = self._bundle.runtime.snapshot
+        if current.state not in {RuntimeState.READY, RuntimeState.RUNNING, RuntimeState.PAUSED}:
+            raise SimulationQueryError(
+                SimulationQueryErrorCode.UNAVAILABLE,
+                "performance observation requires an already prepared Run",
+                run_id=current.run_id,
+                generation=current.generation,
+            ) from None
+        observation = self._performance_observation
+        if observation is None:
+            observation = _PerformanceObservationLeases(
+                loop=self._loop,
+                snapshot=lambda: self._bundle.runtime.snapshot,
+                control=self._set_performance_enabled,
+                report_failure=self._performance_observation_failed,
+            )
+            self._ledger.register(
+                "performance_observation.close",
+                CleanupOrder.RUNTIME_MONITOR_STOP,
+                observation.close,
+                deadline_aware=True,
+            )
+            self._performance_observation = observation
+        observation.observe(observer_id, lease_seconds, timeout)
+
+    async def stop_performance_observation_async(self, observer_id: str, timeout: float | None = None) -> None:
+        self._require_owner_loop()
+        observation = self._performance_observation
+        if observation is not None:
+            observation.stop(observer_id, timeout)
+
+    def _set_performance_enabled(self, enabled: bool, timeout: float | None) -> None:
+        self._require_owner_loop()
+        broker = self._camera_rgb_broker
+        if not enabled and broker is not None:
+            broker.set_performance_enabled(False, self._bundle.runtime.snapshot.generation)
+        service = getattr(self._bundle, "simulation", None)
+        if type(service) is not SimulationQueryService:
+            raise SimulationQueryError(
+                SimulationQueryErrorCode.UNSUPPORTED, "simulation performance observation is unavailable"
+            ) from None
+        service._set_performance_enabled(enabled, timeout)
+        if enabled and broker is not None:
+            broker.set_performance_enabled(True, self._bundle.runtime.snapshot.generation)
+
+    def _performance_observation_failed(self, error: BaseException) -> None:
+        self._append_failures((
+            ApplicationFailureRecord.from_exception(
+                error, operation="performance_observation.control", fatal=False,
+            ),
+        ))
+        self._publish_snapshot()
 
     async def scene_command_async(self) -> object:
         """Return only the portable SceneCommandService held by the bundle."""
@@ -1182,6 +1271,8 @@ class CompositionRoot:
                     self._kinematics.fence_generation(self._bundle.runtime.snapshot.generation)
                 if operation == "reset" and self._camera_rgb_broker is not None:
                     self._camera_rgb_broker.fence_generation(self._bundle.runtime.snapshot.generation)
+                if operation == "reset" and self._performance_observation is not None:
+                    self._performance_observation.fence_generation(self._bundle.runtime.snapshot.generation)
                 if operation == "reset" and (self._application_enabled or planning_read_demand(self._plan)):
                     broker = self._broker
                     if broker is None:
@@ -1343,7 +1434,7 @@ class CompositionRoot:
                     role,
                     _stop_reason_for_coordinator(coordinator),
                     deadline=deadline,
-                    cleanup_reserve_seconds=self._terminal_policy.cleanup_reserve_s,
+                    cleanup_reserve_seconds=coordinator.cleanup_reserve_s,
                 )
                 for outcome in report.outcomes:
                     if outcome.failure is not None:
@@ -1388,7 +1479,7 @@ class CompositionRoot:
                 _stop_reason_for_coordinator(coordinator),
                 timeout_by_instance=coordinator.finalizer_timeouts_by_instance(),
                 deadline=deadline,
-                cleanup_reserve_seconds=self._terminal_policy.cleanup_reserve_s,
+                cleanup_reserve_seconds=coordinator.cleanup_reserve_s,
             )
         except BaseException as error:
             capture(error, "terminal.data_consumer.stop", "DATA_CONSUMER_STOP_FAILED")
@@ -1451,7 +1542,7 @@ class CompositionRoot:
                 "interface",
                 self._stop_reason,
                 deadline=deadline,
-                cleanup_reserve_seconds=self._terminal_policy.cleanup_reserve_s,
+                cleanup_reserve_seconds=coordinator.cleanup_reserve_s,
             )
             for outcome in interface_report.outcomes:
                 if outcome.failure is not None:
@@ -1492,7 +1583,11 @@ class CompositionRoot:
         return receipt
 
     def _settle_control_completion_boundary_blocking(self, deadline: float) -> object:
-        remaining = _semantic_remaining(deadline, self._terminal_policy.cleanup_reserve_s)
+        coordinator = self._terminal_coordinator
+        cleanup_reserve_s = (
+            self._terminal_policy.cleanup_reserve_s if coordinator is None else coordinator.cleanup_reserve_s
+        )
+        remaining = _semantic_remaining(deadline, cleanup_reserve_s)
         runtime = self._bundle.runtime
         if runtime.state is RuntimeState.RUNNING:
             outer, _ = runtime._pause_with_fence(
@@ -1501,10 +1596,10 @@ class CompositionRoot:
             )
         else:
             outer = self._bundle.control.request_completion_boundary()
-        operation = outer.result(_semantic_remaining(deadline, self._terminal_policy.cleanup_reserve_s))
-        receipt = operation.result(_semantic_remaining(deadline, self._terminal_policy.cleanup_reserve_s))
+        operation = outer.result(_semantic_remaining(deadline, cleanup_reserve_s))
+        receipt = operation.result(_semantic_remaining(deadline, cleanup_reserve_s))
         if runtime.state is RuntimeState.RUNNING:
-            runtime.pause(timeout=_semantic_remaining(deadline, self._terminal_policy.cleanup_reserve_s))
+            runtime.pause(timeout=_semantic_remaining(deadline, cleanup_reserve_s))
         if runtime.state not in {RuntimeState.READY, RuntimeState.PAUSED}:
             raise RuntimeError("Runtime did not settle at READY/PAUSED after the control completion boundary")
         committed = runtime.committed_tick

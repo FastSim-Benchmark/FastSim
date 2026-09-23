@@ -197,6 +197,8 @@ def _parser() -> argparse.ArgumentParser:
         help="Trusted recording output directory (default: ./outputs when a plugin requests run.output)",
     )
     run.add_argument("--data-service", help="Data service address; uses its default assets and recording destination")
+    run.add_argument("--model-service", action="append", default=[], metavar="[NAME=]URL", help="Bind a model plugin instance to a service; repeat for multiple models; overrides YAML endpoint")
+    run.add_argument("--model-token-env", action="append", default=[], metavar="[NAME=]ENV", help="Environment variable containing a bound model service token; pair with --model-service")
     run.add_argument(
         "--results-prefix",
         type=_results_prefix,
@@ -398,6 +400,8 @@ def _run_config(args: argparse.Namespace) -> int:
 def _compile_for_command(args: argparse.Namespace) -> ExecutionPlan:
     backend = getattr(args, "backend", None)
     launch_profile = getattr(args, "launch_profile", None)
+    model_service = getattr(args, "model_service", None)
+    model_token_env = getattr(args, "model_token_env", None)
     lock = getattr(args, "lock", None)
     if lock is not None:
         diagnostics: list[Diagnostic] = []
@@ -417,15 +421,34 @@ def _compile_for_command(args: argparse.Namespace) -> ExecutionPlan:
                     path="runtime.launch_profile",
                 )
             )
+        if model_service or model_token_env:
+            diagnostics.append(
+                Diagnostic(
+                    code="LOCK_MODEL_SERVICE_OVERRIDE_FORBIDDEN",
+                    message="model service bindings cannot override a locked Run; compile an unlocked Run instead",
+                    path="plugins",
+                )
+            )
         if diagnostics:
             raise ConfigCompileError(diagnostics)
         compiler = _compiler(args, args.run)
         return compiler.compile_locked(args.run, lock).execution_plan
+    compile_options: dict[str, Any] = {}
+    if model_service or model_token_env:
+        from fastsim.config.model_services import parse_model_service_arguments
+
+        try:
+            compile_options["model_services"] = parse_model_service_arguments(model_service, model_token_env)
+        except ValueError as error:
+            raise ConfigCompileError([
+                Diagnostic(code="MODEL_SERVICE_BINDING_INVALID", message=str(error), path="plugins")
+            ]) from None
     compiler = _compiler(args, args.run)
     return compiler.compile_file(
         args.run,
         backend_override=backend,
         launch_profile_override=launch_profile,
+        **compile_options,
     ).execution_plan
 
 
@@ -552,6 +575,7 @@ def _run_application(args: argparse.Namespace) -> int:
     interrupted = False
     final_state = ApplicationState.NEW
     terminal_state: ApplicationState | None = None
+    failures: list[dict[str, object]] = []
     started_at = time.monotonic()
     last_progress_at = 0.0
     last_progress_state = None
@@ -621,6 +645,7 @@ def _run_application(args: argparse.Namespace) -> int:
                         reporter.update(snapshot)
                         last_progress_at = now
                         last_progress_state = snapshot.state
+            failures = _run_failure_details(snapshot)
     except KeyboardInterrupt:
         interrupted = True
     finally:
@@ -642,6 +667,9 @@ def _run_application(args: argparse.Namespace) -> int:
     if run is not None:
         terminal_snapshot = run.snapshot()
         terminal_state = terminal_snapshot.state
+        for failure in _run_failure_details(terminal_snapshot):
+            if failure not in failures:
+                failures.append(failure)
         if args.progress:
             reporter.finish(terminal_snapshot)
     payload = {
@@ -653,6 +681,8 @@ def _run_application(args: argparse.Namespace) -> int:
         "state": final_state.value,
         "terminal_state": None if terminal_state is None else terminal_state.value,
     }
+    if failures:
+        payload["failures"] = failures
     if asset_report is not None:
         payload["assets"] = asset_report
     if upload_session is not None:
@@ -666,6 +696,24 @@ def _run_application(args: argparse.Namespace) -> int:
     if interrupted:
         return 130
     return 3 if not payload["ok"] else 0
+
+
+def _run_failure_details(snapshot) -> list[dict[str, object]]:
+    """Preserve public failure facts across cleanup without dumping private bindings."""
+
+    failures = [
+        {"source": "application", "operation": failure.operation,
+         "error_type": failure.error_type, "message": failure.message, "fatal": failure.fatal}
+        for failure in getattr(snapshot, "failures", ())
+    ]
+    plugins = getattr(snapshot, "plugins", None)
+    if plugins is not None:
+        failures.extend(
+            {"source": "plugin", "instance": failure.instance, "phase": failure.phase.value,
+             "error_type": failure.error_type, "message": failure.message, "fatal": failure.fatal}
+            for failure in plugins.failures
+        )
+    return failures
 
 
 class _TerminalProgress:

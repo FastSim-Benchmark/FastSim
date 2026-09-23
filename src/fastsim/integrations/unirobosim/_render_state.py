@@ -52,11 +52,17 @@ class _ApplyRecordedRenderState:
     frame: RecordedRenderStateEnvelope
     target_generation: int
     stage_applied: Callable[[RecordedRenderStateEnvelope], None]
+    enable_global_illumination: bool | None = None
+    enable_ambient_occlusion: bool | None = None
 
     def execute(self, backend: RuntimeBackend, context: RuntimeSnapshot) -> RenderStateApplyResult:
         if type(backend) is not _UniRoboSimAdapter:
             raise RuntimeError("recorded render-state authority backend is unavailable")
-        result = backend._apply_recorded_render_state(self.frame, context, self.target_generation)
+        result = backend._apply_recorded_render_state(
+            self.frame, context, self.target_generation,
+            enable_global_illumination=self.enable_global_illumination,
+            enable_ambient_occlusion=self.enable_ambient_occlusion,
+        )
         if result.status is RenderStateApplyStatus.APPLIED:
             self.stage_applied(self.frame)
         return result
@@ -111,7 +117,10 @@ class _RenderStateRoot:
                 lambda: capture_hub.last_sequence,
             )
         )
-        self.apply_service = RenderStateApplyService(self._apply, self._apply_async) if apply_enabled else None
+        self.apply_service = RenderStateApplyService(
+            self._apply, self._apply_async,
+            supports_render_quality=lambda: adapter._supports_render_quality(),
+        ) if apply_enabled else None
 
     def participant_spec(self) -> AuthorityParticipantSpec:
         if self.__hub is None:
@@ -161,7 +170,7 @@ class _RenderStateRoot:
             articulations, rigids, particle_fluids = self.__adapter._capture_recorded_render_state(context.runtime)
         geometry_ids = capture.geometry_ids
         geometry_states = None if geometry_ids is None else self.__adapter._capture_recorded_geometry(
-            context.runtime, geometry_ids, rigids,
+            context.runtime, geometry_ids, rigids, applied_frame=frame,
         )
         hub.publish(
             previous_sim_tick=context.start.runtime.tick,
@@ -219,6 +228,9 @@ class _RenderStateRoot:
         self,
         frame: RecordedRenderStateEnvelope,
         timeout: float | None,
+        *,
+        enable_global_illumination: bool | None = None,
+        enable_ambient_occlusion: bool | None = None,
     ) -> RenderStateApplyResult:
         started = time.monotonic()
         submit, snapshot_port = self._ports()
@@ -226,7 +238,10 @@ class _RenderStateRoot:
         ticket: Any = None
         try:
             ticket = submit(
-                _ApplyRecordedRenderState(frame, before.generation, self._stage_applied),
+                _ApplyRecordedRenderState(
+                    frame, before.generation, self._stage_applied,
+                    enable_global_illumination, enable_ambient_occlusion,
+                ),
                 source_tick=frame.sim_tick,
                 source_sim_time_seconds=frame.sim_time_s,
                 submit_timeout=_remaining(started, timeout),
@@ -280,6 +295,9 @@ class _RenderStateRoot:
         self,
         frame: RecordedRenderStateEnvelope,
         timeout: float | None,
+        *,
+        enable_global_illumination: bool | None = None,
+        enable_ambient_occlusion: bool | None = None,
     ) -> RenderStateApplyResult:
         """Await one frame with cancellation-safe authority settlement."""
 
@@ -290,7 +308,10 @@ class _RenderStateRoot:
         settle_task: asyncio.Task[RenderStateApplyResult] | None = None
         try:
             ticket = submit(
-                _ApplyRecordedRenderState(frame, before.generation, self._stage_applied),
+                _ApplyRecordedRenderState(
+                    frame, before.generation, self._stage_applied,
+                    enable_global_illumination, enable_ambient_occlusion,
+                ),
                 source_tick=frame.sim_tick,
                 source_sim_time_seconds=frame.sim_time_s,
                 submit_timeout=_remaining(started, timeout),

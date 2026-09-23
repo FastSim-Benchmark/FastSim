@@ -12,6 +12,7 @@ from typing import final
 import numpy as np
 
 from ._validation import normalize_timeout
+from .performance import SimulationPerformanceSnapshot
 
 SIMULATION_QUERY_SERVICE_KEY = "simulation.query"
 SIMULATION_QUERY_SERVICE_ID = "fastsim.simulation-query@1"
@@ -168,7 +169,7 @@ class DeformableSnapshot:
 class SimulationQueryService:
     """Synchronous on-demand reads that never advance simulation physics."""
 
-    __slots__ = ("__camera_rgb", "__deformable", "__particle_fluid")
+    __slots__ = ("__camera_rgb", "__deformable", "__particle_fluid", "__performance", "__performance_control")
 
     service_id = SIMULATION_QUERY_SERVICE_ID
 
@@ -178,14 +179,54 @@ class SimulationQueryService:
         camera_rgb: Callable[[str, float | None], CameraRgbFrame],
         particle_fluid: Callable[[str, float | None], ParticleFluidSnapshot],
         deformable: Callable[[str, float | None], DeformableSnapshot] | None = None,
+        performance: Callable[[float | None], SimulationPerformanceSnapshot] | None = None,
+        performance_control: Callable[[bool, float | None], None] | None = None,
     ) -> None:
         if not callable(camera_rgb) or not callable(particle_fluid):
             raise TypeError("simulation query service requires callable read ports")
         if deformable is not None and not callable(deformable):
             raise TypeError("simulation deformable query port must be callable or null")
+        if performance is not None and not callable(performance):
+            raise TypeError("simulation performance query port must be callable or null")
+        if performance_control is not None and not callable(performance_control):
+            raise TypeError("simulation performance control port must be callable or null")
         self.__camera_rgb = camera_rgb
         self.__particle_fluid = particle_fluid
         self.__deformable = deformable
+        self.__performance = performance
+        self.__performance_control = performance_control
+
+    def _set_performance_enabled(self, enabled: bool, timeout: float | None = None) -> None:
+        """Private composition port; public applications own bounded observation leases."""
+
+        if type(enabled) is not bool:
+            raise TypeError("simulation performance enabled must be an exact boolean")
+        timeout = normalize_timeout(timeout, "simulation performance control timeout")
+        control = self.__performance_control
+        if control is None:
+            raise SimulationQueryError(
+                SimulationQueryErrorCode.UNSUPPORTED,
+                "simulation performance observation is unavailable",
+            ) from None
+        control(enabled, timeout)
+
+    def performance(self, timeout: float | None = None) -> SimulationPerformanceSnapshot:
+        """Read cumulative performance counters without stepping or capturing sensors."""
+
+        timeout = normalize_timeout(timeout, "simulation performance query timeout")
+        read = self.__performance
+        if read is None:
+            raise SimulationQueryError(
+                SimulationQueryErrorCode.UNSUPPORTED,
+                "simulation performance queries are unavailable",
+            ) from None
+        result = read(timeout)
+        if type(result) is not SimulationPerformanceSnapshot:
+            raise SimulationQueryError(
+                SimulationQueryErrorCode.INTEGRITY,
+                "simulation performance query returned an invalid snapshot",
+            ) from None
+        return result
 
     def camera_rgb(self, entity_id: str, timeout: float | None = None) -> CameraRgbFrame:
         entity_id = _query_entity_id(entity_id, "sensors")

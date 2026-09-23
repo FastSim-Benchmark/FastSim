@@ -15,7 +15,9 @@ from fastsim.runtime import (
     SimulationQueryError,
     SimulationQueryErrorCode,
     SimulationQueryService,
+    SimulationTimingCounter,
 )
+from fastsim.runtime._timing import _TimingCounters
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,6 +98,9 @@ class _CameraRgbBroker:
         "_runtime",
         "_service_port",
         "_subscribers",
+        "_timing",
+        "_timing_clock",
+        "_timing_epoch",
     )
 
     def __init__(
@@ -105,6 +110,7 @@ class _CameraRgbBroker:
         runtime: RuntimeService,
         service_port: Callable[[], object],
         clock: Callable[[], float] = time.monotonic,
+        timing_clock: Callable[[], int] = time.perf_counter_ns,
     ) -> None:
         if type(run_id) is not str or not run_id:
             raise TypeError("camera RGB broker requires a non-empty run_id")
@@ -114,6 +120,8 @@ class _CameraRgbBroker:
             raise TypeError("camera RGB broker requires a simulation-query service port")
         if not callable(clock):
             raise TypeError("camera RGB broker requires a monotonic clock")
+        if not callable(timing_clock):
+            raise TypeError("camera RGB broker requires a timing clock")
         self._run_id = run_id
         self._runtime = runtime
         self._service_port = service_port
@@ -128,6 +136,39 @@ class _CameraRgbBroker:
         self._rate_skips = 0
         self._generation_fences = 0
         self._capture_failures = 0
+        self._timing: _TimingCounters | None = None
+        self._timing_clock = timing_clock
+        self._timing_epoch: str | None = None
+
+    def performance_counters(self, generation: int, epoch: str) -> tuple[SimulationTimingCounter, ...]:
+        """Return shared-source timings; never capture a frame while inspecting them."""
+
+        counters = self._timing
+        if counters is None:
+            return ()
+        if generation != self._generation:
+            raise SimulationQueryError(
+                SimulationQueryErrorCode.STALE_GENERATION,
+                "camera timing generation is stale",
+                run_id=self._run_id,
+                generation=generation,
+            ) from None
+        if self._timing_epoch is not None and self._timing_epoch != epoch:
+            counters.clear()
+        self._timing_epoch = epoch
+        return counters.snapshot()
+
+    def set_performance_enabled(self, enabled: bool, generation: int) -> None:
+        if type(enabled) is not bool:
+            raise TypeError("camera timing enabled must be an exact boolean")
+        if enabled:
+            self.fence_generation(generation)
+            if self._timing is None:
+                self._timing = _TimingCounters(("camera_capture_query", "camera_fanout"))
+                self._timing_epoch = None
+        else:
+            self._timing = None
+            self._timing_epoch = None
 
     @property
     def metrics(self) -> _CameraRgbBrokerMetrics:
@@ -243,6 +284,8 @@ class _CameraRgbBroker:
         self._generation_fences += 1
         previous = self._generation
         self._generation = generation
+        self._timing = None
+        self._timing_epoch = None
         self._end_all(
             SimulationQueryErrorCode.STALE_GENERATION,
             f"camera RGB subscription generation {previous} was replaced by generation {generation}",
@@ -303,6 +346,7 @@ class _CameraRgbBroker:
         if self._closed:
             return
         self._closed = True
+        self._timing = None
         self._end_all(SimulationQueryErrorCode.CLOSED, "camera RGB subscription source is closed")
 
     def _capture(self, entity_id: str, generation: int, timeout: float | None) -> CameraRgbFrame:
@@ -324,6 +368,9 @@ class _CameraRgbBroker:
                 generation,
             )
         self._query_calls += 1
+        counters = self._timing
+        if counters is not None:
+            started = self._timing_clock()
         try:
             frame = service.camera_rgb(entity_id, timeout)
         except SimulationQueryError:
@@ -336,6 +383,8 @@ class _CameraRgbBroker:
                 entity_id,
                 generation,
             )
+        if counters is not None:
+            elapsed = self._timing_clock() - started
         if (
             type(frame) is not CameraRgbFrame
             or frame.run_id != self._run_id
@@ -349,6 +398,8 @@ class _CameraRgbBroker:
                 generation,
             )
         self._frames_captured += 1
+        if counters is not None:
+            counters.record("camera_capture_query", elapsed)
         return frame
 
     def _select(
@@ -366,7 +417,12 @@ class _CameraRgbBroker:
             return
         subscriber.last_selected_tick = frame.sim_tick
         subscriber.last_selected_monotonic_s = now
+        counters = self._timing
+        if counters is not None:
+            started = self._timing_clock()
         subscriber.publish(frame)
+        if counters is not None:
+            counters.record("camera_fanout", self._timing_clock() - started)
         self._frame_deliveries += 1
 
     @staticmethod

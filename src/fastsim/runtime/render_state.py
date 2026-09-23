@@ -11,7 +11,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from fractions import Fraction
-from typing import cast, final
+from typing import Protocol, cast, final
 
 import numpy as np
 
@@ -666,53 +666,89 @@ class RenderStateCaptureService:
                                 geometry_ids=geometry_ids, geometry_rate_hz=geometry_rate_hz)
 
 
+class _RenderApplyPort(Protocol):
+    def __call__(self, frame: RecordedRenderStateEnvelope, timeout: float | None, *,
+                 enable_global_illumination: bool | None = None,
+                 enable_ambient_occlusion: bool | None = None) -> RenderStateApplyResult: ...
+
+
+class _AsyncRenderApplyPort(Protocol):
+    def __call__(self, frame: RecordedRenderStateEnvelope, timeout: float | None, *,
+                 enable_global_illumination: bool | None = None,
+                 enable_ambient_occlusion: bool | None = None) -> Awaitable[RenderStateApplyResult]: ...
+
+
 @final
 class RenderStateApplyService:
     """Authority-backed facade granted to the Replay control producer."""
 
-    __slots__ = ("__apply", "__apply_async")
+    __slots__ = ("__apply", "__apply_async", "__supports_quality")
     service_id = RENDER_STATE_APPLY_SERVICE_ID
 
     def __init__(
         self,
-        apply: Callable[[RecordedRenderStateEnvelope, float | None], RenderStateApplyResult],
-        apply_async: Callable[
-            [RecordedRenderStateEnvelope, float | None], Awaitable[RenderStateApplyResult]
-        ],
+        apply: _RenderApplyPort,
+        apply_async: _AsyncRenderApplyPort,
+        *,
+        supports_render_quality: Callable[[], bool] | None = None,
     ) -> None:
         if not callable(apply) or not callable(apply_async):
             raise TypeError("render-state apply service requires callable sync and async ports")
         self.__apply = apply
         self.__apply_async = apply_async
+        self.__supports_quality = supports_render_quality or (lambda: False)
+
+    @property
+    def supports_render_quality(self) -> bool:
+        return self.__supports_quality() is True
 
     def load(
         self,
         frame: RecordedRenderStateEnvelope,
         timeout: float | None = None,
+        *,
+        enable_global_illumination: bool | None = None,
+        enable_ambient_occlusion: bool | None = None,
     ) -> RenderStateApplyResult:
         if type(frame) is not RecordedRenderStateEnvelope:
             raise TypeError("render-state apply requires an exact RecordedRenderStateEnvelope")
         timeout = normalize_timeout(timeout, "render-state apply timeout")
-        return self.__apply(frame, timeout)
+        options = _render_quality_options(enable_global_illumination, enable_ambient_occlusion)
+        return self.__apply(frame, timeout, **options)
 
     def apply(
         self,
         frame: RecordedRenderStateEnvelope,
         timeout: float | None = None,
+        *,
+        enable_global_illumination: bool | None = None,
+        enable_ambient_occlusion: bool | None = None,
     ) -> RenderStateApplyResult:
         """Compatibility spelling for callers that treat each frame as a command."""
 
-        return self.load(frame, timeout)
+        return self.load(frame, timeout, enable_global_illumination=enable_global_illumination, enable_ambient_occlusion=enable_ambient_occlusion)
 
     async def load_async(
         self,
         frame: RecordedRenderStateEnvelope,
         timeout: float | None = None,
+        *,
+        enable_global_illumination: bool | None = None,
+        enable_ambient_occlusion: bool | None = None,
     ) -> RenderStateApplyResult:
         if type(frame) is not RecordedRenderStateEnvelope:
             raise TypeError("render-state apply requires an exact RecordedRenderStateEnvelope")
         timeout = normalize_timeout(timeout, "render-state apply timeout")
-        return await self.__apply_async(frame, timeout)
+        options = _render_quality_options(enable_global_illumination, enable_ambient_occlusion)
+        return await self.__apply_async(frame, timeout, **options)
+
+
+def _render_quality_options(gi: bool | None, ao: bool | None) -> dict[str, bool]:
+    if gi is None and ao is None:
+        return {}
+    if type(gi) is not bool or type(ao) is not bool:
+        raise TypeError("GI and AO must both be supplied as booleans")
+    return {"enable_global_illumination": gi, "enable_ambient_occlusion": ao}
 
 
 def _estimated_size(

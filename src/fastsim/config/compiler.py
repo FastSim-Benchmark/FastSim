@@ -76,6 +76,7 @@ from .fluid_declarations import (
     validate_locked_fluid_declarations,
 )
 from .ingress import _detach_config_source, _resolve_config_path
+from .model_services import normalize_model_services
 from .plugin_contract import (
     PLUGIN_PUBLIC_SERVICE_KEYS,
     PLUGIN_RECORDING_SOURCE_SERVICE_KEYS,
@@ -351,6 +352,7 @@ class ConfigCompiler:
         *,
         backend_override: str | None = None,
         launch_profile_override: str | None = None,
+        model_services: Mapping[str, str | Mapping[str, str]] | None = None,
     ) -> CompiledRun:
         source_path, path_failure = _resolve_config_path(path)
         path = ""
@@ -375,6 +377,7 @@ class ConfigCompiler:
                 source_base=source_path.parent,
                 backend_override=backend_override,
                 launch_profile_override=launch_profile_override,
+                model_services=model_services,
                 _parsed=parsed,
             )
         except ConfigCompileError as exc:
@@ -395,8 +398,16 @@ class ConfigCompiler:
         source_base: str | Path | None = None,
         backend_override: str | None = None,
         launch_profile_override: str | None = None,
+        model_services: Mapping[str, str | Mapping[str, str]] | None = None,
         _parsed: ParsedYaml | None = None,
     ) -> CompiledRun:
+        try:
+            canonical_model_services = normalize_model_services(model_services)
+        except ValueError as exc:
+            raise ConfigCompileError([Diagnostic(
+                code="MODEL_SERVICE_BINDING_INVALID", message=str(exc), path="model_services",
+            )]) from None
+        model_services = None
         if backend_override is not None:
             canonical_backend_override, backend_failure = _detach_portable_backend_override(backend_override)
         else:
@@ -692,8 +703,12 @@ class ConfigCompiler:
             locations=locations,
             source=source,
         )
+        selected_model_services = self._select_model_services(
+            plugins_raw, canonical_model_services, backend=backend,
+        )
         plugins = self._compile_plugins(
             plugins_raw,
+            model_services=selected_model_services,
             backend=backend,
             scene=scene,
             scenario_sections=frozenset(scenario_body),
@@ -710,6 +725,8 @@ class ConfigCompiler:
             if override_path == "runtime.launch_profile" and launch_profile_override is not None:
                 continue
             existing_origin = provenance.get(override_path)
+            if isinstance(existing_origin, dict) and existing_origin.get("source") == "model_services":
+                continue
             if (
                 override_path.startswith("plugins.")
                 and override_path.endswith(".access")
@@ -1942,10 +1959,48 @@ class ConfigCompiler:
                     precedence.append(plugin_name)
         return {"default_robot": default_robot, "precedence": precedence}
 
+    def _select_model_services(
+        self, raw: dict[str, Any], bindings: dict[str, dict[str, str]], *, backend: str,
+    ) -> dict[str, dict[str, str]]:
+        if not bindings:
+            return {}
+
+        def is_model(name: str) -> bool:
+            value = raw.get(name)
+            use = (
+                f"plugin://fastsim/{name}" if value is True
+                else value.get("use") if isinstance(value, dict) else None
+            )
+            if not isinstance(use, str):
+                return False
+            try:
+                return self._registry.resolve(use, backend).manifest.identity == "plugin://fastsim/model"
+            except ConfigCompileError:
+                return False
+
+        if "*" in bindings:
+            candidates = [name for name in raw if is_model(name)]
+            if len(candidates) != 1:
+                raise ConfigCompileError([Diagnostic(
+                    code="MODEL_SERVICE_BINDING_AMBIGUOUS",
+                    message="a bare model service requires exactly one enabled model plugin; use named bindings",
+                    path="model_services",
+                )])
+            return {candidates[0]: bindings["*"]}
+        for name in bindings:
+            if not is_model(name):
+                raise ConfigCompileError([Diagnostic(
+                    code="MODEL_SERVICE_BINDING_TARGET_INVALID",
+                    message="model service binding must target an enabled plugin://fastsim/model instance",
+                    path=f"plugins.{name}",
+                )])
+        return bindings
+
     def _compile_plugins(
         self,
         raw: dict[str, Any],
         *,
+        model_services: dict[str, dict[str, str]],
         backend: str,
         scene: dict[str, Any],
         scenario_sections: frozenset[str],
@@ -2045,6 +2100,7 @@ class ConfigCompiler:
             defaults = thaw(component.defaults)
             compiled_configuration = self._compile_plugin_configuration(
                 author_config,
+                model_service=model_services.get(name),
                 defaults=defaults,
                 declaration=semantics["configuration"],
                 host_component=component,
@@ -2308,6 +2364,7 @@ class ConfigCompiler:
         self,
         author_config: dict[str, Any],
         *,
+        model_service: dict[str, str] | None = None,
         defaults: dict[str, Any],
         declaration: dict[str, Any] | None,
         host_component: ResolvedComponent,
@@ -2320,6 +2377,12 @@ class ConfigCompiler:
         """Expand one optional preset and every declared nested config component."""
 
         if declaration is None:
+            if model_service is not None:
+                diagnostics.append(Diagnostic(
+                    code="MODEL_SERVICE_TRANSPORT_INCOMPATIBLE",
+                    message="model service bindings require a Host with declared sdk-websocket transport configuration",
+                    path=f"{path}.config.transport",
+                ))
             return _CompiledPluginConfiguration(_deep_merge(defaults, author_config), None, None)
 
         declared_paths = declaration.get("components", [])
@@ -2517,6 +2580,32 @@ class ConfigCompiler:
                 "source": source,
             }
             _overlay_authored_origins(author_config, origins, path=path, origin=authored_origin)
+
+        if model_service is not None:
+            transport = config.get("transport")
+            selector = transport.get("use") if isinstance(transport, dict) else None
+            try:
+                transport_identity = ComponentReference.parse(selector).identity if isinstance(selector, str) else None
+            except (TypeError, ValueError):
+                transport_identity = None
+            if transport_identity != "model-transport://fastsim/sdk-websocket" or "transport" not in declared_paths:
+                diagnostics.append(Diagnostic(
+                    code="MODEL_SERVICE_TRANSPORT_INCOMPATIBLE",
+                    message="model service bindings require model-transport://fastsim/sdk-websocket",
+                    path=f"{path}.config.transport.use",
+                ))
+            elif not isinstance(transport.get("config", {}), dict):
+                diagnostics.append(Diagnostic(
+                    code="MAPPING_REQUIRED", message="model transport config must be a mapping",
+                    path=f"{path}.config.transport.config",
+                ))
+            else:
+                transport_config = transport.setdefault("config", {})
+                for field, value in model_service.items():
+                    transport_config[field] = value
+                    origin_path = f"transport.config.{field}"
+                    _remove_tree_origins(origins, origin_path)
+                    origins[origin_path] = {"kind": "api_override", "source": "model_services", "value": value}
 
         components: dict[str, Any] = {}
         for component_path in declared_paths:
@@ -5680,6 +5769,7 @@ def _required_component_provenance_kinds(
                     required[leaf] = frozenset(
                         {
                             "authoring",
+                            "api_override",
                             "plugin_config_component_default",
                             "plugin_config_preset_default",
                             "plugin_config_preset_parameter",
@@ -5805,7 +5895,29 @@ def _validate_provenance_origin_shape(
             and isinstance(runtime, dict)
             and origin.get("value") == runtime.get("launch_profile")
         )
-        if not backend_override and not launch_profile_override:
+        model_override = False
+        if (len(path_parts) == 6 and path_parts[0] == "plugins"
+                and path_parts[2:5] == ("config", "transport", "config")
+                and path_parts[5] in {"endpoint", "token_env"} and origin.get("source") == "model_services"):
+            plugin = plugins.get(path_parts[1]) if isinstance(plugins, dict) else None
+            component = plugin.get("component", {}) if isinstance(plugin, dict) else {}
+            config = plugin.get("config", {}) if isinstance(plugin, dict) else {}
+            transport = config.get("transport", {}) if isinstance(config, dict) else {}
+            bound = transport.get("config", {}) if isinstance(transport, dict) else {}
+            model_override = (
+                isinstance(component, dict) and component.get("identity") == "plugin://fastsim/model"
+                and isinstance(transport, dict) and transport.get("identity") == "model-transport://fastsim/sdk-websocket"
+                and isinstance(bound, dict) and origin.get("value") == bound.get(path_parts[5])
+            )
+            if model_override:
+                try:
+                    normalized = normalize_model_services({"model": {
+                        key: value for key, value in bound.items() if key in {"endpoint", "token_env"}
+                    }})
+                    model_override = normalized["model"].get(path_parts[5]) == origin.get("value")
+                except ValueError:
+                    model_override = False
+        if not backend_override and not launch_profile_override and not model_override:
             problems.append(f"{origin_path} must describe its locked API override")
         return
     if kind == "explicit_override":

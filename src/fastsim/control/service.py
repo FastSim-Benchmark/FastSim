@@ -308,6 +308,12 @@ class ControlPolicyFactory:
             field_name="timeout_s",
             plugin_name=plugin_name,
         )
+        # Replay commands may span many wall-clock seconds while the backend
+        # advances recorded simulation time. Keep their active chunk lease
+        # bounded but long enough for the replay contract; catalog defaults
+        # from older installed plugin builds must not silently collapse it.
+        if plugin_name == "replay":
+            session_lease_timeout = max(session_lease_timeout, 120.0)
         return SessionPolicy(
             principal_id=f"plugin:{plugin_name}",
             source_id=plugin_name,

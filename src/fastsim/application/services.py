@@ -498,28 +498,42 @@ class _RenderStateApplyGrant:
         self._root = root
         self._token = token
 
+    @property
+    def supports_render_quality(self) -> bool:
+        self._token.require_active(self.service_id)
+        return self._root.supports_render_quality
+
     def load(
         self,
         frame: RecordedRenderStateEnvelope,
         timeout: float | None = None,
+        *,
+        enable_global_illumination: bool | None = None,
+        enable_ambient_occlusion: bool | None = None,
     ) -> RenderStateApplyResult:
         self._token.require_active(self.service_id)
-        return self._root.load(frame, timeout)
+        return self._root.load(frame, timeout, enable_global_illumination=enable_global_illumination, enable_ambient_occlusion=enable_ambient_occlusion)
 
     def apply(
         self,
         frame: RecordedRenderStateEnvelope,
         timeout: float | None = None,
+        *,
+        enable_global_illumination: bool | None = None,
+        enable_ambient_occlusion: bool | None = None,
     ) -> RenderStateApplyResult:
-        return self.load(frame, timeout)
+        return self.load(frame, timeout, enable_global_illumination=enable_global_illumination, enable_ambient_occlusion=enable_ambient_occlusion)
 
     async def load_async(
         self,
         frame: RecordedRenderStateEnvelope,
         timeout: float | None = None,
+        *,
+        enable_global_illumination: bool | None = None,
+        enable_ambient_occlusion: bool | None = None,
     ) -> RenderStateApplyResult:
         self._token.require_active(self.service_id)
-        result = await self._root.load_async(frame, timeout)
+        result = await self._root.load_async(frame, timeout, enable_global_illumination=enable_global_illumination, enable_ambient_occlusion=enable_ambient_occlusion)
         self._token.require_active(self.service_id)
         return result
 

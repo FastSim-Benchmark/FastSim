@@ -135,7 +135,8 @@ def test_root_freezes_selection_before_first_native_read(monkeypatch):
         joined.append(hub.subscribe(rate_hz=30.0, geometry_ids=("g2",), geometry_rate_hz=5.0))
         return _states()
 
-    def capture_geometry(runtime, ids, rigids):
+    def capture_geometry(runtime, ids, rigids, *, applied_frame=None):
+        assert applied_frame is None
         reads.append(ids)
         return tuple(GeometryRenderState(item, (runtime.tick, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0)) for item in ids)
 

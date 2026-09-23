@@ -39,6 +39,7 @@ from fastsim.api.simulation import (
     CameraRgbFrame,
     DeformableSnapshot,
     ParticleFluidSnapshot,
+    SimulationPerformanceSnapshot,
     SimulationQueryError,
     SimulationQueryErrorCode,
 )
@@ -62,6 +63,7 @@ from fastsim.application.camera_stream import (
 from fastsim.application.composition import CompositionRoot, RuntimeBundleFactory
 from fastsim.application.event_loop import ApplicationEventLoop
 from fastsim.application.kinematics import KinematicsSolveValues
+from fastsim.application.performance import _performance_lease_seconds, _performance_observer_id
 from fastsim.application.services import ApplicationServiceGrant
 from fastsim.config import load_project
 from fastsim.control import (
@@ -1762,6 +1764,54 @@ class FastSimApplication:
             return service.camera_rgb(entity_id, effective_timeout)
 
         return cast(CameraRgbFrame, await self._invoke_query(query()))
+
+    async def performance(self, timeout: float | None = None) -> SimulationPerformanceSnapshot:
+        """Read cumulative API-wall timings without stepping or extra camera capture.
+
+        Shared capture/fanout counters cover all subscribers of this Run. Parent
+        and child timings overlap; these values are not a summed CPU/GPU cost.
+        """
+
+        effective_timeout = self._effective_timeout(timeout)
+        if self._closed or self._root is None:
+            raise SimulationQueryError(
+                SimulationQueryErrorCode.CLOSED if self._closed else SimulationQueryErrorCode.UNAVAILABLE,
+                "simulation performance requires an already prepared Run",
+                run_id=None if self._root is None else self._root.run_id,
+            ) from None
+        return cast(
+            SimulationPerformanceSnapshot,
+            await self._invoke_query(self._root_required().performance_async(effective_timeout)),
+        )
+
+    async def observe_performance(
+        self, observer_id: str, lease_seconds: float = 5.0, timeout: float | None = None
+    ) -> None:
+        """Explicitly acquire/renew one bounded lease; never open or prepare a Run."""
+
+        observer_id = _performance_observer_id(observer_id)
+        lease_seconds = _performance_lease_seconds(lease_seconds)
+        effective_timeout = self._effective_timeout(timeout)
+        if self._closed or self._root is None:
+            raise SimulationQueryError(
+                SimulationQueryErrorCode.CLOSED if self._closed else SimulationQueryErrorCode.UNAVAILABLE,
+                "performance observation requires an already prepared Run",
+                run_id=None if self._root is None else self._root.run_id,
+            ) from None
+        await self._invoke_query(
+            self._root_required().observe_performance_async(observer_id, lease_seconds, effective_timeout)
+        )
+
+    async def stop_performance_observation(self, observer_id: str, timeout: float | None = None) -> None:
+        """Idempotently release an observer; the final release disables all timings."""
+
+        observer_id = _performance_observer_id(observer_id)
+        effective_timeout = self._effective_timeout(timeout)
+        if self._closed or self._root is None:
+            return
+        await self._invoke_query(
+            self._root_required().stop_performance_observation_async(observer_id, effective_timeout)
+        )
 
     async def start_fluid_emitter(self, request: FluidEmitterRequest) -> FluidEmitterStatus:
         """Start one simulation-time particle emitter after prepare."""

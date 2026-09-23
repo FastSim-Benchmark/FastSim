@@ -24,7 +24,7 @@ def _fixture():
         NS(entity_id=box.entity_id, path=box_path.value, link_ids=(box.link_id,)),
     ))
     reads = []
-    world = NS(tick=Tick(10, 1.), planning_scene_catalog=lambda environment: catalog)
+    world = NS(generation=1, tick=Tick(10, 1.), planning_scene_catalog=lambda environment: catalog)
 
     def read(targets, environment):
         reads.append((targets, environment))
@@ -38,9 +38,11 @@ def _fixture():
     adapter._guard.bind()
     adapter._state = "prepared"
     adapter._generation = 1
+    adapter._native_origin_time = 0.0
+    adapter._native_origin_step = 0
     adapter._local_tick = 10
     adapter._world = world
-    adapter._projection = NS(backend=NS(alias="isaaclab"), entities=(
+    adapter._projection = NS(physics_dt_seconds=0.1, backend=NS(alias="isaaclab"), entities=(
         NS(entity_id="robots.arm", path=robot_path), NS(entity_id="objects.box", path=box_path)))
     adapter._live = {"robots.arm": NS(projected=NS(path=robot_path))}
     adapter._live_rigids = {"objects.box": NS()}
@@ -95,7 +97,7 @@ def test_recorded_geometry_catalog_change_invalidates_layout_before_native_read(
     adapter._world.planning_scene_catalog = lambda environment: NS(
         generation=1, catalog_revision=2, geometry_revision=1, content_sha256="b" * 64,
     )
-    with pytest.raises(RuntimeInvariantError, match="catalog changed"):
+    with pytest.raises(RuntimeInvariantError, match="catalog is stale"):
         adapter._capture_recorded_geometry(context, ids, rigids)
     assert len(reads) == 1
     assert adapter._recorded_geometry_layout is None

@@ -10,7 +10,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from importlib import import_module
 from types import MappingProxyType
@@ -3667,6 +3667,25 @@ def _map_planning_snapshot(
         if item.world_pose.frame_id != world_frame_id:
             raise RuntimeError("raw planning world pose uses a non-world frame")
 
+    # Reuse a previously materialized index only. Forcing a prior lazy index here
+    # would rebuild every skipped publication and retain an unbounded raw chain.
+    previous_geometry: Mapping[str, GeometryTransform] | None = None
+    if reuse_static and previous is not None:
+        if type(previous) is _MappedPlanningComposite:
+            retained_index = previous._geometry_transform_by_id
+            previous_geometry = (
+                retained_index.value if isinstance(retained_index, _DeferredProjection) else retained_index
+            )
+            retained_transforms = previous._geometry_transforms
+            if (
+                previous_geometry is None
+                and isinstance(retained_transforms, _DeferredProjection)
+                and retained_transforms.value is not None
+            ):
+                previous_geometry = previous.geometry_transform_by_id
+        else:
+            previous_geometry = previous._geometry_transform_by_id_cache
+
     frame_world_poses = _DeferredProjection(
         lambda: MappingProxyType({item.frame_id: _map_pose(item.world_pose, world_frame_id) for item in state.frames})
     )
@@ -3711,7 +3730,7 @@ def _map_planning_snapshot(
             tuple(
                 sorted(
                     (
-                        GeometryTransform(item.geometry_id, _map_pose(item.world_pose, world_frame_id))
+                        _map_geometry_transform(item, world_frame_id, previous_geometry)
                         for item in state.geometry_transforms
                     ),
                     key=lambda item: item.geometry_id,
@@ -3737,6 +3756,8 @@ def _map_planning_snapshot(
             geometry_transforms.get(),
             frame_transforms=frame_transforms.get(),
         )
+        # Preserve immutable-value reuse after the fully validated first map.
+        geometry_transform_by_id.get()
     return _MappedPlanningComposite(
         raw.provider_id,
         raw.world_id,
@@ -4128,6 +4149,39 @@ def _map_content_profile(value: str) -> GeometryContentProfile:
         return mapping[value]
     except KeyError:
         raise RuntimeError("raw planning resource content profile cannot be mapped") from None
+
+
+def _map_geometry_transform(
+    item: Any,
+    world_frame_id: str,
+    previous: Mapping[str, GeometryTransform] | None,
+) -> GeometryTransform:
+    # Reuse only an exact, already validated value. The snapshot envelope is
+    # still rebuilt for the current tick and structural revisions never enter
+    # this path. Noncanonical input takes the original validating mapper.
+    pose = item.world_pose
+    geometry_id = item.geometry_id
+    if (
+        previous is not None
+        and type(geometry_id) is str
+        and type(pose.frame_id) is str
+        and pose.frame_id == world_frame_id
+        and type(pose.position_m) is tuple
+        and len(pose.position_m) == 3
+        and all(type(value) is float for value in pose.position_m)
+        and type(pose.orientation_xyzw) is tuple
+        and len(pose.orientation_xyzw) == 4
+        and all(type(value) is float for value in pose.orientation_xyzw)
+    ):
+        retained = previous.get(geometry_id)
+        if (
+            retained is not None
+            and retained.world_pose.frame_id == world_frame_id
+            and retained.world_pose.xyz_m == pose.position_m
+            and retained.world_pose.quat_xyzw == pose.orientation_xyzw
+        ):
+            return retained
+    return GeometryTransform(geometry_id, _map_pose(pose, world_frame_id))
 
 
 def _map_pose(item: Any, world_frame_id: str) -> Pose:

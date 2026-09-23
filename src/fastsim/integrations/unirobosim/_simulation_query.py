@@ -14,6 +14,7 @@ from fastsim.runtime import (
     RuntimeBackend,
     RuntimeSnapshot,
     RuntimeState,
+    SimulationPerformanceSnapshot,
     SimulationQueryError,
     SimulationQueryErrorCode,
     SimulationQueryService,
@@ -66,6 +67,8 @@ class _SimulationQueryRoot:
             camera_rgb=self._camera_rgb,
             particle_fluid=self._particle_fluid,
             deformable=self._deformable,
+            performance=self._performance,
+            performance_control=self._set_performance_enabled,
         )
 
     def _bind_authority_reads(
@@ -136,7 +139,28 @@ class _SimulationQueryRoot:
             self._raise(SimulationQueryErrorCode.INTEGRITY, _QUERY_FAILURE, entity_id, snapshot.generation)
         return value
 
-    def _current_snapshot(self, entity_id: str) -> RuntimeSnapshot:
+    def _performance(self, timeout: float | None) -> SimulationPerformanceSnapshot:
+        snapshot = self._current_snapshot(None)
+        value = self._authority_call(
+            _PerformanceRequest(generation=snapshot.generation),
+            entity_id=None,
+            timeout=timeout,
+        )
+        if type(value) is not SimulationPerformanceSnapshot:
+            self._raise(SimulationQueryErrorCode.INTEGRITY, _QUERY_FAILURE, None, snapshot.generation)
+        return value
+
+    def _set_performance_enabled(self, enabled: bool, timeout: float | None) -> None:
+        snapshot = self._current_snapshot(None)
+        value = self._authority_call(
+            _PerformanceControlRequest(generation=snapshot.generation, enabled=enabled),
+            entity_id=None,
+            timeout=timeout,
+        )
+        if value is not None:
+            self._raise(SimulationQueryErrorCode.INTEGRITY, _QUERY_FAILURE, None, snapshot.generation)
+
+    def _current_snapshot(self, entity_id: str | None) -> RuntimeSnapshot:
         with self.__lock:
             snapshot_port = self.__runtime_snapshot
             closed = self.__closed
@@ -160,7 +184,7 @@ class _SimulationQueryRoot:
             )
         return snapshot
 
-    def _authority_call(self, request: object, *, entity_id: str, timeout: float | None) -> object:
+    def _authority_call(self, request: object, *, entity_id: str | None, timeout: float | None) -> object:
         with self.__lock:
             submit = self.__submit_read
             snapshot_port = self.__runtime_snapshot
@@ -201,7 +225,7 @@ class _SimulationQueryRoot:
         self,
         code: SimulationQueryErrorCode,
         message: str,
-        entity_id: str,
+        entity_id: str | None,
         generation: int | None = None,
     ) -> NoReturn:
         raise SimulationQueryError(
@@ -211,6 +235,37 @@ class _SimulationQueryRoot:
             generation=generation,
             entity_id=entity_id,
         ) from None
+
+
+@dataclass(frozen=True, slots=True)
+class _PerformanceControlRequest:
+    operation: ClassVar[str] = "simulation.performance_observation"
+    generation: int
+    enabled: bool
+
+    def execute(self, backend: RuntimeBackend, context: RuntimeSnapshot) -> None:
+        adapter = _authority_adapter(backend)
+        if context.generation != self.generation:
+            _raise_read_failure("stale_generation", "simulation performance generation is stale")
+        try:
+            adapter._set_performance_enabled(self.enabled, context)
+        except _SimulationQueryFault as error:
+            _raise_adapter_failure(error)
+
+
+@dataclass(frozen=True, slots=True)
+class _PerformanceRequest:
+    operation: ClassVar[str] = "simulation.performance"
+    generation: int
+
+    def execute(self, backend: RuntimeBackend, context: RuntimeSnapshot) -> SimulationPerformanceSnapshot:
+        adapter = _authority_adapter(backend)
+        if context.generation != self.generation:
+            _raise_read_failure("stale_generation", "simulation performance generation is stale")
+        try:
+            return adapter._simulation_performance(context)
+        except _SimulationQueryFault as error:
+            _raise_adapter_failure(error)
 
 
 @dataclass(frozen=True, slots=True)

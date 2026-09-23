@@ -101,6 +101,7 @@ class RunTerminalCoordinator:
 
     __slots__ = (
         "_admissions",
+        "_cleanup_reserve_s",
         "_completion_sequence",
         "_deadline",
         "_fatal_reason",
@@ -149,6 +150,7 @@ class RunTerminalCoordinator:
         self._registration_open = True
         self._terminal_started = False
         self._deadline = math.inf
+        self._cleanup_reserve_s = policy.cleanup_reserve_s
         self._state = "open"
         self._fatal_reason: str | None = None
         self._finalizers: OrderedDict[tuple[str, str], _FinalizerEntry] = OrderedDict()
@@ -158,6 +160,13 @@ class RunTerminalCoordinator:
     @property
     def policy(self) -> RunTerminalPolicy:
         return self._policy
+
+    @property
+    def cleanup_reserve_s(self) -> float:
+        """Cleanup share of the admitted total budget, frozen at terminal entry."""
+
+        with self._lock:
+            return self._cleanup_reserve_s
 
     @property
     def deadline(self) -> float:
@@ -283,6 +292,11 @@ class RunTerminalCoordinator:
                     if not math.isfinite(requested) or requested < 0.0:
                         raise ValueError("terminal timeout must be finite and non-negative")
                     budget = min(budget, requested)
+                # Preserve the configured cleanup fraction when a caller caps
+                # the total budget; an absolute reserve could consume it all.
+                self._cleanup_reserve_s = (
+                    self._policy.cleanup_reserve_s * budget / self._policy.global_deadline_s
+                )
                 self._deadline = time.monotonic() + budget
                 self._terminal_started = True
                 self._registration_open = False
@@ -298,7 +312,7 @@ class RunTerminalCoordinator:
     def activate_finalizers(self) -> None:
         with self._lock:
             now = time.monotonic()
-            usable = max(0.0, self._deadline - now - self._policy.cleanup_reserve_s)
+            usable = max(0.0, self._deadline - now - self._cleanup_reserve_s)
             for entry in self._finalizers.values():
                 entry.effective_timeout_s = min(
                     entry.request.requested_timeout_s,

@@ -1016,10 +1016,6 @@ def observation_providers(projection: UniRoboSimProjection) -> tuple[BackendObse
             key = f"{camera.entity_id}.{channel.key}"
             if key not in demanded:
                 continue
-            if camera.parent_entity_id is not None and channel.key.startswith("camera.extrinsics."):
-                raise _lowering_error(
-                    f"demanded mounted-camera extrinsics {key!r} require a backend-neutral dynamic frame query"
-                )
             providers.append(
                 BackendObservationProvider(
                     ObservationDescriptor(
@@ -1144,6 +1140,9 @@ def _camera_calibration_provenance(camera: ProjectedCamera) -> dict[str, object]
         "pose_position_m": camera.pose.position,
         "width_px": camera.width_px,
     }
+    if camera.parent_entity_id is not None:
+        calibration["pose_reference"] = "parent_link"
+        calibration["extrinsics_mode"] = "dynamic"
     calibration["calibration_digest"] = content_digest(calibration)
     return calibration
 

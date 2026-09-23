@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -336,6 +337,34 @@ def test_run_failed_state_returns_nonzero_after_clean_close(monkeypatch, capsys)
     assert payload["state"] == "failed"
     assert payload["terminal_state"] == "closed"
     assert payload["ok"] is False
+
+
+def test_run_preserves_original_failure_when_close_replaces_snapshot(monkeypatch, capsys) -> None:
+    from fastsim.api.snapshots import ApplicationFailureRecord
+    from fastsim.plugins.events import PluginFailureRecord, PluginLifecyclePhase
+
+    primary = ApplicationFailureRecord("plugin.background", "ValueError", "planner has no path", True)
+    plugin = PluginFailureRecord("mission", "fastsim/mission", PluginLifecyclePhase.TASK,
+                                 "ValueError", "planner has no path", True)
+
+    class FailedRun(_Run):
+        def start(self, timeout=None):
+            return SimpleNamespace(state=ApplicationState.FAILED, failures=(primary,),
+                                   plugins=SimpleNamespace(failures=(plugin,), private_token="must-not-leak"))
+
+    run = FailedRun()
+    monkeypatch.setattr(cli, "_compile_for_command", lambda _args: _plan())
+    monkeypatch.setattr(cli, "open_plan", lambda _plan, *, timeout: run)
+    assert cli.main(["run", "run.yaml", "--json"]) == 3
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["terminal_state"] == "closed"
+    assert payload["failures"] == [
+        {"source": "application", "operation": "plugin.background", "error_type": "ValueError",
+         "message": "planner has no path", "fatal": True},
+        {"source": "plugin", "instance": "mission", "phase": "task", "error_type": "ValueError",
+         "message": "planner has no path", "fatal": True},
+    ]
+    assert "must-not-leak" not in json.dumps(payload)
 
 
 def test_run_interrupt_closes_context_and_returns_conventional_exit_code(monkeypatch, capsys) -> None:

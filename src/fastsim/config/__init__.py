@@ -48,6 +48,7 @@ from .registry import (
     ComponentRegistry,
     ManifestSelection,
 )
+from .runtime_inspection import inspect_launch_profile
 from .scenario import SCENARIO_PLAN_SCHEMA, materialize_run
 from .uri import ComponentReference, ComponentVersion
 from .user_settings import (
@@ -112,6 +113,7 @@ __all__ = (
     "effective_setting",
     "ensure_bounded_utf8_document",
     "infer_config_format",
+    "inspect_launch_profile",
     "load_config_file",
     "load_config_text",
     "load_project",

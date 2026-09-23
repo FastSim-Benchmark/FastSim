@@ -11,6 +11,7 @@ import secrets
 import stat
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from typing import Protocol
 
@@ -114,11 +115,8 @@ class RunOutputManager:
                 "OUTPUT_IDEMPOTENCY_KEY_INVALID",
                 "output idempotency_key must be a stable bounded ASCII identifier",
             )
-        canonical_name = (
-            f"{_safe_run_name(self._run_name)}-{self._run_id}.fsr"
-            if logical_name == "auto"
-            else _validate_logical_name(logical_name, self._policy.allowed_suffixes)
-        )
+        automatic = logical_name == "auto"
+        canonical_name = None if automatic else _validate_logical_name(logical_name, self._policy.allowed_suffixes)
         with self._lock:
             if self._closed:
                 raise RunOutputError("OUTPUT_MANAGER_CLOSED", "run output manager is closed")
@@ -129,14 +127,31 @@ class RunOutputManager:
                         "OUTPUT_PRIMARY_ALREADY_BEGUN",
                         "one primary output transaction already belongs to this plugin instance",
                     )
-                if current.logical_name != canonical_name or current.format != format:
+                if (
+                    current._automatic != automatic
+                    or (not automatic and current.logical_name != canonical_name)
+                    or current.format != format
+                ):
                     raise RunOutputError(
                         "OUTPUT_IDEMPOTENCY_CONFLICT",
                         "output idempotency retry changed transaction arguments",
                     )
                 return current
-            parent_fd, basename = _open_final_parent(self._root_fd, canonical_name)
+            reservation = None
+            if automatic:
+                # Capture once, when recording opens its transaction, rather than
+                # at Run construction, idempotent retry, or final publication.
+                started = datetime.now(timezone(timedelta(hours=8)))
+                stem = started.strftime("%Y%m%d_%H%M%S_") + f"{started.microsecond // 1000:03d}"
+                parent_fd, _ = _open_final_parent(self._root_fd, f"{stem}.fsr")
+            else:
+                assert canonical_name is not None
+                parent_fd, basename = _open_final_parent(self._root_fd, canonical_name)
             try:
+                if automatic:
+                    basename, reservation = _reserve_auto_name(parent_fd, stem)
+                    canonical_name = basename
+                assert canonical_name is not None
                 _require_final_absent(parent_fd, basename)
                 transaction = _PrimaryTransaction(
                     manager=self,
@@ -150,9 +165,14 @@ class RunOutputManager:
                     parent_fd=parent_fd,
                     format=format,
                     idempotency_key=idempotency_key,
+                    automatic=automatic,
+                    reservation=reservation,
                 )
             except BaseException:
-                os.close(parent_fd)
+                try:
+                    _remove_name_reservation(parent_fd, reservation)
+                finally:
+                    os.close(parent_fd)
                 raise
             self._transactions[instance] = transaction
             return transaction
@@ -268,6 +288,7 @@ class _PrimaryTransaction:
         "_abort_incomplete_linked",
         "_abort_receipt",
         "_abort_staging_removed",
+        "_automatic",
         "_basename",
         "_commit_receipt",
         "_core_fd",
@@ -282,6 +303,7 @@ class _PrimaryTransaction:
         "_policy",
         "_published",
         "_readback_lease",
+        "_reservation",
         "_staging_identity",
         "_state",
         "_token",
@@ -309,8 +331,12 @@ class _PrimaryTransaction:
         parent_fd: int,
         format: str,
         idempotency_key: str,
+        automatic: bool,
+        reservation: tuple[str, tuple[int, int]] | None,
     ) -> None:
         self._manager = manager
+        self._automatic = automatic
+        self._reservation = reservation
         self._policy = policy
         self._token = token
         self._owner_thread_id = owner_thread_id
@@ -632,6 +658,7 @@ class _PrimaryTransaction:
             )
             os.fsync(parent_fd)
             os.unlink(self._part_name, dir_fd=parent_fd)
+            self._remove_reservation()
             os.fsync(parent_fd)
             os.close(parent_fd)
             with self._lock:
@@ -741,6 +768,7 @@ class _PrimaryTransaction:
                     self._manager._release(self._written)
                     self._abort_bytes_released = True
             if parent_fd >= 0:
+                self._remove_reservation()
                 os.close(parent_fd)
                 with self._lock:
                     self._parent_fd = -1
@@ -786,9 +814,15 @@ class _PrimaryTransaction:
             self._manager._release(self._written)
         if parent_fd >= 0:
             with _suppress_os_error():
+                self._remove_reservation()
+            with _suppress_os_error():
                 os.close(parent_fd)
             with self._lock:
                 self._parent_fd = -1
+
+    def _remove_reservation(self) -> None:
+        _remove_name_reservation(self._parent_fd, self._reservation)
+        self._reservation = None
 
     def _require_owner(self) -> None:
         if threading.get_ident() != self._owner_thread_id:
@@ -1291,9 +1325,52 @@ def _validate_logical_name(value: object, suffixes: tuple[str, ...]) -> str:
     return value
 
 
-def _safe_run_name(value: str) -> str:
-    normalized = re.sub(r"[^A-Za-z0-9._-]+", "-", value).strip(".-_")
-    return (normalized or "run")[:64]
+def _reserve_auto_name(parent_fd: int, stem: str) -> tuple[str, tuple[str, tuple[int, int]]]:
+    """Reserve a final name across managers/processes before any writer opens."""
+
+    index = 0
+    while True:
+        basename = f"{stem}{f'_{index:02d}' if index else ''}.fsr"
+        index += 1
+        try:
+            _require_final_absent(parent_fd, basename)
+        except RunOutputError as error:
+            if error.code == "OUTPUT_FINAL_EXISTS":
+                continue
+            raise
+        name = f".{basename}.reserved"
+        try:
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600, dir_fd=parent_fd)
+        except FileExistsError:
+            continue
+        try:
+            reserved_stat = os.fstat(fd)
+            reservation = (name, (reserved_stat.st_dev, reserved_stat.st_ino))
+        finally:
+            os.close(fd)
+        # Another recording can publish and release its reservation between the
+        # first final-name check and our exclusive reservation creation.
+        try:
+            _require_final_absent(parent_fd, basename)
+        except BaseException as error:
+            _remove_name_reservation(parent_fd, reservation)
+            if isinstance(error, RunOutputError) and error.code == "OUTPUT_FINAL_EXISTS":
+                continue
+            raise
+        return basename, reservation
+
+
+def _remove_name_reservation(parent_fd: int, reservation: tuple[str, tuple[int, int]] | None) -> None:
+    if reservation is None:
+        return
+    name, identity = reservation
+    try:
+        current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    # Never remove a replacement belonging to another transaction or caller.
+    if (current.st_dev, current.st_ino) == identity:
+        os.unlink(name, dir_fd=parent_fd)
 
 
 def _validate_identity(value: object, label: str) -> None:

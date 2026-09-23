@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 from fractions import Fraction
 from hashlib import blake2s
 from importlib import import_module, metadata
+from time import monotonic_ns, perf_counter_ns
 from types import MappingProxyType
 from typing import Any, cast
 
@@ -59,10 +60,12 @@ from fastsim.runtime import (
     RigidRenderState,
     RuntimeInvariantError,
     RuntimeSnapshot,
+    SimulationPerformanceSnapshot,
     ThreadAffinityError,
     WorldStateFieldSchema,
     WorldStateValue,
 )
+from fastsim.runtime._timing import _TimingCounters
 from fastsim.runtime._validation import (
     bounded_exception_text,
     bounded_type_name,
@@ -80,6 +83,7 @@ from fastsim.runtime.scene_command import (
     SceneCommandStatus,
 )
 
+from ._performance import _provider_performance, _set_provider_performance
 from .asset_validation import LocalArticulationAssetError, validate_local_articulation_asset
 from .discovery import PROVIDER_ENTRY_POINT_GROUP, ProviderEntryPoint, ProviderEntryPointSource
 from .projection import (
@@ -400,6 +404,9 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._live_cameras: dict[str, _LiveCamera] = {}
         self._generation = 0
         self._local_tick = 0
+        self._performance_epoch = 0
+        self._performance_counters: _TimingCounters | None = None
+        self._performance_provider_reason: str | None = None
         self._native_origin_step = 0
         self._native_origin_time = 0.0
         self._state_cache_key: tuple[int, int] | None = None
@@ -409,6 +416,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             tuple[tuple[str, str, int | None, WorldStateFieldSchema], ...],
         ] = {}
         self._camera_rgb_cache: dict[tuple[int, int, str], np.ndarray[Any, Any]] = {}
+        self._camera_pose_cache: dict[tuple[int, int, str], tuple[tuple[float, ...], tuple[float, ...]]] = {}
         self._encoded_media_cache: dict[str, object] = {}
         self._persistent_targets: dict[ActuatorResource, _PersistentPositionTarget] = {}
         self._startup_checkpoint: _AdapterCheckpoint | None = None
@@ -575,6 +583,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._scene_command_settlements.clear()
         self._invalidate_caches()
         self._render_state_revision += 1
+        self._reset_performance_counters()
         self._record("checkpoint.restored")
         return result
 
@@ -1887,6 +1896,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             self._generation = 1
             self._render_state_revision = 0
             self._local_tick = 0
+            self._reset_performance_counters()
             self._invalidate_caches()
             self._state = "prepared"
             startup_checkpoint = self._startup_checkpoint
@@ -1952,6 +1962,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             self._render_state_revision = 0
             self._scene_command_settlements.clear()
             self._local_tick = 0
+            self._reset_performance_counters(disable=True)
             self._record("world.reset")
             expected_clients = self._projection.backend.native_clients_per_environment
             self._sample_runtime_diagnostics("world.reset", live_worlds=1, native_clients=expected_clients)
@@ -1970,6 +1981,11 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             raise
 
     def step(self) -> BackendTick:
+        """Time the complete successful adapter API, including IPC and combined reads."""
+
+        counters = self._performance_counters
+        if counters is not None:
+            started = perf_counter_ns()
         self._require_prepared("step")
         world = self._required_world()
         before = self._native_tick("step")
@@ -2080,7 +2096,119 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         if encoded_frames is not None:
             self._native_camera_reads += 1
             self._cache_encoded_media(due_media, encoded_frames, expected_tick=after, api=api)
-        return BackendTick(self._local_tick, self._local_tick * self._projection.physics_dt_seconds)
+        result = BackendTick(self._local_tick, self._local_tick * self._projection.physics_dt_seconds)
+        if counters is not None:
+            counters.record("frame", perf_counter_ns() - started)
+        return result
+
+    def _reset_performance_counters(self, *, disable: bool = False) -> None:
+        self._performance_epoch += 1
+        counters = self._performance_counters
+        if counters is not None:
+            if disable:
+                self._performance_counters = None
+                self._performance_provider_reason = "disable_pending"
+                try:
+                    self._performance_provider_reason = _set_provider_performance(
+                        self._required_world(), _api(), False
+                    )
+                except Exception as error:
+                    # The owner-loop lease manager retries the public disable
+                    # port; an optional profiler must not make reset fail.
+                    _scrub_exception(error)
+            else:
+                counters.clear()
+
+    def _set_performance_enabled(self, enabled: bool, context: RuntimeSnapshot) -> None:
+        self._validate_performance_context(context)
+        was_enabled = self._performance_counters is not None
+        if enabled == was_enabled and self._performance_provider_reason != "disable_pending":
+            return
+        # Discard Core hot-path instrumentation even when native disable needs retry.
+        if not enabled:
+            self._performance_counters = None
+        self._performance_provider_reason = "disable_pending"
+        try:
+            reason = _set_provider_performance(self._required_world(), _api(), enabled)
+        except Exception as error:
+            _scrub_exception(error)
+            raise _SimulationQueryFault("unavailable", "provider performance control is unavailable") from None
+        self._performance_epoch += 1
+        self._performance_provider_reason = reason
+        if enabled:
+            self._performance_counters = _TimingCounters(("frame",))
+
+    def _validate_performance_context(self, context: RuntimeSnapshot) -> None:
+        self._require_prepared("simulation.performance")
+        self._assert_authority("simulation.performance")
+        if type(context) is not RuntimeSnapshot or context.generation != self._generation:
+            raise _SimulationQueryFault("stale_generation", "simulation performance generation is stale") from None
+        if context.tick != self._local_tick or not math.isclose(
+            context.sim_time_seconds,
+            self._local_tick * self._projection.physics_dt_seconds,
+            rel_tol=1e-12,
+            abs_tol=1e-12,
+        ):
+            raise _SimulationQueryFault("integrity", "simulation performance Runtime tick is inconsistent") from None
+
+    def _simulation_performance(self, context: RuntimeSnapshot) -> SimulationPerformanceSnapshot:
+        """Read the optional public provider port only on simulation authority."""
+
+        self._validate_performance_context(context)
+        local_counters = self._performance_counters
+        if local_counters is None:
+            return SimulationPerformanceSnapshot(
+                run_id=context.run_id,
+                generation=context.generation,
+                sim_tick=context.tick,
+                sim_time_s=context.sim_time_seconds,
+                epoch=f"{self._generation}:{self._performance_epoch}:inactive",
+                captured_monotonic_ns=0,
+                counters=(),
+                provider_supported=False,
+                unavailable_reason="performance observation is inactive",
+                enabled=False,
+            )
+        reason = self._performance_provider_reason
+        if reason is not None:
+            return SimulationPerformanceSnapshot(
+                run_id=context.run_id,
+                generation=context.generation,
+                sim_tick=context.tick,
+                sim_time_s=context.sim_time_seconds,
+                epoch=f"{self._generation}:{self._performance_epoch}:unsupported",
+                captured_monotonic_ns=monotonic_ns(),
+                counters=local_counters.snapshot(),
+                provider_supported=False,
+                unavailable_reason=reason,
+                enabled=True,
+            )
+        before = self._simulation_query_native_tick("simulation.performance")
+        try:
+            counters, provider_epoch, reason = _provider_performance(
+                self._required_world(),
+                _api(),
+                expected_tick=before,
+                world_id=self._projection.world_spec.world_id,
+            )
+        except (ValueError, TypeError) as error:
+            _scrub_exception(error)
+            raise _SimulationQueryFault("integrity", "provider performance snapshot is invalid") from None
+        except Exception as error:
+            _scrub_exception(error)
+            raise _SimulationQueryFault("unavailable", "provider performance query is unavailable") from None
+        return SimulationPerformanceSnapshot(
+            run_id=context.run_id,
+            generation=context.generation,
+            sim_tick=context.tick,
+            sim_time_s=context.sim_time_seconds,
+            epoch=f"{self._generation}:{self._performance_epoch}:{provider_epoch}",
+            captured_monotonic_ns=monotonic_ns(),
+            counters=local_counters.snapshot() + counters,
+            provider_supported=reason is None,
+            unavailable_reason=reason,
+            enabled=True,
+        )
 
     def read_world_state(self) -> Mapping[str, WorldStateValue]:
         self._require_prepared("read_world_state")
@@ -2197,11 +2325,13 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                 dtype=np.float64,
             )
         if live.projected.parent_entity_id is not None:
-            raise RuntimeInvariantError("mounted-camera world extrinsics require a backend-neutral dynamic frame query")
+            position, orientation = self._mounted_camera_world_pose(live)
+        else:
+            position, orientation = live.projected.pose.position, live.projected.pose.orientation_xyzw
         if local_key == "camera.extrinsics.translation":
-            return np.asarray(live.projected.pose.position, dtype=np.float64)
+            return np.asarray(position, dtype=np.float64)
         if local_key == "camera.extrinsics.quaternion_xyzw":
-            x, y, z, w = live.projected.pose.orientation_xyzw
+            x, y, z, w = orientation
             optical = np.asarray((w, z, -y, -x), dtype=np.float64)
             norm = float(np.linalg.norm(optical))
             if not math.isfinite(norm) or norm <= 0.0:
@@ -2211,6 +2341,54 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                 optical *= -1.0
             return optical
         raise ObservationMissingError(f"no UniRoboSim observation for {live.projected.entity_id}:{provider_key}")
+
+    def _mounted_camera_world_pose(self, live: _LiveCamera) -> tuple[tuple[float, ...], tuple[float, ...]]:
+        key = (self._generation, self._local_tick, live.projected.entity_id)
+        cached = self._camera_pose_cache.get(key)
+        if cached is not None:
+            return cached
+        if "state.kinematics.selected@1" not in self._declared_capabilities:
+            raise RuntimeInvariantError("mounted-camera extrinsics require state.kinematics.selected@1")
+        api = _api()
+        world = cast(Any, self._required_world())
+        cameras = tuple(
+            camera for camera in self._live_cameras.values() if camera.projected.parent_entity_id is not None
+        )
+        targets = tuple(
+            api.KinematicTarget(
+                camera.projected.entity_id,
+                self._live[camera.projected.parent_entity_id].projected.path,
+                camera.projected.parent_link_name,
+            )
+            for camera in cameras
+        )
+        before = self._native_tick("camera.extrinsics")
+        states = _invoke(
+            "camera.extrinsics.read_selected_kinematics",
+            self._projection.backend.alias,
+            lambda: world.read_selected_kinematics(targets, 0),
+        )
+        if type(states) is not tuple or len(states) != len(targets):
+            raise RuntimeInvariantError("mounted-camera parent state batch is invalid")
+        staged = {}
+        for camera, target, state in zip(cameras, targets, states, strict=True):
+            if (
+                type(state) is not api.KinematicState
+                or state.tick != before
+                or state.target_id != target.target_id
+                or state.entity_path != target.entity_path
+                or state.link_name != target.link_name
+            ):
+                raise RuntimeInvariantError("mounted-camera parent state is invalid or stale")
+            pose = camera.projected.pose
+            offset = _rotate_vector(state.pose.orientation_xyzw, pose.position)
+            position = tuple(state.pose.position[index] + offset[index] for index in range(3))
+            orientation = _quaternion_multiply(state.pose.orientation_xyzw, pose.orientation_xyzw)
+            staged[(self._generation, self._local_tick, camera.projected.entity_id)] = (position, orientation)
+        if self._native_tick("camera.extrinsics") != before:
+            raise RuntimeInvariantError("mounted-camera parent read advanced the native clock")
+        self._camera_pose_cache.update(staged)
+        return self._camera_pose_cache[key]
 
     def _camera_rgb_array(self, live: _LiveCamera) -> np.ndarray[Any, Any]:
         key = (self._generation, self._local_tick, live.projected.entity_id)
@@ -2705,6 +2883,8 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         context: RuntimeSnapshot,
         geometry_ids: tuple[str, ...],
         rigids: tuple[RigidRenderState, ...],
+        *,
+        applied_frame: RecordedRenderStateEnvelope | None = None,
     ) -> tuple[GeometryRenderState, ...]:
         """Project selected actual body poses in the render capture transaction.
 
@@ -2712,23 +2892,45 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         No planning state is read, mapped, published or revalidated here.
         """
         self._require_prepared("render.state.capture.geometry")
-        if context.generation != self._generation or context.tick != self._local_tick:
+        if type(context) is not RuntimeSnapshot or context.generation != self._generation:
+            raise RuntimeInvariantError("recorded geometry Runtime identity is stale")
+        if applied_frame is None:
+            expected_tick = self._local_tick
+            expected_time = self._local_tick * self._projection.physics_dt_seconds
+        else:
+            # Replay commits use the source visual clock without stepping physics.
+            # Only the root's immutable applied frame supplies this alternate clock.
+            if type(applied_frame) is not RecordedRenderStateEnvelope or rigids != applied_frame.rigids:
+                raise RuntimeInvariantError("recorded geometry applied frame is invalid")
+            expected_tick, expected_time = applied_frame.sim_tick, applied_frame.sim_time_s
+        if context.tick != expected_tick or not math.isclose(
+            context.sim_time_seconds,
+            expected_time,
+            rel_tol=1e-12,
+            abs_tol=1e-12,
+        ):
             raise RuntimeInvariantError("recorded geometry Runtime identity is stale")
         if not geometry_ids:
             return ()
         api = _api()
-        world = self._required_world()
+        world = cast(Any, self._required_world())
         static = self._planning_static_view
         if static is None:
             raise RuntimeInvariantError("recorded geometry requires an admitted scene.geometry catalog")
-        before = self._native_tick("render.state.capture.geometry")
-        catalog = _invoke(
-            "render.state.capture.geometry.catalog", self._projection.backend.alias,
+        current_catalog = _invoke(
+            "render.state.capture.geometry.catalog",
+            self._projection.backend.alias,
             lambda: cast(Any, world).planning_scene_catalog(0),
         )
-        if _planning_catalog_static_key(catalog) != static.key:
-            self._recorded_geometry_layout = None
-            raise RuntimeInvariantError("recorded geometry catalog changed before capture")
+        if world.generation != static.key[0] or (
+            current_catalog is not static.catalog
+            and (
+                type(current_catalog) is not api.PlanningSceneCatalog
+                or _planning_catalog_static_key(current_catalog) != static.key
+            )
+        ):
+            self._invalidate_planning_static_view()
+            raise RuntimeInvariantError("recorded geometry catalog is stale; admission must be refreshed")
         cached = self._recorded_geometry_layout
         if cached is None or cached.static_key != static.key or cached.geometry_ids != geometry_ids:
             entities = {item.entity_id: item for item in static.catalog.entities}
@@ -2758,28 +2960,50 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             if targets_by_link and "state.kinematics.selected@1" not in self._declared_capabilities:
                 raise RuntimeInvariantError("recorded geometry requires state.kinematics.selected@1")
             cached = _RecordedGeometryLayout(
-                static.key, geometry_ids, tuple(selected_entries), tuple(targets_by_link.values()),
+                static.key,
+                geometry_ids,
+                tuple(selected_entries),
+                tuple(targets_by_link.values()),
                 MappingProxyType(rigid_by_link),
             )
             self._recorded_geometry_layout = cached
         targets = cached.targets
-        states = () if not targets else _invoke(
-            "render.state.capture.geometry",
-            self._projection.backend.alias,
-            lambda: cast(Any, world).read_selected_kinematics(targets, 0),
+        before = self._native_tick("render.state.capture.geometry")
+        expected_time = self._native_origin_time + self._local_tick * self._projection.physics_dt_seconds
+        if before.step_index != self._native_origin_step + self._local_tick or not math.isclose(
+            before.sim_time_seconds,
+            expected_time,
+            rel_tol=1e-12,
+            abs_tol=1e-12,
+        ):
+            raise RuntimeInvariantError("recorded geometry native tick is outside the FastSim envelope")
+        states = (
+            ()
+            if not targets
+            else _invoke(
+                "render.state.capture.geometry",
+                self._projection.backend.alias,
+                lambda: cast(Any, world).read_selected_kinematics(targets, 0),
+            )
         )
         if type(states) is not tuple or len(states) != len(targets):
             raise RuntimeInvariantError("recorded geometry selected body batch is invalid")
         poses: dict[str, tuple[tuple[float, ...], tuple[float, ...]]] = {}
         for target, state in zip(targets, states, strict=True):
-            if (type(state) is not api.KinematicState or state.tick != before
-                or state.target_id != target.target_id or state.entity_path != target.entity_path
-                or state.link_name != target.link_name):
+            if (
+                type(state) is not api.KinematicState
+                or state.tick != before
+                or state.target_id != target.target_id
+                or state.entity_path != target.entity_path
+                or state.link_name != target.link_name
+            ):
                 raise RuntimeInvariantError("recorded geometry selected body is invalid or stale")
             poses[target.target_id] = (state.pose.position, state.pose.orientation_xyzw)
         rigid_states = {item.entity_id: item for item in rigids}
         for link_id, logical_id in cached.rigid_by_link.items():
-            rigid = rigid_states[logical_id]
+            rigid = rigid_states.get(logical_id)
+            if type(rigid) is not RigidRenderState:
+                raise RuntimeInvariantError("recorded geometry rigid is missing from the source frame")
             poses[link_id] = (rigid.position_m, rigid.orientation_xyzw)
         if self._native_tick("render.state.capture.geometry") != before:
             raise RuntimeInvariantError("recorded geometry capture advanced the native physics clock")
@@ -2788,18 +3012,28 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             position, orientation = poses[entry.owner_link_id]
             local = entry.parent_frame_T_geometry
             offset = _rotate_vector(orientation, local.position_m)
-            result.append(GeometryRenderState(
-                entry.geometry_id,
-                cast(tuple[float, float, float], tuple(position[i] + offset[i] for i in range(3))),
-                _quaternion_multiply(orientation, local.orientation_xyzw),
-            ))
+            result.append(
+                GeometryRenderState(
+                    entry.geometry_id,
+                    cast(tuple[float, float, float], tuple(position[i] + offset[i] for i in range(3))),
+                    _quaternion_multiply(orientation, local.orientation_xyzw),
+                )
+            )
         return tuple(result)
+
+    def _supports_render_quality(self) -> bool:
+        return "render.quality@1" in self._declared_capabilities and callable(
+            getattr(self._world, "configure_render_quality", None)
+        )
 
     def _apply_recorded_render_state(
         self,
         frame: RecordedRenderStateEnvelope,
         context: RuntimeSnapshot,
         target_generation: int,
+        *,
+        enable_global_illumination: bool | None = None,
+        enable_ambient_occlusion: bool | None = None,
     ) -> RenderStateApplyResult:
         """Restore one visual frame directly, without stepping or planning updates."""
 
@@ -2824,6 +3058,17 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                 "render frames must advance the committed replay clock strictly",
             )
         world = cast(Any, self._required_world())
+        if enable_global_illumination is not None or enable_ambient_occlusion is not None:
+            if (type(enable_global_illumination) is not bool or type(enable_ambient_occlusion) is not bool
+                    or not self._supports_render_quality()):
+                raise RuntimeError("render quality capability or boolean options are unavailable")
+            effective = world.configure_render_quality(
+                enable_global_illumination=enable_global_illumination,
+                enable_ambient_occlusion=enable_ambient_occlusion,
+            )
+            if effective != (enable_global_illumination, enable_ambient_occlusion):
+                raise RuntimeError("render quality readback differs from requested settings")
+            self._record(f"render.quality.applied:gi={effective[0]},ao={effective[1]}")
         api = _api()
         frame_writer = getattr(world, "apply_render_state", None)
         render_types = tuple(
@@ -4483,6 +4728,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._state_cache_key = None
         self._state_cache.clear()
         self._camera_rgb_cache.clear()
+        self._camera_pose_cache.clear()
         self._encoded_media_cache.clear()
 
     def _invalidate_planning_static_view(self) -> None:
@@ -4507,6 +4753,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
     def _cleanup(self) -> tuple[BaseException, ...]:
         """Release owned resources in reverse order without losing retry handles."""
 
+        self._performance_counters = None
         errors: list[BaseException] = list(self._close_planning_resources())
         world, session = self._world, self._session
         diagnostics_confirmed = False

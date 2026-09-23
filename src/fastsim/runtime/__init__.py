@@ -129,6 +129,7 @@ from .participants import (
     AuthorityTickParticipant,
     AuthorityTickStart,
 )
+from .performance import SimulationPerformanceSnapshot, SimulationTimingCounter
 from .recording import (
     COMMITTED_TICK_SCHEMA,
     CommittedTickEnvelope,
@@ -364,9 +365,11 @@ __all__ = [
     "SceneCommandResult",
     "SceneCommandService",
     "SceneCommandStatus",
+    "SimulationPerformanceSnapshot",
     "SimulationQueryError",
     "SimulationQueryErrorCode",
     "SimulationQueryService",
+    "SimulationTimingCounter",
     "SubscriptionOverflowPolicy",
     "TerminalOperationSupersededError",
     "ThreadAffinityError",
