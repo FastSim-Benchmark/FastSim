@@ -819,14 +819,10 @@ def _compiled_media_demand(
                     "optical_frame_convention": str(calibration["optical_frame_convention"]),
                     "pixel_convention": str(calibration["pixel_convention"]),
                     "projection_model": str(calibration["projection_model"]),
-                    **(
-                        {
-                            "intrinsics": calibration["intrinsics"],
-                            "distortion_parameters": calibration["distortion_parameters"],
-                        }
-                        if "intrinsics" in calibration
-                        else {}
-                    ),
+                    # Encoded media attributes are flat scalar facts. Full K and
+                    # rational coefficients live in calibration observation provenance.
+                    **({"calibration_precision": calibration["calibration_precision"]}
+                       if "calibration_precision" in calibration else {}),
                 },
             )
             previous = descriptors.get(source)

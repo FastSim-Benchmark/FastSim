@@ -108,3 +108,42 @@ def test_usd_float_effective_calibration_is_shared_by_native_and_recording(plan_
     assert tuple(descriptor.provenance["intrinsics"]) == tuple(expected.flat)
     assert descriptor.provenance["calibration_precision"] == "usd-float32"
     assert raw[0] == 306.6911  # The authored official values remain untouched.
+
+
+def test_encoded_media_descriptor_accepts_calibrated_camera_flat_attributes(plan_factory):
+    from dataclasses import replace
+
+    from fastsim.integrations.unirobosim.projection import _compiled_media_demand
+    from fastsim.plan import freeze
+
+    plan = plan_with(plan_factory, {})
+    camera = project_execution_plan(plan).camera("sensors.scene_camera")
+    source = "sensors.scene_camera.camera.rgb"
+    request = {
+        "source_channel": source,
+        "alias": "scene",
+        "media_type": "image/jpeg",
+        "encoding": "jpeg",
+        "quality": 90,
+        "color_space": "srgb",
+        "chroma_subsampling": "4:4:4",
+        "required": True,
+    }
+    plan = replace(
+        plan,
+        plugins=freeze(
+            {
+                "record": {
+                    "access": {"services": ["media"], "observe": [source]},
+                    "requirements": {"media_demand": [request]},
+                }
+            }
+        ),
+    )
+    descriptors, _ = _compiled_media_demand(plan, alias="isaaclab", cameras=(camera,), observation_demand=(source,))
+    assert len(descriptors) == 1
+    descriptor = descriptors[0]  # Construction executes the real strict EncodedMediaDescriptor boundary.
+    assert descriptor.attributes["projection_model"] == "opencv_pinhole"
+    assert descriptor.attributes["distortion_model"] == "rational8"
+    assert descriptor.attributes["calibration_precision"] == "usd-float32"
+    assert all(type(value) in {str, int, float, bool} for value in descriptor.attributes.values())
