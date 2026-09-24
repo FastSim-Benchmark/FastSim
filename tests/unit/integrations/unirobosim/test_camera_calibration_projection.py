@@ -147,3 +147,32 @@ def test_encoded_media_descriptor_accepts_calibrated_camera_flat_attributes(plan
     assert descriptor.attributes["distortion_model"] == "rational8"
     assert descriptor.attributes["calibration_precision"] == "usd-float32"
     assert all(type(value) in {str, int, float, bool} for value in descriptor.attributes.values())
+
+    # Exercise the real recording manifest boundary, not merely flat attributes.
+    from fastsim.application.recording_services import build_run_manifest
+
+    calibration_descriptor = next(
+        provider.descriptor
+        for provider in observation_providers(project_execution_plan(plan_with(plan_factory, {})))
+        if provider.descriptor.schema == "sensor.camera.intrinsics@1"
+    )
+    runtime = SimpleNamespace(
+        observations=SimpleNamespace(descriptors=(calibration_descriptor,)),
+        snapshot=SimpleNamespace(run_id="camera-manifest-regression"),
+    )
+    control = SimpleNamespace(target_resources=lambda: ())
+    plan = replace(plan, plugins=freeze({}))
+    manifest = build_run_manifest(plan, runtime, control, media_descriptors=descriptors)
+    rgb = next(item for item in manifest.observations if item["key"] == source)
+    assert dict(rgb["provenance"]) == dict(calibration_descriptor.provenance)
+    assert tuple(rgb["provenance"]["intrinsics"]) == tuple(K)
+    assert len(rgb["provenance"]["distortion_parameters"]) == 8
+    assert all(type(value) in {str, int, float, bool} for value in descriptor.attributes.values())
+    runtime.observations.descriptors = ()
+    with pytest.raises(ValueError, match="matching camera intrinsics"):
+        build_run_manifest(plan, runtime, control, media_descriptors=descriptors)
+    runtime.observations.descriptors = (
+        replace(calibration_descriptor, entity_id=type(calibration_descriptor.entity_id)("sensors.other")),
+    )
+    with pytest.raises(ValueError, match="matching camera intrinsics"):
+        build_run_manifest(plan, runtime, control, media_descriptors=descriptors)
