@@ -2405,6 +2405,8 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         if local_key in {"rgb", "camera.rgb"}:
             return self._camera_rgb_array(live)
         if local_key == "camera.intrinsics":
+            if live.projected.calibration is not None:
+                return np.asarray(live.projected.calibration.intrinsics, dtype=np.float64).reshape(3, 3)
             focal = live.projected.width_px / (
                 2.0 * math.tan(math.radians(live.projected.horizontal_fov_degrees) / 2.0)
             )

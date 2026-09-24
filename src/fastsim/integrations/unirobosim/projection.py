@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import struct
 from dataclasses import dataclass, replace
 from importlib import import_module
 from pathlib import Path
@@ -43,7 +44,7 @@ from .asset_validation import LocalArticulationAssetError, validate_local_articu
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from unirobosim.api import ArrayValue, EntityPath, Pose, WorldSpec
+    from unirobosim.api import ArrayValue, CameraCalibrationSpec, EntityPath, Pose, WorldSpec
 
 _ENTITY_FIELDS = frozenset(
     {
@@ -255,6 +256,7 @@ class ProjectedCamera:
     channels: tuple[ProjectedCameraChannel, ...]
     parent_entity_id: str | None
     parent_link_name: str | None
+    calibration: CameraCalibrationSpec | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -552,6 +554,7 @@ def project_execution_plan(
                 component,
                 mount=mount,
                 mount_target=mount_target,
+                paths_by_entity_id=paths_by_entity_id,
             )
             cameras.append(camera)
             entity_specs.append(entity_spec)
@@ -655,6 +658,10 @@ def project_execution_plan(
         required_capabilities.append("state.fluid.particles@1")
     if cameras:
         required_capabilities.append("sensor.camera@1")
+    if any(camera.calibration is not None for camera in cameras):
+        required_capabilities.append("sensor.camera.calibrated@1")
+    if any(entity.camera is not None and entity.camera.render_exclusions for entity in entity_specs):
+        required_capabilities.append("sensor.camera.render-exclusions@1")
     if physics_activation is not None:
         required_capabilities.append(_PHYSICS_ACTIVATION_CAPABILITY)
     for camera in cameras:
@@ -812,6 +819,14 @@ def _compiled_media_demand(
                     "optical_frame_convention": str(calibration["optical_frame_convention"]),
                     "pixel_convention": str(calibration["pixel_convention"]),
                     "projection_model": str(calibration["projection_model"]),
+                    **(
+                        {
+                            "intrinsics": calibration["intrinsics"],
+                            "distortion_parameters": calibration["distortion_parameters"],
+                        }
+                        if "intrinsics" in calibration
+                        else {}
+                    ),
                 },
             )
             previous = descriptors.get(source)
@@ -1203,6 +1218,24 @@ def _camera_calibration_provenance(camera: ProjectedCamera) -> dict[str, object]
         "pose_position_m": camera.pose.position,
         "width_px": camera.width_px,
     }
+    if camera.calibration is not None:
+        calibration.update(
+            projection_model="opencv_pinhole",
+            distortion_model="rational8",
+            calibration_precision="usd-float32",
+            distortion_parameters=camera.calibration.distortion_coefficients,
+            intrinsics=camera.calibration.intrinsics,
+        )
+        optics = {
+            name: getattr(camera.calibration, name)
+            for name in (
+                "focal_length", "focus_distance", "horizontal_aperture",
+                "vertical_aperture", "fisheye_resolution_budget"
+            )
+            if getattr(camera.calibration, name) is not None
+        }
+        if optics:
+            calibration["native_optics"] = optics
     if camera.parent_entity_id is not None:
         calibration["pose_reference"] = "parent_link"
         calibration["extrinsics_mode"] = "dynamic"
@@ -1397,11 +1430,7 @@ def _preflight_surface_deformable(
         "self_collision",
         "thickness_m",
     }
-    if (
-        not isinstance(material, FrozenDict)
-        or "density_kg_m3" not in material
-        or set(material) - allowed_material
-    ):
+    if not isinstance(material, FrozenDict) or "density_kg_m3" not in material or set(material) - allowed_material:
         raise _lowering_error(
             f"entity {entity_id!r} params.material requires density_kg_m3 and supports only thickness_m, "
             "node_mass_kg, linear_damping_per_s, and self_collision"
@@ -1483,9 +1512,11 @@ def _preflight_particle_fluid(
         "dynamic_viscosity_pa_s",
         "surface_tension_n_m",
     }
-    if not isinstance(material, FrozenDict) or not required_material_fields.issubset(material) or not set(
-        material
-    ).issubset(required_material_fields | {"color_rgba"}):
+    if (
+        not isinstance(material, FrozenDict)
+        or not required_material_fields.issubset(material)
+        or not set(material).issubset(required_material_fields | {"color_rgba"})
+    ):
         raise _lowering_error(
             f"entity {entity_id!r} params.material must contain density_kg_m3, "
             "dynamic_viscosity_pa_s, surface_tension_n_m, and optional color_rgba"
@@ -1541,6 +1572,67 @@ def _box_grid_counts(
     return counts[0], counts[1], counts[2]
 
 
+def _preflight_camera_calibration(value: object, entity_id: str) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    required = {"projection_model", "intrinsics", "distortion_coefficients"}
+    optional = {
+        "focal_length", "focus_distance", "horizontal_aperture", "vertical_aperture", "fisheye_resolution_budget"
+    }
+    if not isinstance(value, FrozenDict) or not required.issubset(value) or set(value) - required - optional:
+        raise _lowering_error(f"entity {entity_id!r} camera calibration has an invalid shape")
+    if value["projection_model"] != "opencv_pinhole":
+        raise _lowering_error("unsupported camera calibration projection_model")
+    result: dict[str, Any] = {"projection_model": "opencv_pinhole"}
+    for key in optional & value.keys():
+        result[key] = _positive_float(value[key], f"camera calibration {key}")
+    for key, length in (("intrinsics", 9), ("distortion_coefficients", 8)):
+        values = value[key]
+        if not isinstance(values, tuple) or len(values) != length:
+            raise _lowering_error(f"camera calibration {key} must contain {length} numbers")
+        result[key] = tuple(_finite_float(v, f"camera calibration {key} must be finite numeric") for v in values)
+    k = result["intrinsics"]
+    if k[0] <= 0 or k[4] <= 0 or (k[1], k[3], k[6], k[7], k[8]) != (0, 0, 0, 0, 1):
+        raise _lowering_error("camera calibration requires positive focal lengths, zero skew and homogeneous K")
+    # OmniLens OpenCvPinhole declares fx/fy/cx/cy and rational8 coefficients
+    # as USD float. Use those effective values for rendering and FSR alike.
+    try:
+        result["intrinsics"] = tuple(
+            struct.unpack("f", struct.pack("f", value))[0] if index in {0, 2, 4, 5} else value
+            for index, value in enumerate(result["intrinsics"])
+        )
+        result["distortion_coefficients"] = tuple(
+            struct.unpack("f", struct.pack("f", value))[0] for value in result["distortion_coefficients"]
+        )
+    except (OverflowError, struct.error) as error:
+        raise _lowering_error("camera calibration cannot be represented by USD float attributes") from error
+    if result["intrinsics"][0] <= 0 or result["intrinsics"][4] <= 0:
+        raise _lowering_error("camera focal lengths must remain positive at USD float precision")
+    return result
+
+
+def _preflight_camera_exclusions(value: object, entity_id: str) -> tuple[tuple[str, str], ...]:
+    if not isinstance(value, tuple):
+        raise _lowering_error(f"entity {entity_id!r} render_exclude_meshes must be a list")
+    result = []
+    for item in value:
+        if not isinstance(item, FrozenDict) or set(item) != {"entity", "relative_prim_path"}:
+            raise _lowering_error("camera render exclusion requires entity and relative_prim_path")
+        name, path = item["entity"], item["relative_prim_path"]
+        if (
+            not isinstance(name, str)
+            or not name
+            or not isinstance(path, str)
+            or not path
+            or any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", part) for part in path.split("/"))
+        ):
+            raise _lowering_error("camera render exclusion requires an exact entity and relative prim path")
+        result.append((name, path))
+    if len(set(result)) != len(result):
+        raise _lowering_error("camera render exclusions must be unique")
+    return tuple(result)
+
+
 def _preflight_camera(
     entity_id: str,
     entity: FrozenDict[str, Any],
@@ -1572,7 +1664,15 @@ def _preflight_camera(
         "near_plane_m",
         "width_px",
     }
-    if not isinstance(params, FrozenDict) or set(params) != expected_params:
+    optional_params = {"calibration", "render_exclude_meshes"}
+    required_params = expected_params - (
+        {"horizontal_fov_degrees"} if isinstance(params, FrozenDict) and "calibration" in params else set()
+    )
+    if (
+        not isinstance(params, FrozenDict)
+        or not required_params.issubset(params)
+        or set(params) - expected_params - optional_params
+    ):
         raise _lowering_error(
             f"entity {entity_id!r} camera params must contain exactly width_px, height_px, modalities, "
             "horizontal_fov_degrees, near_plane_m, and far_plane_m"
@@ -1594,8 +1694,16 @@ def _preflight_camera(
         width * bytes_per_pixel
     ):
         raise _lowering_error(f"entity {entity_id!r} camera payload exceeds {_MAX_CAMERA_PAYLOAD_BYTES} bytes")
+    if "calibration" in params and params["calibration"] is None:
+        raise _lowering_error("camera calibration cannot be null")
+    calibration = _preflight_camera_calibration(params.get("calibration"), entity_id)
+    if "render_exclude_meshes" in params:
+        _preflight_camera_exclusions(params["render_exclude_meshes"], entity_id)
     fov = _finite_float(
-        params["horizontal_fov_degrees"],
+        params.get(
+            "horizontal_fov_degrees",
+            math.degrees(2 * math.atan(width / (2 * calibration["intrinsics"][0]))) if calibration else 90.0,
+        ),
         f"entity {entity_id!r} params.horizontal_fov_degrees must be finite",
     )
     if not 0.0 < fov < 180.0:
@@ -1869,13 +1977,28 @@ def _project_camera(
     *,
     mount: object | None,
     mount_target: tuple[str, str | None] | None,
+    paths_by_entity_id: dict[str, EntityPath],
 ) -> tuple[ProjectedCamera, object]:
     position, orientation, width, height, modalities, fov, near, far, channels = _preflight_camera(
         entity_id,
         entity,
         component,
     )
+    params = entity["params"]
+    calibration_values = _preflight_camera_calibration(params.get("calibration"), entity_id)
+    exclusions = _preflight_camera_exclusions(params.get("render_exclude_meshes", ()), entity_id)
+    for target, _ in exclusions:
+        if target not in paths_by_entity_id or target == entity_id:
+            raise _lowering_error(f"camera render exclusion target {target!r} is not an enabled physical entity")
     try:
+        calibration = None if calibration_values is None else api.CameraCalibrationSpec(**calibration_values)
+        camera_options = {}
+        if calibration is not None:
+            camera_options["calibration"] = calibration
+        if exclusions:
+            camera_options["render_exclusions"] = tuple(
+                api.CameraRenderExclusion(paths_by_entity_id[target], path) for target, path in exclusions
+            )
         pose = api.Pose(position=position, orientation_xyzw=orientation)
         camera_spec = api.CameraSpec(
             width_px=width,
@@ -1884,6 +2007,7 @@ def _project_camera(
             horizontal_fov_degrees=fov,
             near_plane_m=near,
             far_plane_m=far,
+            **camera_options,
         )
         spec = api.EntitySpec(
             path=path,
@@ -1914,6 +2038,7 @@ def _project_camera(
         channels=channels,
         parent_entity_id=None if mount_target is None else mount_target[0],
         parent_link_name=None if mount_target is None else mount_target[1],
+        calibration=calibration,
     )
     return projected, spec
 
