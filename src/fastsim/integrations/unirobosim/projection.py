@@ -277,10 +277,13 @@ class ProjectedFrameObservation:
     name: str
     owner_link: str
     source_name: str
+    reference_name: str | None = None
+    source_kind: str = "native_named"
 
     @property
     def prefix(self) -> str:
-        return f"{self.entity_id}.frames.{self.name}"
+        base = f"{self.entity_id}.frames.{self.name}"
+        return base if self.reference_name is None else f"{base}.relative_to.{self.reference_name}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -362,6 +365,7 @@ class UniRoboSimProjection:
     observation_once_channels: tuple[str, ...]
     media_demand: tuple[EncodedMediaDescriptor, ...] = ()
     frame_observations: tuple[ProjectedFrameObservation, ...] = ()
+    planning_services_demanded: bool = False
 
     def articulation(self, entity_id: str) -> ProjectedArticulation:
         for articulation in self.articulations:
@@ -470,21 +474,42 @@ def project_execution_plan(
     physics_activation = _project_physics_activation(plan.runtime.get("physics_activation"), physics_hz=physics_hz)
 
     physical_inputs = _preflight_physical_entities(plan)
-    frame_observations = tuple(
-        ProjectedFrameObservation(entity_id, name, entry["owner_link"], entry["source"]["name"])
-        for entity_id, _, raw, _ in physical_inputs
-        for declaration in (raw["semantics"].get("planning_frames"),)
-        if isinstance(declaration, FrozenDict) and isinstance(declaration.get("entries"), FrozenDict)
-        for name, entry in declaration["entries"].items()
-        if isinstance(entry, FrozenDict) and isinstance(entry.get("source"), FrozenDict)
-        if entry.get("kind") == "ee"
-        and entry.get("owner_link")
-        and entry.get("source", {}).get("kind") == "native_named"
-        and any(
-            f"{entity_id}.frames.{name}.{suffix}" in observation_demand.channels
-            for suffix in ("position", "quaternion_xyzw")
-        )
-    )
+    frame_observations_list: list[ProjectedFrameObservation] = []
+    for entity_id, _, raw, _ in physical_inputs:
+        declaration = raw["semantics"].get("planning_frames")
+        entries = declaration.get("entries", {}) if isinstance(declaration, FrozenDict) else {}
+        native = {
+            name: entry for name, entry in entries.items()
+            if isinstance(entry, FrozenDict) and entry.get("owner_link")
+            and isinstance(entry.get("source"), FrozenDict)
+            and entry["source"].get("kind") in {"native_named", "link"}
+        }
+        required_world: set[str] = set()
+        relative: list[tuple[str, str]] = []
+        for name in native:
+            prefix = f"{entity_id}.frames.{name}"
+            if any(f"{prefix}.{suffix}" in observation_demand.channels
+                   for suffix in ("position", "quaternion_xyzw")):
+                required_world.add(name)
+            for reference in native:
+                if native[name].get("kind") != "ee" or native[reference].get("kind") != "reference":
+                    continue
+                if any(f"{prefix}.relative_to.{reference}.{suffix}" in observation_demand.channels
+                       for suffix in ("position", "quaternion_xyzw")):
+                    required_world.update((name, reference))
+                    relative.append((name, reference))
+        for name in sorted(required_world):
+            entry = native[name]
+            frame_observations_list.append(ProjectedFrameObservation(
+                entity_id, name, entry["owner_link"], entry["source"]["name"],
+                source_kind=entry["source"]["kind"]))
+        for name, reference in relative:
+            entry = native[name]
+            frame_observations_list.append(ProjectedFrameObservation(
+                entity_id, name, entry["owner_link"], entry["source"]["name"], reference,
+                source_kind=entry["source"]["kind"]))
+    frame_observations = tuple(frame_observations_list)
+    planning_services_demanded = planning_reads_demanded
     planning_reads_demanded = planning_reads_demanded or bool(frame_observations)
     embedded_containers = _preflight_composite_entities(physical_inputs)
     camera_mounts = _preflight_camera_mounts(physical_inputs)
@@ -750,6 +775,7 @@ def project_execution_plan(
         observation_demand=effective_observation_demand,
         media_demand=media_demand,
         frame_observations=frame_observations,
+        planning_services_demanded=planning_services_demanded,
         observation_once_channels=observation_once_channels,
     )
 
@@ -1066,7 +1092,8 @@ def observation_providers(projection: UniRoboSimProjection) -> tuple[BackendObse
                         schema=f"frame.{suffix}@1",
                         shape=(size,),
                         dtype="float64",
-                        frame="world",
+                        frame=("world" if frame.reference_name is None else
+                               f"{frame.entity_id}.frames.{frame.reference_name}"),
                         unit=unit,
                         provider=projection.backend.provider_id,
                         provider_version=projection.backend.provider_version,
@@ -1077,7 +1104,8 @@ def observation_providers(projection: UniRoboSimProjection) -> tuple[BackendObse
                             "plan_digest": projection.plan_digest,
                             "owner_link": frame.owner_link,
                             "frame_name": frame.name,
-                            "source_kind": "native_named",
+                            "reference_frame": frame.reference_name or "world",
+                            "source_kind": frame.source_kind,
                             "source_name": frame.source_name,
                             "quaternion_order": "xyzw",
                         },

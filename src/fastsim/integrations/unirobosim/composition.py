@@ -430,7 +430,7 @@ def _compose_unirobosim_runtime(
     participants = [driver.participant_spec()]
     if projection.fluids:
         participants.insert(0, fluid_emitter_root.participant_spec())
-    if projection.planning_reads_demanded:
+    if projection.planning_services_demanded:
         from ._planning_raw import _RawPlanningBridge, _RawPlanningRoot
 
         planning_raw = _RawPlanningRoot(run_id=run_id, plan_digest=projection.plan_digest)

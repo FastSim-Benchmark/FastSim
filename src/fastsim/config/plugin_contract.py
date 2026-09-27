@@ -3566,9 +3566,9 @@ def _scene_observation_channel_descriptors(
             frames = semantics.get("planning_frames", {}) if isinstance(semantics, dict) else {}
             entries = frames.get("entries", {}) if isinstance(frames, dict) else {}
             for name, entry in entries.items():
-                if not isinstance(entry, dict) or entry.get("kind") != "ee" or not entry.get("owner_link"):
+                if not isinstance(entry, dict) or not entry.get("owner_link"):
                     continue
-                if entry.get("source", {}).get("kind") != "native_named":
+                if entry.get("source", {}).get("kind") not in {"native_named", "link"}:
                     continue
                 for suffix, size, unit in (("position", 3, "m"), ("quaternion_xyzw", 4, "dimensionless")):
                     descriptors[f"{qualified}.frames.{name}.{suffix}"] = {
@@ -3578,6 +3578,22 @@ def _scene_observation_channel_descriptors(
                         "unit": unit,
                         "schema": f"frame.{suffix}@1",
                     }
+            native_names = [
+                name for name, entry in entries.items()
+                if isinstance(entry, dict) and entry.get("owner_link")
+                and entry.get("source", {}).get("kind") in {"native_named", "link"}
+            ]
+            for name in native_names:
+                if entries[name].get("kind") != "ee":
+                    continue
+                for reference in native_names:
+                    if entries[reference].get("kind") != "reference":
+                        continue
+                    for suffix in ("position", "quaternion_xyzw"):
+                        base = descriptors[f"{qualified}.frames.{name}.{suffix}"]
+                        descriptors[f"{qualified}.frames.{name}.relative_to.{reference}.{suffix}"] = {
+                            **base, "frame": f"{qualified}.frames.{reference}",
+                        }
             declared = semantics.get("channels") if isinstance(semantics, dict) else None
             if not isinstance(declared, dict):
                 continue

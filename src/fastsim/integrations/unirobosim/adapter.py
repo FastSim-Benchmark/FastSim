@@ -2320,7 +2320,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             self._frame_observation_generation = self._generation
         if provider_key in self._frame_observation_cache:
             return self._frame_observation_cache[provider_key].copy()
-        frames = self._projection.frame_observations
+        frames = tuple(frame for frame in self._projection.frame_observations if frame.reference_name is None)
         if not self._frame_observation_offsets:
             capture = self._planning_capture()
             offsets = {}
@@ -2392,6 +2392,17 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             staged[f"{frame.prefix}.quaternion_xyzw"] = np.asarray(
                 _quaternion_multiply(pose.orientation_xyzw, rotation), dtype=np.float64
             )
+        for frame in self._projection.frame_observations:
+            if frame.reference_name is None:
+                continue
+            source = f"{frame.entity_id}.frames.{frame.name}"
+            reference = f"{frame.entity_id}.frames.{frame.reference_name}"
+            root_q = staged[f"{reference}.quaternion_xyzw"]
+            inverse = tuple(-v for v in root_q[:3]) + (float(root_q[3]),)
+            delta = tuple(staged[f"{source}.position"] - staged[f"{reference}.position"])
+            staged[f"{frame.prefix}.position"] = np.asarray(_rotate_vector(inverse, delta), dtype=np.float64)
+            staged[f"{frame.prefix}.quaternion_xyzw"] = np.asarray(
+                _quaternion_multiply(inverse, tuple(staged[f"{source}.quaternion_xyzw"])), dtype=np.float64)
         self._frame_observation_cache.update(staged)
         return self._frame_observation_cache[provider_key].copy()
 
