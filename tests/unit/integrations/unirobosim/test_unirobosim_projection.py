@@ -2011,7 +2011,7 @@ def test_alias_separates_provider_asset_formats_from_fastsim_execution_profile()
         ("model/vnd.usd", (".usd", ".usda", ".usdc")),
     )
 
-    for name, provider_version in (("mujoco", "0.9.4"), ("isaaclab", "0.10.22")):
+    for name, provider_version in (("mujoco", "0.9.4"), ("isaaclab", "0.10.23")):
         alias = backend_alias(name)
         assert alias.provider_version == provider_version
         assert alias.contract_version == ("v0alpha6" if name == "isaaclab" else "v0alpha5")
@@ -2049,7 +2049,7 @@ def test_builtin_backend_alias_provenance_is_frozen_to_the_release_matrix() -> N
             "unirobosim-isaaclab",
             "unirobosim_isaaclab:create_easy_provider",
             "nvidia.isaaclab",
-            "0.10.22",
+            "0.10.23",
             "v0alpha6",
         ),
     }
