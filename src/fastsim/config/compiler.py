@@ -112,8 +112,9 @@ _PLUGIN_INFERRED_BINDING_SOURCE = "scenario_aliases"
 
 _TOP_LEVEL_FIELDS = {"schema", "name", "backend", "runtime", "scenario", "control", "plugins", "overrides"}
 _RUNTIME_REQUIRED_FIELDS = {"physics_hz", "control_hz", "sensor_hz", "seed", "rate_policy", "launch_profile"}
-_RUNTIME_OPTIONAL_FIELDS = {"physics_activation", "physics_profile"}
+_RUNTIME_OPTIONAL_FIELDS = {"physics_activation", "physics_profile", "render"}
 _RUNTIME_FIELDS = _RUNTIME_REQUIRED_FIELDS | _RUNTIME_OPTIONAL_FIELDS
+_RENDER_FIELDS = {"enable_global_illumination", "enable_ambient_occlusion"}
 _PHYSICS_ACTIVATION_FIELDS = {"mode", "radius_m", "update_hz", "hysteresis_m"}
 _PHYSICS_ACTIVATION_MODES = {"full", "proximity"}
 _SCENE_FIELDS = {
@@ -2909,6 +2910,8 @@ def _compile_runtime(
         "seed": seed,
         "sensor_hz": compiled_sensor_hz,
     }
+    if "render" in raw:
+        compiled["render"] = _compile_render(raw["render"], diagnostics, locations, source)
     if "physics_activation" in raw:
         compiled["physics_activation"] = _compile_physics_activation(
             raw["physics_activation"],
@@ -2918,6 +2921,35 @@ def _compile_runtime(
             source=source,
         )
     return compiled
+
+
+def _compile_render(
+    raw: Any,
+    diagnostics: list[Diagnostic],
+    locations: Mapping[str, SourceLocation],
+    source: str,
+) -> dict[str, bool]:
+    if not isinstance(raw, dict):
+        diagnostics.append(
+            Diagnostic(code="MAPPING_REQUIRED", message="render must be a mapping", path="runtime.render")
+        )
+        return {}
+    _unknown_fields(raw, _RENDER_FIELDS, "runtime.render", diagnostics, locations, source)
+    result: dict[str, bool] = {}
+    for name in sorted(_RENDER_FIELDS & raw.keys()):
+        value = raw[name]
+        if type(value) is not bool:
+            diagnostics.append(
+                Diagnostic(
+                    code="INVALID_RENDER_SETTING",
+                    message="render quality settings must be booleans",
+                    path=f"runtime.render.{name}",
+                    actual=value,
+                )
+            )
+        else:
+            result[name] = value
+    return result
 
 
 def _compile_physics_activation(
@@ -5522,6 +5554,10 @@ def _validate_execution_plan_structure(plan: dict[str, Any], problems: list[str]
         physics_profile = runtime.get("physics_profile", "balanced")
         if not isinstance(physics_profile, str) or physics_profile not in _PHYSICS_PROFILES:
             problems.append("lock.plan.runtime.physics_profile must be accurate or balanced")
+        if "render" in runtime:
+            render_diagnostics: list[Diagnostic] = []
+            _compile_render(runtime["render"], render_diagnostics, {}, "<lock>")
+            problems.extend(f"lock.plan.{item.path}: {item.message}" for item in render_diagnostics)
         physics_activation = runtime.get("physics_activation")
         if physics_activation is not None:
             if not isinstance(physics_activation, dict):

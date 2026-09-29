@@ -2,6 +2,13 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a48
+
+- Add Run-wide `runtime.render.enable_global_illumination` and `enable_ambient_occlusion` preferences for ordinary cameras and online VLA, without requiring Replay.
+- Enable GI and AO by default for Isaac Lab visible or camera Runs, with explicit per-field overrides and native readback before the first FastSim camera sample.
+- Preserve legacy Replay options as a fieldwise fallback and leave render preferences inactive in `headless-physics`. Unsupported explicit requests fail clearly.
+- Document configuration and diagnostics in the [Run configuration guide](README.md#runtime-rates-and-backend-selection).
+
 ## 0.1.0a44
 
 - Expose frozen Plan `physics_hz` and `rate_policy` through read-only run.info and application.run_info; preserve scheduling validation and legacy snapshot construction. See [clock metadata](docs/run-info-clock.md).

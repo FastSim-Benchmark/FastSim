@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 import struct
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from importlib import import_module
 from pathlib import Path
 from types import MappingProxyType
@@ -69,8 +69,9 @@ _RESOURCE_SEMANTIC_OPTIONAL_FIELDS = frozenset({"dependencies"})
 _RUNTIME_REQUIRED_FIELDS = frozenset(
     {"control_hz", "launch_profile", "physics_hz", "rate_policy", "seed", "sensor_hz"}
 )
-_RUNTIME_OPTIONAL_FIELDS = frozenset({"physics_activation", "physics_profile"})
+_RUNTIME_OPTIONAL_FIELDS = frozenset({"physics_activation", "physics_profile", "render"})
 _RUNTIME_FIELDS = _RUNTIME_REQUIRED_FIELDS | _RUNTIME_OPTIONAL_FIELDS
+_RENDER_FIELDS = frozenset({"enable_global_illumination", "enable_ambient_occlusion"})
 _PHYSICS_ACTIVATION_FIELDS = frozenset({"hysteresis_m", "mode", "radius_m", "update_hz"})
 _PHYSICS_ACTIVATION_CAPABILITY = "physics.activation.proximity@1"
 _LAUNCH_PROFILES = frozenset({"visible", "headless", "headless-physics"})
@@ -366,6 +367,8 @@ class UniRoboSimProjection:
     media_demand: tuple[EncodedMediaDescriptor, ...] = ()
     frame_observations: tuple[ProjectedFrameObservation, ...] = ()
     planning_services_demanded: bool = False
+    render_quality: tuple[bool, bool] | None = None
+    render_quality_overrides: FrozenDict[str, bool] = field(default_factory=FrozenDict)
 
     def articulation(self, entity_id: str) -> ProjectedArticulation:
         for articulation in self.articulations:
@@ -456,6 +459,13 @@ def project_execution_plan(
     physics_profile = plan.runtime.get("physics_profile", "balanced")
     if not isinstance(physics_profile, str) or physics_profile not in _PHYSICS_PROFILES:
         raise _lowering_error("runtime.physics_profile is unsupported")
+    render_overrides = plan.runtime.get("render", FrozenDict())
+    if (
+        not isinstance(render_overrides, FrozenDict)
+        or set(render_overrides) - _RENDER_FIELDS
+        or any(type(value) is not bool for value in render_overrides.values())
+    ):
+        raise _lowering_error("runtime.render must contain only boolean render quality settings")
     if alias.alias == "pybullet":
         alias = replace(
             alias,
@@ -654,6 +664,15 @@ def project_execution_plan(
     uses_camera_mount = any(target is not None for target in camera_mounts.values())
     uses_physical_schema = uses_physical_axis_units or uses_physical_scale or uses_static_scene or uses_camera_mount
     required_capabilities = ["profile.core-robotics@1"]
+    render_quality = None
+    if launch_profile != "headless-physics" and (
+        render_overrides or (alias.alias == "isaaclab" and (launch_profile == "visible" or cameras))
+    ):
+        render_quality = (
+            render_overrides.get("enable_global_illumination", True),
+            render_overrides.get("enable_ambient_occlusion", True),
+        )
+        required_capabilities.append("render.quality@1")
     if any(entity.contact_compliance is not None for entity in entity_specs):
         required_capabilities.append("physics.contact.compliant@1")
     if uses_composite_scene:
@@ -705,6 +724,15 @@ def project_execution_plan(
             "fastsim_physics_profile": physics_profile,
             "fastsim_initial_generation_seed": initial_generation_seed,
         }
+        if render_quality is not None or "render" in plan.runtime:
+            world_metadata["fastsim_render"] = {
+                "active": launch_profile != "headless-physics",
+                "requested": dict(render_overrides),
+                "effective": None if render_quality is None else {
+                    "enable_global_illumination": render_quality[0],
+                    "enable_ambient_occlusion": render_quality[1],
+                },
+            }
         if physics_activation is not None:
             world_metadata["fastsim_physics_activation"] = {
                 **physics_activation,
@@ -777,6 +805,8 @@ def project_execution_plan(
         frame_observations=frame_observations,
         planning_services_demanded=planning_services_demanded,
         observation_once_channels=observation_once_channels,
+        render_quality=render_quality,
+        render_quality_overrides=render_overrides,
     )
 
 

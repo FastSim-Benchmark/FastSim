@@ -422,6 +422,8 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._startup_checkpoint: _AdapterCheckpoint | None = None
         self._position_convergence_samples: dict[ActuatorResource, _PositionConvergenceSample] = {}
         self._provider_id: str | None = None
+        self._render_quality_effective: tuple[bool, bool] | None = None
+        self._render_quality_first_apply: dict[str, int | float] | None = None
         self._provider_version: str | None = None
         self._provider_descriptor: dict[str, object] | None = None
         self._probe_report: dict[str, object] | None = None
@@ -1664,6 +1666,12 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                 {
                     "backend_alias": self._projection.backend.alias,
                     "launch_profile": self._projection.launch_profile,
+                    "render_quality": {
+                        "active": self._projection.launch_profile != "headless-physics",
+                        "requested": dict(self._projection.render_quality_overrides),
+                        "effective": self._render_quality_effective,
+                        "first_apply": self._render_quality_first_apply,
+                    },
                     "provider_id": self._provider_id,
                     "provider_version": self._provider_version,
                     "provider_open_entered": self._provider_open_entered,
@@ -1869,6 +1877,9 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             world_closeable = _has_cleanup_contract(world)
             if world_closeable:
                 self._world = world
+                # Effective settings belong to this native World, never a prior allocation.
+                self._render_quality_effective = None
+                self._render_quality_first_apply = None
             world_valid = _invoke(
                 "world.protocol", self._projection.backend.alias, lambda: isinstance(world, api.World)
             )
@@ -1891,6 +1902,10 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                     "build", self._projection.backend.alias, "World/Session live identity differs from build report"
                 )
             self._record("world.built")
+            if self._projection.render_quality is not None:
+                self._configure_render_quality(*self._projection.render_quality)
+            elif self._projection.launch_profile == "headless-physics" and self._projection.render_quality_overrides:
+                self._record("render.quality.inactive:headless-physics")
             expected_clients = self._projection.backend.native_clients_per_environment
             self._sample_runtime_diagnostics("world.built", live_worlds=1, native_clients=expected_clients)
             self._resolve_all()
@@ -3131,6 +3146,41 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             getattr(self._world, "configure_render_quality", None)
         )
 
+    def _configure_render_quality(self, gi: bool, ao: bool) -> None:
+        if not self._supports_render_quality():
+            raise _runtime_error(
+                "render.quality", self._projection.backend.alias,
+                "requested render quality requires render.quality@1 and configure_render_quality",
+            )
+        requested = (gi, ao)
+        if self._render_quality_effective == requested:
+            return
+        world = cast(Any, self._required_world())
+        before = world.tick
+        effective = _invoke(
+            "render.quality", self._projection.backend.alias,
+            lambda: world.configure_render_quality(enable_global_illumination=gi, enable_ambient_occlusion=ao),
+        )
+        if (
+            type(effective) is not tuple
+            or len(effective) != 2
+            or any(type(value) is not bool for value in effective)
+            or effective != requested
+            or world.tick != before
+        ):
+            raise _runtime_error(
+                "render.quality", self._projection.backend.alias,
+                "render quality readback differs or configuration advanced the physics clock",
+            )
+        self._render_quality_effective = requested
+        if self._render_quality_first_apply is None:
+            self._render_quality_first_apply = {
+                "native_camera_reads": self._native_camera_reads,
+                "step_index": before.step_index,
+                "sim_time_seconds": before.sim_time_seconds,
+            }
+        self._record(f"render.quality.applied:gi={gi},ao={ao}")
+
     def _apply_recorded_render_state(
         self,
         frame: RecordedRenderStateEnvelope,
@@ -3164,16 +3214,14 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             )
         world = cast(Any, self._required_world())
         if enable_global_illumination is not None or enable_ambient_occlusion is not None:
-            if (type(enable_global_illumination) is not bool or type(enable_ambient_occlusion) is not bool
-                    or not self._supports_render_quality()):
-                raise RuntimeError("render quality capability or boolean options are unavailable")
-            effective = world.configure_render_quality(
-                enable_global_illumination=enable_global_illumination,
-                enable_ambient_occlusion=enable_ambient_occlusion,
-            )
-            if effective != (enable_global_illumination, enable_ambient_occlusion):
-                raise RuntimeError("render quality readback differs from requested settings")
-            self._record(f"render.quality.applied:gi={effective[0]},ao={effective[1]}")
+            if type(enable_global_illumination) is not bool or type(enable_ambient_occlusion) is not bool:
+                raise RuntimeError("render quality options must both be booleans")
+            if self._projection.launch_profile != "headless-physics":
+                overrides = self._projection.render_quality_overrides
+                self._configure_render_quality(
+                    overrides.get("enable_global_illumination", enable_global_illumination),
+                    overrides.get("enable_ambient_occlusion", enable_ambient_occlusion),
+                )
         api = _api()
         frame_writer = getattr(world, "apply_render_state", None)
         render_types = tuple(

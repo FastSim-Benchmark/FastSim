@@ -9,7 +9,7 @@ FastSim 是面向可复现机器人仿真的配置驱动应用运行时。它把
 配置编译成不可变执行计划，通过 UniRoboSim 启动一个仿真器，并向独立安装的
 插件授予范围明确的观测、场景查询、规划几何与异步控制接口。
 
-FastSim `0.1.0a44` 目前是 Alpha 版本。本仓库是全新的 vNext 实现：不读取旧版
+FastSim `0.1.0a48` 目前是 Alpha 版本。本仓库是全新的 vNext 实现：不读取旧版
 FastSim 配置，也不提供旧运行时的兼容导入。
 
 ## 为什么需要 FastSim？
@@ -49,15 +49,15 @@ Python 版本。
 
 | 包 | 当前兼容版本 | Python | 说明 |
 | --- | ---: | ---: | --- |
-| `fastsim` | `0.1.0a44` | 3.11、3.12 | 固定依赖 `unirobosim==0.10.8`；运动学为可选功能 |
-| `unirobosim` | `0.10.8` | 3.11、3.12 | 可移植核心，不内置任何仿真器 |
-| `unirobosim-isaaclab` | `0.10.21` | 3.12 | 需要兼容的 Isaac Lab 3.0 / Isaac Sim 6.0 环境 |
+| `fastsim` | `0.1.0a48` | 3.11、3.12 | 固定依赖 `unirobosim==0.10.9`；运动学为可选功能 |
+| `unirobosim` | `0.10.9` | 3.11、3.12 | 可移植核心，不内置任何仿真器 |
+| `unirobosim-isaaclab` | `0.10.24` | 3.12 | 需要兼容的 Isaac Lab 3.0 / Isaac Sim 6.0 环境 |
 | `unirobosim-mujoco` | `0.9.4` | 3.12 | Provider 当前固定 MuJoCo 3.11.0 |
 | `unirobosim-pybullet` | `0.9.4` | 3.11 | Provider 当前固定 PyBullet 3.2.7 |
 | `fastsim-kinematics-solver-spi` | `0.1.0` | 3.11、3.12 | 可选 Provider 契约 |
 | `fastsim-kinematics-solver-portable` | `0.1.0` | 3.11、3.12 | 可选的确定性 URDF Provider |
 
-FastSim `0.1.0a44` 保留了 `0.1.0a12` 引入的按需启用、逐通道独立时间戳与序号的观测流，
+FastSim `0.1.0a48` 保留了 `0.1.0a12` 引入的按需启用、逐通道独立时间戳与序号的观测流，
 用于相机录制；纯数值 Record 捕获改为每个仿真 Tick 一个原子快照，因此通道数量不会放大队列项数。
 原有快照查询与订阅 API 保持不变，直接应用读取状态时则会从同一个已
 提交 Tick 原子取得 WorldState 与 Observation。实时分发和有序录制使用两套序号：
@@ -403,6 +403,25 @@ runtime:
 设置时，用户可以显式选择 `accurate`。其他默认值是物理 60 Hz、控制 30 Hz、`exact`
 频率策略和随机种子 `0`。使用 `exact`
 时，物理频率必须是每个控制或传感器频率的整数倍；`accumulate` 允许非整数比例。
+
+Run 级渲染设置也适用于普通相机采集和在线 VLA，不需要启用 Replay：
+
+```yaml
+runtime:
+  render:
+    enable_global_illumination: true
+    enable_ambient_occlusion: true
+```
+
+两项均为可选布尔值。Isaac Lab 在 `visible` 档位或配置了相机时默认开启 GI 和 AO；
+将对应字段设为 `false` 即可关闭。FastSim 在准备阶段、第一次相机采样前应用并校验
+实际设置，不推进物理时钟。其他后端在省略设置时保留原生默认值；显式设置要求后端
+支持 `render.quality@1`，不支持时会明确失败。启用设置时，未填写的另一项解析为 `true`。
+
+显式 Run 设置按字段优先于旧 Replay 渲染参数；Run 中未填写的字段仍可使用 Replay
+参数。`headless-physics` 保留这些偏好但标记为未启用，不调用渲染器，也不请求 GPU
+渲染。没有相机的 `headless` Run 在未显式填写渲染设置时同样不操作渲染器。后端诊断
+包含请求值、实际应用值，以及首次应用时的物理步数和相机读取次数。
 
 大型 Isaac Lab 场景可以显式启用邻域物理激活：
 
@@ -827,4 +846,4 @@ fastsim config validate examples/quickstart/run.yaml --json
 
 ## 点闭环规划约束
 
-配套版本为 FastSim 0.1.0a44、UniRoboSim 0.10.8 和 Isaac 适配器 0.10.21。公共场景的 `point_closures` 保留锚点、摘要和耦合树关节，覆盖范围读取及规划快照。默认 `motion_contract="tree-planned"` 要求闭环耦合关节保持原始采集位置，拒绝影响闭环的语义不明命令及改变闭环坐标的轨迹，独立手臂关节仍可运动。显式 `motion_contract="physical-joints"` 允许普通物理关节通过同一采集与控制事务运动，仍受目标权限和物理位置限位检查约束。物理波动继续采用已配置的快照容差。两种契约均不等于碰撞检查通过，详见[运动契约迁移指南](docs/planning-motion-contracts.zh-CN.md)。不要求为省略的被动关节虚构执行器，也不保证执行期间主动保持被动关节。规划器配置必须将所有导出的耦合关节锁定在采集值。本次不新增闭环求解器。
+配套版本为 FastSim 0.1.0a48、UniRoboSim 0.10.9 和 Isaac 适配器 0.10.24。公共场景的 `point_closures` 保留锚点、摘要和耦合树关节，覆盖范围读取及规划快照。默认 `motion_contract="tree-planned"` 要求闭环耦合关节保持原始采集位置，拒绝影响闭环的语义不明命令及改变闭环坐标的轨迹，独立手臂关节仍可运动。显式 `motion_contract="physical-joints"` 允许普通物理关节通过同一采集与控制事务运动，仍受目标权限和物理位置限位检查约束。物理波动继续采用已配置的快照容差。两种契约均不等于碰撞检查通过，详见[运动契约迁移指南](docs/planning-motion-contracts.zh-CN.md)。不要求为省略的被动关节虚构执行器，也不保证执行期间主动保持被动关节。规划器配置必须将所有导出的耦合关节锁定在采集值。本次不新增闭环求解器。
