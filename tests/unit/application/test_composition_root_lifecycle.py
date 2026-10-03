@@ -1777,6 +1777,109 @@ def test_async_runtime_authority_failure_triggers_exact_terminal_cleanup_without
     assert after_workers <= before_workers
 
 
+@pytest.mark.parametrize("monitor_first", [False, True])
+@pytest.mark.parametrize("chain_truncated", [False, True])
+def test_terminal_cleanup_latches_runtime_cause_chain_despite_plugin_close_race(
+    monitor_first: bool, chain_truncated: bool
+) -> None:
+    from fastsim.plugins.events import PluginEventKind, PluginFailureRecord, PluginHostEvent, PluginLifecyclePhase
+
+    async def scenario() -> None:
+        trace: list[str] = []
+        root, bundle, broker, _ = await _compose(_plan({}), trace)
+        await root.start()
+        trace.clear()
+
+        if not monitor_first:
+            # Both tasks legally queue ahead of the runtime monitor's fault
+            # supervisor. Closing stops that monitor before it can report.
+            await root._lifecycle_lock.acquire()
+            plugin_failure = PluginFailureRecord(
+                None, None, PluginLifecyclePhase.TASK, "PluginTaskError", "observation subscription is closed", True
+            )
+            plugin_event = PluginHostEvent(
+                root.run_id, root.plan_digest, 1, time.monotonic_ns(),
+                PluginEventKind.PLUGIN_TASK_FAILED, PluginLifecyclePhase.TASK, threading.get_ident(),
+                None, None, None, None, None, None, plugin_failure,
+            )
+            plugin_task = asyncio.create_task(root._supervise_plugin_fault(plugin_event))
+            close_task = asyncio.create_task(root.close())
+            await asyncio.sleep(0)
+
+        bundle.runtime.emit_authority_failure()
+        bundle.runtime._failure = RuntimeFailureRecord(
+            "authority_step",
+            (
+                RuntimeFailureCause("RuntimeStepError", "step wrapper"),
+                RuntimeFailureCause("NativeBackendError", "original native cause"),
+                RuntimeFailureCause("ValueError", "invalid geometry"),
+            ),
+            chain_truncated=chain_truncated,
+        )
+        if monitor_first:
+            await asyncio.wait_for(broker.closed_event.wait(), timeout=1)
+        else:
+            async def wait_for_supervisor() -> None:
+                while not root._supervisor_tasks:
+                    await asyncio.sleep(0.001)
+
+            try:
+                await asyncio.wait_for(wait_for_supervisor(), timeout=1)
+            finally:
+                root._lifecycle_lock.release()
+            await asyncio.gather(plugin_task, close_task)
+
+        for _ in range(200):
+            if not root._supervisor_tasks:
+                break
+            await asyncio.sleep(0.001)
+        assert not root._supervisor_tasks
+        snapshot = await root.snapshot_async()
+        records = tuple(failure for failure in snapshot.failures if failure.operation.startswith("runtime."))
+        assert [(record.operation, record.error_type, record.message) for record in records[:3]] == [
+            ("runtime.authority_step", "RuntimeStepError", "step wrapper"),
+            ("runtime.cause[1].authority_step", "NativeBackendError", "original native cause"),
+            ("runtime.cause[2].authority_step", "ValueError", "invalid geometry"),
+        ]
+        assert all(record.fatal for record in records)
+        assert len(records) == (4 if chain_truncated else 3)
+        if chain_truncated:
+            assert records[-1].operation == "runtime.cause_truncated.authority_step"
+            assert records[-1].error_type == "RuntimeFailureChainTruncated"
+        if not monitor_first:
+            assert snapshot.failures[0].operation == "plugin.task"
+            assert snapshot.failures[0].message == "observation subscription is closed"
+        for marker in ("runtime.close", "control.close", "broker.close"):
+            assert trace.count(marker) == 1
+        failures_before_repeat = snapshot.failures
+        trace_before_repeat = tuple(trace)
+        assert (await root.close()).failures == failures_before_repeat
+        assert (await root.close()).failures == failures_before_repeat
+        assert tuple(trace) == trace_before_repeat
+
+    asyncio.run(scenario())
+
+
+def test_latched_runtime_causes_keep_public_text_bounds_and_distinct_labels() -> None:
+    failure = RuntimeFailureRecord(
+        "long_operation_" * 20,
+        (
+            RuntimeFailureCause("OuterError", "outer"),
+            RuntimeFailureCause("NativeError" * 30, "native message " * 400),
+            RuntimeFailureCause("ValueError", "inner"),
+        ),
+    )
+    records = composition_implementation._runtime_failure_records(failure)
+    assert len(records) == 3
+    assert records[1].operation.startswith("runtime.cause[1].")
+    assert records[2].operation.startswith("runtime.cause[2].")
+    assert len({record.operation for record in records}) == 3
+    assert all(len(record.operation) <= 128 for record in records)
+    assert all(len(record.error_type) <= 128 for record in records)
+    assert all(len(record.message) <= 1024 for record in records)
+    assert records[1].message.endswith("…")
+
+
 def test_normal_close_wakes_runtime_monitor_and_leaves_no_residual_work() -> None:
     before_workers = {
         thread.ident
@@ -1790,8 +1893,9 @@ def test_normal_close_wakes_runtime_monitor_and_leaves_no_residual_work() -> Non
         subscription = bundle.runtime._subscription
         assert subscription is not None and not subscription.closed
 
-        await root.close()
+        snapshot = await root.close()
 
+        assert snapshot.failures == ()
         assert subscription.closed
         await asyncio.sleep(0)
         residual = {

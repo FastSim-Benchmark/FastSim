@@ -36,6 +36,7 @@ from fastsim.runtime import (
     ObservationSnapshot,
     RuntimeBackend,
     RuntimeFailedError,
+    RuntimePublicationClock,
     RuntimeSnapshot,
     RuntimeState,
     RuntimeTicket,
@@ -358,6 +359,7 @@ class ControlChunkExecutor(ChunkCompletionSink):
         self._monotonic_ns = monotonic_ns
         self._submitter = authority_submitter
         self._audit_hub = audit_hub
+        self._audit_clock_provider: Callable[[], RuntimePublicationClock] | None = None
 
         self._ingress: queue.Queue[_CoordinationEnvelope] = queue.Queue(self._options.ingress_capacity)
         self._completions: queue.Queue[ChunkTicket] = queue.Queue(self._options.completion_capacity)
@@ -433,10 +435,21 @@ class ControlChunkExecutor(ChunkCompletionSink):
 
         with self._lifecycle_lock:
             if self._audit_hub is None:
-                self._audit_hub = ControlAuditHub(monotonic_ns=self._monotonic_ns)
+                self._audit_hub = ControlAuditHub(
+                    monotonic_ns=self._monotonic_ns, publication_clock_provider=self._audit_clock_provider
+                )
                 if self._closed:
                     self._audit_hub.close()
             return self._audit_hub
+
+    def bind_audit_clock_provider(self, provider: Callable[[], RuntimePublicationClock]) -> None:
+        """Wire the authority's lock-free publication clock before startup."""
+        with self._lifecycle_lock:
+            if self._audit_clock_provider is not None:
+                raise ControlValidationError("audit clock provider already bound")
+            if self._audit_hub is not None:
+                self._audit_hub.bind_publication_clock_provider(provider)
+            self._audit_clock_provider = provider
 
     def describe_control_target(self, resource: ActuatorResource) -> ControlTargetCapability:
         """Describe one admission capability without exposing executor authority."""

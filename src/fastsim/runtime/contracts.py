@@ -111,6 +111,25 @@ class BackendTick:
 
 
 @dataclass(frozen=True, slots=True)
+class RuntimePublicationClock:
+    """One coherent runtime clock, independent of delayed payload observations."""
+
+    generation: int
+    sim_tick: int
+    sim_time_s: float
+
+    def __post_init__(self) -> None:
+        if type(self.generation) is not int or self.generation < 0:
+            raise RuntimeInvariantError("publication generation must be a nonnegative integer")
+        if type(self.sim_tick) is not int or self.sim_tick < 0:
+            raise RuntimeInvariantError("publication tick must be a nonnegative integer")
+        value = canonical_float(self.sim_time_s, "publication simulation time")
+        if not math.isfinite(value) or value < 0:
+            raise RuntimeInvariantError("publication simulation time must be finite and nonnegative")
+        object.__setattr__(self, "sim_time_s", value)
+
+
+@dataclass(frozen=True, slots=True)
 class RuntimeSnapshot:
     run_id: str
     state: RuntimeState

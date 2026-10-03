@@ -542,7 +542,8 @@ def _compose_unirobosim_runtime(
         RuntimeService(runtime)._publish_application_event,
     )
     if render_state_root is not None:
-        render_state_root._bind_authority(runtime.submit_render_frame, lambda: runtime.snapshot)
+        render_state_root._bind_authority(runtime.submit_render_frame, lambda: runtime.snapshot, runtime.submit_authority_read)
+    executor.bind_audit_clock_provider(lambda: runtime.publication_clock)
     executor.bind_authority_submitter(runtime.submit_authority)
     for provider in observation_providers(projection):
         runtime.observations.register(provider)

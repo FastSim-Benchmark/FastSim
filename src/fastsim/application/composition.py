@@ -1320,6 +1320,15 @@ class CompositionRoot:
         self,
         timeout: float | None,
     ) -> tuple[ApplicationFailureRecord, ...]:
+        # Runtime may already have failed and closed observation streams while
+        # its event supervisor is still waiting for this lifecycle lock. A
+        # plugin fault or caller close can win that race and stop the monitor.
+        # Retain the portable cause chain before cleanup makes it unreachable.
+        runtime_failure = self._bundle.runtime.failure
+        if runtime_failure is not None:
+            self._append_failures(
+                tuple(record for record in _runtime_failure_records(runtime_failure) if record not in self._failures)
+            )
         if self._terminal_complete:
             return self._terminal_failures
         self._terminal_timeout = timeout
@@ -2219,6 +2228,33 @@ def _runtime_failure_record(failure: RuntimeFailureRecord | None) -> Application
         message=primary.message,
         fatal=True,
     )
+
+
+def _runtime_failure_records(failure: RuntimeFailureRecord) -> tuple[ApplicationFailureRecord, ...]:
+    """Keep each portable cause within the existing public failure schema."""
+
+    records = [_runtime_failure_record(failure)]
+    records.extend(
+        ApplicationFailureRecord(
+            # Keep the index before the operation so bounded text truncation
+            # cannot make different causes' operation labels indistinguishable.
+            operation=f"runtime.cause[{index}].{failure.operation}",
+            error_type=cause.error_type,
+            message=cause.message,
+            fatal=True,
+        )
+        for index, cause in enumerate(failure.chain[1:], 1)
+    )
+    if failure.chain_truncated:
+        records.append(
+            ApplicationFailureRecord(
+                operation=f"runtime.cause_truncated.{failure.operation}",
+                error_type="RuntimeFailureChainTruncated",
+                message="Runtime portable failure cause chain was truncated.",
+                fatal=True,
+            )
+        )
+    return tuple(records)
 
 
 def _timeout(value: object | None) -> float | None:

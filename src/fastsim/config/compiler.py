@@ -13,6 +13,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from fastsim._backend_releases import BACKEND_COMPILER_CAPABILITIES
 from fastsim.assets import ResourceResolver, file_sha256, sanitize_uri
 from fastsim.assets.resolver import (
     _INVALID_RESOURCE_URI_ACTUAL,
@@ -346,6 +347,11 @@ class ConfigCompiler:
                 raise ConfigCompileError(policy_diagnostics)
             self._plugin_access_policy_mode = "exact_identity_allowlist"
             self._plugin_access_policy_source = canonical_policy_source
+
+    def _capabilities_for_backend(self, backend: str) -> frozenset[str]:
+        return self._backend_capabilities.get(backend, frozenset()) | BACKEND_COMPILER_CAPABILITIES.get(
+            backend, frozenset()
+        )
 
     def compile_file(
         self,
@@ -750,7 +756,7 @@ class ConfigCompiler:
         _validate_capability_closure(
             backend,
             tuple(resolved_components.values()),
-            self._backend_capabilities.get(backend, frozenset()),
+            self._capabilities_for_backend(backend),
             diagnostics,
         )
         effective: dict[str, Any] = {
@@ -2157,7 +2163,7 @@ class ConfigCompiler:
             selected_requirements = materialize_plugin_requirements(
                 binding_policy=semantics["binding_policy"],
                 service_dependencies=materialized_service_dependencies,
-                backend_capabilities=self._backend_capabilities.get(backend, frozenset()),
+                backend_capabilities=self._capabilities_for_backend(backend),
                 scenario_inputs=semantics["scenario_inputs"],
                 control_discovery=semantics["control"],
                 control_capable=semantics["control_capable"],

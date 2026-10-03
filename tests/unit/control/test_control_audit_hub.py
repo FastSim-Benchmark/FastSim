@@ -196,3 +196,158 @@ def test_subscription_close_revokes_fanout_and_hub_close_wakes_reader() -> None:
         second.get(0)
     with pytest.raises(ControlAuditSubscriptionClosedError):
         hub.subscribe(1, 1024)
+
+
+def test_publication_clock_keeps_delayed_source_payload_and_reset_generation() -> None:
+    from fastsim.runtime import RuntimePublicationClock
+
+    current = RuntimePublicationClock(1, 17, 0.2718281828459045)
+    hub = ControlAuditHub(publication_clock_provider=lambda: current)
+    sub = hub.subscribe(8, 4096)
+    event = _event(1)
+    first = hub.publish_event(event)
+    assert first.payload is event
+    assert (first.sim_tick, first.sim_time_s) == (event.sim_tick, event.sim_time_s)
+    assert (first.publication_generation, first.publication_sim_tick, first.publication_sim_time_s) == (
+        1,
+        17,
+        0.2718281828459045,
+    )
+    # A late old-generation result/event is published after the runtime reset.
+    current = RuntimePublicationClock(2, 0, 0.0)
+    second = hub.publish_event(event)
+    assert second.generation == 1
+    assert second.publication_generation == 2
+    assert second.publication_sim_tick == 0
+    assert second.publication_sim_time_s == 0.0
+    assert sub.get(0) is first
+    assert sub.get(0) is second
+
+
+def test_publication_clock_is_sampled_inside_serialized_publication() -> None:
+    import threading
+
+    from fastsim.runtime import RuntimePublicationClock
+
+    entered = threading.Event()
+    release = threading.Event()
+    samples = []
+
+    def provider():
+        samples.append(len(samples) + 1)
+        if len(samples) == 1:
+            entered.set()
+            assert release.wait(1)
+        return RuntimePublicationClock(1, len(samples), len(samples) * 0.013)
+
+    hub = ControlAuditHub(publication_clock_provider=provider)
+    sub = hub.subscribe(8, 4096)
+    one = threading.Thread(target=lambda: hub.publish_event(_event(1)))
+    two = threading.Thread(target=lambda: hub.publish_event(_event(2)))
+    one.start()
+    assert entered.wait(1)
+    two.start()
+    release.set()
+    one.join(1)
+    two.join(1)
+    assert not one.is_alive() and not two.is_alive()
+    a, b = sub.get(0), sub.get(0)
+    assert (a.sequence, a.publication_sim_tick, b.sequence, b.publication_sim_tick) == (1, 1, 2, 2)
+
+
+def test_partial_publication_clock_rejected_and_legacy_absence_preserved() -> None:
+    from dataclasses import replace
+
+    from fastsim.control.errors import ControlValidationError
+
+    hub = ControlAuditHub()
+    sub = hub.subscribe(2, 4096)
+    envelope = hub.publish_event(_event(1))
+    assert envelope.publication_generation is None
+    with pytest.raises(ControlValidationError, match="complete or absent"):
+        replace(envelope, publication_generation=1)
+    assert sub.get(0) is envelope
+
+
+@pytest.mark.parametrize("status", ["cancelled", "rejected"])
+def test_result_without_final_observation_preserves_none_with_real_publication_clock(status) -> None:
+    from fastsim.control.contracts import (
+        ChunkResult,
+        ChunkStatus,
+        CommandSpaceId,
+        ControlChunk,
+        ControlFrame,
+        ControllerId,
+        ControlObservationRef,
+        ControlTrack,
+        TrackResult,
+        WorldDependencyStamp,
+    )
+    from fastsim.runtime import RuntimePublicationClock
+
+    clock = RuntimePublicationClock(2, 41, 0.719)
+    hub = ControlAuditHub(publication_clock_provider=lambda: clock)
+    subscription = hub.subscribe(8, 8192)
+    chunk = ControlChunk(
+        run_id="run-audit",
+        chunk_id="chunk-audit",
+        session_id="session-audit",
+        generation=1,
+        dependency=WorldDependencyStamp(1, "scene", "collision", ()),
+        observation=ControlObservationRef("run-audit", 1, 7, 0.137, 8, 1000, "fastsim-observation/1"),
+        tracks=(
+            ControlTrack(
+                "arm",
+                ActuatorResource(EntityId("robots.droid"), ResourceGroupId("arm")),
+                ControllerId("joint.passthrough@1"),
+                CommandSpaceId("joint.position@1"),
+                (ControlFrame(0.0, ("joint1",), (0.25,), ("rad",)),),
+            ),
+        ),
+    )
+    accepted = status != "rejected"
+    result = ChunkResult(
+        "chunk-audit",
+        "session-audit",
+        ChunkStatus(status),
+        1 if accepted else None,
+        7 if accepted else None,
+        None,
+        8 if accepted else None,
+        1,
+        0,
+        0,
+        (TrackResult("arm", 1, 0, 0, None),),
+        None,
+    )
+    envelope = hub.publish_result(result, chunk=chunk)
+    assert envelope.payload is result
+    assert envelope.payload.final_observation is None
+    assert envelope.sim_time_s is None
+    assert envelope.generation == 1
+    assert (envelope.publication_generation, envelope.publication_sim_tick, envelope.publication_sim_time_s) == (
+        2,
+        41,
+        0.719,
+    )
+    assert subscription.get(0) is envelope
+    # The public codec encodes the payload, not the transport envelope.
+    # Round-trip must preserve legal None without consuming publication metadata.
+    from dataclasses import replace
+
+    from fastsim.control.codec import decode_chunk_result, encode_chunk_result
+
+    decoded = decode_chunk_result(encode_chunk_result(envelope.payload))
+    round_trip = replace(envelope, payload=decoded)
+    assert decoded.final_observation is None
+    assert round_trip.payload == envelope.payload
+    assert (
+        round_trip.publication_generation,
+        round_trip.publication_sim_tick,
+        round_trip.publication_sim_time_s,
+    ) == (2, 41, 0.719)
+    assert round_trip.sim_time_s is None
+    rejection = hub.publish_rejection(chunk, result) if not accepted else None
+    if rejection is not None:
+        assert rejection.sim_time_s is None
+        assert rejection.publication_sim_time_s == 0.719

@@ -218,6 +218,7 @@ class ProjectedDeformable:
     node_mass_kg: float
     linear_damping_per_s: float
     self_collision: bool
+    tetrahedra: ArrayValue | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -481,6 +482,15 @@ def project_execution_plan(
         raise _lowering_error("runtime.physics_hz cannot be represented as a finite time step") from error
     if not math.isfinite(physics_dt) or physics_dt <= 0.0:
         raise _lowering_error("runtime.physics_hz cannot be represented as a finite time step")
+    # Genesis' validated integration baseline is 480 native Hz. The authoring
+    # clock remains unchanged; make the backend policy explicit in WorldSpec.
+    # Accurate shares this baseline until a finer profile is validated.
+    physics_substeps = 1
+    if alias.alias == "genesis":
+        native_ratio = 480.0 / physics_hz
+        if not math.isfinite(native_ratio):
+            raise _lowering_error("runtime.physics_hz cannot be represented as a Genesis integration policy")
+        physics_substeps = max(1, math.ceil(native_ratio))
     physics_activation = _project_physics_activation(plan.runtime.get("physics_activation"), physics_hz=physics_hz)
 
     physical_inputs = _preflight_physical_entities(plan)
@@ -696,8 +706,10 @@ def project_execution_plan(
         required_capabilities.append(_PLANNING_SCENE_CAPABILITY)
     if frame_observations:
         required_capabilities.append("state.kinematics.selected@1")
-    if deformables:
-        required_capabilities.append("state.deformable.surface@1")
+    for deformable in deformables:
+        capability = "state.deformable.volume@1" if deformable.tetrahedra is not None else "state.deformable.surface@1"
+        if capability not in required_capabilities:
+            required_capabilities.append(capability)
     if fluids:
         required_capabilities.append("state.fluid.particles@1")
     if cameras:
@@ -724,6 +736,14 @@ def project_execution_plan(
             "fastsim_physics_profile": physics_profile,
             "fastsim_initial_generation_seed": initial_generation_seed,
         }
+        if alias.alias == "genesis":
+            world_metadata["fastsim_physics_integration"] = {
+                "policy": "genesis-native-minimum-480hz-v1",
+                "requested_profile": physics_profile,
+                "effective_profile": "balanced",
+                "substeps": physics_substeps,
+                "native_time_step_seconds": physics_dt / physics_substeps,
+            }
         if render_quality is not None or "render" in plan.runtime:
             world_metadata["fastsim_render"] = {
                 "active": launch_profile != "headless-physics",
@@ -747,7 +767,7 @@ def project_execution_plan(
             }
         world_spec = api.WorldSpec(
             world_id=f"fastsim-{plan.digest[:16]}",
-            physics=api.PhysicsSpec(time_step_seconds=physics_dt, substeps=1),
+            physics=api.PhysicsSpec(time_step_seconds=physics_dt, substeps=physics_substeps),
             environments=api.EnvironmentSpec(count=1),
             entities=tuple(entity_specs),
             requirements=requirements,
@@ -1434,7 +1454,10 @@ def _preflight_surface_deformable(
     entity_id: str,
     entity: FrozenDict[str, Any],
     component: ResolvedComponent,
-) -> _SurfaceDeformableValues:
+) -> _SurfaceDeformableValues | _VolumeDeformableValues:
+    semantics = entity.get("semantics")
+    if isinstance(semantics, FrozenDict) and semantics.get("model") == "volume_deformable":
+        return _preflight_volume_deformable(entity_id, entity, component)
     position, orientation = _preflight_procedural_entity(
         entity_id,
         "deformable",
@@ -1569,12 +1592,17 @@ def _preflight_particle_fluid(
     if (
         not isinstance(material, FrozenDict)
         or not required_material_fields.issubset(material)
-        or not set(material).issubset(required_material_fields | {"color_rgba"})
+        or not set(material).issubset(
+            required_material_fields | {"color_rgba", "particle_radius_m", "particle_colors_rgba"}
+        )
     ):
         raise _lowering_error(
             f"entity {entity_id!r} params.material must contain density_kg_m3, "
-            "dynamic_viscosity_pa_s, surface_tension_n_m, and optional color_rgba"
+            "dynamic_viscosity_pa_s, surface_tension_n_m, and optional color_rgba, "
+            "particle_radius_m or particle_colors_rgba"
         )
+    if "particle_radius_m" in material:
+        _positive_float(material["particle_radius_m"], f"entity {entity_id!r} params.material.particle_radius_m")
     density = _positive_float(material["density_kg_m3"], f"entity {entity_id!r} params.material.density_kg_m3")
     viscosity = _nonnegative_float(
         material["dynamic_viscosity_pa_s"],
@@ -1590,8 +1618,24 @@ def _preflight_particle_fluid(
         if any(value < 0.0 or value > 1.0 for value in color_values):
             raise _lowering_error(f"entity {entity_id!r} params.material.color_rgba values must be in [0, 1]")
         color = (color_values[0], color_values[1], color_values[2], color_values[3])
+    if "particle_colors_rgba" in material:
+        _fluid_particle_colors(material["particle_colors_rgba"], math.prod(counts), entity_id)
     return position, orientation, minimum, counts, spacing, density, viscosity, tension, color
 
+
+
+def _fluid_particle_colors(value: object, particle_count: int, entity_id: str) -> tuple[float, ...]:
+    """Validate canonical linear RGBA rows in the source grid's particle order."""
+    label = f"entity {entity_id!r} params.material.particle_colors_rgba"
+    if not isinstance(value, tuple) or len(value) != particle_count:
+        raise _lowering_error(f"{label} must contain exactly {particle_count} RGBA rows")
+    result: list[float] = []
+    for index, row in enumerate(value):
+        values = _finite_vector(row, 4, f"{label}[{index}]")
+        if any(channel < 0.0 or channel > 1.0 for channel in values):
+            raise _lowering_error(f"{label}[{index}] values must be in [0, 1]")
+        result.extend(values)
+    return tuple(result)
 
 def _box_grid_counts(
     entity_id: str,
@@ -1866,6 +1910,9 @@ def _project_surface_deformable(
     entity: FrozenDict[str, Any],
     component: ResolvedComponent,
 ) -> tuple[ProjectedDeformable, object]:
+    semantics = entity.get("semantics")
+    if isinstance(semantics, FrozenDict) and semantics.get("model") == "volume_deformable":
+        return _project_volume_deformable(api, entity_id, path, entity, component)
     values = _preflight_surface_deformable(entity_id, entity, component)
     count_x, count_y = values.resolution_xy
     size_x, size_y = values.size_xy_m
@@ -1961,7 +2008,7 @@ def _project_particle_fluid(
         )
     )
     try:
-        particle_radius = spacing * (6.0 / 7.0)
+        particle_radius = float(entity["params"]["material"].get("particle_radius_m", spacing * (6.0 / 7.0)))
         particle_mass = density * spacing**3
     except OverflowError as error:
         raise _lowering_error(f"entity {entity_id!r} derived particle properties cannot be represented") from error
@@ -1980,6 +2027,13 @@ def _project_particle_fluid(
             values=(0.0,) * (particle_count * 3),
             dtype="float64",
         )
+        color_options = {}
+        material = entity["params"]["material"]
+        if "particle_colors_rgba" in material:
+            color_values = _fluid_particle_colors(material["particle_colors_rgba"], particle_count, entity_id)
+            color_options["initial_particle_colors_rgba"] = api.ArrayValue(
+                shape=(particle_count, 4), values=color_values, dtype="float32"
+            )
         fluid_spec = api.ParticleFluidSpec(
             initial_particle_positions_m=positions,
             initial_particle_velocities_m_s=velocities,
@@ -1989,6 +2043,7 @@ def _project_particle_fluid(
             dynamic_viscosity_pa_s=viscosity,
             surface_tension_n_m=tension,
             color_rgba=color,
+            **color_options,
         )
         spec = api.EntitySpec(
             path=path,
@@ -3242,3 +3297,151 @@ __all__ = (
     "observation_providers",
     "project_execution_plan",
 )
+
+
+@dataclass(frozen=True, slots=True)
+class _VolumeDeformableValues:
+    position: tuple[float, float, float]
+    orientation: tuple[float, float, float, float]
+    size: tuple[float, ...]
+    resolution: tuple[int, ...]
+    node_mass_kg: float
+    damping: float
+    self_collision: bool
+
+
+def _preflight_volume_deformable(
+    entity_id: str,
+    entity: FrozenDict[str, Any],
+    component: ResolvedComponent,
+) -> _VolumeDeformableValues:
+    position, orientation = _preflight_procedural_entity(
+        entity_id,
+        "deformable",
+        entity,
+        component,
+        allowed_capabilities=frozenset({"soft_body"}),
+    )
+    if set(entity["semantics"]) != {"model"}:
+        raise _lowering_error(f"entity {entity_id!r} deformable semantics must contain only model")
+    params = entity["params"]
+    if not isinstance(params, FrozenDict) or set(params) != {"material", "source"}:
+        raise _lowering_error(f"entity {entity_id!r} params must contain exactly source and material")
+    source = params["source"]
+    if (
+        not isinstance(source, FrozenDict)
+        or set(source) != {"type", "size_xyz_m", "resolution_xyz"}
+        or source["type"] != "volume_grid"
+    ):
+        raise _lowering_error(f"entity {entity_id!r} volume source requires volume_grid, size_xyz_m and resolution_xyz")
+    size = _finite_vector(source["size_xyz_m"], 3, "volume size_xyz_m")
+    if any(v <= 0 for v in size):
+        raise _lowering_error("volume size_xyz_m values must be positive")
+    resolution = source["resolution_xyz"]
+    if (
+        not isinstance(resolution, tuple)
+        or len(resolution) != 3
+        or any(type(v) is not int or v < 2 for v in resolution)
+    ):
+        raise _lowering_error("volume resolution_xyz requires three integers of at least 2")
+    count = math.prod(resolution)
+    if count > _MAX_DEFORMABLE_NODES:
+        raise _lowering_error("generated deformable node count exceeds limit")
+    material = params["material"]
+    allowed = {"density_kg_m3", "node_mass_kg", "linear_damping_per_s", "self_collision"}
+    if not isinstance(material, FrozenDict) or "density_kg_m3" not in material or set(material) - allowed:
+        raise _lowering_error(
+            "volume material requires density_kg_m3 and only node_mass_kg, linear_damping_per_s, self_collision"
+        )
+    density = _positive_float(material["density_kg_m3"], "density_kg_m3")
+    mass = _positive_float(material.get("node_mass_kg", density * math.prod(size) / count), "node_mass_kg")
+    damping = _nonnegative_float(material.get("linear_damping_per_s", 0), "linear_damping_per_s")
+    collision = material.get("self_collision", False)
+    if type(collision) is not bool:
+        raise _lowering_error("self_collision must be boolean")
+    return _VolumeDeformableValues(position, orientation, size, resolution, mass, damping, collision)
+
+
+def _project_volume_deformable(
+    api: Any,
+    entity_id: str,
+    path: EntityPath,
+    entity: FrozenDict[str, Any],
+    component: ResolvedComponent,
+) -> tuple[ProjectedDeformable, object]:
+    from itertools import permutations
+
+    values = _preflight_volume_deformable(entity_id, entity, component)
+    nx, ny, nz = values.resolution
+
+    def index(p):
+        return p[0] + nx * (p[1] + ny * p[2])
+
+    points = tuple(
+        tuple(_canonical_zero(values.size[a] * (p[a] / (values.resolution[a] - 1) - 0.5)) for a in range(3))
+        for z in range(nz)
+        for y in range(ny)
+        for x in range(nx)
+        for p in [(x, y, z)]
+    )
+    tets = []
+    for z in range(nz - 1):
+        for y in range(ny - 1):
+            for x in range(nx - 1):
+                for order in permutations(range(3)):
+                    p = [x, y, z]
+                    tet = [index(p)]
+                    for axis in order:
+                        p[axis] += 1
+                        tet.append(index(p))
+                    inversions = sum(order[i] > order[j] for i in range(3) for j in range(i + 1, 3))
+                    if inversions % 2:
+                        tet[1], tet[2] = tet[2], tet[1]
+                    tets.append(tuple(tet))
+    faces = {}
+    for a, b, c, d in tets:
+        for face in ((b, c, d), (a, d, c), (a, b, d), (a, c, b)):
+            key = tuple(sorted(face))
+            if key in faces:
+                del faces[key]
+            else:
+                faces[key] = face
+    rest = api.ArrayValue(shape=(len(points), 3), values=tuple(v for p in points for v in p), dtype="float64")
+    triangles = api.ArrayValue(shape=(len(faces), 3), values=tuple(v for f in faces.values() for v in f), dtype="int64")
+    tetrahedra = api.ArrayValue(shape=(len(tets), 4), values=tuple(v for t in tets for v in t), dtype="int64")
+    pose = api.Pose(position=values.position, orientation_xyzw=values.orientation)
+    deformable = api.DeformableBodySpec(
+        topology=api.DeformableTopology.VOLUME,
+        rest_positions_m=rest,
+        surface_triangles=triangles,
+        tetrahedra=tetrahedra,
+        node_mass_kg=values.node_mass_kg,
+        linear_damping_per_s=values.damping,
+        self_collision=values.self_collision,
+    )
+    spec = api.EntitySpec(
+        path=path,
+        kind=api.EntityKind.VOLUME_DEFORMABLE,
+        pose=pose,
+        deformable=deformable,
+        metadata=api.FrozenMap(_procedural_metadata(entity_id, "deformable", component)),
+    )
+    projected = ProjectedDeformable(
+        entity_id=entity_id,
+        path=path,
+        component_requested=component.requested,
+        component_identity=component.identity,
+        component_version=component.version,
+        component_variant=component.variant,
+        component_digest=component.manifest_sha256,
+        component_manifest_source=component.manifest_source,
+        pose=pose,
+        node_count=len(points),
+        rest_positions_m=rest,
+        surface_triangles=triangles,
+        node_mass_kg=values.node_mass_kg,
+        linear_damping_per_s=values.damping,
+        self_collision=values.self_collision,
+        tetrahedra=tetrahedra,
+    )
+    return projected, spec

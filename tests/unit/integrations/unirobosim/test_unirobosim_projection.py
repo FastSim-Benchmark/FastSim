@@ -2029,8 +2029,15 @@ def test_builtin_backend_alias_provenance_is_frozen_to_the_release_matrix() -> N
             backend_alias(name).provider_version,
             backend_alias(name).contract_version,
         )
-        for name in ("pybullet", "mujoco", "isaaclab")
+        for name in ("pybullet", "mujoco", "isaaclab", "genesis")
     } == {
+        "genesis": (
+            "unirobosim-genesis",
+            "unirobosim_genesis:create_provider",
+            "genesis-world.genesis",
+            "0.1.0",
+            "v0alpha6",
+        ),
         "pybullet": (
             "unirobosim-pybullet",
             "unirobosim_pybullet:create_provider",
@@ -2055,6 +2062,31 @@ def test_builtin_backend_alias_provenance_is_frozen_to_the_release_matrix() -> N
     }
 
 
+@pytest.mark.parametrize("advertises_attachment", [False, True])
+def test_genesis_descriptor_must_advertise_pinned_compilation_capability(plan_factory, advertises_attachment):
+    from unirobosim.api import CapabilityDeclaration, CapabilityId, CapabilitySet, ProviderDescriptor
+
+    capabilities = CapabilitySet(
+        (CapabilityDeclaration(CapabilityId("scene.command.attachment@1")),) if advertises_attachment else ()
+    )
+    descriptor = ProviderDescriptor(
+        provider_id="genesis-world.genesis",
+        display_name="Genesis descriptor fixture",
+        version="0.1.0",
+        contract_version="v0alpha6",
+        capabilities=capabilities,
+        supported_world_schema_versions=("unirobosim.world/v0alpha6",),
+    )
+    projection = project_execution_plan(plan_factory(backend="genesis"))
+    assert "scene.command.attachment@1" in {item.capability.value for item in projection.world_spec.requirements}
+    adapter = _UniRoboSimAdapter(projection)
+    if advertises_attachment:
+        adapter._verify_descriptor(descriptor)
+    else:
+        with pytest.raises(RuntimeInvariantError, match="lacks pinned compilation capabilities"):
+            adapter._verify_descriptor(descriptor)
+
+
 def test_alias_rejects_profile_formats_outside_provider_or_without_explicit_suffixes() -> None:
     alias = backend_alias("pybullet")
 
@@ -2075,6 +2107,7 @@ def test_alias_rejects_profile_formats_outside_provider_or_without_explicit_suff
     [
         ("pybullet", "model/vnd.urdf+xml", ".urdf"),
         ("mujoco", "model/vnd.urdf+xml", ".urdf"),
+        ("genesis", "model/vnd.urdf+xml", ".urdf"),
         ("isaaclab", "model/vnd.usd", ".usdc"),
     ],
 )
@@ -2100,8 +2133,9 @@ def test_backend_only_switch_selects_the_native_droid_variant(
     assert projection.world_spec.entities[0].asset_uri == Path(articulation.asset_path).as_uri()
 
 
+@pytest.mark.parametrize("backend", ["isaaclab", "genesis"])
 @pytest.mark.parametrize("suffix", [".usd", ".usda", ".usdc"])
-def test_isaaclab_usd_suffix_rules_are_explicit(plan_factory, tmp_path: Path, suffix: str) -> None:
+def test_usd_suffix_rules_are_explicit(plan_factory, tmp_path: Path, suffix: str, backend: str) -> None:
     plan = plan_factory(backend="isaaclab")
     original = plan.components[0].resources[0]
     asset = (tmp_path / f"droid{suffix}").resolve()
@@ -2114,8 +2148,10 @@ def test_isaaclab_usd_suffix_rules_are_explicit(plan_factory, tmp_path: Path, su
         sha256=hashlib.sha256(asset.read_bytes()).hexdigest(),
     )
 
+    plan = _seal_plan(replace(plan, backend=backend))
     projection = project_execution_plan(_with_resources(plan, (resource,)))
 
+    assert projection.backend.alias == backend
     assert projection.articulations[0].asset_media_type == "model/vnd.usd"
     assert projection.world_spec.entities[0].asset_uri == asset.as_uri()
 

@@ -57,6 +57,10 @@ class _Runtime(RuntimeService):
         return self._state
 
     @property
+    def failure(self) -> None:
+        return None
+
+    @property
     def snapshot(self) -> RuntimeSnapshot:
         return RuntimeSnapshot(
             run_id=self._run_id,

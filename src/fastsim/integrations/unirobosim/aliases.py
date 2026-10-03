@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from types import MappingProxyType
 
+from fastsim._backend_releases import GENESIS_COMPILER_CAPABILITIES, GENESIS_PROVIDER_VERSION
 from fastsim.runtime import RuntimeInvariantError
 
 
@@ -106,10 +107,21 @@ _ALIASES = MappingProxyType(
             distribution="unirobosim-isaaclab",
             entry_point_value="unirobosim_isaaclab:create_easy_provider",
             provider_id="nvidia.isaaclab",
-            provider_version="0.10.24",
+            provider_version="0.10.25",
             contract_version="v0alpha6",
             provider_articulation_asset_formats=("model/vnd.usd",),
             fastsim_articulation_asset_formats=(_USD,),
+        ),
+        "genesis": BackendAlias(
+            alias="genesis",
+            distribution="unirobosim-genesis",
+            entry_point_value="unirobosim_genesis:create_provider",
+            provider_id="genesis-world.genesis",
+            provider_version=GENESIS_PROVIDER_VERSION,
+            contract_version="v0alpha6",
+            provider_articulation_asset_formats=("model/vnd.urdf+xml", "model/vnd.usd"),
+            fastsim_articulation_asset_formats=(_URDF, _USD),
+            required_capabilities=GENESIS_COMPILER_CAPABILITIES,
         ),
     }
 )
