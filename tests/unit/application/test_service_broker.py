@@ -2197,3 +2197,15 @@ def test_control_audit_root_is_never_touched_without_service_demand() -> None:
     assert executor.audit_accesses == 0
     asyncio.run(broker.close())
     runtime.close()
+
+
+@pytest.mark.parametrize("role", ["extension", "data_consumer", "interface"])
+def test_physics_hold_is_restricted_to_control_producers(role):
+    plan = _plan({"observer": _plugin("plugin://example/observer", role=role, services=["physics.hold"])})
+    broker, runtime, _ = _broker(plan)
+    try:
+        with pytest.raises(PluginServiceAccessError, match="restricted to control producers"):
+            broker.grant(PluginBinding.from_plan(plan, "observer"))
+    finally:
+        asyncio.run(broker.close())
+        runtime.close(1)

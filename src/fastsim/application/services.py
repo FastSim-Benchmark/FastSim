@@ -37,6 +37,7 @@ from fastsim.api.checkpoint import (
     CheckpointService,
 )
 from fastsim.api.output import RUN_OUTPUT_SERVICE_ID, RUN_OUTPUT_SERVICE_KEY
+from fastsim.api.physics_hold import PHYSICS_HOLD_SERVICE_ID
 from fastsim.api.planning import PLANNING_CAPTURE_SERVICE_ID, PLANNING_CAPTURE_SERVICE_KEY
 from fastsim.api.recording import (
     CONTROL_AUDIT_SERVICE_ID,
@@ -158,6 +159,7 @@ from ._planning_services import (
 )
 from .artifacts import ScopedArtifactReadGrant, artifact_records
 from .output import RunOutputManager
+from .physics_hold import PhysicsHoldGrant
 from .recording_services import (
     PluginEventEnvelope,
     PluginEventSubscription,
@@ -468,8 +470,12 @@ class _RenderStateCaptureGrant:
         return result
 
     def subscribe(
-        self, *, capacity: int = 8, rate_hz: float = 30.0,
-        geometry_ids: tuple[str, ...] | None = None, geometry_rate_hz: float | None = None,
+        self,
+        *,
+        capacity: int = 8,
+        rate_hz: float = 30.0,
+        geometry_ids: tuple[str, ...] | None = None,
+        geometry_rate_hz: float | None = None,
     ) -> _ScopedRenderStateSubscription:
         self._token.require_active(self.service_id)
         with self._lock:
@@ -477,8 +483,9 @@ class _RenderStateCaptureGrant:
             if root is None:
                 raise self._token.revoked_error(self.service_id) from None
             scoped = _ScopedRenderStateSubscription(
-                root.subscribe(capacity=capacity, rate_hz=rate_hz,
-                               geometry_ids=geometry_ids, geometry_rate_hz=geometry_rate_hz),
+                root.subscribe(
+                    capacity=capacity, rate_hz=rate_hz, geometry_ids=geometry_ids, geometry_rate_hz=geometry_rate_hz
+                ),
                 self._token,
                 self,
             )
@@ -675,7 +682,7 @@ class _VisualizationGrant:
 
 
 class _ScopedControlSession:
-    __slots__ = ("_grant", "_lock", "_root", "_run_id", "_session_id", "_source_id", "_token")
+    __slots__ = ("_executions", "_grant", "_lock", "_root", "_run_id", "_session_id", "_source_id", "_token")
 
     def __init__(self, root: ControlSession, token: _RevocationToken, grant: _ControlGrant) -> None:
         self._root: ControlSession | None = root
@@ -684,6 +691,7 @@ class _ScopedControlSession:
         self._session_id = root.session_id
         self._run_id = root.run_id
         self._source_id = root.source_id
+        self._executions = {}
         self._lock = threading.Lock()
 
     @property
@@ -716,10 +724,14 @@ class _ScopedControlSession:
         *,
         planning_submission: object | None = None,
     ) -> ControlSubmission:
-        return await self._active_root().submit_async(
+        submission = await self._active_root().submit_async(
             chunk,
             planning_submission=planning_submission,
         )
+        # Keep only live/latest execution ownership, bounded across cycles.
+        self._executions = {key: value for key, value in self._executions.items() if not value.execution.done}
+        self._executions[chunk.chunk_id] = submission
+        return submission
 
     async def cancel(self, chunk_id: str, timeout: float | None = None) -> ControlOperationTicket[bool]:
         return await self._active_root().cancel_async(chunk_id, timeout)
@@ -2066,9 +2078,7 @@ class ServiceBroker:
                     reason="an instance service grant already exists",
                 ) from None
             control_scope, observe_scope, requested = _validated_access(binding)
-            media_channels = (
-                _validated_media_channels(binding) if MEDIA_SERVICE_KEY in requested else ()
-            )
+            media_channels = _validated_media_channels(binding) if MEDIA_SERVICE_KEY in requested else ()
             observation_channels = tuple(
                 channel for channel in observe_scope if channel not in frozenset(media_channels)
             )
@@ -2324,6 +2334,17 @@ class ServiceBroker:
                 )
                 catalog["artifact.read"] = artifact_grant
                 resources.append(artifact_grant)
+
+            if "physics.hold" in requested:
+                if control_grant is None:
+                    raise PluginServiceAccessError(
+                        service_id=PHYSICS_HOLD_SERVICE_ID,
+                        instance=binding.instance,
+                        reason="physics.hold requires owned control sessions",
+                    )
+                hold_grant = PhysicsHoldGrant(self._runtime, token, control_grant, observation_channels)
+                catalog["physics.hold"] = hold_grant
+                resources.append(hold_grant)
 
             if "run.info" in requested:
                 run_info_grant = _RunInfoGrant(self._run_info, token, binding.instance)
@@ -3161,6 +3182,12 @@ def _validate_requested_services(
     has_visualization: bool,
     has_checkpoint: bool,
 ) -> None:
+    if "physics.hold" in requested and role != "control_producer":
+        raise PluginServiceAccessError(
+            service_id=PHYSICS_HOLD_SERVICE_ID,
+            instance=instance,
+            reason="physics.hold is restricted to control producers",
+        )
     unknown = sorted(set(requested) - _SUPPORTED_EXPLICIT_SERVICES)
     if unknown:
         raise PluginServiceAccessError(

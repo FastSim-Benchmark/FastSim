@@ -289,6 +289,7 @@ class RuntimeKernel:
         self._pause_lock = threading.Lock()
         self._pause_barrier: _Envelope[RuntimeSnapshot] | None = None
         self._physics_in_progress = False
+        self._physics_holds: dict[str, tuple[int, Callable[[], bool] | None]] = {}
         self._close_lock = threading.Lock()
         self._cleanup_retry_ready = threading.Event()
         self._cleanup_sequence = 0
@@ -634,6 +635,67 @@ class RuntimeKernel:
     def synchronize(self, timeout: float | None = None) -> RuntimeSnapshot:
         timeout = normalize_timeout(timeout, "runtime synchronize timeout")
         return self._wait(self.request_synchronize(), timeout)
+
+    def request_physics_hold(
+        self, token: str, ready: Callable[[], bool] | None = None, *, generation: int | None = None
+    ) -> RuntimeTicket[RuntimeSnapshot]:
+        def acquire() -> RuntimeSnapshot:
+            self._require_state("physics.hold.acquire", RuntimeState.RUNNING, RuntimeState.PAUSED)
+            if generation is not None and generation != self._generation:
+                raise RuntimeGenerationChangedError("generation changed before physics hold acquisition")
+            if token in self._physics_holds:
+                raise ValueError("duplicate physics hold")
+            self._physics_holds[token] = (self._generation, ready)
+            return self.snapshot
+
+        return self._submit("physics.hold.acquire", acquire, pin_generation=True)
+
+    def request_hold_snapshot(self, token: str, generation: int) -> RuntimeTicket[RuntimeSnapshot | None]:
+        def read() -> RuntimeSnapshot | None:
+            self._validate_physics_hold(token, generation)
+            self._physics_is_held()
+            if self._physics_holds[token][1] is not None:
+                return None
+            return self.snapshot
+
+        return self._submit("physics.hold.snapshot", read, pin_generation=True)
+
+    def request_hold_execution(
+        self, token: str, generation: int, terminal: Callable[[], bool]
+    ) -> RuntimeTicket[RuntimeSnapshot]:
+        def execute() -> RuntimeSnapshot:
+            self._validate_physics_hold(token, generation)
+            if self._physics_holds[token][1] is not None:
+                raise ValueError("physics hold already executing")
+            self._physics_holds[token] = (generation, terminal)
+            return self.snapshot
+
+        return self._submit("physics.hold.execute", execute, pin_generation=True)
+
+    def request_hold_abort(self, token: str, generation: int) -> RuntimeTicket[RuntimeSnapshot]:
+        def abort() -> RuntimeSnapshot:
+            # Old generations cannot affect a reset Run. Releasing an error hold
+            # leaves manual pause in place, never resumes failed/old control.
+            if self._generation == generation and token in self._physics_holds:
+                if self.state is RuntimeState.RUNNING:
+                    self._do_pause()
+                self._physics_holds.pop(token, None)
+            return self.snapshot
+
+        return self._submit("physics.hold.abort", abort)
+
+    def _validate_physics_hold(self, token: str, generation: int) -> None:
+        if generation != self._generation or token not in self._physics_holds:
+            raise RuntimeGenerationChangedError("physics hold is absent or belongs to an old generation")
+
+    def _physics_is_held(self) -> bool:
+        held = False
+        for token, (generation, terminal) in tuple(self._physics_holds.items()):
+            if terminal is not None and terminal():
+                self._physics_holds[token] = (generation, None)
+                terminal = None
+            held |= terminal is None
+        return held
 
     def request_start(self) -> RuntimeTicket[RuntimeSnapshot]:
         return self._request_lifecycle("start", self._do_start, RuntimeState.READY)
@@ -1218,7 +1280,7 @@ class RuntimeKernel:
                     except queue.Empty:
                         break
                     envelope.accepted.wait()
-                    if envelope.mutation and self.state is RuntimeState.RUNNING:
+                    if envelope.mutation and self.state is RuntimeState.RUNNING and not self._physics_is_held():
                         self._pending_mutations.append(envelope)
                     else:
                         self._execute_envelope(envelope, terminal=False)
@@ -1231,6 +1293,12 @@ class RuntimeKernel:
                 if self.state is RuntimeState.FAILED:
                     self._wake.wait(self._options.idle_wait_seconds)
                     self._wake.clear()
+                    continue
+                if self._physics_is_held():
+                    self._apply_pending_mutations()
+                    if processed == 0:
+                        self._wake.wait(self._options.idle_wait_seconds)
+                        self._wake.clear()
                     continue
                 if self.state is RuntimeState.RUNNING:
                     pause = self._begin_physics_or_take_pause()
@@ -1395,14 +1463,17 @@ class RuntimeKernel:
             # Commit the runtime failure and release backend resources before
             # waking the ticket waiter.  The terminal ticket event is then the
             # last observable command event before live event streams close.
-            self._fail(
-                error,
-                envelope.operation,
-                close_event_subscriptions=False,
-                cleanup_already_attempted=self._cleanup_sequence != cleanup_sequence,
-            )
-            envelope.ticket._fail(error)
-            self._close_event_subscriptions()
+            if envelope.operation.startswith("physics.hold."):
+                envelope.ticket._fail(error)
+            else:
+                self._fail(
+                    error,
+                    envelope.operation,
+                    close_event_subscriptions=False,
+                    cleanup_already_attempted=self._cleanup_sequence != cleanup_sequence,
+                )
+                envelope.ticket._fail(error)
+                self._close_event_subscriptions()
         else:
             if (
                 not envelope.mutation
@@ -1672,6 +1743,10 @@ class RuntimeKernel:
 
     def _do_single_step(self) -> RuntimeSnapshot:
         self._require_state("single_step", RuntimeState.PAUSED)
+        if self._physics_holds:
+            raise InvalidRuntimeStateError(
+                operation="single_step.physics_hold", current_state=self.state.value, allowed_states=()
+            )
         self._set_state(RuntimeState.SINGLE_STEPPING)
         self._do_step()
         self._set_state(RuntimeState.PAUSED)
@@ -1680,6 +1755,7 @@ class RuntimeKernel:
     def _do_reset(self) -> RuntimeSnapshot:
         self._require_state("reset", RuntimeState.READY, RuntimeState.RUNNING, RuntimeState.PAUSED)
         previous = self.state
+        self._physics_holds.clear()
         self._set_state(RuntimeState.RESETTING)
         self._emit(RuntimeEventKind.BEFORE_RESET, {"previous_generation": self._generation})
         self._reject_pending_mutations_for_generation_change()
@@ -1765,9 +1841,7 @@ class RuntimeKernel:
         self._require_state("render.state.apply", RuntimeState.PAUSED)
         self.assert_authority_thread()
         if tick.step_index <= self._tick:
-            raise RuntimeInvariantError(
-                f"render-frame tick must advance strictly: {self._tick} -> {tick.step_index}"
-            )
+            raise RuntimeInvariantError(f"render-frame tick must advance strictly: {self._tick} -> {tick.step_index}")
         if tick.sim_time_seconds <= self._sim_time:
             raise RuntimeInvariantError("render-frame simulation time must increase on every commit")
         world_state_before, observation_before = self._latest_committed_snapshots()
@@ -1901,6 +1975,7 @@ class RuntimeKernel:
         if self.state in {RuntimeState.CLOSED, RuntimeState.STOPPED}:
             return self.snapshot
         self._set_state(RuntimeState.STOPPING)
+        self._physics_holds.clear()
         self._fail_pending_mutations(RuntimeFailedError("runtime stopped before mutation execution"))
         generation_reason = AuthorityGenerationEndReason.CLOSE if close else AuthorityGenerationEndReason.STOP
         close_reason = AuthorityCloseReason.CLOSE if close else AuthorityCloseReason.STOP

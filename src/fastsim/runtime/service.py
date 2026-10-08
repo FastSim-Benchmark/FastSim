@@ -316,6 +316,20 @@ class RuntimeService:
         timeout = normalize_timeout(timeout, "runtime start timeout")
         return _invoke_public("start", lambda: self.__kernel.start(timeout))
 
+    def request_physics_hold(
+        self, token: str, ready: Callable[[], bool] | None = None, *, generation: int | None = None
+    ):
+        return self.__kernel.request_physics_hold(token, ready, generation=generation)
+
+    def request_hold_snapshot(self, token: str, generation: int):
+        return self.__kernel.request_hold_snapshot(token, generation)
+
+    def request_hold_execution(self, token: str, generation: int, terminal: Callable[[], bool]):
+        return self.__kernel.request_hold_execution(token, generation, terminal)
+
+    def request_hold_abort(self, token: str, generation: int):
+        return self.__kernel.request_hold_abort(token, generation)
+
     def pause(self, timeout: float | None = None) -> RuntimeSnapshot:
         timeout = normalize_timeout(timeout, "runtime pause timeout")
         return _invoke_public("pause", lambda: self.__kernel.pause(timeout))
