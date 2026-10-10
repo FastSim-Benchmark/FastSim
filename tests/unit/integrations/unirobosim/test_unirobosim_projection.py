@@ -2035,7 +2035,7 @@ def test_builtin_backend_alias_provenance_is_frozen_to_the_release_matrix() -> N
             "unirobosim-genesis",
             "unirobosim_genesis:create_provider",
             "genesis-world.genesis",
-            "0.1.0",
+            "0.1.1",
             "v0alpha6",
         ),
         "pybullet": (
@@ -2072,7 +2072,7 @@ def test_genesis_descriptor_must_advertise_pinned_compilation_capability(plan_fa
     descriptor = ProviderDescriptor(
         provider_id="genesis-world.genesis",
         display_name="Genesis descriptor fixture",
-        version="0.1.0",
+        version="0.1.1",
         contract_version="v0alpha6",
         capabilities=capabilities,
         supported_world_schema_versions=("unirobosim.world/v0alpha6",),
