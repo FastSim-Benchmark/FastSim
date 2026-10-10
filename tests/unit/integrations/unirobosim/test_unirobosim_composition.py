@@ -1316,3 +1316,41 @@ def test_ten_thousand_runtime_commits_keep_atomic_monotonic_bounded_state(plan_f
         assert len(bundle.runtime.event_history) == 64
     finally:
         bundle.close(timeout=5)
+
+
+def test_preprepare_audit_subscription_cannot_publish_generation_zero_via_control(plan_factory) -> None:
+    from fastsim.control.audit import ControlAuditEnvelope
+    from fastsim.control.errors import ControlError
+
+    provider = _Provider()
+    bundle = _bundle(plan_factory(), provider, run_id="audit-preprepare")
+    audit = bundle.control.audit_hub
+    subscription = audit.subscribe(64, 1024 * 1024)
+    factory = bundle.control.bind_session_factory(
+        SessionPolicy(
+            principal_id="plugin:test",
+            source_id="clock-test",
+            allowed_resources=ResourceSet((_arm(),)),
+            observation_channels=(),
+            precedence_tier=0,
+        )
+    )
+    try:
+        assert bundle.runtime.snapshot.generation == 0
+        bundle.control.start(timeout=2)
+        with pytest.raises(ControlError):
+            factory.request_open_session().result(timeout=1)
+        assert audit.last_sequence == 0
+        assert subscription.queued_items == 0
+        bundle.runtime.prepare(timeout=2)
+        session = factory.open_session()
+        session.close(timeout=2)
+        assert audit.last_sequence > 0
+        while subscription.queued_items:
+            envelope = subscription.get(0)
+            assert isinstance(envelope, ControlAuditEnvelope)
+            assert envelope.publication_generation == 1
+            assert envelope.publication_sim_tick == 0
+            assert envelope.publication_sim_time_s == 0.0
+    finally:
+        bundle.close(timeout=2)

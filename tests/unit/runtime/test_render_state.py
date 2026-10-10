@@ -176,3 +176,11 @@ def test_geometry_capture_rejects_invalid_selection_before_subscription(kwargs) 
     with pytest.raises(ValueError):
         hub.subscribe(**kwargs)
     assert hub.subscriber_count == 0
+
+def test_fluid_colors_preserve_each_rgba_float32_channel():
+    colors=np.asarray(((1.,0.,0.,.25),(0.,1.,0.,.75)),dtype='<f4').tobytes()
+    value=ParticleFluidRenderState('fluids.water',2,np.zeros((2,3),dtype='<f4').tobytes(),colors)
+    assert value.colors_rgba_f32le==colors
+    for invalid in (b'',np.ones((2,4),dtype='<f4').tobytes()[:-1],np.full((2,4),np.nan,dtype='<f4').tobytes(),np.full((2,4),1.1,dtype='<f4').tobytes()):
+        with pytest.raises(ValueError):
+            ParticleFluidRenderState('fluids.water',2,value.positions_f32le,invalid)

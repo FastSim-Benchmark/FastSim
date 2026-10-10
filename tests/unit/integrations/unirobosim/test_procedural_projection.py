@@ -895,3 +895,137 @@ def test_disabled_procedural_entities_do_not_allocate_or_enter_projection(plan_f
     assert projection.fluids == ()
     assert projection.cameras == ()
     assert tuple(item.path.value for item in projection.world_spec.entities) == ("/robots/franka",)
+
+
+def _with_volume_deformable(plan: ExecutionPlan, *, self_collision: bool = True) -> ExecutionPlan:
+    params: dict[str, object] = {
+        "source": {
+            "type": "volume_grid",
+            "size_xyz_m": [0.4, 0.2, 0.3],
+            "resolution_xyz": [3, 2, 2],
+        },
+        "material": {
+            "density_kg_m3": 200.0,
+            "linear_damping_per_s": 0.25,
+            "self_collision": self_collision,
+        },
+    }
+    semantics = {"model": "volume_deformable"}
+    component = _component(
+        plan,
+        identity="deformable://fastsim/cloth-grid",
+        kind="deformable",
+        digest_character="f",
+        params=params,
+        semantics=semantics,
+        capabilities=("soft_body",),
+    )
+    entities = thaw(plan.entities)
+    entities["deformables.cloth"] = _entity(
+        component,
+        entity_id="deformables.cloth",
+        params=params,
+        semantics=semantics,
+        xyz_m=(0.0, 0.0, 1.2),
+    )
+    scene = thaw(plan.scenario.scene)
+    scene["deformables"] = {"cloth": entities["deformables.cloth"]}
+    scenario = replace(
+        plan.scenario,
+        scene=freeze(scene),
+        digest=content_digest(
+            {
+                "behavior": None,
+                "evaluation": None,
+                "scene": scene,
+                "schema": plan.scenario.schema,
+            }
+        ),
+    )
+    return _seal(
+        replace(
+            plan,
+            scenario=scenario,
+            entities=freeze(entities),
+            components=(*plan.components, component),
+        )
+    )
+
+
+def test_volume_grid_has_positive_tetrahedra_closed_surface_and_conserved_mass(plan_factory):
+    projection = project_execution_plan(_with_volume_deformable(plan_factory()))
+    body = projection.deformable("deformables.cloth")
+    assert body.node_count == 12
+    assert body.tetrahedra.shape == (12, 4)
+    points = body.rest_positions_m.nested()
+    total_volume = 0.0
+    for a, b, c, d in body.tetrahedra.nested():
+        u = [points[b][i]-points[a][i] for i in range(3)]
+        v = [points[c][i]-points[a][i] for i in range(3)]
+        w = [points[d][i]-points[a][i] for i in range(3)]
+        det = u[0]*(v[1]*w[2]-v[2]*w[1])-u[1]*(v[0]*w[2]-v[2]*w[0])+u[2]*(v[0]*w[1]-v[1]*w[0])
+        assert det > 0
+        total_volume += det/6
+    assert total_volume == pytest.approx(.4*.2*.3)
+    assert body.node_count*body.node_mass_kg == pytest.approx(200*total_volume)
+    edges = {}
+    for face in body.surface_triangles.nested():
+        for i in range(3):
+            edge = tuple(sorted((face[i],face[(i+1)%3])))
+            edges[edge] = edges.get(edge,0)+1
+    assert set(edges.values()) == {2}
+    spec = next(e for e in projection.world_spec.entities if e.path == body.path)
+    assert spec.kind.value == "volume_deformable"
+    assert "state.deformable.volume@1" in {r.capability.value for r in projection.world_spec.requirements}
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("resolution_xyz", [2, 2], "three integers"),
+        ("resolution_xyz", [2, True, 2], "three integers"),
+        ("resolution_xyz", [501, 500, 2], "node count exceeds"),
+        ("size_xyz_m", [0.1, 0, 0.2], "must be positive"),
+        ("type", "surface_grid", "volume source requires"),
+    ],
+)
+def test_volume_grid_rejects_invalid_source(plan_factory, field, value, message):
+    plan = _with_volume_deformable(plan_factory())
+    entities = thaw(plan.entities)
+    entities["deformables.cloth"]["params"]["source"][field] = value
+    plan = _seal(replace(plan, entities=freeze(entities)))
+    with pytest.raises(RuntimeInvariantError, match=message):
+        project_execution_plan(plan)
+
+
+def test_explicit_fluid_radius_preserves_grid_particle_mass(plan_factory):
+    plan = _with_procedural_entities(plan_factory())
+    entities = thaw(plan.entities)
+    radius = 0.01 / (2 * 0.8 ** (1 / 3))
+    entities["fluids.water"]["params"]["material"]["particle_radius_m"] = radius
+    projected = project_execution_plan(_seal(replace(plan, entities=freeze(entities))))
+    spec = next(e for e in projected.world_spec.entities if e.path.value == "/fluids/water")
+    assert spec.particle_fluid.particle_radius_m == radius
+    assert spec.particle_fluid.particle_mass_kg == pytest.approx(1000 * 0.01 ** 3)
+    assert spec.particle_fluid.particle_mass_kg == pytest.approx(1000 * 0.8 * (2*radius)**3)
+
+
+def test_per_particle_rgba_preserves_order_and_alpha(plan_factory):
+    plan = _with_procedural_entities(plan_factory())
+    entities = thaw(plan.entities)
+    colors = [[1.0, 0.0, 0.25, 1.0], [0.0, 0.5, 1.0, 0.5]] * 6
+    entities["fluids.water"]["params"]["material"]["particle_colors_rgba"] = colors
+    projection = project_execution_plan(_seal(replace(plan, entities=freeze(entities))))
+    spec = next(e for e in projection.world_spec.entities if e.path.value == "/fluids/water")
+    assert spec.particle_fluid.initial_particle_colors_rgba.shape == (12, 4)
+    assert spec.particle_fluid.initial_particle_colors_rgba.dtype == "float32"
+    assert spec.particle_fluid.initial_particle_colors_rgba.nested() == tuple(tuple(row) for row in colors)
+
+
+@pytest.mark.parametrize("colors", [[], [[1, 0, 0, 1]] * 11, [[1, 0, 0]] * 12, [[1.1, 0, 0, 1]] * 12])
+def test_per_particle_rgba_rejects_invalid_shape_or_range(plan_factory, colors):
+    plan = _with_procedural_entities(plan_factory())
+    entities = thaw(plan.entities)
+    entities["fluids.water"]["params"]["material"]["particle_colors_rgba"] = colors
+    with pytest.raises(RuntimeInvariantError, match="particle_colors_rgba"):
+        project_execution_plan(_seal(replace(plan, entities=freeze(entities))))

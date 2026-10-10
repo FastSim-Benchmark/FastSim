@@ -21,6 +21,7 @@ import numpy as np
 from unirobosim.api.frozen import FrozenMap
 from unirobosim.api.values import ArrayValue
 
+from fastsim._backend_releases import BACKEND_COMPILER_CAPABILITIES
 from fastsim._visualization_contract import (
     VisualizationClearResult,
     VisualizationMeshResource,
@@ -52,6 +53,8 @@ from fastsim.runtime import (
     GeometryRenderState,
     ObservationMissingError,
     ParticleFluidRenderState,
+    DeformableRenderState,
+    DeformableRenderTopology,
     ParticleFluidSnapshot,
     RecordedRenderStateEnvelope,
     RenderStateApplyResult,
@@ -422,6 +425,8 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._startup_checkpoint: _AdapterCheckpoint | None = None
         self._position_convergence_samples: dict[ActuatorResource, _PositionConvergenceSample] = {}
         self._provider_id: str | None = None
+        self._render_quality_effective: tuple[bool, bool] | None = None
+        self._render_quality_first_apply: dict[str, int | float] | None = None
         self._provider_version: str | None = None
         self._provider_descriptor: dict[str, object] | None = None
         self._probe_report: dict[str, object] | None = None
@@ -1664,6 +1669,12 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                 {
                     "backend_alias": self._projection.backend.alias,
                     "launch_profile": self._projection.launch_profile,
+                    "render_quality": {
+                        "active": self._projection.launch_profile != "headless-physics",
+                        "requested": dict(self._projection.render_quality_overrides),
+                        "effective": self._render_quality_effective,
+                        "first_apply": self._render_quality_first_apply,
+                    },
                     "provider_id": self._provider_id,
                     "provider_version": self._provider_version,
                     "provider_open_entered": self._provider_open_entered,
@@ -1869,6 +1880,9 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             world_closeable = _has_cleanup_contract(world)
             if world_closeable:
                 self._world = world
+                # Effective settings belong to this native World, never a prior allocation.
+                self._render_quality_effective = None
+                self._render_quality_first_apply = None
             world_valid = _invoke(
                 "world.protocol", self._projection.backend.alias, lambda: isinstance(world, api.World)
             )
@@ -1891,6 +1905,10 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                     "build", self._projection.backend.alias, "World/Session live identity differs from build report"
                 )
             self._record("world.built")
+            if self._projection.render_quality is not None:
+                self._configure_render_quality(*self._projection.render_quality)
+            elif self._projection.launch_profile == "headless-physics" and self._projection.render_quality_overrides:
+                self._record("render.quality.inactive:headless-physics")
             expected_clients = self._projection.backend.native_clients_per_environment
             self._sample_runtime_diagnostics("world.built", live_worlds=1, native_clients=expected_clients)
             self._resolve_all()
@@ -2320,7 +2338,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             self._frame_observation_generation = self._generation
         if provider_key in self._frame_observation_cache:
             return self._frame_observation_cache[provider_key].copy()
-        frames = self._projection.frame_observations
+        frames = tuple(frame for frame in self._projection.frame_observations if frame.reference_name is None)
         if not self._frame_observation_offsets:
             capture = self._planning_capture()
             offsets = {}
@@ -2392,6 +2410,17 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             staged[f"{frame.prefix}.quaternion_xyzw"] = np.asarray(
                 _quaternion_multiply(pose.orientation_xyzw, rotation), dtype=np.float64
             )
+        for frame in self._projection.frame_observations:
+            if frame.reference_name is None:
+                continue
+            source = f"{frame.entity_id}.frames.{frame.name}"
+            reference = f"{frame.entity_id}.frames.{frame.reference_name}"
+            root_q = staged[f"{reference}.quaternion_xyzw"]
+            inverse = tuple(-v for v in root_q[:3]) + (float(root_q[3]),)
+            delta = tuple(staged[f"{source}.position"] - staged[f"{reference}.position"])
+            staged[f"{frame.prefix}.position"] = np.asarray(_rotate_vector(inverse, delta), dtype=np.float64)
+            staged[f"{frame.prefix}.quaternion_xyzw"] = np.asarray(
+                _quaternion_multiply(inverse, tuple(staged[f"{source}.quaternion_xyzw"])), dtype=np.float64)
         self._frame_observation_cache.update(staged)
         return self._frame_observation_cache[provider_key].copy()
 
@@ -2405,6 +2434,8 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         if local_key in {"rgb", "camera.rgb"}:
             return self._camera_rgb_array(live)
         if local_key == "camera.intrinsics":
+            if live.projected.calibration is not None:
+                return np.asarray(live.projected.calibration.intrinsics, dtype=np.float64).reshape(3, 3)
             focal = live.projected.width_px / (
                 2.0 * math.tan(math.radians(live.projected.horizontal_fov_degrees) / 2.0)
             )
@@ -2887,6 +2918,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         tuple[ArticulationRenderState, ...],
         tuple[RigidRenderState, ...],
         tuple[ParticleFluidRenderState, ...],
+        tuple[DeformableRenderState, ...],
     ]:
         """Capture only the backend-neutral visual state demanded by Record."""
 
@@ -2965,10 +2997,47 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                 packed = np.asarray(positions.values, dtype="<f4").reshape(count, 3).tobytes(order="C")
             except (OverflowError, TypeError, ValueError) as error:
                 raise RuntimeInvariantError("recorded particle-fluid positions cannot be packed") from error
-            particle_fluids.append(ParticleFluidRenderState(entity_id, count, packed))
+            colors = getattr(fluid_state, "particle_colors_rgba", None)
+            packed_colors = None
+            if colors is not None:
+                if not isinstance(colors, api.ArrayValue) or colors.shape != (1, count, 4) or colors.dtype != "float32" or colors.device != "cpu":
+                    raise RuntimeInvariantError("recorded fluid colors must be native CPU float32 RGBA matching particles")
+                packed_colors = np.asarray(colors.values, dtype="<f4").reshape(count, 4).tobytes(order="C")
+            particle_fluids.append(ParticleFluidRenderState(entity_id, count, packed, packed_colors))
+        deformables: list[DeformableRenderState] = []
+        for entity_id, live_soft in self._live_deformables.items():
+            soft_state = world.read_deformable(live_soft.handle)
+            positions = soft_state.node_positions_m
+            count = len(next(item for item in self._capture_deformable_topologies() if item.entity_id == entity_id).rest_positions_m)
+            if soft_state.tick != before or positions.shape != (1, count, 3):
+                raise RuntimeInvariantError("recorded deformable topology or tick differs from the active Plan")
+            if positions.dtype != "float32":
+                raise RuntimeInvariantError("deformable render capture requires native float32; refusing precision loss")
+            packed = np.asarray(positions.values, dtype="<f4").reshape(count, 3).tobytes(order="C")
+            deformables.append(DeformableRenderState(entity_id, count, packed))
         if self._native_tick("render.state.capture") != before:
             raise RuntimeInvariantError("render-state capture advanced the native physics clock")
-        return articulations, tuple(rigids), tuple(particle_fluids)
+        return articulations, tuple(rigids), tuple(particle_fluids), tuple(deformables)
+
+    def _capture_deformable_topologies(self):
+        world = self._required_world()
+        cache_key = (id(world), self._generation)
+        cached = getattr(self, "_recorded_deformable_topology_cache", None)
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
+        result = []
+        for entity_id, live in self._live_deformables.items():
+            value = world.read_deformable_topology(live.handle)
+            def rows(array, width, kind):
+                if array is None:
+                    return ()
+                return tuple(tuple(kind(x) for x in row) for row in np.asarray(array.values).reshape(-1, width))
+            result.append(DeformableRenderTopology(entity_id, value.topology.value,
+                rows(value.rest_positions_m, 3, float), rows(value.surface_triangles, 3, int),
+                rows(value.tetrahedra, 4, int)))
+        result = tuple(result)
+        self._recorded_deformable_topology_cache = (cache_key, result)
+        return result
 
     def _capture_recorded_geometry(
         self,
@@ -3118,6 +3187,41 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             getattr(self._world, "configure_render_quality", None)
         )
 
+    def _configure_render_quality(self, gi: bool, ao: bool) -> None:
+        if not self._supports_render_quality():
+            raise _runtime_error(
+                "render.quality", self._projection.backend.alias,
+                "requested render quality requires render.quality@1 and configure_render_quality",
+            )
+        requested = (gi, ao)
+        if self._render_quality_effective == requested:
+            return
+        world = cast(Any, self._required_world())
+        before = world.tick
+        effective = _invoke(
+            "render.quality", self._projection.backend.alias,
+            lambda: world.configure_render_quality(enable_global_illumination=gi, enable_ambient_occlusion=ao),
+        )
+        if (
+            type(effective) is not tuple
+            or len(effective) != 2
+            or any(type(value) is not bool for value in effective)
+            or effective != requested
+            or world.tick != before
+        ):
+            raise _runtime_error(
+                "render.quality", self._projection.backend.alias,
+                "render quality readback differs or configuration advanced the physics clock",
+            )
+        self._render_quality_effective = requested
+        if self._render_quality_first_apply is None:
+            self._render_quality_first_apply = {
+                "native_camera_reads": self._native_camera_reads,
+                "step_index": before.step_index,
+                "sim_time_seconds": before.sim_time_seconds,
+            }
+        self._record(f"render.quality.applied:gi={gi},ao={ao}")
+
     def _apply_recorded_render_state(
         self,
         frame: RecordedRenderStateEnvelope,
@@ -3126,6 +3230,8 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         *,
         enable_global_illumination: bool | None = None,
         enable_ambient_occlusion: bool | None = None,
+        appearance: object = None,
+        structural_compatibility: bool = False,
     ) -> RenderStateApplyResult:
         """Restore one visual frame directly, without stepping or planning updates."""
 
@@ -3151,16 +3257,14 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             )
         world = cast(Any, self._required_world())
         if enable_global_illumination is not None or enable_ambient_occlusion is not None:
-            if (type(enable_global_illumination) is not bool or type(enable_ambient_occlusion) is not bool
-                    or not self._supports_render_quality()):
-                raise RuntimeError("render quality capability or boolean options are unavailable")
-            effective = world.configure_render_quality(
-                enable_global_illumination=enable_global_illumination,
-                enable_ambient_occlusion=enable_ambient_occlusion,
-            )
-            if effective != (enable_global_illumination, enable_ambient_occlusion):
-                raise RuntimeError("render quality readback differs from requested settings")
-            self._record(f"render.quality.applied:gi={effective[0]},ao={effective[1]}")
+            if type(enable_global_illumination) is not bool or type(enable_ambient_occlusion) is not bool:
+                raise RuntimeError("render quality options must both be booleans")
+            if self._projection.launch_profile != "headless-physics":
+                overrides = self._projection.render_quality_overrides
+                self._configure_render_quality(
+                    overrides.get("enable_global_illumination", enable_global_illumination),
+                    overrides.get("enable_ambient_occlusion", enable_ambient_occlusion),
+                )
         api = _api()
         frame_writer = getattr(world, "apply_render_state", None)
         render_types = tuple(
@@ -3222,6 +3326,19 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                     f"fluid {fluid_state.entity_id!r} differs from the active Plan",
                 )
             live_fluids.append((fluid_state, live_fluid))
+        live_deformables = []
+        for soft_state in frame.deformables:
+            live_soft = self._live_deformables.get(soft_state.entity_id)
+            if live_soft is None or soft_state.node_count != world.read_deformable_topology(live_soft.handle).node_count:
+                return self._render_state_rejected(frame, context, RenderStateErrorCode.INVALID_REQUEST,
+                    f"deformable {soft_state.entity_id!r} differs from the active Plan")
+            live_deformables.append((soft_state, live_soft))
+        if structural_compatibility:
+            try:
+                self._validate_structural_render(frame, appearance, context)
+            except (ValueError, RuntimeError) as error:
+                return self._render_state_rejected(frame, context, RenderStateErrorCode.INVALID_REQUEST,
+                    "structural render rejected: " + str(error)[:512])
         try:
             assert callable(frame_writer)
             (
@@ -3294,6 +3411,12 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                     )
                     for rigid_state, live_rigid in live_rigids
                 ),
+                deformables=tuple(
+                    api.RenderDeformableState(handle=live_soft.handle,
+                        positions_m=packed_float32_array(shape=(1, soft_state.node_count, 3), data=soft_state.positions_f32le),
+                        environment_indices=(0,))
+                    for soft_state, live_soft in live_deformables
+                ),
                 particle_fluids=tuple(
                     render_particle_fluid_state(
                         handle=live_fluid.handle,
@@ -3304,14 +3427,17 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                         velocities_m_s=None,
                         environment_indices=(0,),
                         first_particle_index=0,
+                        colors_rgba=None if fluid_state.colors_rgba_f32le is None else packed_float32_array(
+                            shape=(1, fluid_state.particle_count, 4), data=fluid_state.colors_rgba_f32le),
                     )
                     for fluid_state, live_fluid in live_fluids
                 ),
             )
+            appearance_notes = self._apply_appearance(appearance) if appearance is not None else ()
             before = self._native_tick("render.state.apply")
             settlement = frame_writer(native_frame)
             after = self._native_tick("render.state.apply")
-            expected_count = len(live_articulations) + len(live_rigids) + len(live_fluids)
+            expected_count = len(live_articulations) + len(live_rigids) + len(live_fluids) + len(live_deformables)
             if (
                 type(settlement) is not render_state_result
                 or after != before
@@ -3320,6 +3446,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                 or settlement.articulation_count != len(live_articulations)
                 or settlement.rigid_body_count != len(live_rigids)
                 or settlement.particle_fluid_count != len(live_fluids)
+                or getattr(settlement, "deformable_count", 0) != len(live_deformables)
                 or settlement.state_revision <= self._render_state_revision
                 or expected_count <= 0
             ):
@@ -3327,8 +3454,9 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             self._render_state_revision = settlement.state_revision
             self._native_commands += 1
         except BaseException as error:
+            detail = f"{type(error).__name__}: {str(error)[:512]}"
             _scrub_exception(error)
-            raise RuntimeInvariantError("backend rejected direct recorded render-state application") from None
+            raise RuntimeInvariantError("backend rejected direct recorded render-state application: " + detail) from None
         self._invalidate_caches()
         self._record("render.state.applied")
         return RenderStateApplyResult(
@@ -3339,7 +3467,8 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             target_run_id=context.run_id,
             target_generation=context.generation,
             target_sim_tick=frame.sim_tick,
-            applied_entity_count=len(frame.articulations) + len(frame.rigids) + len(frame.particle_fluids),
+            applied_entity_count=len(frame.articulations) + len(frame.rigids) + len(frame.particle_fluids) + len(frame.deformables),
+            appearance_conversion_notes=appearance_notes,
         )
 
     def _render_state_rejected(
@@ -3389,6 +3518,9 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             if not isinstance(state, api.DeformableState):
                 raise _SimulationQueryFault("integrity", "deformable state envelope is invalid")
             node_count = live.projected.node_count
+            if "deformable.topology.read@1" in self._declared_capabilities:
+                node_count = len(next(item for item in self._capture_deformable_topologies()
+                    if item.entity_id == entity_id).rest_positions_m)
             expected_shape = (1, node_count, 3)
             positions = state.node_positions_m
             velocities = state.node_velocities_m_s
@@ -4438,6 +4570,12 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         )
         if actual != (expected.provider_id, expected.provider_version, expected.contract_version):
             raise _runtime_error("provider", expected.alias, "Provider descriptor differs from pinned alias metadata")
+        required = BACKEND_COMPILER_CAPABILITIES.get(expected.alias, frozenset())
+        advertised = frozenset(item.capability.value for item in descriptor.capabilities)
+        if not required <= advertised:
+            raise _runtime_error(
+                "provider", expected.alias, "Provider descriptor lacks pinned compilation capabilities"
+            )
 
     def _verify_build_report(self, report: object, descriptor: object) -> None:
         api = _api()
@@ -4607,7 +4745,8 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             self._record(f"entity.resolved:{projected.entity_id}")
         resolved_deformables: dict[str, _LiveDeformable] = {}
         for projected in self._projection.deformables:
-            handle = self._resolve_one(projected.path, api.EntityKind.SURFACE_DEFORMABLE)
+            kind = next(entity.kind for entity in self._projection.world_spec.entities if entity.path == projected.path)
+            handle = self._resolve_one(projected.path, kind)
             resolved_deformables[projected.entity_id] = _LiveDeformable(projected, handle)
             self._record(f"entity.resolved:{projected.entity_id}")
         resolved_cameras: dict[str, _LiveCamera] = {}
@@ -4773,6 +4912,94 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         if not isinstance(tick, api.Tick):
             raise _runtime_error(stage, self._projection.backend.alias, "World tick is invalid")
         return tick
+
+    def _validate_structural_render(self, source, appearance, context) -> None:
+        """Require native state identity and per-mesh geometry proof before mutation."""
+        if not isinstance(appearance, dict):
+            raise RuntimeError("structural render requires native appearance")
+        current = self._capture_recorded_render_state(context)
+        for old, new in zip((source.articulations, source.rigids, source.particle_fluids, source.deformables), current, strict=True):
+            old_by_id = {item.entity_id: item for item in old}
+            new_by_id = {item.entity_id: item for item in new}
+            if old_by_id.keys() != new_by_id.keys():
+                raise RuntimeError("structural render entity identities/types differ")
+            for entity_id, state in old_by_id.items():
+                target = new_by_id[entity_id]
+                for field in ("joint_names", "joint_position_units", "joint_velocity_units", "particle_count", "node_count"):
+                    if getattr(state, field, None) != getattr(target, field, None):
+                        raise RuntimeError("structural render topology/DOF differs: " + entity_id)
+        native = self._capture_appearance(allow_limitations=True)
+        if not isinstance(native, dict) or "bindings" not in native:
+            raise RuntimeError("target has no native appearance geometry evidence")
+        def bindings(snapshot):
+            result = {}
+            for item in snapshot["bindings"]:
+                key = (item["entity_path"], item["mesh_key"])
+                if key in result:
+                    raise RuntimeError("structural render binding is ambiguous")
+                result[key] = item
+            return result
+        original, target = bindings(appearance), bindings(native)
+        if original.keys() != target.keys():
+            raise RuntimeError("structural render stable mesh bindings differ")
+        for key, old in original.items():
+            if key[1] == "particles":
+                continue  # exact particle counts + immutable component provenance checked separately
+            digest = old.get("uv_topology_sha256")
+            if not digest or digest != target[key].get("uv_topology_sha256"):
+                raise RuntimeError("structural render requires matching native geometry SHA256: " + str(key))
+        if source.deformables:
+            old = {item.entity_id: item for item in source.deformable_topologies}
+            new = {item.entity_id: item for item in self._capture_deformable_topologies()}
+            if old != new:
+                raise RuntimeError("structural render native deformable topology differs")
+
+    def _capture_appearance(self, *, establish: bool = False, allow_limitations: bool = False) -> object:
+        """Read effective native appearance; never infer it from authoring input."""
+        self._require_prepared("appearance.capture")
+        world = self._required_world()
+        capture = getattr(world, "capture_appearance", None)
+        if not callable(capture):
+            return None
+        from unirobosim import UnsupportedCapabilityError
+        try:
+            snapshot = capture()
+        except UnsupportedCapabilityError as error:
+            return {"unsupported_reason": str(error)}
+        payload = snapshot.to_dict()
+        if payload.get("limitations") and not allow_limitations:
+            return {"unsupported_reason": "; ".join(payload["limitations"])}
+        type(snapshot).from_dict(payload)
+        if establish:
+            self._recorded_appearance = (self._generation, payload)
+        return payload
+
+    def _check_recorded_appearance(self) -> None:
+        baseline = getattr(self, "_recorded_appearance", None)
+        if baseline is not None and baseline[0] == self._generation:
+            if self._capture_appearance() != baseline[1]:
+                raise RuntimeError("appearance changed during recording; dynamic appearance is not supported")
+
+    def _apply_appearance(self, payload: object) -> tuple[str, ...]:
+        self._require_prepared("appearance.apply")
+        from unirobosim import AppearanceSnapshot
+        world = self._required_world()
+        apply = getattr(world, "apply_appearance", None)
+        if not callable(apply):
+            raise RuntimeError("target backend cannot restore recorded appearance")
+        before = world.tick
+        snapshot = AppearanceSnapshot.from_dict(payload)
+        result = apply(snapshot)
+        if (result.material_count != len(snapshot.materials)
+                or result.binding_count != len(snapshot.bindings)
+                or result.light_count != len(snapshot.lights) or result.limitations):
+            raise RuntimeError("appearance restoration is incomplete")
+        if world.tick != before:
+            raise RuntimeError("appearance restoration advanced physics")
+        notes = getattr(result, "conversion_notes", ())
+        if type(notes) is not tuple or any(type(note) is not str for note in notes):
+            raise RuntimeError("appearance conversion notes must be strings")
+        return notes
 
     def _required_world(self) -> object:
         if self._world is None:

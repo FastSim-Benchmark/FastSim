@@ -2,6 +2,13 @@
 
 [English](CHANGELOG.md) | 简体中文
 
+## 0.1.0a48
+
+- 新增 Run 级 `runtime.render.enable_global_illumination` 与 `enable_ambient_occlusion`，普通相机及在线 VLA 无需 Replay 即可使用。
+- Isaac Lab 可见窗口或相机 Run 默认开启 GI 和 AO，支持按字段关闭，并在首次 FastSim 相机采样前校验原生设置。
+- 旧 Replay 参数作为未显式填写字段的回退；`headless-physics` 保留渲染偏好但不执行渲染操作。不支持显式设置的后端明确失败。
+- [Run 配置指南](README.zh-CN.md#运行频率与后端选择)说明配置与诊断信息。
+
 ## 0.1.0a44
 
 - 通过只读 run.info 与 application.run_info 公开冻结 Plan 的 physics_hz 和 rate_policy，保留调度校验和旧快照构造兼容性。见[时钟契约](docs/run-info-clock.zh-CN.md)。

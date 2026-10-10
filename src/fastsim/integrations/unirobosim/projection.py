@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass, replace
+import struct
+from dataclasses import dataclass, field, replace
 from importlib import import_module
 from pathlib import Path
 from types import MappingProxyType
@@ -43,7 +44,7 @@ from .asset_validation import LocalArticulationAssetError, validate_local_articu
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from unirobosim.api import ArrayValue, EntityPath, Pose, WorldSpec
+    from unirobosim.api import ArrayValue, CameraCalibrationSpec, EntityPath, Pose, WorldSpec
 
 _ENTITY_FIELDS = frozenset(
     {
@@ -68,8 +69,9 @@ _RESOURCE_SEMANTIC_OPTIONAL_FIELDS = frozenset({"dependencies"})
 _RUNTIME_REQUIRED_FIELDS = frozenset(
     {"control_hz", "launch_profile", "physics_hz", "rate_policy", "seed", "sensor_hz"}
 )
-_RUNTIME_OPTIONAL_FIELDS = frozenset({"physics_activation", "physics_profile"})
+_RUNTIME_OPTIONAL_FIELDS = frozenset({"physics_activation", "physics_profile", "render"})
 _RUNTIME_FIELDS = _RUNTIME_REQUIRED_FIELDS | _RUNTIME_OPTIONAL_FIELDS
+_RENDER_FIELDS = frozenset({"enable_global_illumination", "enable_ambient_occlusion"})
 _PHYSICS_ACTIVATION_FIELDS = frozenset({"hysteresis_m", "mode", "radius_m", "update_hz"})
 _PHYSICS_ACTIVATION_CAPABILITY = "physics.activation.proximity@1"
 _LAUNCH_PROFILES = frozenset({"visible", "headless", "headless-physics"})
@@ -216,6 +218,7 @@ class ProjectedDeformable:
     node_mass_kg: float
     linear_damping_per_s: float
     self_collision: bool
+    tetrahedra: ArrayValue | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,6 +258,7 @@ class ProjectedCamera:
     channels: tuple[ProjectedCameraChannel, ...]
     parent_entity_id: str | None
     parent_link_name: str | None
+    calibration: CameraCalibrationSpec | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -275,10 +279,13 @@ class ProjectedFrameObservation:
     name: str
     owner_link: str
     source_name: str
+    reference_name: str | None = None
+    source_kind: str = "native_named"
 
     @property
     def prefix(self) -> str:
-        return f"{self.entity_id}.frames.{self.name}"
+        base = f"{self.entity_id}.frames.{self.name}"
+        return base if self.reference_name is None else f"{base}.relative_to.{self.reference_name}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -360,6 +367,9 @@ class UniRoboSimProjection:
     observation_once_channels: tuple[str, ...]
     media_demand: tuple[EncodedMediaDescriptor, ...] = ()
     frame_observations: tuple[ProjectedFrameObservation, ...] = ()
+    planning_services_demanded: bool = False
+    render_quality: tuple[bool, bool] | None = None
+    render_quality_overrides: FrozenDict[str, bool] = field(default_factory=FrozenDict)
 
     def articulation(self, entity_id: str) -> ProjectedArticulation:
         for articulation in self.articulations:
@@ -450,6 +460,13 @@ def project_execution_plan(
     physics_profile = plan.runtime.get("physics_profile", "balanced")
     if not isinstance(physics_profile, str) or physics_profile not in _PHYSICS_PROFILES:
         raise _lowering_error("runtime.physics_profile is unsupported")
+    render_overrides = plan.runtime.get("render", FrozenDict())
+    if (
+        not isinstance(render_overrides, FrozenDict)
+        or set(render_overrides) - _RENDER_FIELDS
+        or any(type(value) is not bool for value in render_overrides.values())
+    ):
+        raise _lowering_error("runtime.render must contain only boolean render quality settings")
     if alias.alias == "pybullet":
         alias = replace(
             alias,
@@ -465,24 +482,54 @@ def project_execution_plan(
         raise _lowering_error("runtime.physics_hz cannot be represented as a finite time step") from error
     if not math.isfinite(physics_dt) or physics_dt <= 0.0:
         raise _lowering_error("runtime.physics_hz cannot be represented as a finite time step")
+    # Genesis' validated integration baseline is 480 native Hz. The authoring
+    # clock remains unchanged; make the backend policy explicit in WorldSpec.
+    # Accurate shares this baseline until a finer profile is validated.
+    physics_substeps = 1
+    if alias.alias == "genesis":
+        native_ratio = 480.0 / physics_hz
+        if not math.isfinite(native_ratio):
+            raise _lowering_error("runtime.physics_hz cannot be represented as a Genesis integration policy")
+        physics_substeps = max(1, math.ceil(native_ratio))
     physics_activation = _project_physics_activation(plan.runtime.get("physics_activation"), physics_hz=physics_hz)
 
     physical_inputs = _preflight_physical_entities(plan)
-    frame_observations = tuple(
-        ProjectedFrameObservation(entity_id, name, entry["owner_link"], entry["source"]["name"])
-        for entity_id, _, raw, _ in physical_inputs
-        for declaration in (raw["semantics"].get("planning_frames"),)
-        if isinstance(declaration, FrozenDict) and isinstance(declaration.get("entries"), FrozenDict)
-        for name, entry in declaration["entries"].items()
-        if isinstance(entry, FrozenDict) and isinstance(entry.get("source"), FrozenDict)
-        if entry.get("kind") == "ee"
-        and entry.get("owner_link")
-        and entry.get("source", {}).get("kind") == "native_named"
-        and any(
-            f"{entity_id}.frames.{name}.{suffix}" in observation_demand.channels
-            for suffix in ("position", "quaternion_xyzw")
-        )
-    )
+    frame_observations_list: list[ProjectedFrameObservation] = []
+    for entity_id, _, raw, _ in physical_inputs:
+        declaration = raw["semantics"].get("planning_frames")
+        entries = declaration.get("entries", {}) if isinstance(declaration, FrozenDict) else {}
+        native = {
+            name: entry for name, entry in entries.items()
+            if isinstance(entry, FrozenDict) and entry.get("owner_link")
+            and isinstance(entry.get("source"), FrozenDict)
+            and entry["source"].get("kind") in {"native_named", "link"}
+        }
+        required_world: set[str] = set()
+        relative: list[tuple[str, str]] = []
+        for name in native:
+            prefix = f"{entity_id}.frames.{name}"
+            if any(f"{prefix}.{suffix}" in observation_demand.channels
+                   for suffix in ("position", "quaternion_xyzw")):
+                required_world.add(name)
+            for reference in native:
+                if native[name].get("kind") != "ee" or native[reference].get("kind") != "reference":
+                    continue
+                if any(f"{prefix}.relative_to.{reference}.{suffix}" in observation_demand.channels
+                       for suffix in ("position", "quaternion_xyzw")):
+                    required_world.update((name, reference))
+                    relative.append((name, reference))
+        for name in sorted(required_world):
+            entry = native[name]
+            frame_observations_list.append(ProjectedFrameObservation(
+                entity_id, name, entry["owner_link"], entry["source"]["name"],
+                source_kind=entry["source"]["kind"]))
+        for name, reference in relative:
+            entry = native[name]
+            frame_observations_list.append(ProjectedFrameObservation(
+                entity_id, name, entry["owner_link"], entry["source"]["name"], reference,
+                source_kind=entry["source"]["kind"]))
+    frame_observations = tuple(frame_observations_list)
+    planning_services_demanded = planning_reads_demanded
     planning_reads_demanded = planning_reads_demanded or bool(frame_observations)
     embedded_containers = _preflight_composite_entities(physical_inputs)
     camera_mounts = _preflight_camera_mounts(physical_inputs)
@@ -552,6 +599,7 @@ def project_execution_plan(
                 component,
                 mount=mount,
                 mount_target=mount_target,
+                paths_by_entity_id=paths_by_entity_id,
             )
             cameras.append(camera)
             entity_specs.append(entity_spec)
@@ -626,6 +674,15 @@ def project_execution_plan(
     uses_camera_mount = any(target is not None for target in camera_mounts.values())
     uses_physical_schema = uses_physical_axis_units or uses_physical_scale or uses_static_scene or uses_camera_mount
     required_capabilities = ["profile.core-robotics@1"]
+    render_quality = None
+    if launch_profile != "headless-physics" and (
+        render_overrides or (alias.alias == "isaaclab" and (launch_profile == "visible" or cameras))
+    ):
+        render_quality = (
+            render_overrides.get("enable_global_illumination", True),
+            render_overrides.get("enable_ambient_occlusion", True),
+        )
+        required_capabilities.append("render.quality@1")
     if any(entity.contact_compliance is not None for entity in entity_specs):
         required_capabilities.append("physics.contact.compliant@1")
     if uses_composite_scene:
@@ -649,12 +706,18 @@ def project_execution_plan(
         required_capabilities.append(_PLANNING_SCENE_CAPABILITY)
     if frame_observations:
         required_capabilities.append("state.kinematics.selected@1")
-    if deformables:
-        required_capabilities.append("state.deformable.surface@1")
+    for deformable in deformables:
+        capability = "state.deformable.volume@1" if deformable.tetrahedra is not None else "state.deformable.surface@1"
+        if capability not in required_capabilities:
+            required_capabilities.append(capability)
     if fluids:
         required_capabilities.append("state.fluid.particles@1")
     if cameras:
         required_capabilities.append("sensor.camera@1")
+    if any(camera.calibration is not None for camera in cameras):
+        required_capabilities.append("sensor.camera.calibrated@1")
+    if any(entity.camera is not None and entity.camera.render_exclusions for entity in entity_specs):
+        required_capabilities.append("sensor.camera.render-exclusions@1")
     if physics_activation is not None:
         required_capabilities.append(_PHYSICS_ACTIVATION_CAPABILITY)
     for camera in cameras:
@@ -673,6 +736,23 @@ def project_execution_plan(
             "fastsim_physics_profile": physics_profile,
             "fastsim_initial_generation_seed": initial_generation_seed,
         }
+        if alias.alias == "genesis":
+            world_metadata["fastsim_physics_integration"] = {
+                "policy": "genesis-native-minimum-480hz-v1",
+                "requested_profile": physics_profile,
+                "effective_profile": "balanced",
+                "substeps": physics_substeps,
+                "native_time_step_seconds": physics_dt / physics_substeps,
+            }
+        if render_quality is not None or "render" in plan.runtime:
+            world_metadata["fastsim_render"] = {
+                "active": launch_profile != "headless-physics",
+                "requested": dict(render_overrides),
+                "effective": None if render_quality is None else {
+                    "enable_global_illumination": render_quality[0],
+                    "enable_ambient_occlusion": render_quality[1],
+                },
+            }
         if physics_activation is not None:
             world_metadata["fastsim_physics_activation"] = {
                 **physics_activation,
@@ -687,7 +767,7 @@ def project_execution_plan(
             }
         world_spec = api.WorldSpec(
             world_id=f"fastsim-{plan.digest[:16]}",
-            physics=api.PhysicsSpec(time_step_seconds=physics_dt, substeps=1),
+            physics=api.PhysicsSpec(time_step_seconds=physics_dt, substeps=physics_substeps),
             environments=api.EnvironmentSpec(count=1),
             entities=tuple(entity_specs),
             requirements=requirements,
@@ -743,7 +823,10 @@ def project_execution_plan(
         observation_demand=effective_observation_demand,
         media_demand=media_demand,
         frame_observations=frame_observations,
+        planning_services_demanded=planning_services_demanded,
         observation_once_channels=observation_once_channels,
+        render_quality=render_quality,
+        render_quality_overrides=render_overrides,
     )
 
 
@@ -812,6 +895,10 @@ def _compiled_media_demand(
                     "optical_frame_convention": str(calibration["optical_frame_convention"]),
                     "pixel_convention": str(calibration["pixel_convention"]),
                     "projection_model": str(calibration["projection_model"]),
+                    # Encoded media attributes are flat scalar facts. Full K and
+                    # rational coefficients live in calibration observation provenance.
+                    **({"calibration_precision": calibration["calibration_precision"]}
+                       if "calibration_precision" in calibration else {}),
                 },
             )
             previous = descriptors.get(source)
@@ -1055,7 +1142,8 @@ def observation_providers(projection: UniRoboSimProjection) -> tuple[BackendObse
                         schema=f"frame.{suffix}@1",
                         shape=(size,),
                         dtype="float64",
-                        frame="world",
+                        frame=("world" if frame.reference_name is None else
+                               f"{frame.entity_id}.frames.{frame.reference_name}"),
                         unit=unit,
                         provider=projection.backend.provider_id,
                         provider_version=projection.backend.provider_version,
@@ -1066,7 +1154,8 @@ def observation_providers(projection: UniRoboSimProjection) -> tuple[BackendObse
                             "plan_digest": projection.plan_digest,
                             "owner_link": frame.owner_link,
                             "frame_name": frame.name,
-                            "source_kind": "native_named",
+                            "reference_frame": frame.reference_name or "world",
+                            "source_kind": frame.source_kind,
                             "source_name": frame.source_name,
                             "quaternion_order": "xyzw",
                         },
@@ -1203,6 +1292,24 @@ def _camera_calibration_provenance(camera: ProjectedCamera) -> dict[str, object]
         "pose_position_m": camera.pose.position,
         "width_px": camera.width_px,
     }
+    if camera.calibration is not None:
+        calibration.update(
+            projection_model="opencv_pinhole",
+            distortion_model="rational8",
+            calibration_precision="usd-float32",
+            distortion_parameters=camera.calibration.distortion_coefficients,
+            intrinsics=camera.calibration.intrinsics,
+        )
+        optics = {
+            name: getattr(camera.calibration, name)
+            for name in (
+                "focal_length", "focus_distance", "horizontal_aperture",
+                "vertical_aperture", "fisheye_resolution_budget"
+            )
+            if getattr(camera.calibration, name) is not None
+        }
+        if optics:
+            calibration["native_optics"] = optics
     if camera.parent_entity_id is not None:
         calibration["pose_reference"] = "parent_link"
         calibration["extrinsics_mode"] = "dynamic"
@@ -1347,7 +1454,10 @@ def _preflight_surface_deformable(
     entity_id: str,
     entity: FrozenDict[str, Any],
     component: ResolvedComponent,
-) -> _SurfaceDeformableValues:
+) -> _SurfaceDeformableValues | _VolumeDeformableValues:
+    semantics = entity.get("semantics")
+    if isinstance(semantics, FrozenDict) and semantics.get("model") == "volume_deformable":
+        return _preflight_volume_deformable(entity_id, entity, component)
     position, orientation = _preflight_procedural_entity(
         entity_id,
         "deformable",
@@ -1397,11 +1507,7 @@ def _preflight_surface_deformable(
         "self_collision",
         "thickness_m",
     }
-    if (
-        not isinstance(material, FrozenDict)
-        or "density_kg_m3" not in material
-        or set(material) - allowed_material
-    ):
+    if not isinstance(material, FrozenDict) or "density_kg_m3" not in material or set(material) - allowed_material:
         raise _lowering_error(
             f"entity {entity_id!r} params.material requires density_kg_m3 and supports only thickness_m, "
             "node_mass_kg, linear_damping_per_s, and self_collision"
@@ -1483,13 +1589,20 @@ def _preflight_particle_fluid(
         "dynamic_viscosity_pa_s",
         "surface_tension_n_m",
     }
-    if not isinstance(material, FrozenDict) or not required_material_fields.issubset(material) or not set(
-        material
-    ).issubset(required_material_fields | {"color_rgba"}):
+    if (
+        not isinstance(material, FrozenDict)
+        or not required_material_fields.issubset(material)
+        or not set(material).issubset(
+            required_material_fields | {"color_rgba", "particle_radius_m", "particle_colors_rgba"}
+        )
+    ):
         raise _lowering_error(
             f"entity {entity_id!r} params.material must contain density_kg_m3, "
-            "dynamic_viscosity_pa_s, surface_tension_n_m, and optional color_rgba"
+            "dynamic_viscosity_pa_s, surface_tension_n_m, and optional color_rgba, "
+            "particle_radius_m or particle_colors_rgba"
         )
+    if "particle_radius_m" in material:
+        _positive_float(material["particle_radius_m"], f"entity {entity_id!r} params.material.particle_radius_m")
     density = _positive_float(material["density_kg_m3"], f"entity {entity_id!r} params.material.density_kg_m3")
     viscosity = _nonnegative_float(
         material["dynamic_viscosity_pa_s"],
@@ -1505,8 +1618,24 @@ def _preflight_particle_fluid(
         if any(value < 0.0 or value > 1.0 for value in color_values):
             raise _lowering_error(f"entity {entity_id!r} params.material.color_rgba values must be in [0, 1]")
         color = (color_values[0], color_values[1], color_values[2], color_values[3])
+    if "particle_colors_rgba" in material:
+        _fluid_particle_colors(material["particle_colors_rgba"], math.prod(counts), entity_id)
     return position, orientation, minimum, counts, spacing, density, viscosity, tension, color
 
+
+
+def _fluid_particle_colors(value: object, particle_count: int, entity_id: str) -> tuple[float, ...]:
+    """Validate canonical linear RGBA rows in the source grid's particle order."""
+    label = f"entity {entity_id!r} params.material.particle_colors_rgba"
+    if not isinstance(value, tuple) or len(value) != particle_count:
+        raise _lowering_error(f"{label} must contain exactly {particle_count} RGBA rows")
+    result: list[float] = []
+    for index, row in enumerate(value):
+        values = _finite_vector(row, 4, f"{label}[{index}]")
+        if any(channel < 0.0 or channel > 1.0 for channel in values):
+            raise _lowering_error(f"{label}[{index}] values must be in [0, 1]")
+        result.extend(values)
+    return tuple(result)
 
 def _box_grid_counts(
     entity_id: str,
@@ -1541,6 +1670,67 @@ def _box_grid_counts(
     return counts[0], counts[1], counts[2]
 
 
+def _preflight_camera_calibration(value: object, entity_id: str) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    required = {"projection_model", "intrinsics", "distortion_coefficients"}
+    optional = {
+        "focal_length", "focus_distance", "horizontal_aperture", "vertical_aperture", "fisheye_resolution_budget"
+    }
+    if not isinstance(value, FrozenDict) or not required.issubset(value) or set(value) - required - optional:
+        raise _lowering_error(f"entity {entity_id!r} camera calibration has an invalid shape")
+    if value["projection_model"] != "opencv_pinhole":
+        raise _lowering_error("unsupported camera calibration projection_model")
+    result: dict[str, Any] = {"projection_model": "opencv_pinhole"}
+    for key in optional & value.keys():
+        result[key] = _positive_float(value[key], f"camera calibration {key}")
+    for key, length in (("intrinsics", 9), ("distortion_coefficients", 8)):
+        values = value[key]
+        if not isinstance(values, tuple) or len(values) != length:
+            raise _lowering_error(f"camera calibration {key} must contain {length} numbers")
+        result[key] = tuple(_finite_float(v, f"camera calibration {key} must be finite numeric") for v in values)
+    k = result["intrinsics"]
+    if k[0] <= 0 or k[4] <= 0 or (k[1], k[3], k[6], k[7], k[8]) != (0, 0, 0, 0, 1):
+        raise _lowering_error("camera calibration requires positive focal lengths, zero skew and homogeneous K")
+    # OmniLens OpenCvPinhole declares fx/fy/cx/cy and rational8 coefficients
+    # as USD float. Use those effective values for rendering and FSR alike.
+    try:
+        result["intrinsics"] = tuple(
+            struct.unpack("f", struct.pack("f", value))[0] if index in {0, 2, 4, 5} else value
+            for index, value in enumerate(result["intrinsics"])
+        )
+        result["distortion_coefficients"] = tuple(
+            struct.unpack("f", struct.pack("f", value))[0] for value in result["distortion_coefficients"]
+        )
+    except (OverflowError, struct.error) as error:
+        raise _lowering_error("camera calibration cannot be represented by USD float attributes") from error
+    if result["intrinsics"][0] <= 0 or result["intrinsics"][4] <= 0:
+        raise _lowering_error("camera focal lengths must remain positive at USD float precision")
+    return result
+
+
+def _preflight_camera_exclusions(value: object, entity_id: str) -> tuple[tuple[str, str], ...]:
+    if not isinstance(value, tuple):
+        raise _lowering_error(f"entity {entity_id!r} render_exclude_meshes must be a list")
+    result = []
+    for item in value:
+        if not isinstance(item, FrozenDict) or set(item) != {"entity", "relative_prim_path"}:
+            raise _lowering_error("camera render exclusion requires entity and relative_prim_path")
+        name, path = item["entity"], item["relative_prim_path"]
+        if (
+            not isinstance(name, str)
+            or not name
+            or not isinstance(path, str)
+            or not path
+            or any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", part) for part in path.split("/"))
+        ):
+            raise _lowering_error("camera render exclusion requires an exact entity and relative prim path")
+        result.append((name, path))
+    if len(set(result)) != len(result):
+        raise _lowering_error("camera render exclusions must be unique")
+    return tuple(result)
+
+
 def _preflight_camera(
     entity_id: str,
     entity: FrozenDict[str, Any],
@@ -1572,7 +1762,15 @@ def _preflight_camera(
         "near_plane_m",
         "width_px",
     }
-    if not isinstance(params, FrozenDict) or set(params) != expected_params:
+    optional_params = {"calibration", "render_exclude_meshes"}
+    required_params = expected_params - (
+        {"horizontal_fov_degrees"} if isinstance(params, FrozenDict) and "calibration" in params else set()
+    )
+    if (
+        not isinstance(params, FrozenDict)
+        or not required_params.issubset(params)
+        or set(params) - expected_params - optional_params
+    ):
         raise _lowering_error(
             f"entity {entity_id!r} camera params must contain exactly width_px, height_px, modalities, "
             "horizontal_fov_degrees, near_plane_m, and far_plane_m"
@@ -1594,8 +1792,16 @@ def _preflight_camera(
         width * bytes_per_pixel
     ):
         raise _lowering_error(f"entity {entity_id!r} camera payload exceeds {_MAX_CAMERA_PAYLOAD_BYTES} bytes")
+    if "calibration" in params and params["calibration"] is None:
+        raise _lowering_error("camera calibration cannot be null")
+    calibration = _preflight_camera_calibration(params.get("calibration"), entity_id)
+    if "render_exclude_meshes" in params:
+        _preflight_camera_exclusions(params["render_exclude_meshes"], entity_id)
     fov = _finite_float(
-        params["horizontal_fov_degrees"],
+        params.get(
+            "horizontal_fov_degrees",
+            math.degrees(2 * math.atan(width / (2 * calibration["intrinsics"][0]))) if calibration else 90.0,
+        ),
         f"entity {entity_id!r} params.horizontal_fov_degrees must be finite",
     )
     if not 0.0 < fov < 180.0:
@@ -1704,6 +1910,9 @@ def _project_surface_deformable(
     entity: FrozenDict[str, Any],
     component: ResolvedComponent,
 ) -> tuple[ProjectedDeformable, object]:
+    semantics = entity.get("semantics")
+    if isinstance(semantics, FrozenDict) and semantics.get("model") == "volume_deformable":
+        return _project_volume_deformable(api, entity_id, path, entity, component)
     values = _preflight_surface_deformable(entity_id, entity, component)
     count_x, count_y = values.resolution_xy
     size_x, size_y = values.size_xy_m
@@ -1799,7 +2008,7 @@ def _project_particle_fluid(
         )
     )
     try:
-        particle_radius = spacing * (6.0 / 7.0)
+        particle_radius = float(entity["params"]["material"].get("particle_radius_m", spacing * (6.0 / 7.0)))
         particle_mass = density * spacing**3
     except OverflowError as error:
         raise _lowering_error(f"entity {entity_id!r} derived particle properties cannot be represented") from error
@@ -1818,6 +2027,13 @@ def _project_particle_fluid(
             values=(0.0,) * (particle_count * 3),
             dtype="float64",
         )
+        color_options = {}
+        material = entity["params"]["material"]
+        if "particle_colors_rgba" in material:
+            color_values = _fluid_particle_colors(material["particle_colors_rgba"], particle_count, entity_id)
+            color_options["initial_particle_colors_rgba"] = api.ArrayValue(
+                shape=(particle_count, 4), values=color_values, dtype="float32"
+            )
         fluid_spec = api.ParticleFluidSpec(
             initial_particle_positions_m=positions,
             initial_particle_velocities_m_s=velocities,
@@ -1827,6 +2043,7 @@ def _project_particle_fluid(
             dynamic_viscosity_pa_s=viscosity,
             surface_tension_n_m=tension,
             color_rgba=color,
+            **color_options,
         )
         spec = api.EntitySpec(
             path=path,
@@ -1869,13 +2086,28 @@ def _project_camera(
     *,
     mount: object | None,
     mount_target: tuple[str, str | None] | None,
+    paths_by_entity_id: dict[str, EntityPath],
 ) -> tuple[ProjectedCamera, object]:
     position, orientation, width, height, modalities, fov, near, far, channels = _preflight_camera(
         entity_id,
         entity,
         component,
     )
+    params = entity["params"]
+    calibration_values = _preflight_camera_calibration(params.get("calibration"), entity_id)
+    exclusions = _preflight_camera_exclusions(params.get("render_exclude_meshes", ()), entity_id)
+    for target, _ in exclusions:
+        if target not in paths_by_entity_id or target == entity_id:
+            raise _lowering_error(f"camera render exclusion target {target!r} is not an enabled physical entity")
     try:
+        calibration = None if calibration_values is None else api.CameraCalibrationSpec(**calibration_values)
+        camera_options = {}
+        if calibration is not None:
+            camera_options["calibration"] = calibration
+        if exclusions:
+            camera_options["render_exclusions"] = tuple(
+                api.CameraRenderExclusion(paths_by_entity_id[target], path) for target, path in exclusions
+            )
         pose = api.Pose(position=position, orientation_xyzw=orientation)
         camera_spec = api.CameraSpec(
             width_px=width,
@@ -1884,6 +2116,7 @@ def _project_camera(
             horizontal_fov_degrees=fov,
             near_plane_m=near,
             far_plane_m=far,
+            **camera_options,
         )
         spec = api.EntitySpec(
             path=path,
@@ -1914,6 +2147,7 @@ def _project_camera(
         channels=channels,
         parent_entity_id=None if mount_target is None else mount_target[0],
         parent_link_name=None if mount_target is None else mount_target[1],
+        calibration=calibration,
     )
     return projected, spec
 
@@ -3063,3 +3297,151 @@ __all__ = (
     "observation_providers",
     "project_execution_plan",
 )
+
+
+@dataclass(frozen=True, slots=True)
+class _VolumeDeformableValues:
+    position: tuple[float, float, float]
+    orientation: tuple[float, float, float, float]
+    size: tuple[float, ...]
+    resolution: tuple[int, ...]
+    node_mass_kg: float
+    damping: float
+    self_collision: bool
+
+
+def _preflight_volume_deformable(
+    entity_id: str,
+    entity: FrozenDict[str, Any],
+    component: ResolvedComponent,
+) -> _VolumeDeformableValues:
+    position, orientation = _preflight_procedural_entity(
+        entity_id,
+        "deformable",
+        entity,
+        component,
+        allowed_capabilities=frozenset({"soft_body"}),
+    )
+    if set(entity["semantics"]) != {"model"}:
+        raise _lowering_error(f"entity {entity_id!r} deformable semantics must contain only model")
+    params = entity["params"]
+    if not isinstance(params, FrozenDict) or set(params) != {"material", "source"}:
+        raise _lowering_error(f"entity {entity_id!r} params must contain exactly source and material")
+    source = params["source"]
+    if (
+        not isinstance(source, FrozenDict)
+        or set(source) != {"type", "size_xyz_m", "resolution_xyz"}
+        or source["type"] != "volume_grid"
+    ):
+        raise _lowering_error(f"entity {entity_id!r} volume source requires volume_grid, size_xyz_m and resolution_xyz")
+    size = _finite_vector(source["size_xyz_m"], 3, "volume size_xyz_m")
+    if any(v <= 0 for v in size):
+        raise _lowering_error("volume size_xyz_m values must be positive")
+    resolution = source["resolution_xyz"]
+    if (
+        not isinstance(resolution, tuple)
+        or len(resolution) != 3
+        or any(type(v) is not int or v < 2 for v in resolution)
+    ):
+        raise _lowering_error("volume resolution_xyz requires three integers of at least 2")
+    count = math.prod(resolution)
+    if count > _MAX_DEFORMABLE_NODES:
+        raise _lowering_error("generated deformable node count exceeds limit")
+    material = params["material"]
+    allowed = {"density_kg_m3", "node_mass_kg", "linear_damping_per_s", "self_collision"}
+    if not isinstance(material, FrozenDict) or "density_kg_m3" not in material or set(material) - allowed:
+        raise _lowering_error(
+            "volume material requires density_kg_m3 and only node_mass_kg, linear_damping_per_s, self_collision"
+        )
+    density = _positive_float(material["density_kg_m3"], "density_kg_m3")
+    mass = _positive_float(material.get("node_mass_kg", density * math.prod(size) / count), "node_mass_kg")
+    damping = _nonnegative_float(material.get("linear_damping_per_s", 0), "linear_damping_per_s")
+    collision = material.get("self_collision", False)
+    if type(collision) is not bool:
+        raise _lowering_error("self_collision must be boolean")
+    return _VolumeDeformableValues(position, orientation, size, resolution, mass, damping, collision)
+
+
+def _project_volume_deformable(
+    api: Any,
+    entity_id: str,
+    path: EntityPath,
+    entity: FrozenDict[str, Any],
+    component: ResolvedComponent,
+) -> tuple[ProjectedDeformable, object]:
+    from itertools import permutations
+
+    values = _preflight_volume_deformable(entity_id, entity, component)
+    nx, ny, nz = values.resolution
+
+    def index(p):
+        return p[0] + nx * (p[1] + ny * p[2])
+
+    points = tuple(
+        tuple(_canonical_zero(values.size[a] * (p[a] / (values.resolution[a] - 1) - 0.5)) for a in range(3))
+        for z in range(nz)
+        for y in range(ny)
+        for x in range(nx)
+        for p in [(x, y, z)]
+    )
+    tets = []
+    for z in range(nz - 1):
+        for y in range(ny - 1):
+            for x in range(nx - 1):
+                for order in permutations(range(3)):
+                    p = [x, y, z]
+                    tet = [index(p)]
+                    for axis in order:
+                        p[axis] += 1
+                        tet.append(index(p))
+                    inversions = sum(order[i] > order[j] for i in range(3) for j in range(i + 1, 3))
+                    if inversions % 2:
+                        tet[1], tet[2] = tet[2], tet[1]
+                    tets.append(tuple(tet))
+    faces = {}
+    for a, b, c, d in tets:
+        for face in ((b, c, d), (a, d, c), (a, b, d), (a, c, b)):
+            key = tuple(sorted(face))
+            if key in faces:
+                del faces[key]
+            else:
+                faces[key] = face
+    rest = api.ArrayValue(shape=(len(points), 3), values=tuple(v for p in points for v in p), dtype="float64")
+    triangles = api.ArrayValue(shape=(len(faces), 3), values=tuple(v for f in faces.values() for v in f), dtype="int64")
+    tetrahedra = api.ArrayValue(shape=(len(tets), 4), values=tuple(v for t in tets for v in t), dtype="int64")
+    pose = api.Pose(position=values.position, orientation_xyzw=values.orientation)
+    deformable = api.DeformableBodySpec(
+        topology=api.DeformableTopology.VOLUME,
+        rest_positions_m=rest,
+        surface_triangles=triangles,
+        tetrahedra=tetrahedra,
+        node_mass_kg=values.node_mass_kg,
+        linear_damping_per_s=values.damping,
+        self_collision=values.self_collision,
+    )
+    spec = api.EntitySpec(
+        path=path,
+        kind=api.EntityKind.VOLUME_DEFORMABLE,
+        pose=pose,
+        deformable=deformable,
+        metadata=api.FrozenMap(_procedural_metadata(entity_id, "deformable", component)),
+    )
+    projected = ProjectedDeformable(
+        entity_id=entity_id,
+        path=path,
+        component_requested=component.requested,
+        component_identity=component.identity,
+        component_version=component.version,
+        component_variant=component.variant,
+        component_digest=component.manifest_sha256,
+        component_manifest_source=component.manifest_source,
+        pose=pose,
+        node_count=len(points),
+        rest_positions_m=rest,
+        surface_triangles=triangles,
+        node_mass_kg=values.node_mass_kg,
+        linear_damping_per_s=values.damping,
+        self_collision=values.self_collision,
+        tetrahedra=tetrahedra,
+    )
+    return projected, spec

@@ -430,7 +430,7 @@ def _compose_unirobosim_runtime(
     participants = [driver.participant_spec()]
     if projection.fluids:
         participants.insert(0, fluid_emitter_root.participant_spec())
-    if projection.planning_reads_demanded:
+    if projection.planning_services_demanded:
         from ._planning_raw import _RawPlanningBridge, _RawPlanningRoot
 
         planning_raw = _RawPlanningRoot(run_id=run_id, plan_digest=projection.plan_digest)
@@ -542,7 +542,8 @@ def _compose_unirobosim_runtime(
         RuntimeService(runtime)._publish_application_event,
     )
     if render_state_root is not None:
-        render_state_root._bind_authority(runtime.submit_render_frame, lambda: runtime.snapshot)
+        render_state_root._bind_authority(runtime.submit_render_frame, lambda: runtime.snapshot, runtime.submit_authority_read)
+    executor.bind_audit_clock_provider(lambda: runtime.publication_clock)
     executor.bind_authority_submitter(runtime.submit_authority)
     for provider in observation_providers(projection):
         runtime.observations.register(provider)

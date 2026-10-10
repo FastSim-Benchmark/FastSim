@@ -39,6 +39,7 @@ from fastsim.runtime import (
     TicketExpiredError,
     TicketTimeoutError,
 )
+from fastsim.runtime._authority_reads import _AuthorityReadSuccess
 
 from .adapter import _UniRoboSimAdapter
 
@@ -54,6 +55,8 @@ class _ApplyRecordedRenderState:
     stage_applied: Callable[[RecordedRenderStateEnvelope], None]
     enable_global_illumination: bool | None = None
     enable_ambient_occlusion: bool | None = None
+    appearance: object = None
+    structural_compatibility: bool = False
 
     def execute(self, backend: RuntimeBackend, context: RuntimeSnapshot) -> RenderStateApplyResult:
         if type(backend) is not _UniRoboSimAdapter:
@@ -62,10 +65,23 @@ class _ApplyRecordedRenderState:
             self.frame, context, self.target_generation,
             enable_global_illumination=self.enable_global_illumination,
             enable_ambient_occlusion=self.enable_ambient_occlusion,
+            **({} if self.appearance is None else {"appearance": self.appearance}),
+            **({} if not self.structural_compatibility else {"structural_compatibility": True}),
         )
         if result.status is RenderStateApplyStatus.APPLIED:
             self.stage_applied(self.frame)
         return result
+
+
+@dataclass(frozen=True, slots=True)
+class _CaptureAppearance:
+    operation: ClassVar[str] = "render.appearance.capture"
+    generation: int
+
+    def execute(self, backend: RuntimeBackend, context: RuntimeSnapshot) -> object:
+        if type(backend) is not _UniRoboSimAdapter or context.generation != self.generation:
+            raise RuntimeError("appearance capture generation changed")
+        return backend._capture_appearance(establish=True)
 
 
 class _RenderStateRoot:
@@ -80,6 +96,7 @@ class _RenderStateRoot:
         "__run_id",
         "__runtime_snapshot",
         "__submit",
+        "__submit_read",
         "apply_service",
         "capture_service",
     )
@@ -104,6 +121,7 @@ class _RenderStateRoot:
         self.__adapter = adapter
         self.__hub = capture_hub
         self.__submit: Callable[..., object] | None = None
+        self.__submit_read: Callable[..., object] | None = None
         self.__runtime_snapshot: Callable[[], RuntimeSnapshot] | None = None
         self.__closed = False
         self.__lock = threading.Lock()
@@ -115,6 +133,7 @@ class _RenderStateRoot:
                 capture_hub.subscribe,
                 lambda: capture_hub.subscriber_count,
                 lambda: capture_hub.last_sequence,
+                self._capture_appearance_async,
             )
         )
         self.apply_service = RenderStateApplyService(
@@ -131,6 +150,7 @@ class _RenderStateRoot:
         self,
         submit: Callable[..., object],
         runtime_snapshot: Callable[[], RuntimeSnapshot],
+        submit_read: Callable[..., object] | None = None,
     ) -> None:
         if not callable(submit) or not callable(runtime_snapshot):
             raise TypeError("render-state authority ports must be callable")
@@ -138,7 +158,19 @@ class _RenderStateRoot:
             if self.__closed or self.__submit is not None or self.__runtime_snapshot is not None:
                 raise RuntimeError("render-state authority ports may be bound exactly once")
             self.__submit = submit
+            self.__submit_read = submit_read
             self.__runtime_snapshot = runtime_snapshot
+
+    async def _capture_appearance_async(self, timeout: float | None) -> object:
+        if self.__submit_read is None or self.__runtime_snapshot is None:
+            raise RuntimeError("appearance capture authority unavailable")
+        before = self.__runtime_snapshot()
+        ticket = self.__submit_read(_CaptureAppearance(before.generation))
+        outcome = await asyncio.to_thread(ticket.result, timeout)
+        resolved = outcome.resolve(self.__runtime_snapshot())
+        if type(resolved) is not _AuthorityReadSuccess:
+            raise RuntimeError("appearance capture failed: " + str(resolved))
+        return resolved.value
 
     def prepare(self, context: AuthorityPrepareContext) -> None:
         if context.run_id != self.__run_id:
@@ -165,9 +197,10 @@ class _RenderStateRoot:
         if context.start.mode is AuthorityStepMode.RENDER_FRAME:
             if frame is None or frame.sim_tick != context.runtime.tick:
                 raise RuntimeError("render-frame commit has no matching immutable applied source frame")
-            articulations, rigids, particle_fluids = frame.articulations, frame.rigids, frame.particle_fluids
+            articulations, rigids, particle_fluids, deformables = frame.articulations, frame.rigids, frame.particle_fluids, frame.deformables
         else:
-            articulations, rigids, particle_fluids = self.__adapter._capture_recorded_render_state(context.runtime)
+            articulations, rigids, particle_fluids, deformables = self.__adapter._capture_recorded_render_state(context.runtime)
+        self.__adapter._check_recorded_appearance()
         geometry_ids = capture.geometry_ids
         geometry_states = None if geometry_ids is None else self.__adapter._capture_recorded_geometry(
             context.runtime, geometry_ids, rigids, applied_frame=frame,
@@ -180,6 +213,8 @@ class _RenderStateRoot:
             articulations=articulations,
             rigids=rigids,
             particle_fluids=particle_fluids,
+            deformables=deformables,
+            deformable_topologies=(frame.deformable_topologies if frame is not None else self.__adapter._capture_deformable_topologies()) if deformables else (),
             geometry_states=geometry_states,
             capture=capture,
         )
@@ -298,6 +333,8 @@ class _RenderStateRoot:
         *,
         enable_global_illumination: bool | None = None,
         enable_ambient_occlusion: bool | None = None,
+        appearance: object = None,
+        structural_compatibility: bool = False,
     ) -> RenderStateApplyResult:
         """Await one frame with cancellation-safe authority settlement."""
 
@@ -310,7 +347,7 @@ class _RenderStateRoot:
             ticket = submit(
                 _ApplyRecordedRenderState(
                     frame, before.generation, self._stage_applied,
-                    enable_global_illumination, enable_ambient_occlusion,
+                    enable_global_illumination, enable_ambient_occlusion, appearance, structural_compatibility,
                 ),
                 source_tick=frame.sim_tick,
                 source_sim_time_seconds=frame.sim_time_s,

@@ -1308,3 +1308,33 @@ def test_deterministic_seed_hook_and_backend_values_across_instances() -> None:
         return seeds, values
 
     assert run_trace() == run_trace()
+
+
+def test_publication_clock_tracks_variable_time_and_atomic_reset_without_runtime_lock() -> None:
+    from fastsim.runtime import RuntimePublicationClock
+
+    backend = FakeBackend(dt=0.013)
+    runtime = kernel_for(backend)
+    runtime.prepare(timeout=1)
+    try:
+        runtime.start(timeout=1)
+        runtime.wait_for_tick(2)
+        runtime.pause(timeout=1)
+        backend.dt = 0.021
+        state = runtime.single_step(timeout=1)
+        before = runtime.publication_clock
+        assert before == RuntimePublicationClock(state.generation, state.tick, state.sim_time_seconds)
+        assert before.sim_time_s != before.sim_tick / 60
+        # The authority lock must not be needed by an audit reader.
+        clocks = []
+        with runtime._state_lock:
+            reader = threading.Thread(target=lambda: clocks.append(runtime.publication_clock))
+            reader.start()
+            reader.join(1)
+            assert not reader.is_alive()
+        assert clocks == [before]
+        runtime.reset(timeout=1)
+        assert runtime.publication_clock == RuntimePublicationClock(2, 0, 0.0)
+        assert before.generation == 1  # Previously sampled immutable value is preserved.
+    finally:
+        runtime.close(timeout=1)

@@ -806,7 +806,7 @@ def build_run_manifest(
     )
     observations_by_key = {str(item["key"]): item for item in raw_observations}
     for descriptor in media_descriptors:
-        item = freeze(_encoded_media_observation_contract(descriptor))
+        item = freeze(_encoded_media_observation_contract(descriptor, raw_observations))
         if descriptor.source_channel in observations_by_key:
             raise ValueError("run manifest encoded media duplicates an observation descriptor")
         observations_by_key[descriptor.source_channel] = item
@@ -822,11 +822,7 @@ def build_run_manifest(
         "runtime": {"rates": rates, "seed": runtime_values.get("seed", 0)},
     }
     _reject_sensitive_or_host_specific(simulation_contract)
-    replay_rates = {
-        key: rates[key]
-        for key in ("control_hz", "physics_hz", "rate_policy")
-        if key in rates
-    }
+    replay_rates = {key: rates[key] for key in ("control_hz", "physics_hz", "rate_policy") if key in rates}
     replay_contract = {
         "control_targets": [thaw(item) for item in control_targets],
         "entities": {
@@ -859,7 +855,10 @@ def build_run_manifest(
     )
 
 
-def _encoded_media_observation_contract(descriptor: EncodedMediaDescriptor) -> dict[str, object]:
+def _encoded_media_observation_contract(
+    descriptor: EncodedMediaDescriptor,
+    observations: tuple[Mapping[str, object], ...] = (),
+) -> dict[str, object]:
     attributes = descriptor.attributes
     required = (
         "projection_model",
@@ -872,6 +871,27 @@ def _encoded_media_observation_contract(descriptor: EncodedMediaDescriptor) -> d
     )
     if any(name not in attributes for name in required):
         raise ValueError("encoded media descriptor lacks camera calibration provenance")
+    # Encoded media attributes are deliberately scalar-only. Calibration arrays
+    # belong to the associated observation contract, never reconstructed defaults.
+    calibration = None
+    for observation in observations:
+        provenance = observation.get("provenance", {})
+        if (
+            observation.get("entity_id") == descriptor.entity_id
+            and observation.get("schema") == "sensor.camera.intrinsics@1"
+            and isinstance(provenance, Mapping)
+            and provenance.get("calibration_digest") == descriptor.calibration_digest
+        ):
+            calibration = dict(provenance)
+            break
+    if calibration is None and attributes["projection_model"] != "pinhole":
+        raise ValueError("encoded media lacks matching camera intrinsics calibration observation")
+    if calibration is not None:
+        for name in required:
+            if calibration.get(name) != attributes[name]:
+                raise ValueError(f"encoded media calibration observation disagrees on {name}")
+        if calibration.get("width_px") != descriptor.width_px or calibration.get("height_px") != descriptor.height_px:
+            raise ValueError("encoded media calibration observation disagrees on resolution")
     return {
         "dtype": "uint8",
         "entity_id": descriptor.entity_id,
@@ -881,7 +901,9 @@ def _encoded_media_observation_contract(descriptor: EncodedMediaDescriptor) -> d
         "max_age_ticks": 0,
         "provider": "fastsim.media",
         "provider_version": "1",
-        "provenance": {
+        "provenance": calibration
+        if calibration is not None
+        else {
             "calibration_digest": descriptor.calibration_digest,
             "distortion_model": attributes["distortion_model"],
             "distortion_parameters": [],

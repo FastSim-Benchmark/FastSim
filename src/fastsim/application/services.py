@@ -458,6 +458,15 @@ class _RenderStateCaptureGrant:
         self._lock = threading.Lock()
         self._subscriptions: set[_ScopedRenderStateSubscription] = set()
 
+    async def capture_appearance_async(self, timeout: float | None = 30.0) -> object:
+        self._token.require_active(self.service_id)
+        root = self._root
+        if root is None:
+            raise self._token.revoked_error(self.service_id)
+        result = await root.capture_appearance_async(timeout)
+        self._token.require_active(self.service_id)
+        return result
+
     def subscribe(
         self, *, capacity: int = 8, rate_hz: float = 30.0,
         geometry_ids: tuple[str, ...] | None = None, geometry_rate_hz: float | None = None,
@@ -531,9 +540,11 @@ class _RenderStateApplyGrant:
         *,
         enable_global_illumination: bool | None = None,
         enable_ambient_occlusion: bool | None = None,
+        appearance: Mapping[str, object] | None = None,
+        structural_compatibility: bool = False,
     ) -> RenderStateApplyResult:
         self._token.require_active(self.service_id)
-        result = await self._root.load_async(frame, timeout, enable_global_illumination=enable_global_illumination, enable_ambient_occlusion=enable_ambient_occlusion)
+        result = await self._root.load_async(frame, timeout, enable_global_illumination=enable_global_illumination, enable_ambient_occlusion=enable_ambient_occlusion, **({} if appearance is None else {"appearance": appearance}), **({} if not structural_compatibility else {"structural_compatibility": True}))
         self._token.require_active(self.service_id)
         return result
 

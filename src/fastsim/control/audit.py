@@ -17,6 +17,8 @@ from dataclasses import dataclass, fields, is_dataclass
 from enum import Enum, StrEnum
 from typing import TypeAlias
 
+from fastsim.runtime.contracts import RuntimePublicationClock
+
 from .contracts import AppliedControlFrame, ChunkResult, ControlChunk, ControlEvent
 from .errors import ControlAuditOverflowError, ControlAuditSubscriptionClosedError, ControlValidationError
 
@@ -121,8 +123,16 @@ class ControlAuditEnvelope:
     payload: ControlAuditPayload
     estimated_size_bytes: int
     schema_version: str = CONTROL_AUDIT_SCHEMA_VERSION
+    publication_generation: int | None = None
+    publication_sim_tick: int | None = None
+    publication_sim_time_s: float | None = None
 
     def __post_init__(self) -> None:
+        publication = (self.publication_generation, self.publication_sim_tick, self.publication_sim_time_s)
+        if any(value is not None for value in publication):
+            if any(value is None for value in publication):
+                raise ControlValidationError("audit publication clock must be complete or absent")
+            RuntimePublicationClock(*publication)
         _positive_int(self.sequence, "audit sequence")
         if self.record_sequence is not None:
             _positive_int(self.record_sequence, "audit record_sequence")
@@ -412,6 +422,7 @@ class ControlAuditHub:
         record_sequence_allocator: Callable[[], int] | None = None,
         failure_sink: Callable[[ControlAuditOverflowError], None] | None = None,
         monotonic_ns: Callable[[], int] = time.monotonic_ns,
+        publication_clock_provider: Callable[[], RuntimePublicationClock] | None = None,
     ) -> None:
         if record_sequence_allocator is not None and not callable(record_sequence_allocator):
             raise TypeError("record_sequence_allocator must be callable or None")
@@ -429,6 +440,18 @@ class ControlAuditHub:
         self._closed = False
         self._lock = threading.Lock()
         self._publish_lock = threading.Lock()
+        self._publication_clock_provider = None
+        if publication_clock_provider is not None:
+            self.bind_publication_clock_provider(publication_clock_provider)
+
+    def bind_publication_clock_provider(self, provider: Callable[[], RuntimePublicationClock]) -> None:
+        """Bind a nonblocking immutable-clock reader before any audit publication."""
+        if not callable(provider):
+            raise TypeError("publication clock provider must be callable")
+        with self._publish_lock:
+            if self._sequence or self._publication_clock_provider is not None:
+                raise ControlValidationError("publication clock provider must be bound once before publication")
+            self._publication_clock_provider = provider
 
     @property
     def has_subscribers(self) -> bool:
@@ -567,6 +590,9 @@ class ControlAuditHub:
             subscriptions = tuple(subscription for subscription in self._subscriptions if subscription._accepts(kind))
             if not subscriptions:
                 return None
+            clock = None if self._publication_clock_provider is None else self._publication_clock_provider()
+            if self._publication_clock_provider is not None and not isinstance(clock, RuntimePublicationClock):
+                raise TypeError("publication clock provider must return RuntimePublicationClock")
             self._sequence += 1
             record_sequence = self._next_record_sequence()
             item_limit = _kind_max_item_bytes(kind)
@@ -583,6 +609,9 @@ class ControlAuditHub:
                 received_monotonic_ns=self._monotonic_ns() if received_monotonic_ns is None else received_monotonic_ns,
                 payload=payload,
                 estimated_size_bytes=estimated_size,
+                publication_generation=None if clock is None else clock.generation,
+                publication_sim_tick=None if clock is None else clock.sim_tick,
+                publication_sim_time_s=None if clock is None else clock.sim_time_s,
             )
             self._published_count += 1
             detached = tuple(subscription for subscription in subscriptions if not subscription._publish(envelope))

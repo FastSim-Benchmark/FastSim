@@ -7,11 +7,11 @@ import math
 import re
 import threading
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from fractions import Fraction
-from typing import Protocol, cast, final
+from typing import Any, Protocol, cast, final
 
 import numpy as np
 
@@ -35,7 +35,7 @@ RENDER_STATE_WRITE_CAPABILITY = "render.state.apply@1"
 RENDER_STATE_WRITE_PORT = "World.apply_render_state"
 
 _RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,255}$")
-_ENTITY_ID = re.compile(r"^(?:robots|articulations|objects|fluids)\.[A-Za-z][A-Za-z0-9_-]{0,127}$")
+_ENTITY_ID = re.compile(r"^(?:robots|articulations|objects|fluids|deformables)\.[A-Za-z][A-Za-z0-9_-]{0,127}$")
 _JOINT_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_.:/-]{0,127}$")
 _GEOMETRY_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,511}$")
 _MAX_ITEMS = 65_536
@@ -195,6 +195,7 @@ class ParticleFluidRenderState:
     entity_id: str
     particle_count: int
     positions_f32le: bytes
+    colors_rgba_f32le: bytes | None = None
     encoding: str = field(default="f32le-xyz", init=False)
     schema_version: str = field(default=PARTICLE_FLUID_RENDER_STATE_SCHEMA_VERSION, init=False)
 
@@ -210,12 +211,73 @@ class ParticleFluidRenderState:
         if not bool(np.isfinite(values).all()):
             raise ValueError("particle-fluid render-state positions must be finite")
 
+        if self.colors_rgba_f32le is not None:
+            if type(self.colors_rgba_f32le) is not bytes or len(self.colors_rgba_f32le) != count * 16:
+                raise ValueError("particle-fluid RGBA byte length differs from particle shape")
+            colors = np.frombuffer(self.colors_rgba_f32le, dtype="<f4")
+            if not bool(np.isfinite(colors).all()) or bool(((colors < 0) | (colors > 1)).any()):
+                raise ValueError("particle-fluid RGBA must be finite normalized values")
+
     def positions_m(self) -> np.ndarray:
         """Return a read-only zero-copy ``[particle, xyz]`` view."""
 
         result = np.frombuffer(self.positions_f32le, dtype="<f4").reshape(self.particle_count, 3)
         result.flags.writeable = False
         return result
+
+
+@dataclass(frozen=True, slots=True)
+class DeformableRenderState:
+    """World positions packed as immutable little-endian float32 XYZ rows.
+
+    Core deliberately does not compress or quantize this buffer.  The Record FSR
+    worker owns storage codecs; Core only drops velocity and Python scalar objects.
+    """
+
+    entity_id: str
+    node_count: int
+    positions_f32le: bytes
+    encoding: str = field(default="f32le-xyz", init=False)
+    schema_version: str = field(default="fastsim-deformable-render-state/1", init=False)
+
+    def __post_init__(self) -> None:
+        _entity(self.entity_id, ("deformables.",))
+        count = _positive_int(self.node_count, "deformable render-state node_count")
+        if type(self.positions_f32le) is not bytes:
+            raise TypeError("deformable render-state positions_f32le must be immutable bytes")
+        expected = count * 3 * 4
+        if expected > _MAX_FLUID_BYTES or len(self.positions_f32le) != expected:
+            raise ValueError("deformable render-state byte length differs from its particle shape")
+        values = np.frombuffer(self.positions_f32le, dtype="<f4")
+        if not bool(np.isfinite(values).all()):
+            raise ValueError("deformable render-state positions must be finite")
+
+    def positions_m(self) -> np.ndarray:
+        """Return a read-only zero-copy ``[node, xyz]`` view."""
+
+        result = np.frombuffer(self.positions_f32le, dtype="<f4").reshape(self.node_count, 3)
+        result.flags.writeable = False
+        return result
+
+
+@dataclass(frozen=True, slots=True)
+class DeformableRenderTopology:
+    entity_id: str
+    topology: str
+    rest_positions_m: tuple[tuple[float, float, float], ...]
+    surface_triangles: tuple[tuple[int, int, int], ...] = ()
+    tetrahedra: tuple[tuple[int, int, int, int], ...] = ()
+
+    def __post_init__(self) -> None:
+        _entity(self.entity_id, ("deformables.",))
+        if self.topology not in {"surface", "volume"} or not self.rest_positions_m:
+            raise ValueError("invalid deformable topology")
+        for point in self.rest_positions_m:
+            _vector(point, 3, "deformable rest position")
+        for faces, width in ((self.surface_triangles, 3), (self.tetrahedra, 4)):
+            for face in faces:
+                if len(face) != width or len(set(face)) != width or any(type(i) is not int or not 0 <= i < len(self.rest_positions_m) for i in face):
+                    raise ValueError("deformable topology index out of range")
 
 
 @dataclass(frozen=True, slots=True)
@@ -247,6 +309,8 @@ class RecordedRenderStateEnvelope:
     particle_fluids: tuple[ParticleFluidRenderState, ...]
     estimated_size_bytes: int
     geometry_states: tuple[GeometryRenderState, ...] | None = None
+    deformables: tuple[DeformableRenderState, ...] = ()
+    deformable_topologies: tuple[DeformableRenderTopology, ...] = ()
     schema_version: str = field(default=RECORDED_RENDER_STATE_SCHEMA_VERSION, init=False)
 
     def __post_init__(self) -> None:
@@ -260,12 +324,13 @@ class RecordedRenderStateEnvelope:
         _exact_tuple(self.articulations, ArticulationRenderState, "recorded render-state articulations")
         _exact_tuple(self.rigids, RigidRenderState, "recorded render-state rigids")
         _exact_tuple(self.particle_fluids, ParticleFluidRenderState, "recorded render-state particle_fluids")
+        _exact_tuple(self.deformables, DeformableRenderState, "recorded deformables")
         if self.geometry_states is not None:
             _exact_tuple(self.geometry_states, GeometryRenderState, "recorded render-state geometry")
             _geometry_ids(tuple(item.geometry_id for item in self.geometry_states))
         ids = tuple(
             state.entity_id
-            for states in (self.articulations, self.rigids, self.particle_fluids)
+            for states in (self.articulations, self.rigids, self.particle_fluids, self.deformables)
             for state in states
         )
         if not ids or len(ids) != len(set(ids)):
@@ -289,6 +354,7 @@ class RenderStateApplyResult:
     applied_entity_count: int
     error_code: RenderStateErrorCode | None = None
     message: str | None = None
+    appearance_conversion_notes: tuple[str, ...] = ()
     schema_version: str = field(default=RENDER_STATE_APPLY_RESULT_SCHEMA_VERSION, init=False)
 
     def __post_init__(self) -> None:
@@ -301,6 +367,8 @@ class RenderStateApplyResult:
         _nonnegative_int(self.source_sim_tick, "render-state source tick")
         _nonnegative_int(self.target_sim_tick, "render-state target tick")
         _nonnegative_int(self.applied_entity_count, "render-state applied entity count")
+        if type(self.appearance_conversion_notes) is not tuple or any(type(note) is not str for note in self.appearance_conversion_notes):
+            raise TypeError("appearance conversion notes must be strings")
         if self.status is RenderStateApplyStatus.APPLIED:
             if self.error_code is not None or self.message is not None or self.applied_entity_count <= 0:
                 raise ValueError("applied render-state result cannot contain an error")
@@ -558,6 +626,8 @@ class RenderStateHub:
         particle_fluids: tuple[ParticleFluidRenderState, ...],
         geometry_states: tuple[GeometryRenderState, ...] | None = None,
         capture: _RenderCaptureSelection | None = None,
+        deformables: tuple[DeformableRenderState, ...] = (),
+        deformable_topologies: tuple[DeformableRenderTopology, ...] = (),
     ) -> RecordedRenderStateEnvelope | None:
         if capture is None:
             capture = self.begin_capture(generation, previous_sim_tick, sim_tick)
@@ -595,9 +665,12 @@ class RenderStateHub:
                 articulations=articulations,
                 rigids=rigids,
                 particle_fluids=particle_fluids,
+                deformables=deformables,
+                deformable_topologies=deformable_topologies,
                 geometry_states=geometry_states,
                 estimated_size_bytes=_estimated_size(articulations, rigids, particle_fluids)
-                + 128 * len(geometry_states or ()),
+                + 128 * len(geometry_states or ())
+                + sum(192 + len(item.positions_f32le) for item in deformables),
             )
             detached = tuple(subscription for subscription in subscriptions if not subscription._publish(envelope))
             for subscription, index in capture.geometry_samples:
@@ -633,7 +706,7 @@ class RenderStateHub:
 class RenderStateCaptureService:
     """Subscription-only facade granted to the Record data consumer."""
 
-    __slots__ = ("__last_sequence", "__subscribe", "__subscriber_count")
+    __slots__ = ("__last_sequence", "__subscribe", "__subscriber_count", "__capture_appearance")
     service_id = RENDER_STATE_CAPTURE_SERVICE_ID
 
     def __init__(
@@ -641,12 +714,20 @@ class RenderStateCaptureService:
         subscribe: Callable[..., RenderStateSubscription],
         subscriber_count: Callable[[], int],
         last_sequence: Callable[[], int],
+        capture_appearance: Callable[..., Any] | None = None,
     ) -> None:
         if not all(callable(port) for port in (subscribe, subscriber_count, last_sequence)):
             raise TypeError("render-state capture service requires callable ports")
         self.__subscribe = subscribe
         self.__subscriber_count = subscriber_count
         self.__last_sequence = last_sequence
+        self.__capture_appearance = capture_appearance
+
+    async def capture_appearance_async(self, timeout: float | None = 30.0) -> object:
+        """Capture native appearance on the authority thread, or None if unsupported."""
+        if self.__capture_appearance is None:
+            return None
+        return await self.__capture_appearance(timeout)
 
     @property
     def subscriber_count(self) -> int:
@@ -735,11 +816,17 @@ class RenderStateApplyService:
         *,
         enable_global_illumination: bool | None = None,
         enable_ambient_occlusion: bool | None = None,
+        appearance: Mapping[str, object] | None = None,
+        structural_compatibility: bool = False,
     ) -> RenderStateApplyResult:
         if type(frame) is not RecordedRenderStateEnvelope:
             raise TypeError("render-state apply requires an exact RecordedRenderStateEnvelope")
         timeout = normalize_timeout(timeout, "render-state apply timeout")
         options = _render_quality_options(enable_global_illumination, enable_ambient_occlusion)
+        if appearance is not None:
+            options["appearance"] = appearance
+        if structural_compatibility:
+            options["structural_compatibility"] = True
         return await self.__apply_async(frame, timeout, **options)
 
 
@@ -760,7 +847,7 @@ def _estimated_size(
         512
         + sum(384 + 80 * len(item.joint_names) for item in articulations)
         + 384 * len(rigids)
-        + sum(192 + len(item.positions_f32le) for item in particle_fluids)
+        + sum(192 + len(item.positions_f32le) + len(item.colors_rgba_f32le or b"") for item in particle_fluids)
     )
 
 
@@ -876,6 +963,8 @@ __all__ = (
     "ArticulationRenderState",
     "GeometryRenderState",
     "ParticleFluidRenderState",
+    "DeformableRenderState",
+    "DeformableRenderTopology",
     "RecordedRenderStateEnvelope",
     "RenderStateApplyResult",
     "RenderStateApplyService",

@@ -33,6 +33,7 @@ from .contracts import (
     RuntimeEvent,
     RuntimeEventKind,
     RuntimeOptions,
+    RuntimePublicationClock,
     RuntimeSnapshot,
     RuntimeState,
     SeedHook,
@@ -266,6 +267,7 @@ class RuntimeKernel:
         self._tick = 0
         self._sim_time = 0.0
         self._generation = 0
+        self._publication_clock = RuntimePublicationClock(0, 0, 0.0)
         self._failure: BaseException | None = None
         self._failure_operation: str | None = None
         self._backend_prepared = False
@@ -428,6 +430,16 @@ class RuntimeKernel:
                 wall_time_seconds=monotonic_wall_time(),
                 generation=self._generation,
             )
+
+    @property
+    def publication_clock(self) -> RuntimePublicationClock:
+        """Read one immutable clock reference without acquiring the authority lock.
+
+        Writers replace it under _state_lock at the same clock commit boundary.
+        Audit publishers may hold their sequence lock while reading this property;
+        taking _state_lock here would introduce an authority/audit lock inversion.
+        """
+        return self._publication_clock
 
     @property
     def event_history(self) -> tuple[RuntimeEvent, ...]:
@@ -1613,9 +1625,7 @@ class RuntimeKernel:
             raise RuntimeInvariantError("backend prepare must not advance physics tick")
         self.observations.prepare(generation=generation, seed=generation_seed)
         self._prepare_authority_participants()
-        with self._state_lock:
-            self._generation = generation
-        self._set_clock(tick)
+        self._set_clock(tick, generation=generation)
         self.world_state.begin_generation(generation)
         self.observations.begin_generation(generation)
         world_state, observation = self._commit_snapshots()
@@ -1683,9 +1693,7 @@ class RuntimeKernel:
         )
         if tick.step_index != 0 or tick.sim_time_seconds != 0.0:
             raise RuntimeInvariantError("backend reset must return generation tick zero")
-        with self._state_lock:
-            self._generation = next_generation
-        self._set_clock(tick)
+        self._set_clock(tick, generation=next_generation)
         self.world_state.begin_generation(next_generation)
         self.observations.begin_generation(next_generation)
         self.observations.reset(generation=next_generation, seed=generation_seed)
@@ -2115,10 +2123,13 @@ class RuntimeKernel:
                 allowed_states=tuple(item.value for item in allowed),
             )
 
-    def _set_clock(self, tick: BackendTick) -> None:
+    def _set_clock(self, tick: BackendTick, *, generation: int | None = None) -> None:
         with self._state_lock:
+            if generation is not None:
+                self._generation = generation
             self._tick = tick.step_index
             self._sim_time = tick.sim_time_seconds
+            self._publication_clock = RuntimePublicationClock(self._generation, self._tick, self._sim_time)
 
     def _set_state(self, state: RuntimeState) -> None:
         with self._state_lock:

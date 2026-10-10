@@ -1,0 +1,21 @@
+name: Publish versioned release artifacts
+on:
+  push:
+    tags: ['v0.1.0a*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install build hatchling wheel setuptools
+      - name: Build and publish immutable artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python tools/publish_release.py
