@@ -579,6 +579,12 @@ only `use` and `config`. Deployment owners may add a project-level
 `plugin_access_limits` allowlist; this is a compile-time capability ceiling, not an
 operating-system sandbox.
 
+Compiled plugins may also carry a `fastsim-plugin-configuration-lock/1` join for
+configuration provenance. Control authorization accepts its validated immutable
+structure without granting additional authority; bindings, access, requirements,
+session policy, precedence and the locked control capability remain authoritative.
+Plans without this optional join remain supported.
+
 The four plugin roles are `control_producer`, `data_consumer`, `extension`, and
 `interface`. Rule-based, model, teleoperation, and Agent controllers are all
 ordinary `control_producer` plugins. Recording/replay are data consumers; debug and
@@ -942,3 +948,19 @@ Robot components can configure per-robot and per-joint planning freshness limits
 ## Point-closure planning
 
 FastSim 0.1.0a50, UniRoboSim 0.10.10 and Isaac adapter 0.10.25 form the coordinated version set. Public `SceneCatalogSnapshot.point_closures` retains anchors, constraint hashes and coupled tree-joint IDs through mapping, scoped reads and captures. The default `motion_contract="tree-planned"` retains original captured coordinates for coupled joints and rejects opaque affected commands or closure-changing trajectories; independent arm joints may move. Explicit `motion_contract="physical-joints"` allows ordinary physical joint motion through the same capture/control transaction while retaining target authorization and physical position limits. Revalidation still uses configured physical settling tolerances. Neither contract certifies collision checking; see the [motion contract migration guide](docs/planning-motion-contracts.md). Passive omitted joints need no invented actuator; this does not actively hold them throughout execution or add closed-loop solving. Existing planner profiles must lock every exported coupled joint to its captured value.
+
+### Experimental structural soft pads
+
+A `volume_deformable` component may add `params.material.elastic` with
+`youngs_modulus_pa`, `poissons_ratio`, `static_friction`, `dynamic_friction`, and
+`elasticity_damping`; optional material contact offsets are in metres.
+`params.rigid_mount` declares `parent_entity_id`, optional `parent_link_name`, and
+explicit `node_indices`. The component pose is parent-relative. Projection creates
+typed UniRoboSim material and mounting requirements; unsupported backends reject
+these requirements. This is permanent robot construction, not object grasp attach.
+Soft-body planning export remains unsupported. Use physics-only diagnostics for
+experimental pads and require measured backing retention before accepting results.
+
+Mount `coupling` accepts `solver` or explicit `kinematic_boundary`. The latter
+prescribes backing motion without transmitting reaction to the parent; it is
+never selected automatically when native solver mounting fails.

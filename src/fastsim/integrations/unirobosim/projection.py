@@ -3308,6 +3308,10 @@ class _VolumeDeformableValues:
     node_mass_kg: float
     damping: float
     self_collision: bool
+    elastic_material: FrozenDict[str, Any] | None = None
+    rigid_mount: FrozenDict[str, Any] | None = None
+    contact_offset: float | None = None
+    rest_offset: float = 0.0
 
 
 def _preflight_volume_deformable(
@@ -3325,8 +3329,9 @@ def _preflight_volume_deformable(
     if set(entity["semantics"]) != {"model"}:
         raise _lowering_error(f"entity {entity_id!r} deformable semantics must contain only model")
     params = entity["params"]
-    if not isinstance(params, FrozenDict) or set(params) != {"material", "source"}:
-        raise _lowering_error(f"entity {entity_id!r} params must contain exactly source and material")
+    if (not isinstance(params, FrozenDict) or not {"material", "source"}.issubset(params)
+            or set(params) - {"material", "source", "rigid_mount"}):
+        raise _lowering_error(f"entity {entity_id!r} params require source, material and optional rigid_mount")
     source = params["source"]
     if (
         not isinstance(source, FrozenDict)
@@ -3348,10 +3353,11 @@ def _preflight_volume_deformable(
     if count > _MAX_DEFORMABLE_NODES:
         raise _lowering_error("generated deformable node count exceeds limit")
     material = params["material"]
-    allowed = {"density_kg_m3", "node_mass_kg", "linear_damping_per_s", "self_collision"}
+    allowed = {"density_kg_m3", "node_mass_kg", "linear_damping_per_s", "self_collision", "elastic",
+               "contact_offset_m", "rest_offset_m"}
     if not isinstance(material, FrozenDict) or "density_kg_m3" not in material or set(material) - allowed:
         raise _lowering_error(
-            "volume material requires density_kg_m3 and only node_mass_kg, linear_damping_per_s, self_collision"
+            "volume material requires density_kg_m3 and known mass, damping, collision, elastic and contact fields"
         )
     density = _positive_float(material["density_kg_m3"], "density_kg_m3")
     mass = _positive_float(material.get("node_mass_kg", density * math.prod(size) / count), "node_mass_kg")
@@ -3359,7 +3365,47 @@ def _preflight_volume_deformable(
     collision = material.get("self_collision", False)
     if type(collision) is not bool:
         raise _lowering_error("self_collision must be boolean")
-    return _VolumeDeformableValues(position, orientation, size, resolution, mass, damping, collision)
+    elastic = material.get("elastic")
+    if elastic is not None:
+        keys = {"youngs_modulus_pa", "poissons_ratio", "static_friction", "dynamic_friction", "elasticity_damping"}
+        if not isinstance(elastic, FrozenDict) or "youngs_modulus_pa" not in elastic or set(elastic) - keys:
+            raise _lowering_error("elastic material requires youngs_modulus_pa and known elastic fields")
+        _positive_float(elastic["youngs_modulus_pa"], "youngs_modulus_pa")
+        poisson = _finite_float(elastic.get("poissons_ratio", 0.45), "poissons_ratio")
+        if not -1 < poisson < 0.5:
+            raise _lowering_error("poissons_ratio must be between -1 and 0.5")
+        for field in ("static_friction", "dynamic_friction", "elasticity_damping"):
+            if field in elastic:
+                _nonnegative_float(elastic[field], field)
+    mount = params.get("rigid_mount")
+    if mount is not None:
+        if (not isinstance(mount, FrozenDict) or not {"parent_entity_id", "node_indices"}.issubset(mount)
+                or set(mount) - {"parent_entity_id", "parent_link_name", "node_indices", "coupling"}):
+            raise _lowering_error("rigid_mount requires parent_entity_id, node_indices and known mounting fields")
+        parent = mount["parent_entity_id"]
+        if not isinstance(parent, str) or not parent.startswith(("robots.", "objects.", "articulations.")):
+            raise _lowering_error("rigid_mount parent must be a physical entity ID")
+        link = mount.get("parent_link_name")
+        if link is not None and (not isinstance(link, str) or not link.strip()):
+            raise _lowering_error("rigid_mount parent link must be non-empty")
+        indices = mount["node_indices"]
+        coupling = mount.get("coupling", "solver")
+        if not isinstance(coupling, str) or coupling not in {"solver", "kinematic_boundary"}:
+            raise _lowering_error("unknown rigid_mount coupling")
+        if (not isinstance(indices, tuple) or not indices
+                or any(type(i) is not int or not 0 <= i < count for i in indices)
+                or len(set(indices)) != len(indices)):
+            raise _lowering_error("rigid_mount node_indices must be nonempty, unique and in range")
+    contact = material.get("contact_offset_m")
+    rest = _nonnegative_float(material.get("rest_offset_m", 0), "rest_offset_m")
+    if contact is not None:
+        contact = _positive_float(contact, "contact_offset_m")
+        if rest >= contact:
+            raise _lowering_error("rest_offset_m must be less than contact_offset_m")
+    elif rest:
+        raise _lowering_error("rest_offset_m requires contact_offset_m")
+    return _VolumeDeformableValues(position, orientation, size, resolution, mass, damping, collision,
+                                   elastic, mount, contact, rest)
 
 
 def _project_volume_deformable(
@@ -3418,6 +3464,18 @@ def _project_volume_deformable(
         node_mass_kg=values.node_mass_kg,
         linear_damping_per_s=values.damping,
         self_collision=values.self_collision,
+        elastic_material=(None if values.elastic_material is None
+                          else api.DeformableMaterialSpec(**thaw(values.elastic_material))),
+        contact_offset_m=values.contact_offset,
+        rest_offset_m=values.rest_offset,
+        rigid_mount=(None if values.rigid_mount is None else api.DeformableRigidMount(
+            parent_path=_entity_path(api, values.rigid_mount["parent_entity_id"],
+                                    {"robots": "robot", "objects": "object", "articulations": "articulation"}[
+                                        values.rigid_mount["parent_entity_id"].split(".")[0]]),
+            parent_link_name=values.rigid_mount.get("parent_link_name"),
+            node_indices=values.rigid_mount["node_indices"],
+            coupling=values.rigid_mount.get("coupling", "solver"),
+        )),
     )
     spec = api.EntitySpec(
         path=path,

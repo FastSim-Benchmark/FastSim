@@ -18,6 +18,7 @@ from enum import StrEnum
 from typing import Protocol, runtime_checkable
 
 from fastsim.plan import ExecutionPlan, FrozenDict
+from fastsim.plan._plugin_configuration import _configuration_lock_is_canonical
 
 from .audit import ControlAuditHub
 from .contracts import (
@@ -47,6 +48,7 @@ _PLAN_PLUGIN_FIELDS = frozenset(
         "session",
     }
 )
+_PLAN_PLUGIN_OPTIONAL_FIELDS = frozenset({"configuration"})
 _ACCESS_FIELDS = frozenset({"control", "observe", "services"})
 _LEGACY_ACCESS_FIELDS = frozenset({"entity", "entities", "robot", "robots"})
 _SESSION_FIELDS = frozenset({"freshness", "heartbeat", "lease"})
@@ -350,11 +352,16 @@ def _compiled_plugin_policy_blocks(
     if not isinstance(raw, FrozenDict):
         raise ControlValidationError(f"plugin {plugin_name!r} is absent from ExecutionPlan.plugins")
     fields = frozenset(raw)
-    if fields != _PLAN_PLUGIN_FIELDS:
+    unexpected_fields = fields - _PLAN_PLUGIN_FIELDS - _PLAN_PLUGIN_OPTIONAL_FIELDS
+    if not fields >= _PLAN_PLUGIN_FIELDS or unexpected_fields:
         missing = ", ".join(sorted(_PLAN_PLUGIN_FIELDS - fields)) or "<none>"
-        unexpected = ", ".join(sorted(fields - _PLAN_PLUGIN_FIELDS)) or "<none>"
+        unexpected = ", ".join(sorted(unexpected_fields)) or "<none>"
         raise ControlValidationError(
             f"plugin {plugin_name!r} has invalid compiled contract; missing: {missing}; unexpected: {unexpected}"
+        )
+    if "configuration" in fields and not _configuration_lock_is_canonical(raw["configuration"]):
+        raise ControlValidationError(
+            f"plugin {plugin_name!r} compiled configuration must be a canonical immutable configuration-lock/1"
         )
     role = raw.get("role")
     if not isinstance(role, str):

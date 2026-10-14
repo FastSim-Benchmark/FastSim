@@ -4,10 +4,17 @@ import asyncio
 import inspect
 import math
 import threading
+from collections.abc import Mapping
 from concurrent.futures import Future
+from dataclasses import replace
+from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 
+import fastsim.plan.immutable as immutable_module
+from fastsim.assets import ResourceResolver
+from fastsim.config import ComponentRegistry, ConfigCompiler
 from fastsim.control.contracts import (
     ActuatorResource,
     ChunkResult,
@@ -33,7 +40,7 @@ from fastsim.control.service import (
 )
 from fastsim.control.tickets import ChunkTicket, ControlOperationTicket, ControlRequest
 from fastsim.plan import ExecutionPlan, FrozenDict, ResolvedComponent, ScenarioPlan, content_digest, freeze
-from fastsim.plugins import PluginServices
+from fastsim.plugins import PLUGIN_API_VERSION, PluginServices
 from fastsim.runtime import EntityId
 
 
@@ -604,6 +611,473 @@ def policy_plan(
         effective_sha256="b" * 64,
         digest="c" * 64,
     )
+
+
+def configured_policy_plan(tmp_path: Path, *, use_preset: bool) -> ExecutionPlan:
+    registry = ComponentRegistry()
+    host_id = "plugin://example/configured-control"
+    policy_id = "model-adapter://example/control-policy"
+    preset_id = "model-preset://example/control-policy"
+
+    def register(identity: str, kind: str, *, semantics: dict, defaults: dict | None = None) -> None:
+        registry.register(
+            {
+                "schema": "fastsim-component/2" if kind == "plugin" else "fastsim-component/1",
+                "id": identity,
+                "version": "1.0.0",
+                "kind": kind,
+                "capabilities": ["plugin.control_producer"] if kind == "plugin" else [],
+                "requires": [],
+                "defaults": {} if defaults is None else defaults,
+                "semantics": semantics,
+                "config_schema": {},
+                "variants": {"*": {}},
+            },
+            stable=True,
+            source=str(tmp_path / f"{kind}.yaml"),
+            provider="control-policy-test",
+        )
+
+    register(
+        "robot://example/arm",
+        "robot",
+        semantics={
+            "groups": {"arm": ["joint1"], "gripper": ["joint2"]},
+            "joint_units": {"joint1": "rad", "joint2": "rad"},
+            "joints": ["joint1", "joint2"],
+            "links": ["base", "tool"],
+        },
+    )
+    register(
+        host_id,
+        "plugin",
+        defaults={"observations": {"channels": {"joints": "robot.joint_position"}, "mode": "explicit"}},
+        semantics={
+            "plugin": {
+                "bindings": {
+                    "allowed_entity_kinds": ["robot"],
+                    "implicit": "scenario_aliases",
+                    "mode": "dynamic",
+                },
+                "configuration": {"schema": "fastsim-plugin-configuration/1", "components": ["policy"]},
+                "control": {"target_discovery": "bound_entities"},
+                "observation_demand": {
+                    "expansion": {"selector": "observations.mode", "values": {"explicit": "none"}},
+                    "selectors": ["observations.channels.*"],
+                },
+                "role": "control_producer",
+                "runtime": {
+                    "api_version": PLUGIN_API_VERSION,
+                    "distribution": "fastsim-configured-control",
+                    "distribution_version": "1.0.0",
+                    "entry_point": "configured.control",
+                    "value": "fastsim_configured_control:create_factory",
+                },
+                "services": {"optional": ["observations"], "required": ["control", "control.targets"]},
+            }
+        },
+    )
+    register(
+        policy_id,
+        "config_component",
+        semantics={
+            "config_component": {
+                "schema": "fastsim-config-component/1",
+                "api_version": "fastsim-model-adapter/1",
+                "capability_digest": f"sha256:{'1' * 64}",
+                "runtime": {
+                    "distribution": "fastsim-control-policy",
+                    "distribution_version": "1.0.0",
+                    "entry_point_group": "fastsim.config_components",
+                    "entry_point_name": "control-policy",
+                    "entry_point_value": "fastsim_control_policy:create_factory",
+                },
+            }
+        },
+    )
+    register(
+        preset_id,
+        "config_preset",
+        defaults={"policy": {"use": policy_id}},
+        semantics={
+            "config_preset": {
+                "schema": "fastsim-config-preset/1",
+                "host": {"identity": host_id, "version": "1.0.0"},
+                "parameters": {},
+            }
+        },
+    )
+    compiler = ConfigCompiler(
+        registry,
+        ResourceResolver(trusted_roots=[tmp_path], cache_dir=tmp_path / "cache"),
+    )
+    return compiler.compile_mapping(
+        {
+            "schema": "fastsim/2",
+            "name": "configured-control-policy",
+            "backend": "isaaclab",
+            "scenario": {"scene": {"robots": {"arm": {"use": "robot://example/arm"}}}},
+            "control": {"default_robot": "arm", "precedence": ["model"]},
+            "plugins": {
+                "model": {
+                    "use": host_id,
+                    "bindings": {"robot": "arm"},
+                    "access": {
+                        "control": {"robot": ["arm"]},
+                        "observe": ["robot.joint_position"],
+                        "services": ["control", "control.targets", "observations"],
+                    },
+                    "session": {
+                        "freshness": {"max_observation_age_sim_s": 0.4},
+                        "lease": {"timeout_s": 4.0},
+                        "heartbeat": {"timeout_s": 1.5},
+                    },
+                    "config": {"preset": preset_id} if use_preset else {"policy": {"use": policy_id}},
+                }
+            },
+        }
+    ).execution_plan
+
+
+def policy_configuration_join() -> FrozenDict:
+    metadata = FrozenDict(
+        {
+            "identity": "model-adapter://example/control-policy",
+            "version": "1.0.0",
+            "variant": "*",
+            "manifest_sha256": "d" * 64,
+        }
+    )
+    return FrozenDict(
+        {
+            "schema": "fastsim-plugin-configuration-lock/1",
+            "preset": None,
+            "components": FrozenDict({"policy": metadata}),
+        }
+    )
+
+
+def inject_policy_configuration(plan: ExecutionPlan, configuration: object) -> ExecutionPlan:
+    raw = dict(plan.plugins["model"])
+    raw["configuration"] = configuration
+    return replace(plan, plugins=FrozenDict({"model": FrozenDict(raw)}))
+
+
+def configuration_policy_baseline() -> ExecutionPlan:
+    return policy_plan(
+        {
+            "model": plugin_contract(
+                identity="plugin://example/model",
+                bindings={"robot": "robots.franka"},
+                control={"robot": ["arm"]},
+            )
+        },
+        ["model"],
+    )
+
+
+@pytest.mark.parametrize("use_preset", (False, True), ids=("direct-component", "preset"))
+def test_policy_accepts_compiler_configuration_join_without_changing_authority(
+    tmp_path: Path, use_preset: bool
+) -> None:
+    plan = configured_policy_plan(tmp_path, use_preset=use_preset)
+    plugin = plan.plugins["model"]
+    configuration = plugin["configuration"]
+    assert type(configuration) is FrozenDict
+    assert configuration["schema"] == "fastsim-plugin-configuration-lock/1"
+    assert (configuration["preset"] is not None) is use_preset
+    original_join = content_digest(configuration)
+    raw = dict(plugin)
+    del raw["configuration"]
+    legacy = replace(plan, plugins=FrozenDict({"model": FrozenDict(raw)}))
+    assert set(legacy.plugins["model"]) == {
+        "access",
+        "bindings",
+        "component",
+        "config",
+        "requirements",
+        "role",
+        "session",
+    }
+
+    legacy_policy = ControlPolicyFactory(legacy).for_plugin("model")
+    policy = ControlPolicyFactory(plan).for_plugin("model")
+
+    assert policy == legacy_policy
+    assert plugin["requirements"]["control_groups"]["robot"] == ("arm", "gripper")
+    assert {str(resource) for resource in policy.allowed_resources} == {"robots.arm:arm"}
+    assert policy.observation_channels == ("robot.joint_position",)
+    assert policy.precedence_tier == policy.priority == 0
+    assert policy.max_observation_age_sim_s == 0.4
+    assert policy.lease_timeout_wall_s == 4.0
+    assert policy.heartbeat_timeout_wall_s == 1.5
+    assert not hasattr(policy, "configuration")
+    assert content_digest(configuration) == original_join
+    assert plan.plugins["model"]["configuration"] is configuration
+
+
+@pytest.mark.parametrize("with_configuration", (False, True), ids=("legacy", "configuration"))
+def test_policy_rejects_unknown_compiled_contract_sibling(with_configuration: bool) -> None:
+    plan = configuration_policy_baseline()
+    if with_configuration:
+        plan = inject_policy_configuration(plan, policy_configuration_join())
+    raw = dict(plan.plugins["model"])
+    raw["unknown"] = "forbidden"
+    malformed = replace(plan, plugins=FrozenDict({"model": FrozenDict(raw)}))
+
+    with pytest.raises(ControlValidationError, match="unexpected: unknown"):
+        ControlPolicyFactory(malformed).for_plugin("model")
+
+
+@pytest.mark.parametrize("missing", ("access", "bindings", "component", "config", "requirements", "role", "session"))
+def test_policy_configuration_join_does_not_replace_required_contract_field(missing: str) -> None:
+    plan = inject_policy_configuration(configuration_policy_baseline(), policy_configuration_join())
+    raw = dict(plan.plugins["model"])
+    del raw[missing]
+    malformed = replace(plan, plugins=FrozenDict({"model": FrozenDict(raw)}))
+
+    with pytest.raises(ControlValidationError, match=rf"missing: .*{missing}"):
+        ControlPolicyFactory(malformed).for_plugin("model")
+
+
+def invalid_policy_configuration_shapes():
+    join = dict(policy_configuration_join())
+    metadata = join["components"]["policy"]
+    cases = [
+        pytest.param(None, id="none"),
+        pytest.param((), id="tuple"),
+        pytest.param(join, id="mutable-root"),
+        pytest.param(FrozenDict({**join, "unknown": True}), id="unknown-root-field"),
+        pytest.param(FrozenDict({**join, "schema": "fastsim-plugin-configuration-lock/2"}), id="unsupported-schema"),
+        pytest.param(FrozenDict({**join, "schema": 1}), id="schema-type"),
+        pytest.param(FrozenDict({**join, "components": FrozenDict()}), id="empty-components"),
+        pytest.param(FrozenDict({**join, "components": ()}), id="components-type"),
+        pytest.param(FrozenDict({**join, "components": {"policy": metadata}}), id="mutable-components"),
+        pytest.param(FrozenDict({**join, "preset": ()}), id="preset-type"),
+    ]
+    for missing in ("schema", "preset", "components"):
+        cases.append(
+            pytest.param(
+                FrozenDict({key: value for key, value in join.items() if key != missing}), id=f"missing-{missing}"
+            )
+        )
+    for path in (
+        "",
+        ".policy",
+        "policy.",
+        "policy..nested",
+        "policy.0",
+        "policy/x",
+        "preset",
+        "preset.policy",
+        "params.policy",
+    ):
+        cases.append(
+            pytest.param(FrozenDict({**join, "components": FrozenDict({path: metadata})}), id=f"invalid-path-{path}")
+        )
+    cases.append(
+        pytest.param(
+            FrozenDict({**join, "components": FrozenDict({"policy": metadata, "policy.nested": metadata})}),
+            id="overlapping-paths",
+        )
+    )
+    for location in ("preset", "component"):
+        invalid_metadata = [
+            ("extra-field", FrozenDict({**metadata, "priority": 10})),
+            ("mutable", dict(metadata)),
+            ("wrong-type", ()),
+            ("invalid-identity", FrozenDict({**metadata, "identity": "not-a-component"})),
+            ("identity-type", FrozenDict({**metadata, "identity": 1})),
+            ("invalid-version", FrozenDict({**metadata, "version": "latest"})),
+            ("version-type", FrozenDict({**metadata, "version": 1})),
+            ("empty-variant", FrozenDict({**metadata, "variant": ""})),
+            ("variant-type", FrozenDict({**metadata, "variant": 1})),
+            ("short-sha", FrozenDict({**metadata, "manifest_sha256": "d" * 63})),
+            ("uppercase-sha", FrozenDict({**metadata, "manifest_sha256": "D" * 64})),
+            ("nonhex-sha", FrozenDict({**metadata, "manifest_sha256": "g" * 64})),
+            ("prefixed-sha", FrozenDict({**metadata, "manifest_sha256": f"sha256:{'d' * 64}"})),
+            ("sha-type", FrozenDict({**metadata, "manifest_sha256": 1})),
+        ]
+        invalid_metadata.extend(
+            (f"missing-{missing}", FrozenDict({key: value for key, value in metadata.items() if key != missing}))
+            for missing in ("identity", "version", "variant", "manifest_sha256")
+        )
+        for name, candidate in invalid_metadata:
+            invalid = (
+                {**join, "preset": candidate}
+                if location == "preset"
+                else {**join, "components": FrozenDict({"policy": candidate})}
+            )
+            cases.append(pytest.param(FrozenDict(invalid), id=f"{location}-{name}"))
+    return cases
+
+
+@pytest.mark.parametrize("configuration", invalid_policy_configuration_shapes())
+def test_policy_rejects_invalid_configuration_join_shape(configuration: object) -> None:
+    malformed = inject_policy_configuration(configuration_policy_baseline(), configuration)
+
+    with pytest.raises(ControlValidationError, match="configuration"):
+        ControlPolicyFactory(malformed).for_plugin("model")
+
+
+@pytest.mark.parametrize("malformation", ("subclass", "mutable-list", "mutable-dict", "split", "duplicate", "unsorted"))
+@pytest.mark.parametrize("location", ("root", "components", "metadata", "preset"))
+def test_policy_rejects_noncanonical_configuration_join(malformation: str, location: str) -> None:
+    join = dict(policy_configuration_join())
+    metadata = join["components"]["policy"]
+    value = join if location == "root" else dict(join["components"] if location == "components" else metadata)
+    if location == "components":
+        value["other"] = metadata
+    if malformation == "subclass":
+
+        class ConfigurationFrozenDict(FrozenDict):
+            pass
+
+        candidate = ConfigurationFrozenDict(value)
+    elif malformation in {"mutable-list", "mutable-dict"}:
+        field = "schema" if location == "root" else "policy" if location == "components" else "identity"
+        candidate = FrozenDict({**value, field: [] if malformation == "mutable-list" else {"mutable": True}})
+    else:
+        candidate = FrozenDict(value)
+        if malformation == "split":
+            if location == "root":
+                alternate = {**value, "preset": metadata}
+            elif location == "components":
+                alternate = {**value, "policy": FrozenDict({**metadata, "version": "1.0.1"})}
+            else:
+                alternate = {**value, "version": "1.0.1"}
+            object.__setattr__(candidate, "_mapping", MappingProxyType(alternate))
+        else:
+            items = object.__getattribute__(candidate, "_items")
+            items = (items[0], *items) if malformation == "duplicate" else tuple(reversed(items))
+            object.__setattr__(candidate, "_items", items)
+    if location == "root":
+        configuration = candidate
+    elif location == "components":
+        configuration = FrozenDict({**join, "components": candidate})
+    elif location == "metadata":
+        configuration = FrozenDict({**join, "components": FrozenDict({"policy": candidate})})
+    else:
+        configuration = FrozenDict({**join, "preset": candidate})
+    malformed = inject_policy_configuration(configuration_policy_baseline(), configuration)
+
+    with pytest.raises(ControlValidationError, match="configuration"):
+        ControlPolicyFactory(malformed).for_plugin("model")
+
+
+@pytest.mark.parametrize("backing_kind", ("dict-subclass", "custom-mapping", "collision-key"))
+@pytest.mark.parametrize("location", ("root", "components", "metadata", "preset"))
+def test_policy_configuration_join_rejects_hostile_proxy_without_callbacks(backing_kind: str, location: str) -> None:
+    callbacks: list[str] = []
+    join = dict(policy_configuration_join())
+    metadata = join["components"]["policy"]
+    values = join if location == "root" else dict(join["components"] if location == "components" else metadata)
+    candidate = FrozenDict(values)
+
+    class CallbackDict(dict):
+        def __len__(self) -> int:
+            callbacks.append("dict.__len__")
+            return super().__len__()
+
+        def __getitem__(self, key):
+            callbacks.append("dict.__getitem__")
+            return super().__getitem__(key)
+
+    class CallbackMapping(Mapping):
+        def __len__(self) -> int:
+            callbacks.append("mapping.__len__")
+            return len(values)
+
+        def __iter__(self):
+            callbacks.append("mapping.__iter__")
+            return iter(values)
+
+        def __getitem__(self, key):
+            callbacks.append("mapping.__getitem__")
+            return values[key]
+
+    target_key = "schema" if location == "root" else "policy" if location == "components" else "identity"
+
+    class CollisionKey:
+        def __hash__(self) -> int:
+            callbacks.append("key.__hash__")
+            return hash(target_key)
+
+        def __eq__(self, other: object) -> bool:
+            callbacks.append("key.__eq__")
+            return type(other) is str and other == target_key
+
+    if backing_kind == "dict-subclass":
+        backing = CallbackDict(values)
+    elif backing_kind == "custom-mapping":
+        backing = CallbackMapping()
+    else:
+        backing = {key: item for key, item in values.items() if key != target_key}
+        backing[CollisionKey()] = values[target_key]
+    object.__setattr__(candidate, "_mapping", MappingProxyType(backing))
+    if location == "root":
+        configuration = candidate
+    elif location == "components":
+        configuration = FrozenDict({**join, "components": candidate})
+    elif location == "metadata":
+        configuration = FrozenDict({**join, "components": FrozenDict({"policy": candidate})})
+    else:
+        configuration = FrozenDict({**join, "preset": candidate})
+    malformed = inject_policy_configuration(configuration_policy_baseline(), configuration)
+    callbacks.clear()
+
+    try:
+        with pytest.raises(ControlValidationError, match="configuration"):
+            ControlPolicyFactory(malformed).for_plugin("model")
+    finally:
+        assert callbacks == []
+
+
+@pytest.mark.parametrize(
+    ("budget", "limit"),
+    (
+        ("MAX_PORTABLE_KEY_BYTES", 64),
+        ("MAX_PORTABLE_STRING_BYTES", 64),
+        ("MAX_PORTABLE_AGGREGATE_TEXT_BYTES", 300),
+    ),
+    ids=("component-path-key", "metadata-string", "aggregate-text-occurrences"),
+)
+def test_policy_configuration_join_obeys_portable_text_budgets(
+    monkeypatch: pytest.MonkeyPatch, budget: str, limit: int
+) -> None:
+    join = dict(policy_configuration_join())
+    metadata = join["components"]["policy"]
+    if budget == "MAX_PORTABLE_KEY_BYTES":
+        join["components"] = FrozenDict({"p" * 65: metadata})
+    elif budget == "MAX_PORTABLE_STRING_BYTES":
+        join["components"] = FrozenDict({"policy": FrozenDict({**metadata, "variant": "v" * 65})})
+    else:
+        metadata = FrozenDict({**metadata, "variant": "v" * 128})
+        join["components"] = FrozenDict({"left": metadata, "right": metadata})
+    configuration = FrozenDict(join)
+    baseline = configuration_policy_baseline()
+    plan = inject_policy_configuration(baseline, configuration)
+    expected_policy = ControlPolicyFactory(baseline).for_plugin("model")
+    assert ControlPolicyFactory(plan).for_plugin("model") == expected_policy
+    original_items = object.__getattribute__(configuration, "_items")
+    original_components = configuration["components"]
+    monkeypatch.setattr(immutable_module, budget, limit)
+
+    assert ControlPolicyFactory(baseline).for_plugin("model") == expected_policy
+    with pytest.raises(ControlValidationError, match="configuration"):
+        ControlPolicyFactory(plan).for_plugin("model")
+
+    assert plan.plugins["model"]["configuration"] is configuration
+    assert object.__getattribute__(configuration, "_items") is original_items
+    assert configuration["components"] is original_components
+
+
+def test_policy_configuration_join_does_not_grant_locked_control_capability() -> None:
+    plan = inject_policy_configuration(configuration_policy_baseline(), policy_configuration_join())
+    malformed = replace(plan, components=tuple(replace(component, capabilities=()) for component in plan.components))
+
+    with pytest.raises(ControlValidationError, match=r"does not declare plugin\.control_producer"):
+        ControlPolicyFactory(malformed).for_plugin("model")
 
 
 def test_plan_precedence_and_exact_role_scope_compile_to_server_session_policy() -> None:

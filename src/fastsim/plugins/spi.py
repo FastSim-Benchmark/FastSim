@@ -21,6 +21,7 @@ from fastsim.api.planning import (
 from fastsim.api.recording import RECORD_SERVICE_IDS
 from fastsim.api.scene import SCENE_QUERY_SERVICE_ID, SCENE_QUERY_SERVICE_KEY
 from fastsim.plan import ExecutionPlan, FrozenDict, ImmutableValue, ResolvedComponent, ResourceRecord, freeze, thaw
+from fastsim.plan.immutable import _frozendict_items_if_consistent
 from fastsim.runtime.fluid_emitter import FLUID_EMITTER_SERVICE_ID, FLUID_EMITTER_SERVICE_KEY
 from fastsim.runtime.fluid_recording import (
     FLUID_AUDIT_SERVICE_ID,
@@ -45,7 +46,6 @@ _SERVICE_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9]*(?:[._:/-][A-Za-z0-9]+)*$")
 _SERVICE_NAME_SEPARATOR = re.compile(r"[._:/-]+")
 _SERVICE_NAME_LIMIT = 256
 _TYPE_MRO_LIMIT = 256
-_MAPPING_PROXY_TYPE = type(MappingProxyType({}))
 _CAPTURE_FAILED = object()
 _PLAN_PLUGIN_REQUIRED_FIELDS = frozenset(
     {
@@ -704,64 +704,6 @@ def _capture_binding_value(
         return _CAPTURE_FAILED
     finally:
         active.remove(identity)
-
-
-def _frozendict_items_if_consistent(
-    value: object,
-    *,
-    enforce_portable_key_budget: bool = False,
-) -> tuple[tuple[str, object], ...] | None:
-    if type(value) is not FrozenDict:
-        return None
-    try:
-        items = object.__getattribute__(value, "_items")
-        mapping = object.__getattribute__(value, "_mapping")
-        if (
-            type(items) is not tuple
-            or type(mapping) is not _MAPPING_PROXY_TYPE
-            or tuple.__len__(items) >= _portable.MAX_PORTABLE_NODES
-        ):
-            return None
-        if tuple.__len__(items) != len(mapping):
-            return None
-        previous_key: str | None = None
-        for pair in tuple.__iter__(items):
-            if type(pair) is not tuple or tuple.__len__(pair) != 2:
-                return None
-            key, item = pair
-            if type(key) is not str:
-                return None
-            if "\x00" in key or any(0xD800 <= ord(character) <= 0xDFFF for character in key):
-                return None
-            # FrozenDict.__init__ stores exact string keys in strictly sorted
-            # order.  Requiring that invariant before any conversion prevents
-            # a forged mappingproxy from making duplicate or reordered private
-            # items appear like a constructor-produced snapshot.
-            if previous_key is not None and key <= previous_key:
-                return None
-            if mapping[key] is not item:
-                return None
-            previous_key = key
-        if object.__getattribute__(value, "_items") is not items:
-            return None
-        if object.__getattribute__(value, "_mapping") is not mapping:
-            return None
-        if enforce_portable_key_budget:
-            # Validate every catalog key from the captured tuple with the same
-            # V7 mapping-key and aggregate-text budget implementation used by
-            # portable values. Values remain deliberately uninspected so an
-            # unselected plugin record cannot execute caller protocols. Other
-            # mappings are validated once when their captured graph is frozen.
-            portable_keys = freeze({key: None for key, _ in tuple.__iter__(items)})
-            if type(portable_keys) is not FrozenDict or tuple(portable_keys) != tuple(key for key, _ in items):
-                return None
-        if object.__getattribute__(value, "_items") is not items:
-            return None
-        if object.__getattribute__(value, "_mapping") is not mapping:
-            return None
-    except Exception:
-        return None
-    return items
 
 
 def _type_mro_contains(actual_type: type, base_type: type) -> bool:

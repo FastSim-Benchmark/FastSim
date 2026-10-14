@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import math
@@ -37,6 +38,7 @@ _PORTABLE_DIAGNOSTIC_PATH_OMITTED = "<portable-path-exceeds-diagnostic-budget>"
 
 _NOT_A_PORTABLE_SCALAR = object()
 _TYPE_DICTIONARY_DESCRIPTOR = type.__dict__["__dict__"]
+_MAPPING_PROXY_TYPE: type[MappingProxyType[str, object]] = type(MappingProxyType({}))
 
 _SAFE_TYPE_NAMES: tuple[tuple[type[Any], str], ...] = (
     (type(None), "NoneType"),
@@ -169,6 +171,81 @@ class FrozenDict(Mapping[K, V], Generic[K, V]):
 
 
 ImmutableValue = None | bool | int | float | str | tuple["ImmutableValue", ...] | FrozenDict[str, "ImmutableValue"]
+
+
+def _frozendict_items_if_consistent(
+    value: object,
+    *,
+    enforce_portable_key_budget: bool = False,
+) -> tuple[tuple[str, object], ...] | None:
+    """Capture exact immutable mapping storage without invoking caller protocols."""
+
+    if type(value) is not FrozenDict:
+        return None
+    try:
+        items = object.__getattribute__(value, "_items")
+        mapping = object.__getattribute__(value, "_mapping")
+        if (
+            type(items) is not tuple
+            or type(mapping) is not _MAPPING_PROXY_TYPE
+            or tuple.__len__(items) >= MAX_PORTABLE_NODES
+        ):
+            return None
+        # An exact mappingproxy may still wrap a dict subtype or an arbitrary
+        # Mapping. GC traversal exposes its backing object without invoking
+        # that object's mapping protocols. Uninspectable storage fails closed.
+        referents = gc.get_referents(mapping)
+        if len(referents) != 1 or type(referents[0]) is not dict:
+            return None
+        backing = referents[0]
+        if dict.__len__(backing) != tuple.__len__(items):
+            return None
+        backing_items = tuple(dict.items(backing))
+        if tuple.__len__(items) != len(backing_items):
+            return None
+        # Inspect every key before comparing or looking up any key. Even an
+        # exact dict can contain a hostile key that hashes like an exact str.
+        if any(type(key) is not str for key, _ in backing_items):
+            return None
+        for pair in tuple.__iter__(items):
+            if type(pair) is not tuple or tuple.__len__(pair) != 2:
+                return None
+            if type(pair[0]) is not str:
+                return None
+        previous_key: str | None = None
+        for (key, item), (backing_key, backing_item) in zip(items, backing_items, strict=True):
+            if "\x00" in key or any(0xD800 <= ord(character) <= 0xDFFF for character in key):
+                return None
+            # FrozenDict.__init__ stores exact string keys in strictly sorted
+            # order.  Requiring that invariant before any conversion prevents
+            # a forged mappingproxy from making duplicate or reordered private
+            # items appear like a constructor-produced snapshot.
+            if previous_key is not None and key <= previous_key:
+                return None
+            if key != backing_key or backing_item is not item:
+                return None
+            previous_key = key
+        if object.__getattribute__(value, "_items") is not items:
+            return None
+        if object.__getattribute__(value, "_mapping") is not mapping:
+            return None
+        if enforce_portable_key_budget:
+            # Validate every catalog key from the captured tuple with the same
+            # V7 mapping-key and aggregate-text budget implementation used by
+            # portable values. Values remain deliberately uninspected so an
+            # unselected plugin record cannot execute caller protocols. Other
+            # mappings are validated once when their captured graph is frozen.
+            portable_keys = freeze({key: None for key, _ in tuple.__iter__(items)})
+            if type(portable_keys) is not FrozenDict or tuple(portable_keys) != tuple(key for key, _ in items):
+                return None
+        if object.__getattribute__(value, "_items") is not items:
+            return None
+        if object.__getattribute__(value, "_mapping") is not mapping:
+            return None
+    except Exception:
+        return None
+    return items
+
 
 _TransformMode = Literal["validate", "freeze", "snapshot", "thaw"]
 _ContainerKind = Literal["mapping", "sequence"]

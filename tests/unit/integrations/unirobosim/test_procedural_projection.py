@@ -979,6 +979,68 @@ def test_volume_grid_has_positive_tetrahedra_closed_surface_and_conserved_mass(p
     assert "state.deformable.volume@1" in {r.capability.value for r in projection.world_spec.requirements}
 
 
+@pytest.mark.parametrize("coupling", ["solver", "kinematic_boundary"])
+def test_volume_pad_projects_typed_material_and_structural_mount(plan_factory, coupling):
+    plan = _with_volume_deformable(plan_factory(backend="isaaclab"))
+    entities = thaw(plan.entities)
+    params = entities["deformables.cloth"]["params"]
+    params["material"]["elastic"] = {"youngs_modulus_pa": 200000, "static_friction": 0.8}
+    params["material"]["contact_offset_m"] = 0.0005
+    params["rigid_mount"] = {"parent_entity_id": "robots.franka", "parent_link_name": "finger",
+                             "node_indices": [0, 1, 2], "coupling": coupling}
+    projected = project_execution_plan(_seal(replace(plan, entities=freeze(entities))))
+    body = next(e.deformable for e in projected.world_spec.entities if e.deformable is not None)
+    assert body.elastic_material.youngs_modulus_pa == 200000
+    assert body.rigid_mount.parent_path.value == "/robots/franka"
+    assert body.rigid_mount.parent_link_name == "finger"
+    assert body.rigid_mount.coupling == coupling
+    assert body.contact_offset_m == 0.0005
+    assert "physics.deformable.rigid-mount@1" in {r.capability.value for r in projected.world_spec.requirements}
+
+
+@pytest.mark.parametrize("field,value", [
+    ("youngs_modulus_pa", 0), ("poissons_ratio", 0.5), ("static_friction", -1), ("unknown", 1),
+])
+def test_volume_pad_rejects_invalid_elastic_material(plan_factory, field, value):
+    plan = _with_volume_deformable(plan_factory())
+    entities = thaw(plan.entities)
+    entities["deformables.cloth"]["params"]["material"]["elastic"] = {"youngs_modulus_pa": 100, field: value}
+    with pytest.raises(RuntimeInvariantError):
+        project_execution_plan(_seal(replace(plan, entities=freeze(entities))))
+
+
+def test_volume_pad_rejects_missing_mount_parent(plan_factory):
+    plan = _with_volume_deformable(plan_factory())
+    entities = thaw(plan.entities)
+    entities["deformables.cloth"]["params"]["rigid_mount"] = {
+        "parent_entity_id": "robots.missing", "node_indices": [0],
+    }
+    with pytest.raises(RuntimeInvariantError, match="physical parent"):
+        project_execution_plan(_seal(replace(plan, entities=freeze(entities))))
+
+
+@pytest.mark.parametrize("override", [{"node_indices": []}, {"node_indices": [0, 0]},
+                                      {"node_indices": [1000000]}, {"node_indices": [True]},
+                                      {"coupling": {}}, {"parent_link_name": ""}])
+def test_volume_pad_rejects_invalid_mount_definition(plan_factory, override):
+    plan = _with_volume_deformable(plan_factory())
+    entities = thaw(plan.entities)
+    entities["deformables.cloth"]["params"]["rigid_mount"] = {
+        "parent_entity_id": "robots.franka", "parent_link_name": "finger", "node_indices": [0], **override}
+    with pytest.raises(RuntimeInvariantError):
+        project_execution_plan(_seal(replace(plan, entities=freeze(entities))))
+
+
+@pytest.mark.parametrize("offsets", [{"contact_offset_m": 0}, {"contact_offset_m": 0.001, "rest_offset_m": 0.001},
+                                     {"rest_offset_m": 0.001}])
+def test_volume_pad_rejects_invalid_contact_offsets(plan_factory, offsets):
+    plan = _with_volume_deformable(plan_factory())
+    entities = thaw(plan.entities)
+    entities["deformables.cloth"]["params"]["material"].update(offsets)
+    with pytest.raises(RuntimeInvariantError):
+        project_execution_plan(_seal(replace(plan, entities=freeze(entities))))
+
+
 @pytest.mark.parametrize(
     ("field", "value", "message"),
     [

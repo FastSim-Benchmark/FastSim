@@ -516,6 +516,10 @@ plugins:
 `config`。部署负责人可在 Project 中增加 `plugin_access_limits` Allowlist；这是编译期
 能力上限，不是操作系统沙箱。
 
+编译后的插件还可以携带 `fastsim-plugin-configuration-lock/1` 配置来源关联。
+控制授权接纳经过校验的不可变结构，但不会因此增加权限；权限仍由 bindings、access、
+requirements、Session 策略、优先级及锁定的控制能力决定。不含该可选关联的旧计划继续兼容。
+
 四种插件角色是 `control_producer`、`data_consumer`、`extension` 和 `interface`。
 Rule-based、模型、遥操作和 Agent 控制器都是普通 `control_producer` 插件。录制与
 回放属于数据消费者，调试和外部接口按职责选择 Extension 或 Interface 角色。这些角色
@@ -847,3 +851,17 @@ fastsim config validate examples/quickstart/run.yaml --json
 ## 点闭环规划约束
 
 配套版本为 FastSim 0.1.0a50、UniRoboSim 0.10.10 和 Isaac 适配器 0.10.25。公共场景的 `point_closures` 保留锚点、摘要和耦合树关节，覆盖范围读取及规划快照。默认 `motion_contract="tree-planned"` 要求闭环耦合关节保持原始采集位置，拒绝影响闭环的语义不明命令及改变闭环坐标的轨迹，独立手臂关节仍可运动。显式 `motion_contract="physical-joints"` 允许普通物理关节通过同一采集与控制事务运动，仍受目标权限和物理位置限位检查约束。物理波动继续采用已配置的快照容差。两种契约均不等于碰撞检查通过，详见[运动契约迁移指南](docs/planning-motion-contracts.zh-CN.md)。不要求为省略的被动关节虚构执行器，也不保证执行期间主动保持被动关节。规划器配置必须将所有导出的耦合关节锁定在采集值。本次不新增闭环求解器。
+
+### 实验性结构软指腹
+
+`volume_deformable` 组件支持 `params.material.elastic`，字段包括
+`youngs_modulus_pa`、`poissons_ratio`、`static_friction`、`dynamic_friction`
+和 `elasticity_damping`；可选材料接触偏移以米为单位。
+`params.rigid_mount` 指定 `parent_entity_id`、可选 `parent_link_name`
+以及显式 `node_indices`，组件位姿相对于父级。
+投影生成类型化 UniRoboSim 材料与安装能力要求，不支持的后端显式拒绝。
+这是机器人的永久结构定义，不是抓取物体的 attach。
+软体规划导出仍不受支持；实验软指腹应使用纯物理诊断，并以实测背面保持能力作为验收条件。
+
+安装 `coupling` 支持 `solver` 或显式 `kinematic_boundary`。后者规定背面运动且不把反力
+传回父级；原生求解器安装失败时绝不自动切换到此模式。
