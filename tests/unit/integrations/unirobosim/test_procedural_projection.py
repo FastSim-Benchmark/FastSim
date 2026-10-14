@@ -960,19 +960,21 @@ def test_volume_grid_has_positive_tetrahedra_closed_surface_and_conserved_mass(p
     points = body.rest_positions_m.nested()
     total_volume = 0.0
     for a, b, c, d in body.tetrahedra.nested():
-        u = [points[b][i]-points[a][i] for i in range(3)]
-        v = [points[c][i]-points[a][i] for i in range(3)]
-        w = [points[d][i]-points[a][i] for i in range(3)]
-        det = u[0]*(v[1]*w[2]-v[2]*w[1])-u[1]*(v[0]*w[2]-v[2]*w[0])+u[2]*(v[0]*w[1]-v[1]*w[0])
+        u = [points[b][i] - points[a][i] for i in range(3)]
+        v = [points[c][i] - points[a][i] for i in range(3)]
+        w = [points[d][i] - points[a][i] for i in range(3)]
+        det = (
+            u[0] * (v[1] * w[2] - v[2] * w[1]) - u[1] * (v[0] * w[2] - v[2] * w[0]) + u[2] * (v[0] * w[1] - v[1] * w[0])
+        )
         assert det > 0
-        total_volume += det/6
-    assert total_volume == pytest.approx(.4*.2*.3)
-    assert body.node_count*body.node_mass_kg == pytest.approx(200*total_volume)
+        total_volume += det / 6
+    assert total_volume == pytest.approx(0.4 * 0.2 * 0.3)
+    assert body.node_count * body.node_mass_kg == pytest.approx(200 * total_volume)
     edges = {}
     for face in body.surface_triangles.nested():
         for i in range(3):
-            edge = tuple(sorted((face[i],face[(i+1)%3])))
-            edges[edge] = edges.get(edge,0)+1
+            edge = tuple(sorted((face[i], face[(i + 1) % 3])))
+            edges[edge] = edges.get(edge, 0) + 1
     assert set(edges.values()) == {2}
     spec = next(e for e in projection.world_spec.entities if e.path == body.path)
     assert spec.kind.value == "volume_deformable"
@@ -986,8 +988,12 @@ def test_volume_pad_projects_typed_material_and_structural_mount(plan_factory, c
     params = entities["deformables.cloth"]["params"]
     params["material"]["elastic"] = {"youngs_modulus_pa": 200000, "static_friction": 0.8}
     params["material"]["contact_offset_m"] = 0.0005
-    params["rigid_mount"] = {"parent_entity_id": "robots.franka", "parent_link_name": "finger",
-                             "node_indices": [0, 1, 2], "coupling": coupling}
+    params["rigid_mount"] = {
+        "parent_entity_id": "robots.franka",
+        "parent_link_name": "finger",
+        "node_indices": [0, 1, 2],
+        "coupling": coupling,
+    }
     projected = project_execution_plan(_seal(replace(plan, entities=freeze(entities))))
     body = next(e.deformable for e in projected.world_spec.entities if e.deformable is not None)
     assert body.elastic_material.youngs_modulus_pa == 200000
@@ -996,11 +1002,22 @@ def test_volume_pad_projects_typed_material_and_structural_mount(plan_factory, c
     assert body.rigid_mount.coupling == coupling
     assert body.contact_offset_m == 0.0005
     assert "physics.deformable.rigid-mount@1" in {r.capability.value for r in projected.world_spec.requirements}
+    required = {r.capability.value for r in projected.world_spec.requirements}
+    mode = coupling.replace("_", "-")
+    assert f"physics.deformable.rigid-mount.{mode}@1" in required
+    assert "physics.deformable.elastic-material@1" in required
+    assert "physics.deformable.contact-offsets@1" in required
 
 
-@pytest.mark.parametrize("field,value", [
-    ("youngs_modulus_pa", 0), ("poissons_ratio", 0.5), ("static_friction", -1), ("unknown", 1),
-])
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("youngs_modulus_pa", 0),
+        ("poissons_ratio", 0.5),
+        ("static_friction", -1),
+        ("unknown", 1),
+    ],
+)
 def test_volume_pad_rejects_invalid_elastic_material(plan_factory, field, value):
     plan = _with_volume_deformable(plan_factory())
     entities = thaw(plan.entities)
@@ -1013,26 +1030,40 @@ def test_volume_pad_rejects_missing_mount_parent(plan_factory):
     plan = _with_volume_deformable(plan_factory())
     entities = thaw(plan.entities)
     entities["deformables.cloth"]["params"]["rigid_mount"] = {
-        "parent_entity_id": "robots.missing", "node_indices": [0],
+        "parent_entity_id": "robots.missing",
+        "node_indices": [0],
     }
     with pytest.raises(RuntimeInvariantError, match="physical parent"):
         project_execution_plan(_seal(replace(plan, entities=freeze(entities))))
 
 
-@pytest.mark.parametrize("override", [{"node_indices": []}, {"node_indices": [0, 0]},
-                                      {"node_indices": [1000000]}, {"node_indices": [True]},
-                                      {"coupling": {}}, {"parent_link_name": ""}])
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"node_indices": []},
+        {"node_indices": [0, 0]},
+        {"node_indices": [1000000]},
+        {"node_indices": [True]},
+        {"coupling": {}},
+        {"parent_link_name": ""},
+    ],
+)
 def test_volume_pad_rejects_invalid_mount_definition(plan_factory, override):
     plan = _with_volume_deformable(plan_factory())
     entities = thaw(plan.entities)
     entities["deformables.cloth"]["params"]["rigid_mount"] = {
-        "parent_entity_id": "robots.franka", "parent_link_name": "finger", "node_indices": [0], **override}
+        "parent_entity_id": "robots.franka",
+        "parent_link_name": "finger",
+        "node_indices": [0],
+        **override,
+    }
     with pytest.raises(RuntimeInvariantError):
         project_execution_plan(_seal(replace(plan, entities=freeze(entities))))
 
 
-@pytest.mark.parametrize("offsets", [{"contact_offset_m": 0}, {"contact_offset_m": 0.001, "rest_offset_m": 0.001},
-                                     {"rest_offset_m": 0.001}])
+@pytest.mark.parametrize(
+    "offsets", [{"contact_offset_m": 0}, {"contact_offset_m": 0.001, "rest_offset_m": 0.001}, {"rest_offset_m": 0.001}]
+)
 def test_volume_pad_rejects_invalid_contact_offsets(plan_factory, offsets):
     plan = _with_volume_deformable(plan_factory())
     entities = thaw(plan.entities)
@@ -1068,8 +1099,8 @@ def test_explicit_fluid_radius_preserves_grid_particle_mass(plan_factory):
     projected = project_execution_plan(_seal(replace(plan, entities=freeze(entities))))
     spec = next(e for e in projected.world_spec.entities if e.path.value == "/fluids/water")
     assert spec.particle_fluid.particle_radius_m == radius
-    assert spec.particle_fluid.particle_mass_kg == pytest.approx(1000 * 0.01 ** 3)
-    assert spec.particle_fluid.particle_mass_kg == pytest.approx(1000 * 0.8 * (2*radius)**3)
+    assert spec.particle_fluid.particle_mass_kg == pytest.approx(1000 * 0.01**3)
+    assert spec.particle_fluid.particle_mass_kg == pytest.approx(1000 * 0.8 * (2 * radius) ** 3)
 
 
 def test_per_particle_rgba_preserves_order_and_alpha(plan_factory):

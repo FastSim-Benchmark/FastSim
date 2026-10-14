@@ -76,3 +76,37 @@ def test_user_waypoints_remain_strictly_limited(waypoint: tuple[float, ...]) -> 
         _validate_paths(_path((0.0,), waypoint), source)  # type: ignore[arg-type]
 
     assert caught.value.code == "LIMIT_EXCEEDED"
+
+
+@pytest.mark.parametrize(
+    ("unit", "lower", "upper"),
+    (("rad", -6.2831854820251465, 6.2831854820251465), ("m", 0.0, 0.019999999552965164)),
+)
+def test_native_effective_endpoints_survive_mapping_and_remain_strict(unit, lower, upper) -> None:
+    import math
+
+    from fastsim.application._planning_provider import _map_joint
+
+    native = SimpleNamespace(
+        joint_id="hinge",
+        authored_name="hinge",
+        parent_link_id="base",
+        child_link_id="door",
+        joint_type=SimpleNamespace(value="revolute" if unit == "rad" else "prismatic"),
+        axis_frame_id="axis",
+        axis_xyz=(0.0, 0.0, 1.0),
+        position_unit=unit,
+        lower=lower,
+        upper=upper,
+        max_velocity=1.0,
+        max_effort=1.0,
+    )
+    mapped = _map_joint(native)
+    assert mapped.lower == lower
+    assert mapped.upper == upper
+    source = _CaptureView(current=(0.0,), units=(unit,), lower=(mapped.lower,), upper=(mapped.upper,))
+    _validate_paths(_path((0.0,), (lower,), (upper,)), source)  # type: ignore[arg-type]
+    for outside in (math.nextafter(lower, -math.inf), math.nextafter(upper, math.inf)):
+        with pytest.raises(PluginClientError) as caught:
+            _validate_paths(_path((0.0,), (outside,)), source)  # type: ignore[arg-type]
+        assert caught.value.code == "LIMIT_EXCEEDED"

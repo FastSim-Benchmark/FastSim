@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def test_public_version_and_typing_marker() -> None:
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert fastsim.__version__ == project["project"]["version"] == "0.1.0a50"
+    assert fastsim.__version__ == project["project"]["version"] == "0.1.0a51"
     assert files("fastsim").joinpath("py.typed").is_file()
 
 
@@ -33,3 +33,8 @@ def test_public_exports_are_explicit() -> None:
         "open",
         "open_plan",
     )
+
+
+def test_core_dependency_includes_structural_soft_matter_contract() -> None:
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert "unirobosim==0.10.11" in project["project"]["dependencies"]

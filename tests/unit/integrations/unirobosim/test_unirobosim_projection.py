@@ -1812,9 +1812,7 @@ def test_locked_observation_demand_avoids_sampling_unused_articulation_channels(
     )
 
     assert projection.observation_demand == ("robot.joint_position",)
-    assert [provider.descriptor.key.value for provider in observation_providers(projection)] == [
-        "robot.joint_position"
-    ]
+    assert [provider.descriptor.key.value for provider in observation_providers(projection)] == ["robot.joint_position"]
 
 
 @pytest.mark.parametrize(
@@ -2011,7 +2009,7 @@ def test_alias_separates_provider_asset_formats_from_fastsim_execution_profile()
         ("model/vnd.usd", (".usd", ".usda", ".usdc")),
     )
 
-    for name, provider_version in (("mujoco", "0.9.4"), ("isaaclab", "0.10.25")):
+    for name, provider_version in (("mujoco", "0.9.4"), ("isaaclab", "0.10.26")):
         alias = backend_alias(name)
         assert alias.provider_version == provider_version
         assert alias.contract_version == ("v0alpha6" if name == "isaaclab" else "v0alpha5")
@@ -2056,7 +2054,7 @@ def test_builtin_backend_alias_provenance_is_frozen_to_the_release_matrix() -> N
             "unirobosim-isaaclab",
             "unirobosim_isaaclab:create_easy_provider",
             "nvidia.isaaclab",
-            "0.10.25",
+            "0.10.26",
             "v0alpha6",
         ),
     }

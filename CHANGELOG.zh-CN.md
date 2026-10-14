@@ -2,6 +2,11 @@
 
 [English](CHANGELOG.md) | 简体中文
 
+## 0.1.0a51
+
+- 固定依赖 UniRoboSim 0.10.11 和 Isaac provider 0.10.26，确保体积软体材料、结构安装及接触偏移接口真实可用。
+- 保留普通体积投影和两种显式安装模式，验证模式专属及接触偏移能力要求，不静默删除参数或切换耦合模式。
+
 ## 0.1.0a48
 
 - 新增 Run 级 `runtime.render.enable_global_illumination` 与 `enable_ambient_occlusion`，普通相机及在线 VLA 无需 Replay 即可使用。

@@ -9,7 +9,7 @@ FastSim 是面向可复现机器人仿真的配置驱动应用运行时。它把
 配置编译成不可变执行计划，通过 UniRoboSim 启动一个仿真器，并向独立安装的
 插件授予范围明确的观测、场景查询、规划几何与异步控制接口。
 
-FastSim `0.1.0a50` 目前是 Alpha 版本。本仓库是全新的 vNext 实现：不读取旧版
+FastSim `0.1.0a51` 目前是 Alpha 版本。本仓库是全新的 vNext 实现：不读取旧版
 FastSim 配置，也不提供旧运行时的兼容导入。
 
 ## 为什么需要 FastSim？
@@ -49,15 +49,15 @@ Python 版本。
 
 | 包 | 当前兼容版本 | Python | 说明 |
 | --- | ---: | ---: | --- |
-| `fastsim` | `0.1.0a50` | 3.11、3.12 | 固定依赖 `unirobosim==0.10.10`；运动学为可选功能 |
-| `unirobosim` | `0.10.10` | 3.11、3.12 | 可移植核心，不内置任何仿真器 |
-| `unirobosim-isaaclab` | `0.10.25` | 3.12 | 需要兼容的 Isaac Lab 3.0 / Isaac Sim 6.0 环境 |
+| `fastsim` | `0.1.0a51` | 3.11、3.12 | 固定依赖 `unirobosim==0.10.11`；运动学为可选功能 |
+| `unirobosim` | `0.10.11` | 3.11、3.12 | 可移植核心，不内置任何仿真器 |
+| `unirobosim-isaaclab` | `0.10.26` | 3.12 | 需要兼容的 Isaac Lab 3.0 / Isaac Sim 6.0 环境 |
 | `unirobosim-mujoco` | `0.9.4` | 3.12 | Provider 当前固定 MuJoCo 3.11.0 |
 | `unirobosim-pybullet` | `0.9.4` | 3.11 | Provider 当前固定 PyBullet 3.2.7 |
 | `fastsim-kinematics-solver-spi` | `0.1.0` | 3.11、3.12 | 可选 Provider 契约 |
 | `fastsim-kinematics-solver-portable` | `0.1.0` | 3.11、3.12 | 可选的确定性 URDF Provider |
 
-FastSim `0.1.0a50` 保留了 `0.1.0a12` 引入的按需启用、逐通道独立时间戳与序号的观测流，
+FastSim `0.1.0a51` 保留了 `0.1.0a12` 引入的按需启用、逐通道独立时间戳与序号的观测流，
 用于相机录制；纯数值 Record 捕获改为每个仿真 Tick 一个原子快照，因此通道数量不会放大队列项数。
 原有快照查询与订阅 API 保持不变，直接应用读取状态时则会从同一个已
 提交 Tick 原子取得 WorldState 与 Observation。实时分发和有序录制使用两套序号：
@@ -850,7 +850,7 @@ fastsim config validate examples/quickstart/run.yaml --json
 
 ## 点闭环规划约束
 
-配套版本为 FastSim 0.1.0a50、UniRoboSim 0.10.10 和 Isaac 适配器 0.10.25。公共场景的 `point_closures` 保留锚点、摘要和耦合树关节，覆盖范围读取及规划快照。默认 `motion_contract="tree-planned"` 要求闭环耦合关节保持原始采集位置，拒绝影响闭环的语义不明命令及改变闭环坐标的轨迹，独立手臂关节仍可运动。显式 `motion_contract="physical-joints"` 允许普通物理关节通过同一采集与控制事务运动，仍受目标权限和物理位置限位检查约束。物理波动继续采用已配置的快照容差。两种契约均不等于碰撞检查通过，详见[运动契约迁移指南](docs/planning-motion-contracts.zh-CN.md)。不要求为省略的被动关节虚构执行器，也不保证执行期间主动保持被动关节。规划器配置必须将所有导出的耦合关节锁定在采集值。本次不新增闭环求解器。
+配套版本为 FastSim 0.1.0a51、UniRoboSim 0.10.11 和 Isaac 适配器 0.10.26。公共场景的 `point_closures` 保留锚点、摘要和耦合树关节，覆盖范围读取及规划快照。默认 `motion_contract="tree-planned"` 要求闭环耦合关节保持原始采集位置，拒绝影响闭环的语义不明命令及改变闭环坐标的轨迹，独立手臂关节仍可运动。显式 `motion_contract="physical-joints"` 允许普通物理关节通过同一采集与控制事务运动，仍受目标权限和物理位置限位检查约束。物理波动继续采用已配置的快照容差。两种契约均不等于碰撞检查通过，详见[运动契约迁移指南](docs/planning-motion-contracts.zh-CN.md)。不要求为省略的被动关节虚构执行器，也不保证执行期间主动保持被动关节。规划器配置必须将所有导出的耦合关节锁定在采集值。本次不新增闭环求解器。
 
 ### 实验性结构软指腹
 

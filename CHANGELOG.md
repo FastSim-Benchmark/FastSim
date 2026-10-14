@@ -2,6 +2,12 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a51
+
+- Require UniRoboSim 0.10.11 for volume materials, structural mounts and contact offsets.
+- Freeze the Isaac provider at 0.10.26. Keep ordinary volume projection and both explicit mount modes; no silent fallback to an older API or coupling.
+- Verify projected worlds retain mode-specific mount and independent offset capability requirements.
+
 ## 0.1.0a48
 
 - Add Run-wide `runtime.render.enable_global_illumination` and `enable_ambient_occlusion` preferences for ordinary cameras and online VLA, without requiring Replay.
