@@ -2,6 +2,10 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a52
+
+- Pin Isaac provider 0.10.27, retaining production camera primary-ray partitions and stationary kinematic replay restoration alongside the soft-matter contract.
+
 ## 0.1.0a51
 
 - Require UniRoboSim 0.10.11 for volume materials, structural mounts and contact offsets.
