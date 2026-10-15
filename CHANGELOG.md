@@ -2,6 +2,10 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a53
+
+- Pin Isaac provider 0.10.28 for validated authored collision contact/rest offsets without changing planning geometry. Retain the 0.10.27 production camera and kinematic replay fixes.
+
 ## 0.1.0a52
 
 - Pin Isaac provider 0.10.27, retaining production camera primary-ray partitions and stationary kinematic replay restoration alongside the soft-matter contract.
