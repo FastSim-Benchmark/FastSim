@@ -66,7 +66,7 @@ _MEDIA_DEMAND_FIELDS = {
 # rejected at the Registry boundary.
 _BINDING_SPEC_FIELDS = {"default", "kinds", "required"}
 _ACCESS_DECLARATION_FIELDS = {"allowed", "defaults", "selectors"}
-_ACCESS_FIELDS = {"services", "control", "observe"}
+_ACCESS_FIELDS = {"services", "control", "observe", "planning"}
 _ACCESS_SELECTOR_FIELDS = {"control", "observe"}
 _CONTROL_SELECTOR_FIELDS = {"binding", "group"}
 _ARTIFACT_SELECTOR_FIELDS = {"format", "required", "sha256", "uri"}
@@ -391,6 +391,10 @@ def compile_plugin_access_limits(
             "control": _sorted_role_lists(control),
             "observe": observe,
         }
+        if "planning" in ceiling:
+            result[identity]["planning"] = _compile_planning_scope(
+                ceiling["planning"], path=f"{identity_path}.planning", diagnostics=diagnostics
+            )
     return result
 
 
@@ -1829,6 +1833,8 @@ def _compile_access_scope(
                 diagnostics=diagnostics,
                 manifest_path=f"{manifest_path}.control" if manifest_path else None,
             )
+        elif field == "planning":
+            result[field] = _compile_planning_scope(value[field], path=f"{path}.planning", diagnostics=diagnostics)
         else:
             strings = _validated_unique_strings(value[field])
             if strings is None or any(_SCOPE_NAME_RE.fullmatch(item) is None for item in strings):
@@ -1844,6 +1850,33 @@ def _compile_access_scope(
             else:
                 result[field] = strings
     return _sorted_access(result)
+
+
+def _compile_planning_scope(value: Any, *, path: str, diagnostics: list[Diagnostic]) -> dict[str, Any]:
+    if not isinstance(value, dict) or set(value) != {"expected_motion_entities"}:
+        diagnostics.append(
+            Diagnostic(
+                code="INVALID_PLUGIN_PLANNING_SCOPE",
+                message="planning requires only expected_motion_entities",
+                path=path,
+            )
+        )
+        return {"expected_motion_entities": []}
+    names = _validated_unique_strings(value["expected_motion_entities"])
+    if (
+        names is None
+        or len(names) > 4096
+        or any(re.fullmatch(r"objects\.[A-Za-z][A-Za-z0-9_-]*", name) is None for name in names)
+    ):
+        diagnostics.append(
+            Diagnostic(
+                code="INVALID_PLUGIN_PLANNING_SCOPE",
+                message="expected_motion_entities must be unique exact canonical object IDs (no patterns)",
+                path=f"{path}.expected_motion_entities",
+            )
+        )
+        return {"expected_motion_entities": []}
+    return {"expected_motion_entities": sorted(names, key=str.encode)}
 
 
 def _role_string_lists(
@@ -2173,11 +2206,16 @@ def _sorted_role_lists(value: dict[str, list[str]]) -> dict[str, list[str]]:
 
 
 def _sorted_access(value: dict[str, Any]) -> dict[str, Any]:
-    return {
+    result = {
         "services": sorted(value.get("services", [])),
         "control": _sorted_role_lists(value.get("control", {})),
         "observe": sorted(value.get("observe", [])),
     }
+    if value.get("planning", {}).get("expected_motion_entities"):
+        result["planning"] = {
+            "expected_motion_entities": sorted(value["planning"]["expected_motion_entities"], key=str.encode)
+        }
+    return result
 
 
 def _deep_merge(base: Any, override: Any) -> Any:
@@ -3741,6 +3779,8 @@ def compile_plugin_access(
     path: str,
     diagnostics: list[Diagnostic],
     mandatory: dict[str, Any] | None = None,
+    scene: dict[str, Any] | None = None,
+    planning_ceiling: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Expand omission/``all`` identically, or validate an exact restriction."""
 
@@ -3819,6 +3859,37 @@ def compile_plugin_access(
                     code="PLUGIN_PLANNING_CAPTURE_CONTROL_SCOPE_REQUIRED",
                     message="planning.capture access requires at least one authorized control target",
                     path=f"{path}.access.control",
+                )
+            )
+    expected = requested.get("planning", {}).get("expected_motion_entities", [])
+    if expected and _planning_capture_service_key() not in requested["services"]:
+        diagnostics.append(
+            Diagnostic(
+                code="PLUGIN_PLANNING_SCOPE_REQUIRES_CAPTURE",
+                message="expected motion scope requires planning.capture access",
+                path=f"{path}.access.planning",
+            )
+        )
+    for entity_id in expected:
+        entity = _scene_entity(scene or {}, entity_id)
+        if not isinstance(entity, dict) or entity.get("kind") != "object" or not entity.get("enabled", True):
+            diagnostics.append(
+                Diagnostic(
+                    code="PLUGIN_PLANNING_ENTITY_INVALID",
+                    message="expected motion scope requires an exact enabled scene object",
+                    path=f"{path}.access.planning.expected_motion_entities",
+                    actual=entity_id,
+                )
+            )
+    if planning_ceiling is not None:
+        extra = sorted(set(expected) - set(planning_ceiling.get("expected_motion_entities", [])))
+        if extra:
+            diagnostics.append(
+                Diagnostic(
+                    code="PLUGIN_ACCESS_EXCEEDS_DEPLOYMENT_LIMIT",
+                    message="expected motion scope exceeds deployment ceiling",
+                    path=f"{path}.access.planning",
+                    actual=extra,
                 )
             )
     return _sorted_access(requested)

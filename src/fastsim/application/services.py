@@ -2844,7 +2844,12 @@ def _validated_access(
     binding: PluginBinding,
 ) -> tuple[FrozenDict[str, object], tuple[str, ...], tuple[str, ...]]:
     access = binding.access
-    if frozenset(access) != {"control", "observe", "services"}:
+    if not {"control", "observe", "services"} <= frozenset(access) or frozenset(access) - {
+        "control",
+        "observe",
+        "services",
+        "planning",
+    }:
         raise PluginServiceAccessError(
             service_id="fastsim.plugin-services@1",
             instance=binding.instance,

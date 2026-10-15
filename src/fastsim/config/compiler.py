@@ -2262,6 +2262,8 @@ class ConfigCompiler:
                 bindings=bindings,
                 path=path,
                 diagnostics=diagnostics,
+                scene=scene,
+                planning_ceiling=(None if self._plugin_access_limits is None else policy_ceiling.get("planning", {})),
             )
             if "recording_sources" in requirements:
                 recording_sources = sorted(set(requirements["recording_sources"]) & set(access["services"]))
@@ -8088,7 +8090,16 @@ def _validate_locked_required_scenario_inputs(
 def _validate_plan_plugin_access(value: Any, path: str, problems: list[str]) -> None:
     if not isinstance(value, dict):
         return
-    _validate_exact_lock_fields(value, {"services", "control", "observe"}, path, problems)
+    _validate_exact_lock_fields(
+        value, {"services", "control", "observe"} | ({"planning"} if "planning" in value else set()), path, problems
+    )
+    if "planning" in value:
+        from fastsim._planning_scope import expected_motion_scope
+
+        try:
+            expected_motion_scope(freeze(value))
+        except (ValueError, TypeError) as error:
+            problems.append(f"{path}.planning: {error}")
     _validate_lock_string_list(value.get("services"), f"{path}.services", problems)
     _validate_lock_string_list(value.get("observe"), f"{path}.observe", problems)
     control = value.get("control")

@@ -10,6 +10,7 @@ from types import MappingProxyType
 from typing import Protocol, runtime_checkable
 
 import fastsim.plan.immutable as _portable
+from fastsim._planning_scope import expected_motion_scope
 from fastsim._visualization_contract import VISUALIZATION_SERVICE_ID, VISUALIZATION_SERVICE_KEY
 from fastsim.api.checkpoint import CHECKPOINT_SERVICE_ID, CHECKPOINT_SERVICE_KEY
 from fastsim.api.frames import FRAME_QUERY_SERVICE_ID, FRAME_QUERY_SERVICE_KEY
@@ -233,6 +234,15 @@ class PluginBinding:
             if canonical is None:
                 raise PluginContractError(f"plugin {name} must be deeply immutable")
             object.__setattr__(self, name, canonical)
+        try:
+            expected_motion_scope(self.access)
+        except ValueError as error:
+            raise PluginContractError(str(error)) from error
+
+    @property
+    def planning_expected_motion_entities(self) -> tuple[str, ...]:
+        """Explicit non-control object scope, empty for all existing plans."""
+        return expected_motion_scope(self.access)
 
     @property
     def plugin_id(self) -> str:

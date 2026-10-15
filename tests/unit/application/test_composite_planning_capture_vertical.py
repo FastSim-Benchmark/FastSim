@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 
+import pytest
 import unirobosim.api as unisim_api
 from tests.unit.application.test_application_planning_provider_live import (
     _at_runtime_snapshot,
@@ -328,8 +329,12 @@ class _CompositeDependency:
         )
 
 
-def _vertical():
+def _vertical(expected_motion_objects=()):
     plan = _composite_plan()
+    if expected_motion_objects:
+        plugins = thaw(plan.plugins)
+        plugins["mission"]["access"]["planning"] = {"expected_motion_entities": list(expected_motion_objects)}
+        plan = replace(plan, plugins=freeze(plugins))
     raw = _LiveRawRoot(_composite_publication(plan_digest=plan.digest))
     provider = create_planning_read_provider(plan, raw)
     backend = _EasyVerticalBackend()
@@ -401,9 +406,12 @@ def _geometry_positions(capture) -> dict[str, tuple[float, float, float]]:
     return {item.geometry_id: item.world_pose.xyz_m for item in capture.view.planning.geometry_transforms.transforms}
 
 
-def test_composite_capture_projects_forest_static_root_geometry_motion_reset_and_control_order() -> None:
+@pytest.mark.parametrize("expected_motion_objects", [(), ("objects.box",)])
+def test_composite_capture_projects_forest_static_root_geometry_motion_reset_and_control_order(
+    expected_motion_objects,
+) -> None:
     async def scenario() -> None:
-        vertical = _vertical()
+        vertical = _vertical(expected_motion_objects)
         capture = None
         moved = None
         reset = None
@@ -443,7 +451,7 @@ def test_composite_capture_projects_forest_static_root_geometry_motion_reset_and
                     ((0.0,), (0.4,)),
                     source=capture,
                     dt=0.01,
-                    expected_motion_entities=("robots.arm",),
+                    expected_motion_entities=tuple(sorted((*expected_motion_objects, "robots.arm"))),
                     timeout=2.0,
                 )
             )

@@ -421,13 +421,19 @@ def _validated_access_scope(
             f"plugin {plugin_name!r} uses obsolete access fields {', '.join(obsolete)}; "
             "entity selection belongs in bindings"
         )
-    if fields != _ACCESS_FIELDS:
+    if not fields >= _ACCESS_FIELDS or fields - _ACCESS_FIELDS - {"planning"}:
         missing = ", ".join(sorted(_ACCESS_FIELDS - fields)) or "<none>"
         unexpected = ", ".join(sorted(fields - _ACCESS_FIELDS)) or "<none>"
         raise ControlValidationError(
             f"plugin {plugin_name!r} access must contain exactly services/control/observe; "
             f"missing: {missing}; unexpected: {unexpected}"
         )
+    from fastsim._planning_scope import expected_motion_scope
+
+    try:
+        expected_motion_scope(access)
+    except ValueError as error:
+        raise ControlValidationError(str(error)) from error
     services = access.get("services")
     control_groups = access.get("control")
     observation_channels = access.get("observe")

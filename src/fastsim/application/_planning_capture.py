@@ -1015,6 +1015,16 @@ class ScopedPlanningCaptureGrant:
         except TimeoutError:
             raise PlanningCaptureError("CAPTURE_TIMEOUT", "planning capture acquisition timed out") from None
 
+    def _validate_expected_motion_scope(self, composite: _Composite) -> None:
+        entities = {entity.entity_id: entity for entity in composite.scene_catalog.entities}
+        for entity_id in self._binding.planning_expected_motion_entities:
+            entity = entities.get(entity_id)
+            if entity is None or entity.kind != "object" or not entity.enabled:
+                raise PlanningCaptureError(
+                    "CAPTURE_AUTHORIZATION_MISMATCH",
+                    "explicit expected motion scope is not an enabled scene object",
+                ) from None
+
     def _build_view(
         self,
         composite: _Composite,
@@ -1028,6 +1038,7 @@ class ScopedPlanningCaptureGrant:
                 "CAPTURE_PROFILE_MISMATCH",
                 "effective planning capture profile is invalid",
             ) from None
+        self._validate_expected_motion_scope(composite)
         generation = _composite_generation(composite)
         if generation != self._provider.generation:
             raise PlanningCaptureError("CAPTURE_STALE", "planning publication changed during capture") from None
@@ -1156,6 +1167,11 @@ class ScopedPlanningCaptureGrant:
                 "profile": profile,
                 "scopes": scopes,
                 "targets": self._target_digest,
+                **(
+                    {"expected_motion_entities": self._binding.planning_expected_motion_entities}
+                    if self._binding.planning_expected_motion_entities
+                    else {}
+                ),
             }
         )
         with self._lock:
@@ -1345,7 +1361,9 @@ class ScopedPlanningCaptureGrant:
                 "CAPTURE_AUTHORIZATION_MISMATCH",
                 "expected motion set must be unique and canonical",
             ) from None
-        allowed_entities = frozenset(str(value) for value in self._binding.bindings.values())
+        allowed_entities = frozenset(str(value) for value in self._binding.bindings.values()) | frozenset(
+            self._binding.planning_expected_motion_entities
+        )
         if any(entity not in allowed_entities for entity in expected_motion_entities):
             raise PlanningCaptureError(
                 "CAPTURE_AUTHORIZATION_MISMATCH",
@@ -1354,6 +1372,7 @@ class ScopedPlanningCaptureGrant:
 
         async def revalidate() -> _PlanningRevalidationLease:
             composite = await asyncio.to_thread(self._provider.capture_composite)
+            self._validate_expected_motion_scope(composite)
             with self._lock:
                 if not self._active:
                     raise PlanningCaptureError("CAPTURE_REVOKED", "planning capture service was revoked") from None
