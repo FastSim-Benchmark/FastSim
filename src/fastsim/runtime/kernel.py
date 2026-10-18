@@ -640,7 +640,7 @@ class RuntimeKernel:
         self, token: str, ready: Callable[[], bool] | None = None, *, generation: int | None = None
     ) -> RuntimeTicket[RuntimeSnapshot]:
         def acquire() -> RuntimeSnapshot:
-            self._require_state("physics.hold.acquire", RuntimeState.RUNNING, RuntimeState.PAUSED)
+            self._require_state("physics.hold.acquire", RuntimeState.READY, RuntimeState.RUNNING, RuntimeState.PAUSED)
             if generation is not None and generation != self._generation:
                 raise RuntimeGenerationChangedError("generation changed before physics hold acquisition")
             if token in self._physics_holds:

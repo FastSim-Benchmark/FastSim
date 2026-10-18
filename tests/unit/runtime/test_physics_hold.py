@@ -148,3 +148,19 @@ def test_stale_acquisition_cannot_create_an_unowned_hold_in_new_generation():
         assert not k._physics_holds and k.state is RuntimeState.RUNNING
     finally:
         k.close(2)
+
+
+def test_initial_hold_preserves_tick_zero_across_start():
+    k = RuntimeKernel({"runtime": {"seed": 1, "physics_hz": 100.0}}, Backend(),
+                      options=RuntimeOptions(step_pacing_seconds=0.001))
+    try:
+        k.prepare(2)
+        initial = k.request_physics_hold("initial").result(2)
+        assert initial.tick == 0
+        k.start(2)
+        assert stable(k, "initial", initial.generation).tick == 0
+        k.request_hold_execution("initial", initial.generation, lambda: k.snapshot.tick >= 2).result(2)
+        time.sleep(0.03)
+        assert stable(k, "initial", initial.generation).tick == 2
+    finally:
+        k.close(2)
