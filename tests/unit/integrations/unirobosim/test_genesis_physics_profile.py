@@ -4,6 +4,7 @@ import pytest
 
 from fastsim.integrations.unirobosim.projection import project_execution_plan
 from fastsim.plan import content_digest, freeze, thaw
+from fastsim.runtime import RuntimeInvariantError
 
 
 def _plan(plan_factory, backend, profile, hz):
@@ -43,3 +44,35 @@ def test_genesis_policy_does_not_change_other_backend_substeps(plan_factory, bac
     assert projection.world_spec.physics.substeps == 1
     assert projection.world_spec.physics.time_step_seconds == 1 / 60
     assert "fastsim_physics_integration" not in projection.world_spec.metadata
+
+
+def test_isaac_explicit_substeps_preserve_outer_clock_and_publish_integration_metadata(plan_factory):
+    plan = _plan(plan_factory, "isaaclab", "balanced", 60)
+    runtime = thaw(plan.runtime) | {"physics_substeps": 4}
+    plan = replace(plan, runtime=freeze(runtime))
+    plan = replace(plan, digest=content_digest(plan.to_dict(include_digest=False, portable=True)))
+
+    projection = project_execution_plan(plan)
+
+    assert projection.world_spec.physics.time_step_seconds == 1 / 60
+    assert projection.world_spec.physics.substeps == 4
+    assert projection.physics_hz == projection.control_hz == 60
+    assert projection.world_spec.metadata["fastsim_physics_integration"].to_dict() == {
+        "policy": "explicit-native-substeps-v1",
+        "requested_substeps": 4,
+        "effective_substeps": 4,
+        "world_step_dt_seconds": 1 / 60,
+        "native_time_step_seconds": 1 / 240,
+        "native_integration_hz": 240.0,
+    }
+
+
+@pytest.mark.parametrize("backend", ["genesis", "mujoco", "pybullet"])
+def test_projection_defensively_rejects_explicit_substeps_for_unsupported_backends(plan_factory, backend):
+    plan = _plan(plan_factory, backend, "balanced", 60)
+    runtime = thaw(plan.runtime) | {"physics_substeps": 4}
+    plan = replace(plan, runtime=freeze(runtime))
+    plan = replace(plan, digest=content_digest(plan.to_dict(include_digest=False, portable=True)))
+
+    with pytest.raises(RuntimeInvariantError, match="supported only by isaaclab"):
+        project_execution_plan(plan)

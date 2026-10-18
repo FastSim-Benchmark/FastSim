@@ -69,13 +69,14 @@ _RESOURCE_SEMANTIC_OPTIONAL_FIELDS = frozenset({"dependencies"})
 _RUNTIME_REQUIRED_FIELDS = frozenset(
     {"control_hz", "launch_profile", "physics_hz", "rate_policy", "seed", "sensor_hz"}
 )
-_RUNTIME_OPTIONAL_FIELDS = frozenset({"physics_activation", "physics_profile", "render"})
+_RUNTIME_OPTIONAL_FIELDS = frozenset({"physics_activation", "physics_profile", "physics_substeps", "render"})
 _RUNTIME_FIELDS = _RUNTIME_REQUIRED_FIELDS | _RUNTIME_OPTIONAL_FIELDS
 _RENDER_FIELDS = frozenset({"enable_global_illumination", "enable_ambient_occlusion"})
 _PHYSICS_ACTIVATION_FIELDS = frozenset({"hysteresis_m", "mode", "radius_m", "update_hz"})
 _PHYSICS_ACTIVATION_CAPABILITY = "physics.activation.proximity@1"
 _LAUNCH_PROFILES = frozenset({"visible", "headless", "headless-physics"})
 _PHYSICS_PROFILES = frozenset({"accurate", "balanced"})
+_MAX_PHYSICS_SUBSTEPS = 64
 _CONTROL_FIELDS = frozenset({"default_robot", "precedence"})
 _ARTICULATION_REQUIRED_SEMANTIC_FIELDS = frozenset({"groups", "joint_units", "joints"})
 _ARTICULATION_OPTIONAL_SEMANTIC_FIELDS = frozenset({"embedded_base_joints", "embedded_binding"})
@@ -482,6 +483,14 @@ def project_execution_plan(
         raise _lowering_error("runtime.physics_hz cannot be represented as a finite time step") from error
     if not math.isfinite(physics_dt) or physics_dt <= 0.0:
         raise _lowering_error("runtime.physics_hz cannot be represented as a finite time step")
+    authored_physics_substeps = plan.runtime.get("physics_substeps")
+    if authored_physics_substeps is not None:
+        if type(authored_physics_substeps) is not int or not 1 <= authored_physics_substeps <= _MAX_PHYSICS_SUBSTEPS:
+            raise _lowering_error(
+                f"runtime.physics_substeps must be an integer in [1, {_MAX_PHYSICS_SUBSTEPS}]"
+            )
+        if alias.alias != "isaaclab":
+            raise _lowering_error("explicit runtime.physics_substeps is currently supported only by isaaclab")
     # Genesis' validated integration baseline is 480 native Hz. The authoring
     # clock remains unchanged; make the backend policy explicit in WorldSpec.
     # Accurate shares this baseline until a finer profile is validated.
@@ -491,6 +500,8 @@ def project_execution_plan(
         if not math.isfinite(native_ratio):
             raise _lowering_error("runtime.physics_hz cannot be represented as a Genesis integration policy")
         physics_substeps = max(1, math.ceil(native_ratio))
+    elif authored_physics_substeps is not None:
+        physics_substeps = authored_physics_substeps
     physics_activation = _project_physics_activation(plan.runtime.get("physics_activation"), physics_hz=physics_hz)
 
     physical_inputs = _preflight_physical_entities(plan)
@@ -743,6 +754,15 @@ def project_execution_plan(
                 "effective_profile": "balanced",
                 "substeps": physics_substeps,
                 "native_time_step_seconds": physics_dt / physics_substeps,
+            }
+        elif authored_physics_substeps is not None:
+            world_metadata["fastsim_physics_integration"] = {
+                "policy": "explicit-native-substeps-v1",
+                "requested_substeps": authored_physics_substeps,
+                "effective_substeps": physics_substeps,
+                "world_step_dt_seconds": physics_dt,
+                "native_time_step_seconds": physics_dt / physics_substeps,
+                "native_integration_hz": physics_hz * physics_substeps,
             }
         if render_quality is not None or "render" in plan.runtime:
             world_metadata["fastsim_render"] = {

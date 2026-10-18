@@ -120,7 +120,7 @@ def test_changelogs_open_with_current_and_previous_releases() -> None:
         from fastsim import __version__
 
         assert releases[0] == __version__
-        assert releases[1] == "0.1.0a52"
+        assert releases[1] == "0.1.0a54"
 
 
 def test_readmes_cover_the_complete_current_cli_tree() -> None:

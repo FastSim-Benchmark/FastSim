@@ -56,7 +56,14 @@ def inspect_launch_profile(authoring: Mapping[str, Any]) -> str:
     if diagnostics:
         raise ConfigCompileError(diagnostics)
     _apply_authoring_overrides(raw, overrides, diagnostics, source=source)
-    runtime = _compile_runtime(raw.get("runtime", {}), diagnostics, {}, source)
+    backend = raw.get("backend")
+    runtime = _compile_runtime(
+        raw.get("runtime", {}),
+        diagnostics,
+        {},
+        source,
+        backend=backend if isinstance(backend, str) else None,
+    )
     if diagnostics:
         raise ConfigCompileError(diagnostics)
     return runtime["launch_profile"]

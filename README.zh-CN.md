@@ -404,6 +404,21 @@ runtime:
 频率策略和随机种子 `0`。使用 `exact`
 时，物理频率必须是每个控制或传感器频率的整数倍；`accumulate` 允许非整数比例。
 
+Isaac Lab Run 可以在不改变上述时钟的情况下，为每个 FastSim 世界步显式增加原生积分
+子步：
+
+```yaml
+runtime:
+  physics_hz: 60
+  control_hz: 60
+  physics_substeps: 4
+```
+
+该配置仍按 1/60 秒推进世界和更新控制，但每个世界步执行四次 1/240 秒原生物理积分。
+取值必须是 1 到 64 的整数，目前只对 `isaaclab` 开放；其他后端会在编译期明确失败，
+不会静默忽略。Run manifest 与回放契约会记录请求/实际子步、原生积分频率和原生步长。
+省略该字段时保持既有行为。
+
 Run 级渲染设置也适用于普通相机采集和在线 VLA，不需要启用 Replay：
 
 ```yaml
@@ -850,7 +865,7 @@ fastsim config validate examples/quickstart/run.yaml --json
 
 ## 点闭环规划约束
 
-配套版本为 FastSim 0.1.0a53、UniRoboSim 0.10.11 和 Isaac 适配器 0.10.28。公共场景的 `point_closures` 保留锚点、摘要和耦合树关节，覆盖范围读取及规划快照。默认 `motion_contract="tree-planned"` 要求闭环耦合关节保持原始采集位置，拒绝影响闭环的语义不明命令及改变闭环坐标的轨迹，独立手臂关节仍可运动。显式 `motion_contract="physical-joints"` 允许普通物理关节通过同一采集与控制事务运动，仍受目标权限和物理位置限位检查约束。物理波动继续采用已配置的快照容差。两种契约均不等于碰撞检查通过，详见[运动契约迁移指南](docs/planning-motion-contracts.zh-CN.md)。不要求为省略的被动关节虚构执行器，也不保证执行期间主动保持被动关节。规划器配置必须将所有导出的耦合关节锁定在采集值。本次不新增闭环求解器。
+配套版本为 FastSim 0.1.0a55、UniRoboSim 0.10.11 和 Isaac 适配器 0.10.28。公共场景的 `point_closures` 保留锚点、摘要和耦合树关节，覆盖范围读取及规划快照。默认 `motion_contract="tree-planned"` 要求闭环耦合关节保持原始采集位置，拒绝影响闭环的语义不明命令及改变闭环坐标的轨迹，独立手臂关节仍可运动。显式 `motion_contract="physical-joints"` 允许普通物理关节通过同一采集与控制事务运动，仍受目标权限和物理位置限位检查约束。物理波动继续采用已配置的快照容差。两种契约均不等于碰撞检查通过，详见[运动契约迁移指南](docs/planning-motion-contracts.zh-CN.md)。不要求为省略的被动关节虚构执行器，也不保证执行期间主动保持被动关节。规划器配置必须将所有导出的耦合关节锁定在采集值。本次不新增闭环求解器。
 
 ### 实验性结构软指腹
 

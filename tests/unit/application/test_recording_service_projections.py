@@ -339,6 +339,40 @@ def test_replay_contract_still_rejects_dynamics_rate_changes() -> None:
     ).replay_contract_digest
 
 
+def test_manifest_records_explicit_physics_substeps_and_native_integration_rate() -> None:
+    original_plan = _plan({})
+    baseline_plan = replace(
+        original_plan,
+        backend="isaaclab",
+        runtime=freeze({**dict(original_plan.runtime), "physics_hz": 60.0, "control_hz": 60.0}),
+    )
+    explicit_plan = replace(
+        baseline_plan,
+        backend="isaaclab",
+        runtime=freeze(
+            {
+                **dict(baseline_plan.runtime),
+                "physics_hz": 60.0,
+                "control_hz": 60.0,
+                "physics_substeps": 4,
+            }
+        ),
+    )
+
+    baseline = _manifest_for(plan=baseline_plan)
+    explicit = _manifest_for(plan=explicit_plan)
+
+    assert "physics_substeps" not in baseline.rates
+    assert explicit.rates["requested_physics_substeps"] == 4
+    assert explicit.rates["physics_substeps"] == 4
+    assert explicit.rates["physics_substeps_source"] == "runtime.physics_substeps"
+    assert explicit.rates["native_physics_hz"] == 240.0
+    assert explicit.rates["native_physics_dt_seconds"] == pytest.approx(1 / 240)
+    assert len(explicit.rates["physics_integration_contract_digest"]) == 64
+    assert explicit.simulation_contract_digest == baseline.simulation_contract_digest
+    assert explicit.replay_contract_digest == baseline.replay_contract_digest
+
+
 @pytest.mark.parametrize(
     "changes",
     (

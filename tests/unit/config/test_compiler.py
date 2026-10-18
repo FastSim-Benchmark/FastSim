@@ -78,6 +78,50 @@ def test_invalid_physics_profiles_fail_during_compilation(
     assert caught.value.diagnostics[0].path == "runtime.physics_profile"
 
 
+def test_physics_substeps_is_canonical_in_effective_plan_lock_and_materialization(
+    component_world, minimal_run
+) -> None:
+    component_world.register("object://cube", "object")
+    minimal_run["runtime"] = {"physics_substeps": 4}
+
+    compiler = component_world.compiler()
+    compiled = compiler.compile_mapping(minimal_run)
+    materialized = compiler.materialize_mapping(minimal_run)
+
+    assert thaw(compiled.effective)["runtime"]["physics_substeps"] == 4
+    assert compiled.execution_plan.runtime["physics_substeps"] == 4
+    assert compiled.lock_dict()["plan"]["runtime"]["physics_substeps"] == 4
+    assert materialized["runtime"]["physics_substeps"] == 4
+    assert compiled.explain("runtime.physics_substeps").origin["kind"] == "authoring"
+
+
+@pytest.mark.parametrize("physics_substeps", [True, False, 0, -1, 1.0, "4", None, 65])
+def test_invalid_physics_substeps_fail_during_compilation(
+    component_world, minimal_run, physics_substeps: object
+) -> None:
+    component_world.register("object://cube", "object")
+    minimal_run["runtime"] = {"physics_substeps": physics_substeps}
+
+    with pytest.raises(ConfigCompileError) as caught:
+        component_world.compiler().compile_mapping(minimal_run)
+
+    assert _codes(caught.value) == {"INVALID_PHYSICS_SUBSTEPS"}
+    assert caught.value.diagnostics[0].path == "runtime.physics_substeps"
+
+
+@pytest.mark.parametrize("backend", ["genesis", "mujoco", "pybullet"])
+def test_explicit_physics_substeps_rejects_unsupported_backends(component_world, minimal_run, backend: str) -> None:
+    component_world.register("object://cube", "object")
+    minimal_run["backend"] = backend
+    minimal_run["runtime"] = {"physics_substeps": 4}
+
+    with pytest.raises(ConfigCompileError) as caught:
+        component_world.compiler().compile_mapping(minimal_run)
+
+    assert _codes(caught.value) == {"UNSUPPORTED_PHYSICS_SUBSTEPS_BACKEND"}
+    assert caught.value.diagnostics[0].path == "runtime.physics_substeps"
+
+
 @pytest.mark.parametrize("launch_profile", ["visible", "headless", "headless-physics"])
 def test_launch_profile_is_canonical_in_effective_plan_lock_and_materialization(
     component_world, minimal_run, launch_profile: str
@@ -561,6 +605,27 @@ def test_lock_round_trip_and_resource_tamper(component_world, minimal_run, tmp_p
     verification = compiler.verify_lock(lock_path)
     assert not verification.valid
     assert any("resource digest mismatch" in problem for problem in verification.problems)
+
+
+def test_lock_rejects_rehashed_invalid_physics_substeps(component_world, minimal_run, tmp_path: Path) -> None:
+    component_world.register("object://cube", "object")
+    minimal_run["runtime"] = {"physics_substeps": 4}
+    compiler = component_world.compiler()
+    lock = compiler.compile_mapping(minimal_run).lock_dict()
+    lock["plan"]["runtime"]["physics_substeps"] = 0
+    plan_without_digest = copy.deepcopy(lock["plan"])
+    plan_without_digest.pop("digest")
+    lock["plan"]["digest"] = content_digest(plan_without_digest)
+    lock["lock_digest"] = content_digest(
+        {"plan": lock["plan"], "resource_locations": lock["resource_locations"]}
+    )
+    lock_path = tmp_path / "invalid-substeps.lock.yaml"
+    lock_path.write_text(yaml.safe_dump(lock, sort_keys=True), encoding="utf-8")
+
+    verification = compiler.verify_lock(lock_path)
+
+    assert not verification.valid
+    assert any("physics_substeps" in problem for problem in verification.problems)
 
 
 def test_launch_profile_override_is_forbidden_for_locked_run(component_world, minimal_run, tmp_path: Path) -> None:

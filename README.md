@@ -445,6 +445,23 @@ seed `0`.
 With `exact`, physics frequency must be an integer multiple of every control or
 sensor frequency. `accumulate` permits non-integer ratios.
 
+Isaac Lab Runs may opt into multiple native integration steps inside each FastSim
+world step without changing those clocks:
+
+```yaml
+runtime:
+  physics_hz: 60
+  control_hz: 60
+  physics_substeps: 4
+```
+
+This keeps one 1/60-second world and control step while executing four 1/240-second
+native physics steps. The value must be an integer from 1 through 64. It is currently
+accepted only for `isaaclab`; unsupported backends fail during compilation instead of
+ignoring it. Run manifests and replay contracts record the requested/effective
+substeps, native integration frequency and native step duration. Omitting the field
+preserves existing behavior.
+
 Run-wide renderer preferences also apply to ordinary camera and online VLA runs;
 Replay is not required:
 
@@ -947,7 +964,7 @@ Robot components can configure per-robot and per-joint planning freshness limits
 
 ## Point-closure planning
 
-FastSim 0.1.0a53, UniRoboSim 0.10.11 and Isaac adapter 0.10.28 form the coordinated version set. Public `SceneCatalogSnapshot.point_closures` retains anchors, constraint hashes and coupled tree-joint IDs through mapping, scoped reads and captures. The default `motion_contract="tree-planned"` retains original captured coordinates for coupled joints and rejects opaque affected commands or closure-changing trajectories; independent arm joints may move. Explicit `motion_contract="physical-joints"` allows ordinary physical joint motion through the same capture/control transaction while retaining target authorization and physical position limits. Revalidation still uses configured physical settling tolerances. Neither contract certifies collision checking; see the [motion contract migration guide](docs/planning-motion-contracts.md). Passive omitted joints need no invented actuator; this does not actively hold them throughout execution or add closed-loop solving. Existing planner profiles must lock every exported coupled joint to its captured value.
+FastSim 0.1.0a55, UniRoboSim 0.10.11 and Isaac adapter 0.10.28 form the coordinated version set. Public `SceneCatalogSnapshot.point_closures` retains anchors, constraint hashes and coupled tree-joint IDs through mapping, scoped reads and captures. The default `motion_contract="tree-planned"` retains original captured coordinates for coupled joints and rejects opaque affected commands or closure-changing trajectories; independent arm joints may move. Explicit `motion_contract="physical-joints"` allows ordinary physical joint motion through the same capture/control transaction while retaining target authorization and physical position limits. Revalidation still uses configured physical settling tolerances. Neither contract certifies collision checking; see the [motion contract migration guide](docs/planning-motion-contracts.md). Passive omitted joints need no invented actuator; this does not actively hold them throughout execution or add closed-loop solving. Existing planner profiles must lock every exported coupled joint to its captured value.
 
 ### Experimental structural soft pads
 

@@ -113,11 +113,13 @@ _PLUGIN_INFERRED_BINDING_SOURCE = "scenario_aliases"
 
 _TOP_LEVEL_FIELDS = {"schema", "name", "backend", "runtime", "scenario", "control", "plugins", "overrides"}
 _RUNTIME_REQUIRED_FIELDS = {"physics_hz", "control_hz", "sensor_hz", "seed", "rate_policy", "launch_profile"}
-_RUNTIME_OPTIONAL_FIELDS = {"physics_activation", "physics_profile", "render"}
+_RUNTIME_OPTIONAL_FIELDS = {"physics_activation", "physics_profile", "physics_substeps", "render"}
 _RUNTIME_FIELDS = _RUNTIME_REQUIRED_FIELDS | _RUNTIME_OPTIONAL_FIELDS
 _RENDER_FIELDS = {"enable_global_illumination", "enable_ambient_occlusion"}
 _PHYSICS_ACTIVATION_FIELDS = {"mode", "radius_m", "update_hz", "hysteresis_m"}
 _PHYSICS_ACTIVATION_MODES = {"full", "proximity"}
+_MAX_PHYSICS_SUBSTEPS = 64
+_PHYSICS_SUBSTEPS_BACKENDS = frozenset({"isaaclab"})
 _SCENE_FIELDS = {
     "environment",
     "objects",
@@ -649,6 +651,7 @@ class ConfigCompiler:
             diagnostics,
             locations,
             source,
+            backend=backend,
             launch_profile_override=launch_profile_override,
         )
         resolved_components: dict[tuple[str, str, str], ResolvedComponent] = {}
@@ -2838,6 +2841,7 @@ def _compile_runtime(
     locations: Mapping[str, SourceLocation],
     source: str,
     *,
+    backend: str | None = None,
     launch_profile_override: str | None = None,
 ) -> dict[str, Any]:
     _unknown_fields(raw, _RUNTIME_FIELDS, "runtime", diagnostics, locations, source)
@@ -2918,6 +2922,29 @@ def _compile_runtime(
         "seed": seed,
         "sensor_hz": compiled_sensor_hz,
     }
+    if "physics_substeps" in raw:
+        physics_substeps = raw["physics_substeps"]
+        if type(physics_substeps) is not int or not 1 <= physics_substeps <= _MAX_PHYSICS_SUBSTEPS:
+            diagnostics.append(
+                Diagnostic(
+                    code="INVALID_PHYSICS_SUBSTEPS",
+                    message=f"physics_substeps must be an integer in [1, {_MAX_PHYSICS_SUBSTEPS}]",
+                    path="runtime.physics_substeps",
+                    actual=physics_substeps,
+                )
+            )
+        elif backend not in _PHYSICS_SUBSTEPS_BACKENDS:
+            diagnostics.append(
+                Diagnostic(
+                    code="UNSUPPORTED_PHYSICS_SUBSTEPS_BACKEND",
+                    message="explicit physics_substeps is currently supported only by the isaaclab backend",
+                    path="runtime.physics_substeps",
+                    actual=backend,
+                    suggestions=tuple(sorted(_PHYSICS_SUBSTEPS_BACKENDS)),
+                )
+            )
+        else:
+            compiled["physics_substeps"] = physics_substeps
     if "render" in raw:
         compiled["render"] = _compile_render(raw["render"], diagnostics, locations, source)
     if "physics_activation" in raw:
@@ -3217,7 +3244,14 @@ def _provenance_location(
 
 def _validate_effective(effective: dict[str, Any], diagnostics: list[Diagnostic]) -> None:
     runtime = effective.get("runtime", {})
-    _compile_runtime(runtime, diagnostics, {}, "<effective>")
+    backend = effective.get("backend")
+    _compile_runtime(
+        runtime,
+        diagnostics,
+        {},
+        "<effective>",
+        backend=backend if isinstance(backend, str) else None,
+    )
     scenario = effective.get("scenario", {})
     scene = scenario.get("scene", {}) if isinstance(scenario, dict) else {}
     if isinstance(scene, dict):
@@ -5562,6 +5596,14 @@ def _validate_execution_plan_structure(plan: dict[str, Any], problems: list[str]
         physics_profile = runtime.get("physics_profile", "balanced")
         if not isinstance(physics_profile, str) or physics_profile not in _PHYSICS_PROFILES:
             problems.append("lock.plan.runtime.physics_profile must be accurate or balanced")
+        if "physics_substeps" in runtime:
+            physics_substeps = runtime["physics_substeps"]
+            if type(physics_substeps) is not int or not 1 <= physics_substeps <= _MAX_PHYSICS_SUBSTEPS:
+                problems.append(
+                    f"lock.plan.runtime.physics_substeps must be an integer in [1, {_MAX_PHYSICS_SUBSTEPS}]"
+                )
+            if backend not in _PHYSICS_SUBSTEPS_BACKENDS:
+                problems.append("lock.plan.runtime.physics_substeps is supported only for backend isaaclab")
         if "render" in runtime:
             render_diagnostics: list[Diagnostic] = []
             _compile_render(runtime["render"], render_diagnostics, {}, "<lock>")

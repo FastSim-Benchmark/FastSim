@@ -2,6 +2,16 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a55
+
+- Add opt-in Isaac Lab `runtime.physics_substeps` while preserving the authored world, control, sensor and timeout clocks. Omitted values retain the existing single-substep behavior.
+- Freeze the value into execution plans and locks, project it to `WorldSpec.physics.substeps`, and record the effective native integration rate and step in Run manifests and replay contracts.
+- Reject invalid values and unsupported backends explicitly. Genesis keeps its existing 480 Hz minimum integration policy.
+
+## 0.1.0a54
+
+- Preserve the explicit non-control object scope used by planning revalidation while keeping the Isaac 0.10.28 collision-offset release set.
+
 ## 0.1.0a53
 
 - Pin Isaac provider 0.10.28 for validated authored collision contact/rest offsets without changing planning geometry. Retain the 0.10.27 production camera and kinematic replay fixes.

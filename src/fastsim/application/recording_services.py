@@ -746,6 +746,27 @@ def build_run_manifest(
     rates = {
         key: value for key, value in sorted(runtime_values.items()) if key.endswith("_hz") or key in {"rate_policy"}
     }
+    contract_rates = dict(rates)
+    physics_substeps = runtime_values.get("physics_substeps")
+    if physics_substeps is not None:
+        physics_hz = float(runtime_values["physics_hz"])
+        native_physics_hz = physics_hz * physics_substeps
+        physics_integration_contract = {
+            "physics_hz": physics_hz,
+            "physics_substeps": physics_substeps,
+            "native_physics_hz": native_physics_hz,
+            "native_physics_dt_seconds": 1.0 / native_physics_hz,
+        }
+        rates.update(
+            {
+                "requested_physics_substeps": physics_substeps,
+                "physics_substeps": physics_substeps,
+                "physics_substeps_source": "runtime.physics_substeps",
+                "native_physics_hz": native_physics_hz,
+                "native_physics_dt_seconds": 1.0 / native_physics_hz,
+                "physics_integration_contract_digest": content_digest(physics_integration_contract),
+            }
+        )
     launch_profile = str(runtime_values.get("launch_profile", "default"))
     components = tuple(
         freeze(
@@ -819,10 +840,11 @@ def build_run_manifest(
         "control_targets": [thaw(item) for item in control_targets],
         "entities": entity_contract,
         "observations": [_portable_observation_contract(thaw(item)) for item in observations],
-        "runtime": {"rates": rates, "seed": runtime_values.get("seed", 0)},
+        "runtime": {"rates": contract_rates, "seed": runtime_values.get("seed", 0)},
     }
     _reject_sensitive_or_host_specific(simulation_contract)
-    replay_rates = {key: rates[key] for key in ("control_hz", "physics_hz", "rate_policy") if key in rates}
+    replay_rate_fields = ("control_hz", "physics_hz", "rate_policy")
+    replay_rates = {key: contract_rates[key] for key in replay_rate_fields if key in contract_rates}
     replay_contract = {
         "control_targets": [thaw(item) for item in control_targets],
         "entities": {
