@@ -2810,5 +2810,10 @@ def test_embedded_base_velocity_and_upper_position_share_atomic_frame(plan_facto
         assert world.commands[0].target_units == ("m/s", "m/s", "rad/s")
         assert base not in adapter._persistent_targets
         assert upper in adapter._persistent_targets
+        adapter.apply_terminal(ResourceSet((base, upper)), TerminalPolicy.HOLD)
+        assert len(world.commands) == 3
+        assert world.commands[-1].mode.value == "velocity"
+        assert world.commands[-1].targets.values == (0., 0., 0.)
+        assert upper in adapter._persistent_targets
     finally:
         adapter.close()

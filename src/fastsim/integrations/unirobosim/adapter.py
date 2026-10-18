@@ -424,6 +424,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._camera_pose_cache: dict[tuple[int, int, str], tuple[tuple[float, ...], tuple[float, ...]]] = {}
         self._encoded_media_cache: dict[str, object] = {}
         self._persistent_targets: dict[ActuatorResource, _PersistentPositionTarget] = {}
+        self._velocity_resources: set[ActuatorResource] = set()
         self._startup_checkpoint: _AdapterCheckpoint | None = None
         self._position_convergence_samples: dict[ActuatorResource, _PositionConvergenceSample] = {}
         self._provider_id: str | None = None
@@ -589,6 +590,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                 "backend returned an invalid checkpoint restore result",
             )
         self._persistent_targets = staged_targets
+        self._velocity_resources.clear()
         self._position_convergence_samples.clear()
         self._scene_command_settlements.clear()
         self._invalidate_caches()
@@ -1959,6 +1961,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._invalidate_caches()
         self._invalidate_planning_static_view()
         self._persistent_targets.clear()
+        self._velocity_resources.clear()
         self._startup_checkpoint = None
         self._position_convergence_samples.clear()
         try:
@@ -2000,6 +2003,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             self._invalidate_caches()
             self._invalidate_planning_static_view()
             self._persistent_targets.clear()
+            self._velocity_resources.clear()
             self._position_convergence_samples.clear()
             raise
 
@@ -4303,7 +4307,9 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             if command.command_space.value == _VELOCITY_SPACE:
                 # Do not serialize velocity values as meter/radian drive positions.
                 self._persistent_targets.pop(command.resource, None)
+                self._velocity_resources.add(command.resource)
             else:
+                self._velocity_resources.discard(command.resource)
                 self._remember_position_target(
                     command.resource,
                     group_axes=tuple(live.projected.group(command.resource.group.value)),
@@ -4333,8 +4339,24 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         if not isinstance(resources, ResourceSet) or not isinstance(policy, TerminalPolicy):
             raise _control_error(self._projection.backend.alias, "terminal request is invalid")
         if policy is TerminalPolicy.HOLD:
+            commands = []
+            api = _api()
             for resource in resources:
-                self._resource_binding(resource)
+                live, axes = self._resource_binding(resource)
+                if resource in self._velocity_resources:
+                    commands.append(api.ArticulationCommand(
+                        handle=live.handle, mode=api.CommandMode.VELOCITY,
+                        targets=api.ArrayValue(shape=(1, len(axes)), values=(0.0,) * len(axes)),
+                        environment_indices=(0,),
+                        degree_of_freedom_indices=tuple(live.projected.joint_indices[a] for a in axes),
+                        target_units=tuple("m/s" if live.projected.joint_units[a] == "m" else "rad/s" for a in axes),
+                    ))
+            for command in commands:
+                try:
+                    self._required_world().apply_articulation_command(command)
+                except api.CommandError as error:
+                    raise _control_error(self._projection.backend.alias, "native velocity hold failed") from error
+                self._native_commands += 1
             self._record("terminal.hold")
             return
         if policy is TerminalPolicy.CONTROLLER_DEFAULT:
@@ -4368,6 +4390,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             except api.CommandError as error:
                 raise _control_error(self._projection.backend.alias, "native zero terminal failed") from error
             live, axes = self._resource_binding(resource)
+            self._velocity_resources.discard(resource)
             self._persistent_targets[resource] = _PersistentPositionTarget(
                 axes=axes,
                 values=tuple(0.0 for _ in axes),
@@ -5162,6 +5185,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         self._scene_command_paths = None
         self._scene_command_settlements.clear()
         self._persistent_targets.clear()
+        self._velocity_resources.clear()
         self._position_convergence_samples.clear()
         return tuple(errors)
 
