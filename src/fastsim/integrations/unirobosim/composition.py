@@ -614,6 +614,7 @@ def _controller_registry() -> ControllerRegistry:
                 {
                     CommandSpaceId("joint.position@1"),
                     CommandSpaceId("joint.trajectory_point@1"),
+                    CommandSpaceId("joint.velocity@1"),
                 }
             ),
             terminal_policies=frozenset({TerminalPolicy.HOLD, TerminalPolicy.ZERO}),

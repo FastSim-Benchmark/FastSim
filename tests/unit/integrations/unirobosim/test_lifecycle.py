@@ -2765,3 +2765,50 @@ def test_state_cache_and_clock_remain_bounded_across_10000_ticks(plan_factory) -
     assert closed["state_cache_entry_count"] == 0
     assert closed["persistent_target_count"] == 0
     assert closed["world_close_attempts"] == closed["session_close_attempts"] == 1
+
+
+def test_embedded_base_velocity_and_upper_position_share_atomic_frame(plan_factory) -> None:
+    """Declared base velocity never leaks into position target persistence or another group."""
+    from fastsim.integrations.unirobosim.services import PlanControlCapabilities
+
+    plan = plan_factory(
+        joint_names=_MIXED_JOINT_NAMES,
+        joint_units=dict(zip(_MIXED_JOINT_NAMES, _MIXED_JOINT_UNITS, strict=True)),
+        groups={"base": list(_MIXED_JOINT_NAMES[:3]), "upper": list(_MIXED_JOINT_NAMES[3:]),
+                "whole": list(_MIXED_JOINT_NAMES)},
+        embedded_base_joints={"declaration_id": "test-base", "group": "base", "supported_models": ["holonomic"]},
+    )
+    projection = project_execution_plan(plan)
+    provider = WrappedWorldProvider(RecordingCommandWorld)
+    adapter = _UniRoboSimAdapter(projection, entry_points=lambda: (EntryPoint(provider),))
+    adapter.prepare(plan, seed=projection.initial_generation_seed)
+    world = provider.sessions[0].returned_world
+    base = ActuatorResource(EntityId("robots.franka"), ResourceGroupId("base"))
+    upper = ActuatorResource(EntityId("robots.franka"), ResourceGroupId("upper"))
+    velocity = CommandSpaceId("joint.velocity@1")
+    caps = PlanControlCapabilities(projection)
+    assert velocity in caps.resolve(base).command_spaces
+    assert velocity not in caps.resolve(upper).command_spaces
+    command = AppliedTrackCommand(
+        track_id="base", resource=base, controller=ControllerId("joint.passthrough@1"),
+        command_space=velocity, axes=_MIXED_JOINT_NAMES[:3], values=(.1, -.2, .3),
+        units=("m/s", "m/s", "rad/s"), frame=None,
+    )
+    arm = replace(command, track_id="upper", resource=upper, command_space=CommandSpaceId("joint.position@1"),
+                  axes=_MIXED_JOINT_NAMES[3:], values=(0.,)*10, units=_MIXED_JOINT_UNITS[3:])
+    try:
+        with pytest.raises(ControlBackendError):
+            adapter.apply_control(_applied_frame((command, replace(arm, command_space=velocity))))
+        assert world.commands == []
+        with pytest.raises(ControlBackendError):
+            adapter.apply_control(_applied_frame((replace(command, units=("m", "m", "rad")), arm)))
+        assert world.commands == []
+        adapter.apply_control(_applied_frame((command, arm)))
+        assert len(world.commands) == 2
+        assert world.commands[0].mode.value == "velocity"
+        assert world.commands[1].mode.value == "position"
+        assert world.commands[0].target_units == ("m/s", "m/s", "rad/s")
+        assert base not in adapter._persistent_targets
+        assert upper in adapter._persistent_targets
+    finally:
+        adapter.close()

@@ -101,6 +101,8 @@ from .projection import (
 _POSITION_CONTROLLER = "joint.passthrough@1"
 _POSITION_SPACE = "joint.position@1"
 _TRAJECTORY_POINT_SPACE = "joint.trajectory_point@1"
+_VELOCITY_SPACE = "joint.velocity@1"
+_VELOCITY_UNITS = {"m": "m/s", "rad": "rad/s"}
 _PHYSICAL_POSITION_SPACES = frozenset({_POSITION_SPACE, _TRAJECTORY_POINT_SPACE})
 _LIFECYCLE_TRACE_CAPACITY = 256
 _APPLIED_CONTROL_TRACE_CAPACITY = 1024
@@ -4259,7 +4261,8 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                     live,
                     api.ArticulationCommand(
                         handle=live.handle,
-                        mode=api.CommandMode.POSITION,
+                        mode=(api.CommandMode.VELOCITY if command.command_space.value == _VELOCITY_SPACE
+                              else api.CommandMode.POSITION),
                         targets=api.ArrayValue(
                             shape=(1, len(command.values)),
                             values=command.values,
@@ -4297,13 +4300,17 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
 
         self._native_commands += submitted
         for command, live, _ in prepared:
-            self._remember_position_target(
-                command.resource,
-                group_axes=tuple(live.projected.group(command.resource.group.value)),
-                axes=tuple(command.axes),
-                values=tuple(command.values),
-                units=tuple(command.units),
-            )
+            if command.command_space.value == _VELOCITY_SPACE:
+                # Do not serialize velocity values as meter/radian drive positions.
+                self._persistent_targets.pop(command.resource, None)
+            else:
+                self._remember_position_target(
+                    command.resource,
+                    group_axes=tuple(live.projected.group(command.resource.group.value)),
+                    axes=tuple(command.axes),
+                    values=tuple(command.values),
+                    units=tuple(command.units),
+                )
             self._append_applied_control_trace(
                 {
                     "generation": frame.generation,
@@ -4876,7 +4883,12 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         live, group_axes = self._resource_binding(resource)
         if getattr(getattr(command, "controller", None), "value", None) != _POSITION_CONTROLLER:
             raise _control_error(self._projection.backend.alias, "controller is unsupported")
-        if getattr(getattr(command, "command_space", None), "value", None) not in _PHYSICAL_POSITION_SPACES:
+        space = getattr(getattr(command, "command_space", None), "value", None)
+        velocity = space == _VELOCITY_SPACE
+        embedded = live.projected.embedded_base_joints
+        if velocity and (embedded is None or embedded.group != resource.group.value):
+            raise _control_error(self._projection.backend.alias, "velocity requires an authored embedded base resource")
+        if space not in _PHYSICAL_POSITION_SPACES and not velocity:
             raise _control_error(self._projection.backend.alias, "command space is unsupported")
         axes = getattr(command, "axes", ())
         values = getattr(command, "values", ())
@@ -4888,7 +4900,8 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             or len(set(axes)) != len(axes)
             or any(axis not in group_axes for axis in axes)
             or len(values) != len(axes)
-            or tuple(units) != tuple(live.projected.joint_units[axis] for axis in axes)
+            or tuple(units) != tuple(_VELOCITY_UNITS[live.projected.joint_units[axis]] if velocity
+                                     else live.projected.joint_units[axis] for axis in axes)
             or not _all_finite_numbers(values)
         ):
             raise _control_error(self._projection.backend.alias, "command axes/values/units/frame are invalid")

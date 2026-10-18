@@ -22,6 +22,8 @@ from .projection import UniRoboSimProjection
 
 _POSITION_SPACE = CommandSpaceId("joint.position@1")
 _TRAJECTORY_POINT_SPACE = CommandSpaceId("joint.trajectory_point@1")
+_VELOCITY_SPACE = CommandSpaceId("joint.velocity@1")
+_VELOCITY_UNITS = {"m": "m/s", "rad": "rad/s"}
 _POSITION_CONTROLLER = ControllerId("joint.passthrough@1")
 
 
@@ -35,19 +37,24 @@ class PlanControlCapabilities:
         for articulation in projection.articulations:
             for group_name, axes in articulation.groups:
                 resource = ActuatorResource(EntityId(articulation.entity_id), ResourceGroupId(group_name))
+                axis_units = {
+                    _POSITION_SPACE: {axis: frozenset({articulation.joint_units[axis]}) for axis in axes},
+                    _TRAJECTORY_POINT_SPACE: {axis: frozenset({articulation.joint_units[axis]}) for axis in axes},
+                }
+                # Velocity authority belongs only to the authored embedded base,
+                # never to a group selected by a conventional name or axis units.
+                if (articulation.embedded_base_joints is not None
+                        and articulation.embedded_base_joints.group == group_name):
+                    axis_units[_VELOCITY_SPACE] = {
+                        axis: frozenset({_VELOCITY_UNITS[articulation.joint_units[axis]]}) for axis in axes
+                    }
                 capabilities[resource] = ResourceCapability(
                     resource=resource,
-                    command_spaces=frozenset({_POSITION_SPACE, _TRAJECTORY_POINT_SPACE}),
+                    command_spaces=frozenset(axis_units),
                     controllers=frozenset({_POSITION_CONTROLLER}),
                     max_command_rate_hz=projection.control_hz,
-                    axis_units={
-                        _POSITION_SPACE: {axis: frozenset({articulation.joint_units[axis]}) for axis in axes},
-                        _TRAJECTORY_POINT_SPACE: {axis: frozenset({articulation.joint_units[axis]}) for axis in axes},
-                    },
-                    ordered_axes={
-                        _POSITION_SPACE: axes,
-                        _TRAJECTORY_POINT_SPACE: axes,
-                    },
+                    axis_units=axis_units,
+                    ordered_axes={space: axes for space in axis_units},
                     embedded_base_joints=(
                         None
                         if articulation.embedded_base_joints is None
