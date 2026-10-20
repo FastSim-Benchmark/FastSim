@@ -625,6 +625,38 @@ class ControlService:
             raise TypeError("bound control service requires trusted SessionPolicy")
         return BoundControlService(self, policy)
 
+    def _native_pause_execution_ticket(self, session_id: str, chunk_id: str) -> ChunkTicket:
+        prepare = getattr(self._executor, "_native_pause_execution_ticket", None)
+        if not callable(prepare):
+            raise ControlValidationError("native inference pause is unavailable on this executor")
+        return prepare(session_id, chunk_id)
+
+    @property
+    def _native_pause_completing(self) -> bool:
+        requested = getattr(self._executor, "_completion_requested", None)
+        return requested is not None and requested.is_set()
+
+    def _native_pause_execution_finish(self, session_id: str, chunk_id: str) -> None:
+        self._executor._native_pause_execution_finish(session_id, chunk_id)
+
+    @property
+    def _native_pause_has_work(self) -> bool:
+        inspect = getattr(self._executor, "_native_pause_has_work", None)
+        return True if not callable(inspect) else inspect()
+
+    def _native_pause_pending_chunks(self) -> tuple[tuple[str, str], ...]:
+        inspect = getattr(self._executor, "_native_pause_pending_chunks", None)
+        return () if not callable(inspect) else inspect()
+
+    async def _native_pause_cancel(self, session_id: str, chunk_id: str, timeout: float) -> None:
+        cancel = getattr(self._executor, "_native_pause_cancel", None)
+        if not callable(cancel):
+            raise ControlValidationError("native inference pause cancellation is unavailable")
+        request = cancel(session_id, chunk_id)
+        if request is not None:
+            operation = await request.async_result(timeout)
+            await operation.async_result(timeout)
+
     def describe_target(self, resource: ActuatorResource) -> ControlTargetCapability:
         """Resolve read-only target metadata for trusted composition code."""
 

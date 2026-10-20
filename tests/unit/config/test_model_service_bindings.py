@@ -205,3 +205,18 @@ def test_bound_lock_cannot_forge_override_provenance(component_world, tmp_path):
 def test_mapping_shape_and_host_validation(value):
     with pytest.raises(ValueError):
         normalize_model_services(value)
+
+
+@pytest.mark.parametrize("binding", ["*", "model"])
+def test_independent_paused_model_host_accepts_cli_endpoint_and_lock_provenance(component_world, tmp_path, binding):
+    _catalog(component_world)
+    paused = "plugin://fastsim/model-paused"
+    component_world.register(paused, "plugin", defaults={}, semantics={"plugin": {
+        "configuration": {"schema": "fastsim-plugin-configuration/1", "components": ["transport"]},
+    }})
+    data = _run()
+    data["plugins"]["model"]["use"] = paused
+    compiler = component_world.compiler()
+    compiled = compiler.compile_mapping(data, model_services={binding: "127.0.0.1:9025"})
+    assert _config(compiled)["endpoint"] == "http://127.0.0.1:9025"
+    assert compiler.verify_lock(compiled.write_lock(tmp_path / "paused.lock.yaml")).valid

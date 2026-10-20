@@ -288,6 +288,7 @@ class RuntimeKernel:
         self._terminal: _Envelope[RuntimeSnapshot] | None = None
         self._pause_lock = threading.Lock()
         self._pause_barrier: _Envelope[RuntimeSnapshot] | None = None
+        self._external_pause_revision = 0
         self._physics_in_progress = False
         self._close_lock = threading.Lock()
         self._cleanup_retry_ready = threading.Event()
@@ -639,8 +640,72 @@ class RuntimeKernel:
         return self._request_lifecycle("start", self._do_start, RuntimeState.READY)
 
     def request_pause(self) -> RuntimeTicket[RuntimeSnapshot]:
+        # An explicit operator pause takes precedence over an inference lease,
+        # even when the runtime is already paused at that lease's boundary.
+        with self._pause_lock:
+            self._external_pause_revision += 1
         _, ticket = self._request_pause_with_fence(lambda: None)
         return ticket
+
+    @property
+    def _inference_pause_revision(self) -> int:
+        with self._pause_lock:
+            return self._external_pause_revision
+
+    def _pause_for_inference(self, timeout: float | None) -> tuple[RuntimeSnapshot, int, bool]:
+        """Trusted scoped-service bridge to the existing native pause barrier."""
+
+        def ownership() -> tuple[int, bool]:
+            pending = self._pause_barrier
+            return self._external_pause_revision, pending is None or pending.ticket.done
+
+        (revision, owned), ticket = self._request_pause_with_fence(ownership)
+        try:
+            return self._wait(ticket, timeout), revision, owned
+        except BaseException:
+            # Caller deadlines do not normally cancel native operations.  This
+            # lease owns its own barrier, so abandon a pending acquisition and
+            # drain an already-started one instead of leaving a late pause.
+            if owned and self._inference_pause_revision == revision and not ticket.cancel():
+                try:
+                    paused = ticket.result(5.0)
+                    if self.state is RuntimeState.PAUSED:
+                        self._resume_after_inference(revision, paused.generation, 5.0)
+                except Exception:
+                    pass
+            raise
+
+    def _resume_after_inference(self, revision: int, generation: int, timeout: float | None) -> RuntimeSnapshot:
+        def resume_if_owned() -> RuntimeSnapshot:
+            # Recheck on authority, not on the caller thread: a manual pause
+            # arriving while resume is queued must not be undone.
+            if self._external_pause_revision != revision or self.snapshot.generation != generation:
+                return self.snapshot
+            return self._do_resume()
+
+        ticket = self._request_lifecycle("resume", resume_if_owned, RuntimeState.PAUSED)
+        try:
+            return self._wait(ticket, timeout)
+        except BaseException:
+            if not ticket.cancel():
+                with suppress(Exception):
+                    ticket.result(5.0)
+            raise
+
+    def _step_for_inference(self, revision: int, generation: int, timeout: float | None) -> RuntimeSnapshot:
+        def step_if_owned() -> RuntimeSnapshot:
+            if self._external_pause_revision != revision or self.snapshot.generation != generation:
+                return self.snapshot
+            return self._do_single_step()
+
+        ticket = self._request_lifecycle("single_step", step_if_owned, RuntimeState.PAUSED)
+        try:
+            return self._wait(ticket, timeout)
+        except BaseException:
+            if not ticket.cancel():
+                with suppress(Exception):
+                    ticket.result(5.0)
+            raise
 
     def _request_pause_with_fence(
         self,

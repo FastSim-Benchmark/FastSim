@@ -114,6 +114,7 @@ PLUGIN_PUBLIC_SERVICE_KEYS = frozenset(
         "fluid.replay",
         "frame.query",
         "observations",
+        "physics.pause",
         "media",
         "render.state.apply",
         "render.state.capture",
@@ -3254,7 +3255,7 @@ def materialize_plugin_requirements(
     if any(mode != "none" and section in scenario_sections for section, mode in scenario_inputs.items()):
         available_services.add(_SCENARIO_READ_SERVICE_KEY)
     if any(control_groups.values()):
-        available_services.update({"control", "control.targets", _planning_capture_service_key()})
+        available_services.update({"control", "control.targets", "physics.pause", _planning_capture_service_key()})
     if observation_channels:
         available_services.add("observations")
     if compiled_media_demand:

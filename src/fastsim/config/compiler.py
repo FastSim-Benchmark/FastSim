@@ -1984,7 +1984,9 @@ class ConfigCompiler:
             if not isinstance(use, str):
                 return False
             try:
-                return self._registry.resolve(use, backend).manifest.identity == "plugin://fastsim/model"
+                return self._registry.resolve(use, backend).manifest.identity in {
+                    "plugin://fastsim/model", "plugin://fastsim/model-paused",
+                }
             except ConfigCompileError:
                 return False
 
@@ -2001,7 +2003,9 @@ class ConfigCompiler:
             if not is_model(name):
                 raise ConfigCompileError([Diagnostic(
                     code="MODEL_SERVICE_BINDING_TARGET_INVALID",
-                    message="model service binding must target an enabled plugin://fastsim/model instance",
+                    message=(
+                        "model service binding must target an enabled plugin://fastsim/model or model-paused instance"
+                    ),
                     path=f"plugins.{name}",
                 )])
         return bindings
@@ -5991,7 +5995,9 @@ def _validate_provenance_origin_shape(
             transport = config.get("transport", {}) if isinstance(config, dict) else {}
             bound = transport.get("config", {}) if isinstance(transport, dict) else {}
             model_override = (
-                isinstance(component, dict) and component.get("identity") == "plugin://fastsim/model"
+                isinstance(component, dict) and component.get("identity") in {
+                    "plugin://fastsim/model", "plugin://fastsim/model-paused",
+                }
                 and isinstance(transport, dict) and transport.get("identity") == "model-transport://fastsim/sdk-websocket"
                 and isinstance(bound, dict) and origin.get("value") == bound.get(path_parts[5])
             )

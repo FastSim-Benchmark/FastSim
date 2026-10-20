@@ -402,6 +402,7 @@ class ControlChunkExecutor(ChunkCompletionSink):
         self._tickets: dict[tuple[str, str], ChunkTicket] = {}
         self._ticket_order: deque[tuple[str, str]] = deque()
         self._queued: list[_ChunkState] = []
+        self._native_pause_selected: tuple[str, str] | None = None
         self._active: dict[tuple[str, str], _ChunkState] = {}
         self._resource_owners: dict[object, tuple[str, str]] = {}
         self._leases: dict[str, ControlLease] = {}
@@ -1450,6 +1451,49 @@ class ControlChunkExecutor(ChunkCompletionSink):
             self._complete_session_close_waiters_locked()
         return pause_requested
 
+    def _native_pause_execution_ticket(self, session_id: str, chunk_id: str) -> ChunkTicket:
+        """Trusted read while Runtime is paused; never opens an execution gate."""
+
+        with self._state_lock:
+            pending = (*self._queued, *self._active.values())
+            if len(pending) != 1:
+                raise ControlValidationError("native inference pause requires exactly one admitted chunk")
+            state = pending[0]
+            if state.chunk.session_id != session_id or state.chunk.chunk_id != chunk_id:
+                raise ControlValidationError("native inference pause cannot execute another session's chunk")
+            if state.chunk.execution.idle.kind is not IdlePolicyKind.PAUSE_AT_BOUNDARY:
+                raise ControlValidationError("native inference pause requires idle.pause_at_boundary")
+            if state.ticket.done:
+                raise ControlValidationError("native inference pause cannot execute a terminal chunk")
+            if self._native_pause_selected is not None:
+                raise ControlValidationError("a native inference execution is already in progress")
+            self._native_pause_selected = (session_id, chunk_id)
+            return state.ticket
+
+    def _native_pause_execution_finish(self, session_id: str, chunk_id: str) -> None:
+        with self._state_lock:
+            if self._native_pause_selected == (session_id, chunk_id):
+                self._native_pause_selected = None
+
+    def _native_pause_has_work(self) -> bool:
+        with self._state_lock:
+            return bool(self._queued or self._active or self._native_pause_selected)
+
+    def _native_pause_pending_chunks(self) -> tuple[tuple[str, str], ...]:
+        with self._state_lock:
+            return tuple(
+                (state.chunk.session_id, state.chunk.chunk_id)
+                for state in (*self._queued, *self._active.values())
+            )
+
+    def _native_pause_cancel(self, session_id: str, chunk_id: str):
+        with self._state_lock:
+            session = self._sessions.get(session_id)
+            if session is None or session.closed:
+                return None
+            handle = session.handle
+        return self.request_cancel(handle, chunk_id)
+
     # Authority commands --------------------------------------------------
 
     def _open_session_authority(self, policy: SessionPolicy, runtime: RuntimeSnapshot) -> ExecutorSessionHandle:
@@ -1500,6 +1544,8 @@ class ControlChunkExecutor(ChunkCompletionSink):
             try:
                 if self._completion_requested.is_set():
                     raise ControlRunCompletingError(_RUN_COMPLETING)
+                if self._native_pause_selected is not None:
+                    raise ControlValidationError("another chunk cannot enter a native inference execution boundary")
                 validate_chunk_limits(chunk, self._limits)
                 session = self._require_session_locked(handle)
                 planning_observation_authorized = False

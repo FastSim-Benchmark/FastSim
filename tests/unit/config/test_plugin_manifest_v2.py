@@ -95,6 +95,7 @@ def test_config_public_service_catalog_is_the_exact_v2_product_target() -> None:
             "frame.query",
             "media",
             "observations",
+            "physics.pause",
             "planning.capture",
             "render.state.apply",
             "render.state.capture",

@@ -341,6 +341,23 @@ class RuntimeService:
         timeout = normalize_timeout(timeout, "runtime resume timeout")
         return _invoke_public("resume", lambda: self.__kernel.resume(timeout))
 
+    @property
+    def _inference_pause_revision(self) -> int:
+        return self.__kernel._inference_pause_revision
+
+    def _pause_for_inference(self, timeout: float | None = None) -> tuple[RuntimeSnapshot, int, bool]:
+        return _invoke_public("pause", lambda: self.__kernel._pause_for_inference(timeout))
+
+    def _resume_after_inference(
+        self, revision: int, generation: int, timeout: float | None = None,
+    ) -> RuntimeSnapshot:
+        return _invoke_public("resume", lambda: self.__kernel._resume_after_inference(revision, generation, timeout))
+
+    def _step_for_inference(
+        self, revision: int, generation: int, timeout: float | None = None,
+    ) -> RuntimeSnapshot:
+        return _invoke_public("single_step", lambda: self.__kernel._step_for_inference(revision, generation, timeout))
+
     def single_step(self, timeout: float | None = None) -> RuntimeSnapshot:
         timeout = normalize_timeout(timeout, "runtime single-step timeout")
         return _invoke_public("single_step", lambda: self.__kernel.single_step(timeout))

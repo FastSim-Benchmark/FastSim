@@ -158,6 +158,7 @@ from ._planning_services import (
 )
 from .artifacts import ScopedArtifactReadGrant, artifact_records
 from .output import RunOutputManager
+from .physics_pause import NativePhysicsPauseRoot, ScopedPhysicsPauseGrant
 from .recording_services import (
     PluginEventEnvelope,
     PluginEventSubscription,
@@ -1881,6 +1882,7 @@ class ServiceBroker:
         "_media",
         "_observations",
         "_output",
+        "_physics_pause",
         "_plan",
         "_planning_capture_tolerances",
         "_planning_reads",
@@ -1990,6 +1992,7 @@ class ServiceBroker:
         self._recording_capture = recording_capture
         self._planning_reads = planning_reads
         self._control = control
+        self._physics_pause = NativePhysicsPauseRoot(runtime, control)
         self._fluid_audit = fluid_audit
         self._fluid_emitters = fluid_emitters
         self._fluid_replay = fluid_replay
@@ -2259,6 +2262,31 @@ class ServiceBroker:
                     if "control.targets" in requested:
                         catalog["control.targets"] = target_grant
                         resources.append(target_grant)
+
+            if "physics.pause" in requested:
+                producers = tuple(
+                    name for name, plugin in self._plan.plugins.items()
+                    if isinstance(plugin, FrozenDict) and plugin.get("role") == "control_producer"
+                )
+                writers = tuple(
+                    name for name, plugin in self._plan.plugins.items()
+                    if isinstance(plugin, FrozenDict)
+                    and any(plugin.get("access", FrozenDict()).get("control", FrozenDict()).values())
+                )
+                if (
+                    control_grant is None or binding.role != "control_producer"
+                    or producers != (binding.instance,) or writers != (binding.instance,)
+                ):
+                    raise PluginServiceAccessError(
+                        service_id="fastsim.physics.pause@1",
+                        instance=binding.instance,
+                        reason="native inference pause requires exactly one control producer and its control grant",
+                    ) from None
+                pause_grant = ScopedPhysicsPauseGrant(
+                    self._physics_pause, token, control_grant, observation_channels,
+                )
+                catalog["physics.pause"] = pause_grant
+                resources.append(pause_grant)
 
             planning_grants = planning_service_grants(
                 requested,

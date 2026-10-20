@@ -131,6 +131,14 @@ from .output import (
     RunOutputTransaction,
     RunOutputValidationReceipt,
 )
+from .physics_pause import (
+    PHYSICS_PAUSE_SERVICE_ID,
+    PHYSICS_PAUSE_SERVICE_KEY,
+    PhysicsPauseError,
+    PhysicsPauseLease,
+    PhysicsPauseService,
+    PhysicsPauseSnapshot,
+)
 from .planning import (
     PLANNING_CAPTURE_SERVICE_ID,
     PLANNING_CAPTURE_SERVICE_KEY,
@@ -335,6 +343,8 @@ __all__ = (
     "KINEMATICS_SOLVE_SERVICE_ID",
     "LENGTH_UNIT",
     "OBSERVATION_SERVICE_ID",
+    "PHYSICS_PAUSE_SERVICE_ID",
+    "PHYSICS_PAUSE_SERVICE_KEY",
     "PLANNING_CAPTURE_SERVICE_ID",
     "PLANNING_CAPTURE_SERVICE_KEY",
     "QUATERNION_ORDER",
@@ -479,6 +489,10 @@ __all__ = (
     "LinkState",
     "MeshResourceSchema",
     "ParticleFluidSnapshot",
+    "PhysicsPauseError",
+    "PhysicsPauseLease",
+    "PhysicsPauseService",
+    "PhysicsPauseSnapshot",
     "PlanningCaptureError",
     "PlanningCaptureLease",
     "PlanningCaptureService",
