@@ -1,0 +1,9 @@
+{
+  "tag": "v0.1.0a55.post1",
+  "source_sha": "970f59fb6b033906e13a12e4d566b61fc3c13394",
+  "release_url": "https://github.com/FastSim-Benchmark/FastSim/releases/tag/v0.1.0a55.post1",
+  "assets_sha256": {
+    "fastsim-0.1.0a55.post1-py3-none-any.whl": "c3734edd7f42619f8382d3809a95036aee5e5af8fcb697e55a87721d23ab48de",
+    "fastsim-0.1.0a55.post1.tar.gz": "e8f7bbbfcec44b463fc7ff6f7c9e85da0a992191fefd836e0136310139802dd9"
+  }
+}
