@@ -1,3 +1,7 @@
+# FastSim 0.1.0a55.post3
+
+Updates only the IsaacLab provider alias from 0.10.29 to 0.10.29.post1 for the released visibility-layer lifetime hardening. No replay compatibility, scene, camera, or control behavior changes.
+
 # FastSim 0.1.0a55.post2
 
 Forwards render visibility capability and async requests through the revocable plugin service grant. Fixes Replay preparation rejecting the supported native capability before rendering. Retains strict compatibility and grant revocation checks; SDK and backend packages are unchanged.
