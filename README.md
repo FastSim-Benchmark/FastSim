@@ -981,3 +981,14 @@ experimental pads and require measured backing retention before accepting result
 Mount `coupling` accepts `solver` or explicit `kinematic_boundary`. The latter
 prescribes backing motion without transmitting reaction to the parent; it is
 never selected automatically when native solver mounting fails.
+
+### Explicit render-only visibility (0.1.0a55.post1)
+
+The replay render service accepts `visibility_overrides` only with strict replay
+compatibility. Each override contains `entity_id: environment`, a relative
+`relative_prim_path` (for example `ceilings`), `expected_visibility: invisible` and
+`visibility: inherited`. It checks the actual backend capability and forwards typed
+requests after appearance restoration and before camera capture. The original
+component/resource identity checks remain enforced. Successful result receipts in
+`render_visibility_overrides` contain requested, authored and effective states for
+persistent replay provenance. Unsupported backends reject the request explicitly.
