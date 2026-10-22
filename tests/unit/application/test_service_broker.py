@@ -2197,3 +2197,48 @@ def test_control_audit_root_is_never_touched_without_service_demand() -> None:
     assert executor.audit_accesses == 0
     asyncio.run(broker.close())
     runtime.close()
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_render_visibility_crosses_revocable_plugin_service_grant(supported: bool) -> None:
+    from fastsim.runtime import RecordedRenderStateEnvelope, RenderStateApplyService, RigidRenderState
+
+    calls = []
+
+    async def apply_async(frame, timeout, **options):
+        calls.append((frame, timeout, options))
+        return "applied-receipt"
+
+    root = RenderStateApplyService(
+        lambda *_args, **_kwargs: None, apply_async,
+        supports_render_visibility=lambda: supported,
+    )
+    plan = _plan({"replay": _plugin("plugin://example/replay", role="control_producer", services=["render.state.apply"])})
+    broker, _, _ = _broker(plan, render_state_apply=root)
+    grant = broker.grant(PluginBinding.from_plan(plan, "replay")).require("render.state.apply")
+    # Replay probes this exact plugin-facing object during preparation.
+    assert getattr(grant, "supports_render_visibility", False) is supported
+    rigid = RigidRenderState("objects.box", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+    frame = RecordedRenderStateEnvelope(1, None, "source", 1, 0, 0.0, (), (rigid,), (), 1)
+    overrides = ({"entity_id": "environment", "relative_prim_path": "ceilings",
+                  "expected_visibility": "invisible", "visibility": "inherited"},)
+
+    async def exercise():
+        if supported:
+            assert await grant.load_async(frame, visibility_overrides=overrides) == "applied-receipt"
+            assert calls[-1][2]["visibility_overrides"] == overrides
+            with pytest.raises(ValueError, match="strict"):
+                await grant.load_async(frame, structural_compatibility=True, visibility_overrides=overrides)
+        else:
+            with pytest.raises(RuntimeError, match="does not support"):
+                await grant.load_async(frame, visibility_overrides=overrides)
+            assert not calls
+        await grant.load_async(frame)
+        assert "visibility_overrides" not in calls[-1][2]
+        await broker.revoke("replay")
+        with pytest.raises(PluginServiceRevokedError):
+            _ = grant.supports_render_visibility
+        with pytest.raises(PluginServiceRevokedError):
+            await grant.load_async(frame, visibility_overrides=overrides)
+
+    asyncio.run(exercise())

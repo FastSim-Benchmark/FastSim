@@ -1,3 +1,7 @@
+# FastSim 0.1.0a55.post2
+
+Forwards render visibility capability and async requests through the revocable plugin service grant. Fixes Replay preparation rejecting the supported native capability before rendering. Retains strict compatibility and grant revocation checks; SDK and backend packages are unchanged.
+
 # FastSim 0.1.0a55.post1
 
 Adds explicit strict render replay visibility overrides on the original environment resource. The public render service validates bounded exact relative paths, checks native capability, applies after appearance restoration and before rendering, and returns verified visibility receipts for persisted Replay provenance. Structural replay plus visibility override is rejected; original component/resource/geometry gates remain unchanged. Requires UniRoboSim 0.10.12 and the IsaacLab alias now pins 0.10.29.
