@@ -880,3 +880,26 @@ fastsim config validate examples/quickstart/run.yaml --json
 
 安装 `coupling` 支持 `solver` 或显式 `kinematic_boundary`。后者规定背面运动且不把反力
 传回父级；原生求解器安装失败时绝不自动切换到此模式。
+
+
+## 只读接触诊断
+
+`await app.prepare()` 后，可使用 `fastsim.api.SimulationContactDiagnosticsRequest`
+指定主体 entity ID 以及 `(entity_id, authored_link_name)` 接触伙伴元组。
+`await app.start_contact_diagnostics(request)` 返回 epoch；
+`await app.contact_diagnostics(epoch, after_sequence)` 返回不可变的
+`contact-diagnostics/1` 映射，包括 run_id、运行代次和逐物理子步样本。保存批次后将游标
+推进到 last_sequence；native_origin_step 用于将后端世界步映射到 Run tick。
+epoch 过期、能力不支持、历史丢失或接触缓冲区不完整时明确失败。
+使用 `await app.stop_contact_diagnostics()` 释放采集；世界重置/关闭也会停止采集。
+同一时间只允许一个采集者启用；读取不推进物理。当前 Isaac Lab 版本仅支持无粒子流体的
+单环境、独立刚体主体及明确的刚体/关节链 link 伙伴。
+
+样本使用环境局部世界坐标系与 SI 单位；法向力和摩擦力作用于主体，并保留各自作用点。
+力矩逐点计算到子步开始时的主体质心。`*_start_*` 状态对应接触生成时刻，其他姿态/速度
+对应积分后；同时记录原生质量供力平衡核查。姿态数组为 XYZ 加 XYZW，速度为线速度加角速度。
+力的换算使用记录的物理步长，不使用世界步/控制周期。这是观测证据，不保证抓握成功或
+摩擦余量。默认关闭，启用会增加原生读取和序列化开销。
+
+仅报告明确指定的接触对。不发布 SDK 未过滤的总力读数：实测运行时该通道的静止支撑力偏大一倍，
+而指定接触对的力通过了逐子步动量平衡校验。

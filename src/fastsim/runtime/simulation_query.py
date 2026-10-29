@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import final
@@ -12,6 +12,7 @@ from typing import final
 import numpy as np
 
 from ._validation import normalize_timeout
+from .contact_diagnostics import SimulationContactDiagnosticsRequest
 from .performance import SimulationPerformanceSnapshot
 
 SIMULATION_QUERY_SERVICE_KEY = "simulation.query"
@@ -169,7 +170,10 @@ class DeformableSnapshot:
 class SimulationQueryService:
     """Synchronous on-demand reads that never advance simulation physics."""
 
-    __slots__ = ("__camera_rgb", "__deformable", "__particle_fluid", "__performance", "__performance_control")
+    __slots__ = (
+        "__camera_rgb", "__contact_diagnostics", "__deformable", "__particle_fluid",
+        "__performance", "__performance_control",
+    )
 
     service_id = SIMULATION_QUERY_SERVICE_ID
 
@@ -181,6 +185,7 @@ class SimulationQueryService:
         deformable: Callable[[str, float | None], DeformableSnapshot] | None = None,
         performance: Callable[[float | None], SimulationPerformanceSnapshot] | None = None,
         performance_control: Callable[[bool, float | None], None] | None = None,
+        contact_diagnostics: Callable[[str, object, float | None], object] | None = None,
     ) -> None:
         if not callable(camera_rgb) or not callable(particle_fluid):
             raise TypeError("simulation query service requires callable read ports")
@@ -195,6 +200,41 @@ class SimulationQueryService:
         self.__deformable = deformable
         self.__performance = performance
         self.__performance_control = performance_control
+        if contact_diagnostics is not None and not callable(contact_diagnostics):
+            raise TypeError("contact diagnostics port must be callable or null")
+        self.__contact_diagnostics = contact_diagnostics
+
+    def _contact_call(self, operation: str, payload: object, timeout: float | None) -> object:
+        timeout = normalize_timeout(timeout, "contact diagnostics timeout")
+        if self.__contact_diagnostics is None:
+            raise SimulationQueryError(SimulationQueryErrorCode.UNSUPPORTED, "contact diagnostics is unavailable")
+        return self.__contact_diagnostics(operation, payload, timeout)
+
+    def start_contact_diagnostics(
+        self, request: SimulationContactDiagnosticsRequest, timeout: float | None = None,
+    ) -> int:
+        if type(request) is not SimulationContactDiagnosticsRequest:
+            raise TypeError("expected SimulationContactDiagnosticsRequest")
+        value = self._contact_call("start", request, timeout)
+        if type(value) is not int or value < 1:
+            raise SimulationQueryError(SimulationQueryErrorCode.INTEGRITY, "invalid contact diagnostics epoch")
+        return value
+
+    def contact_diagnostics(
+        self, epoch: int, after_sequence: int = 0, timeout: float | None = None,
+    ) -> Mapping[str, object]:
+        if type(epoch) is not int or epoch < 1 or type(after_sequence) is not int or after_sequence < 0:
+            raise ValueError("invalid contact diagnostics epoch or cursor")
+        value = self._contact_call("read", (epoch, after_sequence), timeout)
+        if not isinstance(value, Mapping) or value.get("schema") != "contact-diagnostics/1":
+            raise SimulationQueryError(SimulationQueryErrorCode.INTEGRITY, "invalid contact diagnostics batch")
+        return value
+
+    def stop_contact_diagnostics(self, timeout: float | None = None) -> None:
+        if self._contact_call("stop", None, timeout) is not None:
+            raise SimulationQueryError(
+                SimulationQueryErrorCode.INTEGRITY, "invalid contact diagnostics acknowledgement",
+            )
 
     def _set_performance_enabled(self, enabled: bool, timeout: float | None = None) -> None:
         """Private composition port; public applications own bounded observation leases."""

@@ -1,6 +1,7 @@
 """Stable FastSim App/Run facade and capability-scoped plugin services."""
 
 from fastsim.runtime import FluidAttachment, FluidEmitterRequest, FluidReservoirSpec, FluidTrigger
+from fastsim.runtime.contact_diagnostics import SimulationContactDiagnosticsRequest
 
 from .application import (
     ApplicationControlClient,
@@ -575,6 +576,7 @@ __all__ = (
     "ScopedResourceLocator",
     "SdfResourceSchema",
     "SignedGeometryAxis",
+    "SimulationContactDiagnosticsRequest",
     "SimulationPerformanceSnapshot",
     "SimulationQueryError",
     "SimulationQueryErrorCode",

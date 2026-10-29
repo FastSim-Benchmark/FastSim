@@ -95,6 +95,7 @@ from fastsim.runtime import (
     WorldStateSnapshot,
 )
 from fastsim.runtime._validation import normalize_timeout
+from fastsim.runtime.contact_diagnostics import SimulationContactDiagnosticsRequest
 
 from ._path_compilation import reject_locked_launch_profile_override
 
@@ -1764,6 +1765,50 @@ class FastSimApplication:
             return service.camera_rgb(entity_id, effective_timeout)
 
         return cast(CameraRgbFrame, await self._invoke_query(query()))
+
+    async def start_contact_diagnostics(
+        self, request: SimulationContactDiagnosticsRequest, timeout: float | None = None,
+    ) -> int:
+        """Enable bounded read-only evidence on an already prepared Run; never step physics."""
+        effective_timeout = self._effective_timeout(timeout)
+        if self._closed or self._root is None:
+            raise SimulationQueryError(
+                SimulationQueryErrorCode.UNAVAILABLE, "contact diagnostics requires a prepared Run",
+            )
+
+        async def query() -> int:
+            service = await self._root_required().simulation_query_async()
+            return service.start_contact_diagnostics(request, effective_timeout)
+
+        return cast(int, await self._invoke_query(query()))
+
+    async def contact_diagnostics(
+        self, epoch: int, after_sequence: int = 0, timeout: float | None = None,
+    ) -> Mapping[str, object]:
+        """Read detached per-substep records after a cursor; gaps are explicit failures."""
+        effective_timeout = self._effective_timeout(timeout)
+        if self._closed or self._root is None:
+            raise SimulationQueryError(
+                SimulationQueryErrorCode.UNAVAILABLE, "contact diagnostics requires a prepared Run",
+            )
+
+        async def query() -> Mapping[str, object]:
+            service = await self._root_required().simulation_query_async()
+            return service.contact_diagnostics(epoch, after_sequence, effective_timeout)
+
+        return cast(Mapping[str, object], await self._invoke_query(query()))
+
+    async def stop_contact_diagnostics(self, timeout: float | None = None) -> None:
+        """Release evidence buffers/views; world close/reset also disables collection."""
+        effective_timeout = self._effective_timeout(timeout)
+        if self._closed or self._root is None:
+            return
+
+        async def query() -> None:
+            service = await self._root_required().simulation_query_async()
+            service.stop_contact_diagnostics(effective_timeout)
+
+        await self._invoke_query(query())
 
     async def performance(self, timeout: float | None = None) -> SimulationPerformanceSnapshot:
         """Read cumulative API-wall timings without stepping or extra camera capture.

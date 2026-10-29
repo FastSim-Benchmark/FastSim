@@ -2172,6 +2172,67 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         ):
             raise _SimulationQueryFault("integrity", "simulation performance Runtime tick is inconsistent") from None
 
+    def _simulation_contact_diagnostics(self, action: str, payload: object, context: RuntimeSnapshot) -> object:
+        from fastsim.runtime.contact_diagnostics import SimulationContactDiagnosticsRequest
+        from fastsim.runtime.observations import freeze_observation_value
+
+        self._require_prepared("simulation.contact_diagnostics")
+        self._assert_authority("simulation.contact_diagnostics")
+        if context.generation != self._generation or context.tick != self._local_tick:
+            raise _SimulationQueryFault("stale_generation", "contact diagnostics context is stale")
+        api, world = _api(), self._required_world()
+        protocol = getattr(api, "ContactDiagnosticsWorld", None)
+        if protocol is None or not isinstance(world, protocol):
+            raise _SimulationQueryFault("unsupported", "provider does not expose contact.diagnostics@1")
+        before = self._simulation_query_native_tick("simulation.contact_diagnostics")
+        try:
+            if action == "start":
+                if type(payload) is not SimulationContactDiagnosticsRequest:
+                    raise ValueError("invalid contact diagnostics selection")
+                ids = (payload.subject_entity_id, *(p[0] for p in payload.partners))
+                paths = {key: live.projected.path for key, live in self._live_rigids.items()}
+                paths.update((key, live.projected.path) for key, live in self._live.items())
+                if any(entity_id not in paths for entity_id in ids):
+                    raise _SimulationQueryFault("lookup", "contact target is absent from the active Plan")
+                request = api.ContactDiagnosticsRequest(
+                    api.KinematicTarget("subject", paths[payload.subject_entity_id]),
+                    tuple(api.KinematicTarget(f"partner-{i}", paths[entity_id], link)
+                          for i, (entity_id, link) in enumerate(payload.partners)),
+                    payload.capacity_substeps, payload.max_contact_points,
+                )
+                result = world.start_contact_diagnostics(request)
+            elif action == "read":
+                epoch, after = cast(tuple[int, int], payload)
+                batch = world.contact_diagnostics(epoch, after)
+                if (type(batch) is not api.ContactDiagnosticsBatch or batch.epoch != epoch
+                        or batch.generation != world.generation or batch.world_id != world.world_id):
+                    raise ValueError("provider contact evidence identity is invalid")
+                if batch.samples and batch.samples[0].sequence != after+1:
+                    raise ValueError("provider contact evidence has a sequence gap")
+                if batch.last_sequence < after or any(s.world_step > before.step_index for s in batch.samples):
+                    raise ValueError("provider contact evidence has invalid time/cursor")
+                result = freeze_observation_value({
+                    **batch.to_dict(), "run_id": context.run_id, "runtime_generation": context.generation,
+                    "sim_tick": context.tick, "native_origin_step": self._native_origin_step,
+                })
+            elif action == "stop":
+                result = world.stop_contact_diagnostics()
+            else:
+                raise ValueError("unknown contact diagnostics operation")
+        except _SimulationQueryFault:
+            raise
+        except api.UnsupportedCapabilityError as error:
+            _scrub_exception(error)
+            raise _SimulationQueryFault("unsupported", "provider contact diagnostics is unsupported") from None
+        except Exception as error:
+            _scrub_exception(error)
+            raise _SimulationQueryFault(
+                "integrity", "contact diagnostics failed; evidence is unavailable or incomplete",
+            ) from None
+        if world.tick != before:
+            raise _SimulationQueryFault("integrity", "contact diagnostics unexpectedly advanced physics")
+        return result
+
     def _simulation_performance(self, context: RuntimeSnapshot) -> SimulationPerformanceSnapshot:
         """Read the optional public provider port only on simulation authority."""
 

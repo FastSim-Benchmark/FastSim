@@ -981,3 +981,33 @@ experimental pads and require measured backing retention before accepting result
 Mount `coupling` accepts `solver` or explicit `kinematic_boundary`. The latter
 prescribes backing motion without transmitting reaction to the parent; it is
 never selected automatically when native solver mounting fails.
+
+
+## Read-only contact diagnostics
+
+After `await app.prepare()`, use `SimulationContactDiagnosticsRequest` from
+`fastsim.api` with a subject entity ID and `(entity_id, authored_link_name)`
+partner tuples. `await app.start_contact_diagnostics(request)` returns an epoch;
+`await app.contact_diagnostics(epoch, after_sequence)` returns an immutable
+`contact-diagnostics/1` mapping with `run_id`, runtime generation, and per-physics-
+substep samples. Advance the cursor to `last_sequence` after persisting the batch.
+`native_origin_step` maps provider world steps to Run ticks. A stale epoch, missing
+provider capability, lost history, or incomplete contact buffer fails explicitly.
+Call `await app.stop_contact_diagnostics()` to release it; world reset/close also
+disables collection. Only one collector may enable it at a time. Reads do not
+step physics. The initial Isaac Lab profile supports one environment, a standalone
+rigid subject and explicit rigid/articulation-link partners, without particle fluid.
+
+Samples use environment-local world coordinates and SI units; normal and friction
+forces act on the subject and retain separate application points. Torque is about
+the subject COM at the start of the substep, calculated from each force point.
+`*_start_*` states refer to contact generation; other poses/velocities are after
+integration. Native mass is included for force-balance checks. Pose arrays use XYZ + XYZW;
+velocity is linear + angular. Force conversion uses the recorded physics timestep,
+not the world/control period. This is observational evidence, not a grasp-success
+or friction-margin guarantee. Collection is off by default and incurs additional
+native readback/serialization work when enabled.
+
+Only explicitly selected contact pairs are reported. Unfiltered SDK aggregate forces
+are excluded: the validated runtime returned a doubled static-support aggregate,
+while selected pair forces passed per-substep momentum-balance checks.

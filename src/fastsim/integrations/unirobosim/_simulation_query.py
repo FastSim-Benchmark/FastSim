@@ -69,6 +69,13 @@ class _SimulationQueryRoot:
             deformable=self._deformable,
             performance=self._performance,
             performance_control=self._set_performance_enabled,
+            contact_diagnostics=self._contact_diagnostics,
+        )
+
+    def _contact_diagnostics(self, action: str, payload: object, timeout: float | None) -> object:
+        snapshot = self._current_snapshot(None)
+        return self._authority_call(
+            _ContactDiagnosticsRequest(snapshot.generation, action, payload), entity_id=None, timeout=timeout,
         )
 
     def _bind_authority_reads(
@@ -235,6 +242,23 @@ class _SimulationQueryRoot:
             generation=generation,
             entity_id=entity_id,
         ) from None
+
+
+@dataclass(frozen=True, slots=True)
+class _ContactDiagnosticsRequest:
+    operation: ClassVar[str] = "simulation.contact_diagnostics"
+    generation: int
+    action: str
+    payload: object
+
+    def execute(self, backend: RuntimeBackend, context: RuntimeSnapshot) -> object:
+        adapter = _authority_adapter(backend)
+        if context.generation != self.generation:
+            _raise_read_failure("stale_generation", "contact diagnostics generation is stale")
+        try:
+            return adapter._simulation_contact_diagnostics(self.action, self.payload, context)
+        except _SimulationQueryFault as error:
+            _raise_adapter_failure(error)
 
 
 @dataclass(frozen=True, slots=True)
