@@ -87,6 +87,7 @@ from fastsim.runtime.scene_command import (
 )
 
 from ._performance import _provider_performance, _set_provider_performance
+from ._failure_diagnostics import render_failure_detail
 from .asset_validation import LocalArticulationAssetError, validate_local_articulation_asset
 from .discovery import PROVIDER_ENTRY_POINT_GROUP, ProviderEntryPoint, ProviderEntryPointSource
 from .projection import (
@@ -3483,7 +3484,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             self._render_state_revision = settlement.state_revision
             self._native_commands += 1
         except BaseException as error:
-            detail = f"{type(error).__name__}: {str(error)[:512]}"
+            detail = render_failure_detail(error)
             _scrub_exception(error)
             raise RuntimeInvariantError("backend rejected direct recorded render-state application: " + detail) from None
         self._invalidate_caches()

@@ -2,6 +2,10 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## 0.1.0a55.post4
+
+- Preserve bounded, redacted Native exception-chain diagnostics before scrubbing failed recorded render-state application errors. Keep strict validation, rendering and failure semantics unchanged.
+
 ## 0.1.0a55
 
 - Add opt-in Isaac Lab `runtime.physics_substeps` while preserving the authored world, control, sensor and timeout clocks. Omitted values retain the existing single-substep behavior.

@@ -9,7 +9,7 @@ FastSim 是面向可复现机器人仿真的配置驱动应用运行时。它把
 配置编译成不可变执行计划，通过 UniRoboSim 启动一个仿真器，并向独立安装的
 插件授予范围明确的观测、场景查询、规划几何与异步控制接口。
 
-FastSim `0.1.0a53` 目前是 Alpha 版本。本仓库是全新的 vNext 实现：不读取旧版
+FastSim `0.1.0a55.post4` 目前是 Alpha 版本。本仓库是全新的 vNext 实现：不读取旧版
 FastSim 配置，也不提供旧运行时的兼容导入。
 
 ## 为什么需要 FastSim？
@@ -57,7 +57,7 @@ Python 版本。
 | `fastsim-kinematics-solver-spi` | `0.1.0` | 3.11、3.12 | 可选 Provider 契约 |
 | `fastsim-kinematics-solver-portable` | `0.1.0` | 3.11、3.12 | 可选的确定性 URDF Provider |
 
-FastSim `0.1.0a53` 保留了 `0.1.0a12` 引入的按需启用、逐通道独立时间戳与序号的观测流，
+FastSim `0.1.0a55.post4` 保留了 `0.1.0a12` 引入的按需启用、逐通道独立时间戳与序号的观测流，
 用于相机录制；纯数值 Record 捕获改为每个仿真 Tick 一个原子快照，因此通道数量不会放大队列项数。
 原有快照查询与订阅 API 保持不变，直接应用读取状态时则会从同一个已
 提交 Tick 原子取得 WorldState 与 Observation。实时分发和有序录制使用两套序号：

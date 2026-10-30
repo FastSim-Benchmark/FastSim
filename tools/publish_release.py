@@ -31,6 +31,9 @@ hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in assets}
 checksums = out/'SHA256SUMS'
 checksums.write_text(''.join(f'{digest}  {name}\n' for name,digest in hashes.items()))
 notes = ROOT/'docs'/'release-fsr-appearance.md'
+version_notes = ROOT/'docs'/('release-'+TAG+'.md')
+if version_notes.is_file():
+    notes = version_notes
 run('gh','release','create',TAG,'--verify-tag','--title',package+' '+version,'--notes-file',str(notes),*[str(p) for p in assets],str(checksums))
 remote = json.loads(run('gh','release','view',TAG,'--json','url,tagName,assets',capture_output=True).stdout)
 assert {p.name for p in assets}.issubset({a['name'] for a in remote['assets']}), 'release assets missing'
