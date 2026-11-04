@@ -63,7 +63,7 @@ _TASK_OWNER: contextvars.ContextVar[tuple[object, str] | None] = contextvars.Con
 class PluginHostOptions:
     """Bounded lifecycle and event-retention policy owned by FastSim core."""
 
-    prepare_hook_timeout_seconds: float = 300.0
+    prepare_hook_timeout_seconds: float = 1200.0
     start_hook_timeout_seconds: float = 30.0
     cleanup_hook_timeout_seconds: float = 5.0
     task_cancel_timeout_seconds: float = 5.0

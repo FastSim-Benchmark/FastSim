@@ -351,7 +351,7 @@ def test_startup_timeout_overrides_do_not_expand_cleanup_budget() -> None:
 
 def test_phase_timeout_defaults_are_intentionally_distinct() -> None:
     options = PluginHostOptions()
-    assert options.prepare_hook_timeout_seconds == 300.0
+    assert options.prepare_hook_timeout_seconds == 1200.0
     assert options.start_hook_timeout_seconds == 30.0
     assert options.cleanup_hook_timeout_seconds == 5.0
 

@@ -25,5 +25,11 @@ Plugins must still put expensive synchronous planning work on their owned worker
 path: blocking the event loop longer than the configured authority heartbeat
 timeout can legitimately expire the session.
 
+Plugin preparation has a separate default budget of 1200 wall seconds (20
+minutes), allowing longer solver initialization and warmup. An explicit prepare
+timeout overrides that default. The start budget remains 30 seconds and cleanup
+remains five seconds. The preparation budget does not extend session heartbeat
+deadlines or make synchronous warmup on the event loop safe.
+
 If close races with opening the owned session, a late returned session is closed
 without starting maintenance or silently reopening the client.
