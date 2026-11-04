@@ -4673,6 +4673,18 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         for entity in self._projection.entities:
             if entity.path in articulation_paths:
                 continue
+            if entity.entity_kind == "object" and entity.simulation_resource_name is None:
+                specs = tuple(candidate for candidate in self._projection.world_spec.entities
+                              if candidate.path == entity.path)
+                if (len(specs) != 1 or specs[0].kind.value != "rigid_body" or entity.resources
+                        or specs[0].asset_uri is not None or specs[0].embedded_binding is None):
+                    raise _runtime_error(
+                        "asset_revalidation", self._projection.backend.alias,
+                        "embedded rigid body must remain asset-free and bound to its composite container",
+                    )
+                # The actual USD bytes belong to the independently revalidated
+                # composite container. No second asset may be loaded here.
+                continue
             selected = tuple(
                 resource for resource in entity.resources if resource.name == entity.simulation_resource_name
             )

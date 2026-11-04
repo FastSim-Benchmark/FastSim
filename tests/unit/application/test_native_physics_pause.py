@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -12,6 +13,7 @@ from tests.unit.control.test_executor_faults import ControlHarness, _chunk, _res
 from fastsim.api.physics_pause import (
     PHYSICS_PAUSE_SERVICE_ID,
     PhysicsPauseError,
+    PhysicsPauseLease,
     PhysicsPauseService,
 )
 from fastsim.application.services import ServiceBroker
@@ -211,6 +213,54 @@ def test_real_runtime_freezes_inference_and_stops_exactly_at_each_chunk_commit()
         finally:
             await broker.close()
             h.close()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("complete_pause", [True, False])
+def test_chunk_execution_waits_for_transient_pausing_state(complete_pause):
+    """Ticket completion precedes the authority's final PAUSED publication."""
+    from fastsim.application.physics_pause import NativePhysicsPauseRoot, _LeaseRecord
+
+    async def scenario():
+        snapshot = SimpleNamespace(run_id="pause-race", generation=1, state=RuntimeState.PAUSED,
+                                   tick=7, sim_time_seconds=0.07)
+        runtime = SimpleNamespace(snapshot=snapshot, _inference_pause_revision=2)
+        finished, cancelled = [], []
+
+        def resume(*args):
+            snapshot.state = RuntimeState.RUNNING
+
+        async def result(timeout):
+            snapshot.state = RuntimeState.PAUSING
+            snapshot.tick = 10
+            snapshot.sim_time_seconds = 0.10
+            if complete_pause:
+                asyncio.get_running_loop().call_soon(setattr, snapshot, "state", RuntimeState.PAUSED)
+            return SimpleNamespace(finished_tick=10)
+
+        async def cancel(*args):
+            cancelled.append(args)
+
+        runtime._resume_after_inference = resume
+        control = SimpleNamespace(
+            _native_pause_execution_ticket=lambda *args: SimpleNamespace(generation=1, async_result=result),
+            _native_pause_cancel=cancel,
+            _native_pause_execution_finish=lambda *args: finished.append(args),
+        )
+        root = NativePhysicsPauseRoot(runtime, control)
+        owner = SimpleNamespace()
+        lease = PhysicsPauseLease("pause-race", 1, 7, 0.07, (), "owned")
+        record = _LeaseRecord(owner, lease, revision=2, owns_pause=True)
+        root._record = record
+        if complete_pause:
+            boundary = await root.execute(owner, lease, "session", "chunk", 1.0)
+            assert boundary.tick == 10 and snapshot.state is RuntimeState.PAUSED
+        else:
+            with pytest.raises(PhysicsPauseError, match="did not reach its native pause boundary"):
+                await root.execute(owner, lease, "session", "chunk", 0.01)
+        assert record.executing is None
+        assert finished == [("session", "chunk")]
+        assert cancelled == ([] if complete_pause else [("session", "chunk", 5.0)])
     asyncio.run(scenario())
 
 

@@ -1721,11 +1721,11 @@ def _validate_embedded_entity_binding(
     if binding is None:
         return
     path = "semantics.embedded_binding"
-    if kind not in {"articulation", "robot"}:
+    if kind not in {"object", "articulation", "robot"}:
         diagnostics.append(
             Diagnostic(
                 code="EMBEDDED_ARTICULATION_KIND_REQUIRED",
-                message="embedded_binding is only valid for articulation or robot components",
+                message="embedded_binding is only valid for object, articulation or robot components",
                 path=path,
             )
         )
@@ -1782,9 +1782,17 @@ def _validate_embedded_entity_binding(
         path=f"{path}.link_prims",
         diagnostics=diagnostics,
     )
+    if kind == "object" and (len(link_paths) != 1 or semantics.get("joints", []) != []):
+        diagnostics.append(
+            Diagnostic(
+                code="INVALID_EMBEDDED_RIGID_BODY",
+                message="embedded object requires exactly one link and no joints",
+                path=path,
+            )
+        )
     joint_paths = _validate_embedded_prim_bindings(
         binding.get("joint_prims"),
-        expected_names=semantics.get("joints"),
+        expected_names=semantics.get("joints", [] if kind == "object" else None),
         path=f"{path}.joint_prims",
         diagnostics=diagnostics,
     )

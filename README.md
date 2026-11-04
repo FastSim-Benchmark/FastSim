@@ -2,6 +2,7 @@
 
 English | [简体中文](README.zh-CN.md) | [Changelog](CHANGELOG.md)
 Fresh pose-only scene reads are documented in [scene pose reads](docs/scene-pose-reads.md).
+Optional passive scene connectors are documented in [compliant connections](docs/compliant-connections.md).
 Control maintenance and failure behavior are documented in [control session heartbeats](docs/control-heartbeat-lifecycle.md).
 Shared geometry recording is documented in [coherent recorded geometry](docs/render-state-geometry.md).
 
@@ -38,6 +39,11 @@ FastSim does not own task semantics. Concepts such as `pick`, `place`, grasp pos
 action lists, planners, model inference, and teleoperation devices belong to plugins.
 Core only supplies the lifecycle, data, planning-read, and control boundaries those
 plugins share.
+
+After an inference-owned control chunk completes, the native pause service waits
+through the transient `PAUSING` state until `PAUSED` is published. The original
+execution deadline, generation checks, and explicit operator pause priority remain
+authoritative; chunk completion alone does not establish a paused boundary.
 
 ## Architecture
 
