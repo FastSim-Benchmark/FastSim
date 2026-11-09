@@ -12,7 +12,7 @@ starts one simulator through UniRoboSim, and gives independently installed plugi
 scoped access to observations, scene queries, planning geometry, and asynchronous
 control.
 
-FastSim `0.1.0a55.post4` is an alpha release. This repository is the clean vNext
+FastSim `0.1.0a56` is an alpha release. This repository is the clean vNext
 implementation: it intentionally does not accept legacy FastSim configuration or
 provide legacy import aliases.
 
@@ -70,7 +70,7 @@ backend provider.
 | `fastsim-kinematics-solver-spi` | `0.1.0` | 3.11, 3.12 | Optional provider contract |
 | `fastsim-kinematics-solver-portable` | `0.1.0` | 3.11, 3.12 | Optional deterministic URDF provider |
 
-FastSim `0.1.0a55.post4` retains the opt-in, independently stamped observation-channel
+FastSim `0.1.0a56` retains the opt-in, independently stamped observation-channel
 stream introduced in `0.1.0a12` and used for camera recording. Pure numeric Record capture is snapshot-atomic, so one
 simulation tick creates one queue item regardless of channel count. The existing snapshot query and subscription API
 is preserved, while direct application state reads now return the WorldState and

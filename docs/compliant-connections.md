@@ -1,4 +1,4 @@
-# Passive finite connectors (local review)
+# Passive finite connectors (release candidate)
 
 Optional `scenario.scene.compliant_connections` declares an intrinsic connector,
 independent of Mission or the model controller. No force acts before the measured
@@ -47,6 +47,6 @@ Replay endpoints receive no connection forces. Checkpoint capture explicitly
 rejects worlds with connector state until that state has a portable checkpoint
 representation; ordinary worlds retain existing behavior.
 
-This is a local, uncommitted review feature. Unit tests establish contracts and
+This is a release candidate; publication requires integration acceptance. Unit tests establish contracts and
 joint attributes, not native force behavior or phone task success. Full physical
 seating, release, loaded retention, table return and camera review are required.

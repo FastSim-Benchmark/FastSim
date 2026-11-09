@@ -20,6 +20,18 @@ PROPERTY_FIELDS = frozenset(
 )
 
 
+def _finite_number(value: object) -> float:
+    if type(value) not in (int, float):
+        raise ValueError("connection numbers must be int or float")
+    try:
+        result = float(value)
+    except (OverflowError, ValueError) as error:
+        raise ValueError("connection numbers must be finite") from error
+    if not math.isfinite(result):
+        raise ValueError("connection numbers must be finite")
+    return result
+
+
 def normalize_connections(raw: object, rigid_ids: set[str]) -> dict[str, object]:
     """Return canonical SI declarations; reject unsupported names and endpoints."""
     if not isinstance(raw, Mapping):
@@ -47,19 +59,16 @@ def normalize_connections(raw: object, rigid_ids: set[str]) -> dict[str, object]
         canonical_pose = {}
         for field, size in (("xyz_m", 3), ("quat_xyzw", 4)):
             numbers = pose[field]
-            if (
-                type(numbers) not in (list, tuple)
-                or len(numbers) != size
-                or any(type(x) not in (int, float) or not math.isfinite(x) for x in numbers)
-            ):
+            if type(numbers) not in (list, tuple) or len(numbers) != size:
                 raise ValueError(f"{name}: invalid rest_pose.{field}")
-            canonical_pose[field] = [float(x) for x in numbers]
+            canonical_pose[field] = [_finite_number(x) for x in numbers]
         if abs(sum(x * x for x in canonical_pose["quat_xyzw"]) - 1.0) > 1e-6:
             raise ValueError(f"{name}: quaternion must be unit length")
         props = value["properties"]
         if not isinstance(props, Mapping) or set(props) != PROPERTY_FIELDS:
             raise ValueError(f"{name}: unexpected or missing connection properties")
-        if any(type(x) not in (int, float) or not math.isfinite(x) or x <= 0 for x in props.values()):
+        props = {key: _finite_number(props[key]) for key in sorted(props)}
+        if any(x <= 0 for x in props.values()):
             raise ValueError(f"{name}: properties must be finite and positive")
         if (
             props["admission_position_m"] >= props["break_distance_m"]

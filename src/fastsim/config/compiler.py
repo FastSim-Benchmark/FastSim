@@ -5308,16 +5308,16 @@ def _compile_articulation_drive_profile(
     }
 
 
-def _articulation_drive_profile_is_canonical(actual: Any, canonical: Any) -> bool:
+def _structure_is_canonical(actual: Any, canonical: Any) -> bool:
     if type(actual) is not type(canonical):
         return False
     if type(actual) is dict:
         return set(actual) == set(canonical) and all(
-            _articulation_drive_profile_is_canonical(actual[key], canonical[key]) for key in canonical
+            _structure_is_canonical(actual[key], canonical[key]) for key in canonical
         )
     if type(actual) is list:
         return len(actual) == len(canonical) and all(
-            _articulation_drive_profile_is_canonical(left, right) for left, right in zip(actual, canonical, strict=True)
+            _structure_is_canonical(left, right) for left, right in zip(actual, canonical, strict=True)
         )
     return bool(actual == canonical)
 
@@ -7229,7 +7229,7 @@ def _validate_scene_component_joins(
                 if isinstance(item, dict) and item.get("enabled", True)
             } if isinstance(objects, dict) else set()
             connections = normalize_connections(scene["compliant_connections"], rigid_ids)
-            if not connections or connections != scene["compliant_connections"]:
+            if not connections or not _structure_is_canonical(scene["compliant_connections"], connections):
                 problems.append(f"{root_path}.compliant_connections is not canonical")
         except ValueError as error:
             problems.append(f"{root_path}.compliant_connections: {error}")
@@ -7405,7 +7405,7 @@ def _validate_locked_scene_entity(
             component_config_schema=config_schema, path=f"{path}.params", diagnostics=compliance_diagnostics,
         )
         problems.extend(f"{item.code} [{item.path}]: {item.message}" for item in compliance_diagnostics)
-        if canonical_compliance is not None and not _articulation_drive_profile_is_canonical(
+        if canonical_compliance is not None and not _structure_is_canonical(
             params.get("contact_compliance"), canonical_compliance,
         ):
             problems.append(f"{path}.params.contact_compliance must use canonical fields and floating-point values")
@@ -7422,7 +7422,7 @@ def _validate_locked_scene_entity(
         )
         problems.extend(f"{item.code} [{item.path}]: {item.message}" for item in profile_diagnostics)
         authored_profile = params.get(_ARTICULATION_DRIVE_PARAM)
-        if canonical_profile is not None and not _articulation_drive_profile_is_canonical(
+        if canonical_profile is not None and not _structure_is_canonical(
             authored_profile,
             canonical_profile,
         ):
