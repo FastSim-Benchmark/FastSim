@@ -1,3 +1,17 @@
+# FastSim 0.1.0a55.post3
+
+Updates only the IsaacLab provider alias from 0.10.29 to 0.10.29.post1 for the released visibility-layer lifetime hardening. No replay compatibility, scene, camera, or control behavior changes.
+
+# FastSim 0.1.0a55.post2
+
+Forwards render visibility capability and async requests through the revocable plugin service grant. Fixes Replay preparation rejecting the supported native capability before rendering. Retains strict compatibility and grant revocation checks; SDK and backend packages are unchanged.
+
+# FastSim 0.1.0a55.post1
+
+Adds explicit strict render replay visibility overrides on the original environment resource. The public render service validates bounded exact relative paths, checks native capability, applies after appearance restoration and before rendering, and returns verified visibility receipts for persisted Replay provenance. Structural replay plus visibility override is rejected; original component/resource/geometry gates remain unchanged. Requires UniRoboSim 0.10.12 and the IsaacLab alias now pins 0.10.29.
+
+Installed-wheel focused package/lifecycle/projection/render checks: 864 passed. Native GPU camera/ceiling acceptance remains pending and is required before the ten-recording replay batch. This patch retains the main branch physics.pause service catalog and does not patch installed modules or historical recordings.
+
 # FSR appearance and portable render replay
 
 Records effective materials, stable mesh bindings, directional/environment lighting and embedded PNG textures once. Replay restores them from FSR before state application. Particle RGBA and deformable topology/state retain exact float32 values. Historical v1/v2 render frames remain readable; new recordings retain lossless non-image compression. Includes the coordinated control-publication-clock prerequisite without changing command replay timing.

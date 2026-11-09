@@ -57,6 +57,7 @@ class _ApplyRecordedRenderState:
     enable_ambient_occlusion: bool | None = None
     appearance: object = None
     structural_compatibility: bool = False
+    visibility_overrides: tuple = ()
 
     def execute(self, backend: RuntimeBackend, context: RuntimeSnapshot) -> RenderStateApplyResult:
         if type(backend) is not _UniRoboSimAdapter:
@@ -67,6 +68,7 @@ class _ApplyRecordedRenderState:
             enable_ambient_occlusion=self.enable_ambient_occlusion,
             **({} if self.appearance is None else {"appearance": self.appearance}),
             **({} if not self.structural_compatibility else {"structural_compatibility": True}),
+            **({} if not self.visibility_overrides else {"visibility_overrides": self.visibility_overrides}),
         )
         if result.status is RenderStateApplyStatus.APPLIED:
             self.stage_applied(self.frame)
@@ -139,6 +141,7 @@ class _RenderStateRoot:
         self.apply_service = RenderStateApplyService(
             self._apply, self._apply_async,
             supports_render_quality=lambda: adapter._supports_render_quality(),
+            supports_render_visibility=lambda: adapter._supports_render_visibility(),
         ) if apply_enabled else None
 
     def participant_spec(self) -> AuthorityParticipantSpec:
@@ -335,6 +338,7 @@ class _RenderStateRoot:
         enable_ambient_occlusion: bool | None = None,
         appearance: object = None,
         structural_compatibility: bool = False,
+        visibility_overrides: tuple = (),
     ) -> RenderStateApplyResult:
         """Await one frame with cancellation-safe authority settlement."""
 
@@ -347,7 +351,7 @@ class _RenderStateRoot:
             ticket = submit(
                 _ApplyRecordedRenderState(
                     frame, before.generation, self._stage_applied,
-                    enable_global_illumination, enable_ambient_occlusion, appearance, structural_compatibility,
+                    enable_global_illumination, enable_ambient_occlusion, appearance, structural_compatibility, visibility_overrides,
                 ),
                 source_tick=frame.sim_tick,
                 source_sim_time_seconds=frame.sim_time_s,

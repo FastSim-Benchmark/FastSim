@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from fractions import Fraction
 from typing import Any, Protocol, cast, final
+from types import MappingProxyType
 
 import numpy as np
 
@@ -355,6 +356,7 @@ class RenderStateApplyResult:
     error_code: RenderStateErrorCode | None = None
     message: str | None = None
     appearance_conversion_notes: tuple[str, ...] = ()
+    render_visibility_overrides: tuple[Mapping[str, str], ...] = ()
     schema_version: str = field(default=RENDER_STATE_APPLY_RESULT_SCHEMA_VERSION, init=False)
 
     def __post_init__(self) -> None:
@@ -369,6 +371,18 @@ class RenderStateApplyResult:
         _nonnegative_int(self.applied_entity_count, "render-state applied entity count")
         if type(self.appearance_conversion_notes) is not tuple or any(type(note) is not str for note in self.appearance_conversion_notes):
             raise TypeError("appearance conversion notes must be strings")
+        if type(self.render_visibility_overrides) is not tuple or len(self.render_visibility_overrides) > 32:
+            raise TypeError("visibility receipts must be a bounded tuple")
+        receipt_fields = {"entity_id", "relative_prim_path", "native_prim_path", "expected_visibility", "before_visibility", "before_effective_visibility", "visibility", "effective_visibility"}
+        for item in self.render_visibility_overrides:
+            if not isinstance(item, Mapping) or set(item) != receipt_fields or any(type(v) is not str for v in item.values()):
+                raise ValueError("visibility receipt fields are invalid")
+            _render_visibility_options(( {k: item[k] for k in ("entity_id", "relative_prim_path", "expected_visibility", "visibility")}, ))
+            if item["before_visibility"] != "invisible" or item["before_effective_visibility"] != "invisible" or item["effective_visibility"] != "inherited" or not item["native_prim_path"].startswith("/"):
+                raise ValueError("visibility receipt does not prove the requested change")
+        if self.status is not RenderStateApplyStatus.APPLIED and self.render_visibility_overrides:
+            raise ValueError("rejected result cannot contain applied visibility receipts")
+        object.__setattr__(self, "render_visibility_overrides", tuple(MappingProxyType(dict(item)) for item in self.render_visibility_overrides))
         if self.status is RenderStateApplyStatus.APPLIED:
             if self.error_code is not None or self.message is not None or self.applied_entity_count <= 0:
                 raise ValueError("applied render-state result cannot contain an error")
@@ -763,7 +777,7 @@ class _AsyncRenderApplyPort(Protocol):
 class RenderStateApplyService:
     """Authority-backed facade granted to the Replay control producer."""
 
-    __slots__ = ("__apply", "__apply_async", "__supports_quality")
+    __slots__ = ("__apply", "__apply_async", "__supports_quality", "__supports_visibility")
     service_id = RENDER_STATE_APPLY_SERVICE_ID
 
     def __init__(
@@ -772,12 +786,18 @@ class RenderStateApplyService:
         apply_async: _AsyncRenderApplyPort,
         *,
         supports_render_quality: Callable[[], bool] | None = None,
+        supports_render_visibility: Callable[[], bool] | None = None,
     ) -> None:
         if not callable(apply) or not callable(apply_async):
             raise TypeError("render-state apply service requires callable sync and async ports")
         self.__apply = apply
         self.__apply_async = apply_async
         self.__supports_quality = supports_render_quality or (lambda: False)
+        self.__supports_visibility = supports_render_visibility or (lambda: False)
+
+    @property
+    def supports_render_visibility(self) -> bool:
+        return self.__supports_visibility() is True
 
     @property
     def supports_render_quality(self) -> bool:
@@ -818,11 +838,20 @@ class RenderStateApplyService:
         enable_ambient_occlusion: bool | None = None,
         appearance: Mapping[str, object] | None = None,
         structural_compatibility: bool = False,
+        visibility_overrides: tuple[Mapping[str, str], ...] = (),
     ) -> RenderStateApplyResult:
         if type(frame) is not RecordedRenderStateEnvelope:
             raise TypeError("render-state apply requires an exact RecordedRenderStateEnvelope")
         timeout = normalize_timeout(timeout, "render-state apply timeout")
         options = _render_quality_options(enable_global_illumination, enable_ambient_occlusion)
+        if visibility_overrides:
+            if structural_compatibility:
+                raise ValueError("visibility overrides require strict replay compatibility")
+            if not self.supports_render_visibility:
+                raise RuntimeError("backend does not support render visibility")
+            options["visibility_overrides"] = _render_visibility_options(visibility_overrides)
+        elif type(visibility_overrides) is not tuple:
+            raise TypeError("visibility overrides must be a tuple")
         if appearance is not None:
             options["appearance"] = appearance
         if structural_compatibility:
@@ -976,3 +1005,24 @@ __all__ = (
     "RenderStateSubscription",
     "RigidRenderState",
 )
+
+
+def _render_visibility_options(overrides):
+    if type(overrides) is not tuple or len(overrides) > 32:
+        raise ValueError("visibility overrides must be a bounded tuple")
+    out = []
+    paths = set()
+    fields = {"entity_id", "relative_prim_path", "expected_visibility", "visibility"}
+    for item in overrides:
+        if not isinstance(item, Mapping) or set(item) != fields:
+            raise ValueError("visibility override fields differ")
+        if item["entity_id"] != "environment" or item["expected_visibility"] != "invisible" or item["visibility"] != "inherited":
+            raise ValueError("only environment invisible to inherited visibility is supported")
+        path = item["relative_prim_path"]
+        if type(path) is not str or len(path) > 1024 or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:/[A-Za-z_][A-Za-z0-9_]*)*", path):
+            raise ValueError("visibility requires a bounded relative prim path")
+        if path in paths:
+            raise ValueError("duplicate visibility path")
+        paths.add(path)
+        out.append(MappingProxyType(dict(item)))
+    return tuple(out)

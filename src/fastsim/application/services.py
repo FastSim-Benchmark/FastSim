@@ -513,6 +513,11 @@ class _RenderStateApplyGrant:
         self._token.require_active(self.service_id)
         return self._root.supports_render_quality
 
+    @property
+    def supports_render_visibility(self) -> bool:
+        self._token.require_active(self.service_id)
+        return self._root.supports_render_visibility
+
     def load(
         self,
         frame: RecordedRenderStateEnvelope,
@@ -543,9 +548,10 @@ class _RenderStateApplyGrant:
         enable_ambient_occlusion: bool | None = None,
         appearance: Mapping[str, object] | None = None,
         structural_compatibility: bool = False,
+        visibility_overrides: tuple[Mapping[str, str], ...] = (),
     ) -> RenderStateApplyResult:
         self._token.require_active(self.service_id)
-        result = await self._root.load_async(frame, timeout, enable_global_illumination=enable_global_illumination, enable_ambient_occlusion=enable_ambient_occlusion, **({} if appearance is None else {"appearance": appearance}), **({} if not structural_compatibility else {"structural_compatibility": True}))
+        result = await self._root.load_async(frame, timeout, enable_global_illumination=enable_global_illumination, enable_ambient_occlusion=enable_ambient_occlusion, **({} if appearance is None else {"appearance": appearance}), **({} if not structural_compatibility else {"structural_compatibility": True}), visibility_overrides=visibility_overrides)
         self._token.require_active(self.service_id)
         return result
 

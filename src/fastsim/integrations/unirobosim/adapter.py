@@ -87,6 +87,7 @@ from fastsim.runtime.scene_command import (
 )
 
 from ._performance import _provider_performance, _set_provider_performance
+from ._failure_diagnostics import render_failure_detail
 from .asset_validation import LocalArticulationAssetError, validate_local_articulation_asset
 from .discovery import PROVIDER_ENTRY_POINT_GROUP, ProviderEntryPoint, ProviderEntryPointSource
 from .projection import (
@@ -3243,6 +3244,31 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             )
         return tuple(result)
 
+    def _supports_render_visibility(self) -> bool:
+        return "render.visibility.apply@1" in self._declared_capabilities and callable(getattr(self._world, "apply_render_visibility", None))
+
+    def _apply_render_visibility(self, overrides):
+        from unirobosim import RenderVisibilityOverride, RenderVisibilityReceipt
+        from fastsim.runtime.render_state import _render_visibility_options
+        if not self._supports_render_visibility():
+            raise RuntimeError("backend does not support render visibility")
+        requests = _render_visibility_options(overrides)
+        entity = self._projection.entity("environment")
+        if entity.entity_kind != "environment":
+            raise RuntimeError("render visibility target must be the environment")
+        typed = tuple(RenderVisibilityOverride(entity.path, item["relative_prim_path"], item["expected_visibility"], item["visibility"]) for item in requests)
+        world = self._required_world()
+        before = world.tick
+        applied = world.apply_render_visibility(typed)
+        if world.tick != before or type(applied) is not tuple or len(applied) != len(typed):
+            raise RuntimeError("invalid render visibility settlement")
+        receipts = []
+        for request, expected, actual in zip(requests, typed, applied, strict=True):
+            if type(actual) is not RenderVisibilityReceipt or actual.override != expected:
+                raise RuntimeError("render visibility receipt differs from request")
+            receipts.append({**dict(request), "native_prim_path": actual.native_prim_path, "before_visibility": actual.before_visibility, "before_effective_visibility": actual.before_effective_visibility, "visibility": actual.visibility, "effective_visibility": actual.effective_visibility})
+        return tuple(receipts)
+
     def _supports_render_quality(self) -> bool:
         return "render.quality@1" in self._declared_capabilities and callable(
             getattr(self._world, "configure_render_quality", None)
@@ -3293,10 +3319,13 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         enable_ambient_occlusion: bool | None = None,
         appearance: object = None,
         structural_compatibility: bool = False,
+        visibility_overrides: tuple = (),
     ) -> RenderStateApplyResult:
         """Restore one visual frame directly, without stepping or planning updates."""
 
         self._require_prepared("render.state.apply")
+        if visibility_overrides and structural_compatibility:
+            raise ValueError("visibility overrides require strict replay compatibility")
         if (
             type(frame) is not RecordedRenderStateEnvelope
             or type(context) is not RuntimeSnapshot
@@ -3495,6 +3524,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                 ),
             )
             appearance_notes = self._apply_appearance(appearance) if appearance is not None else ()
+            visibility_receipts = self._apply_render_visibility(visibility_overrides) if visibility_overrides else ()
             before = self._native_tick("render.state.apply")
             settlement = frame_writer(native_frame)
             after = self._native_tick("render.state.apply")
@@ -3515,7 +3545,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             self._render_state_revision = settlement.state_revision
             self._native_commands += 1
         except BaseException as error:
-            detail = f"{type(error).__name__}: {str(error)[:512]}"
+            detail = render_failure_detail(error)
             _scrub_exception(error)
             raise RuntimeInvariantError("backend rejected direct recorded render-state application: " + detail) from None
         self._invalidate_caches()
@@ -3530,6 +3560,7 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
             target_sim_tick=frame.sim_tick,
             applied_entity_count=len(frame.articulations) + len(frame.rigids) + len(frame.particle_fluids) + len(frame.deformables),
             appearance_conversion_notes=appearance_notes,
+            render_visibility_overrides=visibility_receipts,
         )
 
     def _render_state_rejected(
