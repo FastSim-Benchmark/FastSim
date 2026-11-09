@@ -2,7 +2,9 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
-## 0.1.0a56 - candidate
+## 0.1.0a56
+
+Release candidate; not published.
 
 - Compile optional compliant scene connections to typed UniRoboSim declarations.
 - Validate embedded single rigid bodies without duplicating composite assets.
