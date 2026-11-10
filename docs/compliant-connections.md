@@ -1,4 +1,4 @@
-# Passive finite connectors (release candidate)
+# Passive finite connectors
 
 Optional `scenario.scene.compliant_connections` declares an intrinsic connector,
 independent of Mission or the model controller. No force acts before the measured
@@ -47,6 +47,9 @@ Replay endpoints receive no connection forces. Checkpoint capture explicitly
 rejects worlds with connector state until that state has a portable checkpoint
 representation; ordinary worlds retain existing behavior.
 
-This is a release candidate; publication requires integration acceptance. Unit tests establish contracts and
-joint attributes, not native force behavior or phone task success. Full physical
-seating, release, loaded retention, table return and camera review are required.
+The matching release is FastSim 0.1.0a56, Core 0.10.13 and Isaac adapter 0.10.30.
+Core tests passed 925/925; affected FastSim tests passed 3832 with 3 existing
+contact-diagnostics failures deferred by the user. Isolated native connector
+checks passed 14/14 and embedded replay checks passed 9/9. Complete phone-task
+seating, release, loaded retention, table return and camera review remain
+unverified. See release-v0.1.0a56.md for the known dependency limitation.

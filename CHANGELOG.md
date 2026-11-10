@@ -4,13 +4,11 @@ English | [简体中文](CHANGELOG.zh-CN.md)
 
 ## 0.1.0a56
 
-Release candidate; not published.
-
 - Compile optional compliant scene connections to typed UniRoboSim declarations.
 - Validate embedded single rigid bodies without duplicating composite assets.
 - Wait through transient PAUSING at the native inference boundary.
 - Preserve released visibility/failure diagnostics and main contact/preparation behavior.
-- Pin Core 0.10.13 and Isaac adapter 0.10.30; publication remains gated on integration acceptance.
+- Pin Core 0.10.13 and Isaac adapter 0.10.30; known deferred contact-diagnostics failures are documented in the release notes.
 
 ## 0.1.0a55.post4
 
