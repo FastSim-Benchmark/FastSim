@@ -215,7 +215,7 @@ class NativePhysicsPauseRoot:
                 result = await ticket.async_result(max(0.0, deadline - time.monotonic()))
                 # The ticket is published during after_commit, immediately
                 # before Runtime applies the native idle-pause directive.
-                while self._runtime.snapshot.state is RuntimeState.RUNNING:
+                while self._runtime.snapshot.state in {RuntimeState.RUNNING, RuntimeState.PAUSING}:
                     if time.monotonic() >= deadline:
                         raise PhysicsPauseError("admitted chunk did not reach its native pause boundary")
                     await asyncio.sleep(0)

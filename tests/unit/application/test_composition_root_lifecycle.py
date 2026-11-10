@@ -2503,15 +2503,20 @@ def test_real_control_completion_drains_priority_pause_barrier_at_one_committed_
                 self.actuation = Actuation()
                 self.audit_hub = ControlAuditHub()
                 holder: dict[str, RuntimeKernel] = {}
+                self.completion_command_submitted = threading.Event()
+
+                def submit_authority(command, **kwargs):
+                    ticket = holder["kernel"].submit_authority(command, **kwargs)
+                    if command.operation == "control.completion_boundary":
+                        self.completion_command_submitted.set()
+                    return ticket
+
                 self.executor = ControlChunkExecutor(
                     run_id,
                     controller_registry=default_passthrough_registry(),
                     dependency_provider=DependencyProvider(),
                     capability_provider=CapabilityProvider(),
-                    authority_submitter=lambda command, **kwargs: holder["kernel"].submit_authority(
-                        command,
-                        **kwargs,
-                    ),
+                    authority_submitter=submit_authority,
                     audit_hub=self.audit_hub,
                 )
                 self.kernel = RuntimeKernel(
@@ -2770,6 +2775,13 @@ def test_real_control_completion_drains_priority_pause_barrier_at_one_committed_
                         asyncio.run(application.control.open_session(1.0))
                     with pytest.raises(ControlRunCompletingError, match=r"^RUN_COMPLETING$"):
                         bound.open_session()
+                    # Exercise the explicit mailbox ordering path. If physics is
+                    # released at gate publication alone, after_commit may settle
+                    # the outcome before coordination submits, legitimately
+                    # eliminating this command. That fast path is covered by
+                    # test_completion_operation_is_published_before_gate_can_win_success_race.
+                    if not bundle.completion_command_submitted.wait(1.0):
+                        raise TimeoutError("completion authority command was not submitted")
                 except BaseException as error:
                     gate_errors.append(error)
                 finally:

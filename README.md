@@ -2,6 +2,7 @@
 
 English | [简体中文](README.zh-CN.md) | [Changelog](CHANGELOG.md)
 Fresh pose-only scene reads are documented in [scene pose reads](docs/scene-pose-reads.md).
+Optional passive scene connectors are documented in [compliant connections](docs/compliant-connections.md).
 Control maintenance and failure behavior are documented in [control session heartbeats](docs/control-heartbeat-lifecycle.md).
 Shared geometry recording is documented in [coherent recorded geometry](docs/render-state-geometry.md).
 
@@ -11,7 +12,7 @@ starts one simulator through UniRoboSim, and gives independently installed plugi
 scoped access to observations, scene queries, planning geometry, and asynchronous
 control.
 
-FastSim `0.1.0a53` is an alpha release. This repository is the clean vNext
+FastSim `0.1.0a56` is an alpha release. This repository is the clean vNext
 implementation: it intentionally does not accept legacy FastSim configuration or
 provide legacy import aliases.
 
@@ -39,6 +40,11 @@ action lists, planners, model inference, and teleoperation devices belong to plu
 Core only supplies the lifecycle, data, planning-read, and control boundaries those
 plugins share.
 
+After an inference-owned control chunk completes, the native pause service waits
+through the transient `PAUSING` state until `PAUSED` is published. The original
+execution deadline, generation checks, and explicit operator pause priority remain
+authoritative; chunk completion alone does not establish a paused boundary.
+
 ## Architecture
 
 ![FastSim platform architecture](docs/images/fastsim-platform-architecture.png)
@@ -64,7 +70,7 @@ backend provider.
 | `fastsim-kinematics-solver-spi` | `0.1.0` | 3.11, 3.12 | Optional provider contract |
 | `fastsim-kinematics-solver-portable` | `0.1.0` | 3.11, 3.12 | Optional deterministic URDF provider |
 
-FastSim `0.1.0a53` retains the opt-in, independently stamped observation-channel
+FastSim `0.1.0a56` retains the opt-in, independently stamped observation-channel
 stream introduced in `0.1.0a12` and used for camera recording. Pure numeric Record capture is snapshot-atomic, so one
 simulation tick creates one queue item regardless of channel count. The existing snapshot query and subscription API
 is preserved, while direct application state reads now return the WorldState and
@@ -1023,3 +1029,14 @@ collision geometry catalog. `articulation_diagnostics` accepts
 readback never changes control or advances physics. Unsupported sleep fields are
 explicitly listed, not inferred from authored configuration. These reads add
 measurement overhead and must not be interpreted as full-scene collision proof.
+
+### Explicit render-only visibility (0.1.0a55.post1)
+
+The replay render service accepts `visibility_overrides` only with strict replay
+compatibility. Each override contains `entity_id: environment`, a relative
+`relative_prim_path` (for example `ceilings`), `expected_visibility: invisible` and
+`visibility: inherited`. It checks the actual backend capability and forwards typed
+requests after appearance restoration and before camera capture. The original
+component/resource identity checks remain enforced. Successful result receipts in
+`render_visibility_overrides` contain requested, authored and effective states for
+persistent replay provenance. Unsupported backends reject the request explicitly.

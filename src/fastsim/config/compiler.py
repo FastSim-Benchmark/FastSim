@@ -61,6 +61,7 @@ from .codecs import (
     load_config_file,
     normalize_config_mapping,
 )
+from .compliant_connections import normalize_connections
 from .config_components import (
     CONFIG_COMPONENT_KIND,
     CONFIG_COMPONENT_LOCK_SCHEMA,
@@ -1346,7 +1347,7 @@ class ConfigCompiler:
         source: str,
     ) -> tuple[dict[str, Any], dict[str, str], dict[str, ResolvedComponent]]:
         scene_path = "scenario.scene"
-        _unknown_fields(raw, _SCENE_FIELDS, scene_path, diagnostics, locations, source)
+        _unknown_fields(raw, _SCENE_FIELDS | {"compliant_connections"}, scene_path, diagnostics, locations, source)
         result: dict[str, Any] = {group: {} for group in _SCENE_FIELDS if group != "environment"}
         aliases: dict[str, str] = {}
         entity_components: dict[str, ResolvedComponent] = {}
@@ -1455,6 +1456,21 @@ class ConfigCompiler:
                 aliases[name] = qualified
                 aliases[qualified] = qualified
                 entity_components[qualified] = compiled[1]
+        if "compliant_connections" in raw:
+            try:
+                connections = normalize_connections(
+                    raw["compliant_connections"],
+                    {f"objects.{name}" for name, item in result["objects"].items() if item.get("enabled", True)},
+                )
+                if connections:
+                    result["compliant_connections"] = connections
+            except ValueError as error:
+                diagnostics.append(
+                    _diagnostic(
+                        "INVALID_COMPLIANT_CONNECTION", str(error),
+                        f"{scene_path}.compliant_connections", locations, source,
+                    )
+                )
         return result, aliases, entity_components
 
     def _compile_instance(
@@ -3115,7 +3131,7 @@ def _validate_composite_scene_bindings(scene: dict[str, Any], diagnostics: list[
             and set(marker) <= {"schema", "unbound_rigid_mode"}
             and marker.get("unbound_rigid_mode", "authored") in {"authored", "kinematic", "static"}
         )
-    for group in ("articulations", "robots"):
+    for group in ("objects", "articulations", "robots"):
         entities = scene.get(group, {})
         if not isinstance(entities, dict):
             continue
@@ -3134,7 +3150,7 @@ def _validate_composite_scene_bindings(scene: dict[str, Any], diagnostics: list[
                 diagnostics.append(
                     Diagnostic(
                         code="EMBEDDED_CONTAINER_NOT_FOUND",
-                        message="enabled embedded articulation must name the enabled composite environment",
+                        message="enabled embedded entity must name the enabled composite environment",
                         path=f"{path}.semantics.embedded_binding.container_entity_id",
                         actual=container_id,
                     )
@@ -3145,7 +3161,7 @@ def _validate_composite_scene_bindings(scene: dict[str, Any], diagnostics: list[
                     Diagnostic(
                         code="EMBEDDED_ENTITY_ASSET_FORBIDDEN",
                         message=(
-                            "embedded articulation component must be asset-free; its physics comes from the container"
+                            "embedded entity component must be asset-free; its physics comes from the container"
                         ),
                         path=f"{path}.resources",
                     )
@@ -5292,16 +5308,16 @@ def _compile_articulation_drive_profile(
     }
 
 
-def _articulation_drive_profile_is_canonical(actual: Any, canonical: Any) -> bool:
+def _structure_is_canonical(actual: Any, canonical: Any) -> bool:
     if type(actual) is not type(canonical):
         return False
     if type(actual) is dict:
         return set(actual) == set(canonical) and all(
-            _articulation_drive_profile_is_canonical(actual[key], canonical[key]) for key in canonical
+            _structure_is_canonical(actual[key], canonical[key]) for key in canonical
         )
     if type(actual) is list:
         return len(actual) == len(canonical) and all(
-            _articulation_drive_profile_is_canonical(left, right) for left, right in zip(actual, canonical, strict=True)
+            _structure_is_canonical(left, right) for left, right in zip(actual, canonical, strict=True)
         )
     return bool(actual == canonical)
 
@@ -7154,7 +7170,7 @@ def _validate_scene_component_joins(
 ) -> None:
     root_path = "lock.plan.scenario.scene"
     required_groups = _SCENE_FIELDS - {"environment"}
-    for group in sorted(set(scene) - _SCENE_FIELDS, key=str):
+    for group in sorted(set(scene) - _SCENE_FIELDS - {"compliant_connections"}, key=str):
         problems.append(f"{root_path}.{group} is not a canonical scene group")
     for group in sorted(required_groups - set(scene), key=str):
         problems.append(f"{root_path} is missing required canonical group {group!r}")
@@ -7205,6 +7221,18 @@ def _validate_scene_component_joins(
                 backend=backend,
                 problems=problems,
             )
+    if "compliant_connections" in scene:
+        try:
+            objects = scene.get("objects", {})
+            rigid_ids = {
+                f"objects.{name}" for name, item in objects.items()
+                if isinstance(item, dict) and item.get("enabled", True)
+            } if isinstance(objects, dict) else set()
+            connections = normalize_connections(scene["compliant_connections"], rigid_ids)
+            if not connections or not _structure_is_canonical(scene["compliant_connections"], connections):
+                problems.append(f"{root_path}.compliant_connections is not canonical")
+        except ValueError as error:
+            problems.append(f"{root_path}.compliant_connections: {error}")
     _validate_locked_sensor_mounts(scene, component_index, problems)
 
 
@@ -7377,7 +7405,7 @@ def _validate_locked_scene_entity(
             component_config_schema=config_schema, path=f"{path}.params", diagnostics=compliance_diagnostics,
         )
         problems.extend(f"{item.code} [{item.path}]: {item.message}" for item in compliance_diagnostics)
-        if canonical_compliance is not None and not _articulation_drive_profile_is_canonical(
+        if canonical_compliance is not None and not _structure_is_canonical(
             params.get("contact_compliance"), canonical_compliance,
         ):
             problems.append(f"{path}.params.contact_compliance must use canonical fields and floating-point values")
@@ -7394,7 +7422,7 @@ def _validate_locked_scene_entity(
         )
         problems.extend(f"{item.code} [{item.path}]: {item.message}" for item in profile_diagnostics)
         authored_profile = params.get(_ARTICULATION_DRIVE_PARAM)
-        if canonical_profile is not None and not _articulation_drive_profile_is_canonical(
+        if canonical_profile is not None and not _structure_is_canonical(
             authored_profile,
             canonical_profile,
         ):

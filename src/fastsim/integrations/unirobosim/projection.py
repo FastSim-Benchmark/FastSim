@@ -785,6 +785,20 @@ def project_execution_plan(
                     if entity.entity_kind == "object"
                 ),
             }
+        connection_options = {}
+        declarations = plan.scenario.scene.get("compliant_connections", {})
+        if declarations:
+            if not hasattr(api, "CompliantConnectionSpec"):
+                raise ValueError("UniRoboSim does not support declared compliant connections")
+            paths = {entity.entity_id: entity.path for entity in physical_entities}
+            connection_options["compliant_connections"] = tuple(
+                api.CompliantConnectionSpec(
+                    name, paths[value["parent"]], paths[value["child"]],
+                    api.Pose(tuple(value["rest_pose"]["xyz_m"]),
+                             tuple(value["rest_pose"]["quat_xyzw"])),
+                    api.ConnectionProperties(**dict(value["properties"])),
+                ) for name, value in sorted(declarations.items())
+            )
         world_spec = api.WorldSpec(
             world_id=f"fastsim-{plan.digest[:16]}",
             physics=api.PhysicsSpec(time_step_seconds=physics_dt, substeps=physics_substeps),
@@ -798,6 +812,7 @@ def project_execution_plan(
                 else (api.PHYSICAL_WORLD_SCHEMA_VERSION if uses_physical_schema else api.WORLD_SCHEMA_VERSION)
             ),
             build_resource_manifest_sha256=(None if build_input is None else build_input.manifest.sha256),
+            **connection_options,
         )
     except Exception as error:
         detail = str(error).replace("\x00", "")[:2048]
@@ -1025,8 +1040,8 @@ def _preflight_composite_entities(
         binding = semantics.get("embedded_binding") if isinstance(semantics, FrozenDict) else None
         if binding is None:
             continue
-        if entity_kind not in {"articulation", "robot"}:
-            raise _lowering_error(f"entity {entity_id!r} embedded_binding requires an articulation kind")
+        if entity_kind not in {"object", "articulation", "robot"}:
+            raise _lowering_error(f"entity {entity_id!r} embedded_binding requires a physical entity kind")
         if component.resources:
             raise _lowering_error(f"entity {entity_id!r} embedded articulation must not declare asset resources")
         if not isinstance(binding, FrozenDict):
@@ -2350,7 +2365,7 @@ def _project_physical_entity(
     semantics = entity["semantics"]
     embedded_binding = (
         semantics.get("embedded_binding")
-        if entity_kind in {"articulation", "robot"} and isinstance(semantics, FrozenDict)
+        if entity_kind in {"object", "articulation", "robot"} and isinstance(semantics, FrozenDict)
         else None
     )
     resource_set_validated = False
@@ -2464,6 +2479,8 @@ def _project_physical_entity(
     allowed_semantics = _PHYSICAL_DECLARATION_SEMANTIC_FIELDS | (
         {"composite"} if entity_kind == "environment" else set()
     )
+    if entity_kind == "object" and embedded_binding is not None:
+        allowed_semantics |= {"links", "joints", "embedded_binding"}
     if not isinstance(semantics, FrozenDict) or set(semantics) - allowed_semantics:
         raise _lowering_error(f"entity {entity_id!r} rigid/environment semantics are not mapped")
     initial_state = entity["initial_state"]
@@ -2478,7 +2495,13 @@ def _project_physical_entity(
                 else (api.EntityKind.STATIC_SCENE if entity_kind == "environment" else api.EntityKind.RIGID_BODY)
             ),
             pose=native_pose,
-            asset_uri=resource_path.as_uri(),
+            asset_uri=None if resource_path is None else resource_path.as_uri(),
+            embedded_binding=(
+                None if embedded_binding is None else _project_embedded_binding(
+                    api, entity_id=entity_id, semantics=semantics,
+                    paths_by_entity_id=paths_by_entity_id, rigid_body=True,
+                )
+            ),
             scale_xyz=scale,
             contact_compliance=contact_compliance,
             metadata=api.FrozenMap(metadata),
@@ -2604,6 +2627,7 @@ def _project_embedded_binding(
     entity_id: str,
     semantics: FrozenDict[str, Any],
     paths_by_entity_id: Mapping[str, EntityPath],
+    rigid_body: bool = False,
 ) -> object:
     binding = semantics.get("embedded_binding")
     expected_fields = {
@@ -2635,8 +2659,10 @@ def _project_embedded_binding(
         binding.get("joint_prims"),
         entity_id=entity_id,
         field="joint_prims",
-        expected_names=semantics.get("joints"),
+        expected_names=semantics.get("joints", () if rigid_body else None),
     )
+    if rigid_body and (len(link_prims) != 1 or joint_prims):
+        raise _lowering_error(f"entity {entity_id!r} embedded rigid body requires one link and no joints")
     if root_path not in tuple(item.relative_prim_path for item in link_prims):
         raise _lowering_error(f"entity {entity_id!r} root body Prim path must name one declared link Prim")
     if {item.relative_prim_path for item in link_prims} & {item.relative_prim_path for item in joint_prims}:

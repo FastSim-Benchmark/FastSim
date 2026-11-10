@@ -59,6 +59,56 @@ def _run(tmp_path: Path) -> dict[str, object]:
     }
 
 
+@pytest.mark.parametrize("mutation", (None, "two_links", "joints", "root", "traversal", "container", "asset"))
+def test_embedded_single_rigid_object_public_compile_and_projection(component_world, tmp_path, mutation):
+    from fastsim.integrations.unirobosim.projection import project_execution_plan
+
+    (tmp_path / "scene.usda").write_text("#usda 1.0\n")
+    (tmp_path / "albedo.png").write_bytes(b"png")
+    semantics = {
+        "links": ["body"],
+        "embedded_binding": {
+            "schema": "fastsim-embedded-entity/1", "container_entity_id": "environment",
+            "root_body_prim_path": "cable/PlugA",
+            "link_prims": [{"name": "body", "prim_path": "cable/PlugA"}], "joint_prims": [],
+        },
+    }
+    binding = semantics["embedded_binding"]
+    if mutation == "two_links":
+        semantics["links"].append("other")
+        binding["link_prims"].append({"name": "other", "prim_path": "cable/PlugB"})
+    elif mutation == "joints":
+        semantics["joints"] = ["joint"]
+        binding["joint_prims"] = [{"name": "joint", "prim_path": "cable/Joint"}]
+    elif mutation in ("root", "traversal"):
+        binding["root_body_prim_path"] = "cable/missing" if mutation == "root" else "cable/../PlugA"
+    elif mutation == "container":
+        binding["container_entity_id"] = "missing"
+
+    def compile_object():
+        component_world.register("object://embedded-plug", "object", semantics=semantics,
+                                 with_resource=mutation == "asset")
+        run = _run(tmp_path)
+        run["scenario"]["scene"].pop("articulations")
+        run["scenario"]["scene"]["objects"] = {"plug": {"use": "object://embedded-plug"}}
+        return component_world.compiler().compile_mapping(run, source_base=tmp_path)
+
+    if mutation is not None:
+        with pytest.raises(ConfigCompileError):
+            compile_object()
+    else:
+        compiled = compile_object()
+        projection = project_execution_plan(compiled.execution_plan)
+        from fastsim.integrations.unirobosim.adapter import _UniRoboSimAdapter
+        _UniRoboSimAdapter(projection)._revalidate_assets()
+        plug, = [e for e in projection.world_spec.entities if e.kind.value == "rigid_body"]
+        assert plug.asset_uri is None
+        assert plug.embedded_binding.root_body_prim_path == "cable/PlugA"
+        assert len(plug.embedded_binding.link_prims) == 1
+        assert plug.embedded_binding.joint_prims == ()
+        assert compiled.execution_plan.entities["objects.plug"]["resources"] == ()
+
+
 def test_composite_and_embedded_semantics_compile_into_deterministic_asset_free_plan(
     component_world,
     tmp_path: Path,
