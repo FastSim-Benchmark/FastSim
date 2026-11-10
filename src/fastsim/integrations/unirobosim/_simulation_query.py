@@ -70,6 +70,13 @@ class _SimulationQueryRoot:
             performance=self._performance,
             performance_control=self._set_performance_enabled,
             contact_diagnostics=self._contact_diagnostics,
+            articulation_diagnostics=self._articulation_diagnostics,
+        )
+
+    def _articulation_diagnostics(self, request: object, timeout: float | None) -> object:
+        snapshot = self._current_snapshot(None)
+        return self._authority_call(
+            _ArticulationDiagnosticsRequest(snapshot.generation, request), entity_id=None, timeout=timeout,
         )
 
     def _contact_diagnostics(self, action: str, payload: object, timeout: float | None) -> object:
@@ -242,6 +249,22 @@ class _SimulationQueryRoot:
             generation=generation,
             entity_id=entity_id,
         ) from None
+
+
+@dataclass(frozen=True, slots=True)
+class _ArticulationDiagnosticsRequest:
+    operation: ClassVar[str] = "simulation.articulation_diagnostics"
+    generation: int
+    payload: object
+
+    def execute(self, backend: RuntimeBackend, context: RuntimeSnapshot) -> object:
+        adapter = _authority_adapter(backend)
+        if context.generation != self.generation:
+            _raise_read_failure("stale_generation", "drive diagnostics generation is stale")
+        try:
+            return adapter._simulation_articulation_diagnostics(self.payload, context)
+        except _SimulationQueryFault as error:
+            _raise_adapter_failure(error)
 
 
 @dataclass(frozen=True, slots=True)

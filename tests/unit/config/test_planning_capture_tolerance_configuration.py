@@ -120,7 +120,7 @@ def test_invalid_profiles_fail_compile(component_world, profile):
         component_world.compiler().compile_mapping(_run(profile))
 
 
-@pytest.mark.parametrize("kind", ["object", "articulation"])
+@pytest.mark.parametrize("kind", ["articulation"])
 def test_profile_limited_to_robots(component_world, kind):
     _register(component_world, kind=kind, semantics={} if kind == "object" else None)
     with pytest.raises(ConfigCompileError) as caught:

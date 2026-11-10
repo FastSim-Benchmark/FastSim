@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import cast
 
@@ -25,6 +25,15 @@ class RobotCaptureTolerance:
     joints: tuple[tuple[str, str, float], ...] = ()
 
 
+@dataclass(frozen=True, slots=True)
+class ObjectCaptureTolerance:
+    entity_id: str
+    angular_rad: float
+
+
+CaptureTolerance = RobotCaptureTolerance | ObjectCaptureTolerance
+
+
 def _number(value: object) -> float:
     if type(value) is not float:
         raise ValueError("compiled planning_capture_tolerances must contain canonical floats")
@@ -34,8 +43,8 @@ def _number(value: object) -> float:
     return float(number)
 
 
-def planning_capture_tolerances_from_plan(plan: ExecutionPlan) -> tuple[RobotCaptureTolerance, ...]:
-    result = []
+def planning_capture_tolerances_from_plan(plan: ExecutionPlan) -> tuple[CaptureTolerance, ...]:
+    result: list[CaptureTolerance] = []
     for entity_id, entity in plan.entities.items():
         if not isinstance(entity, Mapping):
             continue
@@ -44,9 +53,14 @@ def planning_capture_tolerances_from_plan(plan: ExecutionPlan) -> tuple[RobotCap
         params = entity.get("params", {})
         if not isinstance(params, Mapping) or "planning_capture_tolerances" not in params:
             continue
-        if entity.get("kind") != "robot":
-            raise ValueError("planning_capture_tolerances requires a robot entity")
         profile = params["planning_capture_tolerances"]
+        if entity.get("kind") == "object":
+            if not isinstance(profile, Mapping) or set(profile) != {"angular_rad"}:
+                raise ValueError("invalid compiled object planning_capture_tolerances profile")
+            result.append(ObjectCaptureTolerance(entity_id, _number(profile["angular_rad"])))
+            continue
+        if entity.get("kind") != "robot":
+            raise ValueError("planning_capture_tolerances requires a robot or object entity")
         if not isinstance(profile, Mapping) or set(profile) != {"angular_rad", "linear_m", "joints"}:
             raise ValueError("invalid compiled planning_capture_tolerances profile")
         overrides = profile["joints"]
@@ -79,6 +93,7 @@ class ResolvedCaptureTolerances:
     frame_owners: Mapping[str, str | None]
     world_frames: frozenset[str]
     geometry_angles: Mapping[str, float]
+    entity_angles: Mapping[str, float] = field(default_factory=lambda: MappingProxyType({}))
 
     def frame_angle(self, target: str, source: str) -> float:
         known = [frame for frame in (target, source) if frame in self.frame_angles]
@@ -92,7 +107,7 @@ class ResolvedCaptureTolerances:
 
 
 def resolve_capture_tolerances(
-    profiles: tuple[RobotCaptureTolerance, ...],
+    profiles: tuple[CaptureTolerance, ...],
     scene: SceneCatalogSnapshot,
     frames: FrameCatalogSnapshot,
     geometry: GeometryCatalogSnapshot,
@@ -102,8 +117,19 @@ def resolve_capture_tolerances(
     links = {link.link_id: link for link in scene.links}
     joint_values: dict[tuple[str, str, str], float] = {}
     link_angles: dict[str, float] = {}
+    entity_angles: dict[str, float] = {}
     for profile in profiles:
         entity = entities.get(profile.entity_id)
+        if isinstance(profile, ObjectCaptureTolerance):
+            if entity is None or entity.kind != "object":
+                raise ValueError(f"planning_capture_tolerances object ownership is invalid: {profile.entity_id}")
+            entity_angles[profile.entity_id] = profile.angular_rad
+            for link_id in entity.link_ids:
+                link = links.get(link_id)
+                if link is None or link.entity_id != profile.entity_id:
+                    raise ValueError("planning_capture_tolerances object link ownership is invalid")
+                link_angles[link_id] = profile.angular_rad
+            continue
         articulation = articulations.get(profile.entity_id)
         if entity is None or entity.kind != "robot" or articulation is None:
             raise ValueError(f"planning_capture_tolerances robot has no validated articulation: {profile.entity_id}")
@@ -145,6 +171,10 @@ def resolve_capture_tolerances(
     frame_angles = {}
     frame_owners = {frame.frame_id: frame.owner_entity_id for frame in frames.frames}
     for frame in frames.frames:
+        owner = frame.owner_entity_id
+        if owner is not None and owner in entity_angles:
+            frame_angles[frame.frame_id] = entity_angles[owner]
+            continue
         current = frame
         seen = set()
         while current.owner_entity_id == frame.owner_entity_id and current.owner_entity_id is not None:
@@ -162,6 +192,9 @@ def resolve_capture_tolerances(
             current = parent
     geometry_angles = {}
     for item in geometry.entries:
+        if item.entity_id in entity_angles:
+            geometry_angles[item.geometry_id] = entity_angles[item.entity_id]
+            continue
         if item.link_id is not None:
             link = links.get(item.link_id)
             if link is not None and link.entity_id == item.entity_id and link.link_id in link_angles:
@@ -176,4 +209,5 @@ def resolve_capture_tolerances(
         MappingProxyType(frame_owners),
         frozenset(frame.frame_id for frame in frames.frames if frame.kind is FrameKind.WORLD),
         MappingProxyType(geometry_angles),
+        MappingProxyType(entity_angles),
     )

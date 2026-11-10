@@ -95,6 +95,7 @@ from fastsim.runtime import (
     WorldStateSnapshot,
 )
 from fastsim.runtime._validation import normalize_timeout
+from fastsim.runtime.articulation_diagnostics import SimulationArticulationDiagnosticsRequest
 from fastsim.runtime.contact_diagnostics import SimulationContactDiagnosticsRequest
 
 from ._path_compilation import reject_locked_launch_profile_override
@@ -1765,6 +1766,22 @@ class FastSimApplication:
             return service.camera_rgb(entity_id, effective_timeout)
 
         return cast(CameraRgbFrame, await self._invoke_query(query()))
+
+    async def articulation_diagnostics(
+        self, request: SimulationArticulationDiagnosticsRequest, timeout: float | None = None,
+    ) -> Mapping[str, object]:
+        """Read effective native drive values on an already prepared Run without stepping."""
+        effective_timeout = self._effective_timeout(timeout)
+        if self._closed or self._root is None:
+            raise SimulationQueryError(
+                SimulationQueryErrorCode.UNAVAILABLE, "drive diagnostics requires a prepared Run",
+            )
+
+        async def query() -> Mapping[str, object]:
+            service = await self._root_required().simulation_query_async()
+            return service.articulation_diagnostics(request, effective_timeout)
+
+        return cast(Mapping[str, object], await self._invoke_query(query()))
 
     async def start_contact_diagnostics(
         self, request: SimulationContactDiagnosticsRequest, timeout: float | None = None,

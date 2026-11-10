@@ -51,7 +51,12 @@ from fastsim.control._planning_submission import (
 from fastsim.plan import content_digest
 from fastsim.plugins.spi import PluginBinding
 
-from ._planning_capture_tolerances import ResolvedCaptureTolerances, RobotCaptureTolerance, resolve_capture_tolerances
+from ._planning_capture_tolerances import (
+    CaptureTolerance,
+    ObjectCaptureTolerance,
+    ResolvedCaptureTolerances,
+    resolve_capture_tolerances,
+)
 from ._planning_closures import closure_submission_validator
 from ._planning_joint_limits import physical_joint_submission_validator
 from ._planning_physical import _PhysicalPatch, _PhysicalRevisionToken
@@ -270,10 +275,16 @@ def _pose_equivalent(
     return angular_distance <= angular_tolerance
 
 
-def _entity_state_equivalent(first: EntityState, second: EntityState) -> bool:
+def _entity_state_equivalent(
+    first: EntityState, second: EntityState, tolerances: ResolvedCaptureTolerances | None = None
+) -> bool:
     return first == second or (
         first.entity_id == second.entity_id
-        and _pose_equivalent(first.pose, second.pose)
+        and _pose_equivalent(
+            first.pose, second.pose,
+            tolerances.entity_angles.get(first.entity_id, _ANGULAR_POSITION_TOLERANCE_RAD)
+            if tolerances else _ANGULAR_POSITION_TOLERANCE_RAD,
+        )
         # Raw PhysX velocity includes constraint/drive correction terms that
         # need not integrate into pose motion.  Static cuRobo captures do not
         # consume it, so velocity-only solver noise must not invalidate the
@@ -383,7 +394,10 @@ def _scene_state_equivalent(
     ):
         return False
     return (
-        _ordered_values_equivalent(first.entity_states, second.entity_states, _entity_state_equivalent)
+        _ordered_values_equivalent(
+            first.entity_states, second.entity_states,
+            lambda left, right: _entity_state_equivalent(left, right, tolerances),
+        )
         and _ordered_values_equivalent(
             first.link_states, second.link_states, lambda left, right: _link_state_equivalent(left, right, tolerances)
         )
@@ -900,7 +914,7 @@ class ScopedPlanningCaptureGrant:
         *,
         owns_session: Callable[[str], bool],
         profile: str = "collision-aware",
-        tolerance_profiles: tuple[RobotCaptureTolerance, ...] = (),
+        tolerance_profiles: tuple[CaptureTolerance, ...] = (),
     ) -> None:
         capture_composite = getattr(provider, "capture_composite", None)
         if not callable(capture_composite):
@@ -1087,6 +1101,10 @@ class ScopedPlanningCaptureGrant:
             geometry_catalog=geometry_catalog,
             geometry_transforms=geometry_transforms,
             geometry_resources=resources,
+            object_angular_tolerances=tuple(sorted(
+                (policy.entity_id, policy.angular_rad)
+                for policy in self._tolerance_profiles if isinstance(policy, ObjectCaptureTolerance)
+            )),
         )
 
     def _cached_dependency(

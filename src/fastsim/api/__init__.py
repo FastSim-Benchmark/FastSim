@@ -1,6 +1,7 @@
 """Stable FastSim App/Run facade and capability-scoped plugin services."""
 
 from fastsim.runtime import FluidAttachment, FluidEmitterRequest, FluidReservoirSpec, FluidTrigger
+from fastsim.runtime.articulation_diagnostics import SimulationArticulationDiagnosticsRequest
 from fastsim.runtime.contact_diagnostics import SimulationContactDiagnosticsRequest
 
 from .application import (
@@ -615,3 +616,6 @@ __all__ = (
     "validate_scene_delta_against",
     "validate_scene_state_against",
 )
+
+
+__all__ += ("SimulationArticulationDiagnosticsRequest",)

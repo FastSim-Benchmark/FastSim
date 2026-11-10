@@ -960,7 +960,7 @@ FastSim 0.1.0a39 adds opt-in `params.contact_compliance` for standalone Isaac ri
 
 ## Planning capture tolerances
 
-Robot components can configure per-robot and per-joint planning freshness limits with `params.planning_capture_tolerances`. See the [configuration and comparison boundaries](docs/planning-capture-tolerances.md).
+Robot components can configure per-robot and per-joint planning freshness limits with `params.planning_capture_tolerances`. Object components can opt in to an orientation-only bound while retaining the 1 mm translation check. See the [configuration and comparison boundaries](docs/planning-capture-tolerances.md).
 
 ## Point-closure planning
 
@@ -1011,3 +1011,15 @@ native readback/serialization work when enabled.
 Only explicitly selected contact pairs are reported. Unfiltered SDK aggregate forces
 are excluded: the validated runtime returned a doubled static-support aggregate,
 while selected pair forces passed per-substep momentum-balance checks.
+
+### Optional read-only navigation evidence
+
+On a prepared `FastSimApplication`, `start_contact_diagnostics` accepts
+`SimulationContactDiagnosticsRequest` with optional `subject_link_name` and
+`static_geometry_ids` (one to eight total partners). IDs come from the current
+collision geometry catalog. `articulation_diagnostics` accepts
+`SimulationArticulationDiagnosticsRequest(entity_id, joint_names)` for at most
+32 joints. Results are immutable and bound to run/generation/tick; native drive
+readback never changes control or advances physics. Unsupported sleep fields are
+explicitly listed, not inferred from authored configuration. These reads add
+measurement overhead and must not be interpreted as full-scene collision proof.

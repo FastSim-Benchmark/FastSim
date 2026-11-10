@@ -48,3 +48,27 @@ def test_robot_capture_policy_is_accepted_but_not_lowered_into_physics(plan_fact
 def test_projection_rejects_bypassed_canonical_validation(plan_factory, profile):
     with pytest.raises(RuntimeInvariantError, match="planning_capture_tolerances"):
         project_execution_plan(_with_profile(plan_factory(), profile))
+
+
+@pytest.mark.parametrize("backend", ["isaaclab", "mujoco", "pybullet"])
+def test_object_angle_policy_does_not_change_physics(plan_factory, backend):
+    original = plan_factory(backend=backend, entity_kind="object", entity_id="objects.plate",
+                            joint_names=(), joint_units={}, groups={})
+    component = replace(original.components[0], requested="object://plate", identity="object://plate",
+                        kind="object", semantics=freeze({}))
+    entities = thaw(original.entities)
+    entity = entities["objects.plate"]
+    entity["component"]["identity"] = component.identity
+    entity["semantics"] = {}
+    entity["initial_state"] = {}
+    scene = {"objects": {"plate": entity}}
+    scenario = replace(original.scenario, scene=freeze(scene), digest=content_digest({
+        "schema": original.scenario.schema, "scene": scene, "behavior": None, "evaluation": None}))
+    original = replace(original, components=(component,), entities=freeze(entities), scenario=scenario,
+                       control=freeze({"default_robot": None, "precedence": []}))
+    original = replace(original, digest=content_digest(original.to_dict(include_digest=False, portable=True)))
+    baseline = project_execution_plan(original)
+    projected = project_execution_plan(_with_profile(original, {"angular_rad": 0.005236}))
+    assert projected.world_spec.entities == baseline.world_spec.entities
+    assert projected.world_spec.physics == baseline.world_spec.physics
+    assert projected.world_spec.requirements == baseline.world_spec.requirements

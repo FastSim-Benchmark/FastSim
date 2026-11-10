@@ -31,9 +31,9 @@ def compile_planning_capture_tolerances(
     path: str,
     diagnostics: list[CaptureToleranceProblem],
 ) -> dict[str, Any] | None:
-    """Validate a declared robot policy; runtime catalog binding validates again.
+    """Validate a declared robot/object policy; catalog binding validates again.
 
-    Values use SI joint position units, not end-effector displacement. Zero means
+    Values use SI angle or joint position units, not end-effector displacement. Zero means
     exact comparison. No backend import, global policy, or implicit robot match.
     """
     if PLANNING_CAPTURE_TOLERANCES_PARAM not in params:
@@ -57,15 +57,16 @@ def compile_planning_capture_tolerances(
             "PLANNING_CAPTURE_TOLERANCES_SCHEMA_DECLARATION_REQUIRED",
             "component config_schema must explicitly declare properties.planning_capture_tolerances",
         )
-    if entity_kind != "robot":
-        invalid("PLANNING_CAPTURE_TOLERANCES_ROBOT_REQUIRED", "planning_capture_tolerances is valid only for robots")
+    if entity_kind not in {"robot", "object"}:
+        invalid("PLANNING_CAPTURE_TOLERANCES_ROBOT_REQUIRED", "planning_capture_tolerances requires a robot or object")
     profile = params[PLANNING_CAPTURE_TOLERANCES_PARAM]
     if type(profile) is not dict:
         invalid(
             "PLANNING_CAPTURE_TOLERANCES_MAPPING_REQUIRED", "planning_capture_tolerances must be a non-null mapping"
         )
         return None
-    for name in sorted(set(profile) - {"angular_rad", "linear_m", "joints"}):
+    allowed = {"angular_rad"} if entity_kind == "object" else {"angular_rad", "linear_m", "joints"}
+    for name in sorted(set(profile) - allowed):
         invalid("UNKNOWN_PLANNING_CAPTURE_TOLERANCE_FIELD", "unsupported planning capture tolerance field", (name,))
 
     def number(value: object, suffix: tuple[str, ...]) -> float | None:
@@ -81,6 +82,10 @@ def compile_planning_capture_tolerances(
             )
             return None
         return 0.0 if result == 0.0 else result
+
+    if entity_kind == "object":
+        angle = number(profile.get("angular_rad", _DEFAULT_TOLERANCE), ("angular_rad",))
+        return {"angular_rad": angle} if len(diagnostics) == start else None
 
     result: dict[str, Any] = {
         name: number(profile.get(name, _DEFAULT_TOLERANCE), (name,)) for name in ("angular_rad", "linear_m")

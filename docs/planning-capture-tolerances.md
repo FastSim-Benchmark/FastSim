@@ -1,5 +1,53 @@
 # Planning capture tolerances
 
+[简体中文](planning-capture-tolerances.zh-CN.md)
+
+## Object orientation
+
+An object component can opt in to an orientation-only policy. Declare
+`planning_capture_tolerances` in its `config_schema` and set its default or the
+individual run instance:
+
+```yaml
+scenario:
+  scene:
+    objects:
+      task_plate:
+        use: object://example/plate
+        params:
+          planning_capture_tolerances:
+            angular_rad: 0.008726646259971648
+```
+
+The approximately 0.5-degree bound applies only to this object's entity pose,
+owned links, frames and collision geometry. Object policies reject `linear_m`,
+`joints` and unknown fields: all world translations retain the existing 1 mm
+bound. Unconfigured objects and robot roots retain their existing checks.
+Omitting the policy preserves previous behavior and serialization; an explicit
+empty object policy canonicalizes to `angular_rad: 0.001`. Zero means exact
+orientation comparison. Invalid/nonfinite values fail compilation and locked
+plan validation. Recompile and restart to adopt a change. Collision checking,
+joint limits, control arrival, physics, attachment identity, TTL, catalog and
+generation checks do not change. This freshness deadband does not certify
+collision clearance or a successful physical grasp.
+
+`PlanningCaptureView.object_angular_tolerances` exposes only explicit object
+policies as an immutable, canonical tuple of `(entity_id, angular_rad)` pairs.
+Entries must name enabled objects in that captured catalog; robot policies are
+not projected into this field. Omitted policies produce an empty tuple. The
+values belong to the same run, plan digest and capture authority as the view,
+and remain unchanged through revalidation. Consumers must reject policy drift.
+
+Mission uses this same explicit object angle for logical payload handoff, with
+no second Mission setting. Undeclared objects keep the 0.001-rad handoff limit;
+all handoff translations retain their 1-mm Euclidean limit. Zero requests exact
+relative orientation, accepting equivalent quaternion signs. Other capture,
+selection, epoch, collision, control and ownership checks remain active. Using
+this integration requires a matching FastSim/Mission build exposing this field;
+Mission rejects unsupported capture APIs instead of silently ignoring policy.
+
+## Robot joints
+
 A robot component can opt in to `params.planning_capture_tolerances`. These values control when an immutable planning capture becomes `CAPTURE_STALE`; they do not change physics, contact margins or control gains.
 
 Declare the parameter in the robot component:

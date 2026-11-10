@@ -8,6 +8,7 @@ are therefore never copied through the observation hot path.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -162,6 +163,7 @@ class PlanningCaptureView:
     geometry_catalog: GeometryCatalogSnapshot | None
     geometry_transforms: GeometryTransformSnapshot | None
     geometry_resources: tuple[PlanningGeometryResourceRef, ...]
+    object_angular_tolerances: tuple[tuple[str, float], ...] = ()
 
     def __post_init__(self) -> None:
         if self.schema_version != "fastsim-planning-capture/1":
@@ -237,6 +239,27 @@ class PlanningCaptureView:
             type(item) is not PlanningGeometryResourceRef for item in self.geometry_resources
         ):
             raise TypeError("planning capture geometry_resources must be an exact immutable tuple")
+        policies = self.object_angular_tolerances
+        if type(policies) is not tuple or len(policies) > 100_000:
+            raise TypeError("planning capture object angular policies must be a bounded immutable tuple")
+        objects = (
+            {item.entity_id for item in self.scene_catalog.entities if item.kind == "object" and item.enabled}
+            if policies else set()
+        )
+        canonical = []
+        for item in policies:
+            if type(item) is not tuple or len(item) != 2:
+                raise TypeError("planning capture object angular policy must be an exact pair")
+            entity_id, angle = item
+            entity_id = _identifier(entity_id, "planning capture object angular policy entity")
+            if entity_id not in objects:
+                raise ValueError("planning capture angular policy requires an enabled captured object")
+            if type(angle) is not float or not math.isfinite(angle) or angle < 0.0:
+                raise ValueError("planning capture object angle must be a finite nonnegative canonical float")
+            canonical.append((entity_id, angle))
+        if len({entity_id for entity_id, _ in canonical}) != len(canonical):
+            raise ValueError("planning capture object angular policies contain duplicates")
+        object.__setattr__(self, "object_angular_tolerances", tuple(sorted(canonical)))
 
 
 @dataclass(frozen=True, slots=True, weakref_slot=True)

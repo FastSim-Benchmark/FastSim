@@ -861,7 +861,7 @@ fastsim config validate examples/quickstart/run.yaml --json
 
 ## 规划快照容差
 
-机器人组件可通过 `params.planning_capture_tolerances` 按机器人和关节配置规划快照有效性容差，详见[配置与比较边界](docs/planning-capture-tolerances.md)。
+机器人组件可通过 `params.planning_capture_tolerances` 按机器人和关节配置规划快照有效性容差。物体组件可单独配置朝向门槛，平移仍保持原有的 1mm 检查，详见[配置与比较边界](docs/planning-capture-tolerances.zh-CN.md)。
 
 ## 点闭环规划约束
 
@@ -903,3 +903,13 @@ epoch 过期、能力不支持、历史丢失或接触缓冲区不完整时明�
 
 仅报告明确指定的接触对。不发布 SDK 未过滤的总力读数：实测运行时该通道的静止支撑力偏大一倍，
 而指定接触对的力通过了逐子步动量平衡校验。
+
+### 可选的只读导航证据
+
+已准备的 `FastSimApplication.start_contact_diagnostics` 支持
+`SimulationContactDiagnosticsRequest` 的可选 `subject_link_name` 与
+`static_geometry_ids`，总共选择 1 至 8 个接触伙伴。几何 ID 来自当前碰撞几何目录。
+`articulation_diagnostics` 接受最多 32 个关节的
+`SimulationArticulationDiagnosticsRequest(entity_id, joint_names)`。结果不可变并绑定
+run/generation/tick；原生驱动读回不修改控制、不推进物理。不支持的休眠字段明确列出，
+不从配置推断。这些读取有测量开销，不能把局部接触结果当作全场景无碰撞证明。

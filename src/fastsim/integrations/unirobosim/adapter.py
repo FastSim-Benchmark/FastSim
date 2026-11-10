@@ -2172,6 +2172,44 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
         ):
             raise _SimulationQueryFault("integrity", "simulation performance Runtime tick is inconsistent") from None
 
+    def _simulation_articulation_diagnostics(self, payload: object, context: RuntimeSnapshot) -> object:
+        from fastsim.runtime.articulation_diagnostics import SimulationArticulationDiagnosticsRequest
+        from fastsim.runtime.observations import freeze_observation_value
+
+        self._require_prepared("simulation.articulation_diagnostics")
+        self._assert_authority("simulation.articulation_diagnostics")
+        if context.generation != self._generation or context.tick != self._local_tick:
+            raise _SimulationQueryFault("stale_generation", "drive diagnostics context is stale")
+        if type(payload) is not SimulationArticulationDiagnosticsRequest:
+            raise _SimulationQueryFault("lookup", "invalid drive diagnostics request")
+        api, world = _api(), self._required_world()
+        protocol = getattr(api, "ArticulationDiagnosticsWorld", None)
+        if protocol is None or not isinstance(world, protocol):
+            raise _SimulationQueryFault("unsupported", "provider does not expose drive diagnostics")
+        live = self._live.get(payload.entity_id)
+        if live is None:
+            raise _SimulationQueryFault("lookup", "articulation is absent from the active Plan")
+        before = self._simulation_query_native_tick("simulation.articulation_diagnostics")
+        try:
+            result = world.articulation_diagnostics(api.ArticulationDiagnosticsRequest(
+                live.projected.path, payload.joint_names,
+            ))
+            if (type(result) is not api.ArticulationDiagnosticsSnapshot or result.world_id != world.world_id
+                    or result.generation != world.generation or result.world_step != getattr(before, "step_index")
+                    or result.entity_path != live.projected.path
+                    or tuple(d.joint_name for d in result.drives) != payload.joint_names):
+                raise ValueError("drive evidence identity or selection mismatch")
+            if self._simulation_query_native_tick("simulation.articulation_diagnostics") != before:
+                raise ValueError("drive diagnostics advanced physics")
+            return freeze_observation_value({**result.to_dict(), "run_id": context.run_id,
+                "runtime_generation": context.generation, "sim_tick": context.tick})
+        except api.UnsupportedCapabilityError as error:
+            _scrub_exception(error)
+            raise _SimulationQueryFault("unsupported", "native drive diagnostics is unsupported") from None
+        except Exception as error:
+            _scrub_exception(error)
+            raise _SimulationQueryFault("integrity", "native drive diagnostics failed") from None
+
     def _simulation_contact_diagnostics(self, action: str, payload: object, context: RuntimeSnapshot) -> object:
         from fastsim.runtime.contact_diagnostics import SimulationContactDiagnosticsRequest
         from fastsim.runtime.observations import freeze_observation_value
@@ -2195,9 +2233,11 @@ class _UniRoboSimAdapter(AuthorityActuationPort):
                 if any(entity_id not in paths for entity_id in ids):
                     raise _SimulationQueryFault("lookup", "contact target is absent from the active Plan")
                 request = api.ContactDiagnosticsRequest(
-                    api.KinematicTarget("subject", paths[payload.subject_entity_id]),
+                    api.KinematicTarget("subject", paths[payload.subject_entity_id], payload.subject_link_name),
                     tuple(api.KinematicTarget(f"partner-{i}", paths[entity_id], link)
-                          for i, (entity_id, link) in enumerate(payload.partners)),
+                          for i, (entity_id, link) in enumerate(payload.partners))
+                    + tuple(api.StaticContactTarget(f"static-{i}", geometry_id)
+                            for i, geometry_id in enumerate(payload.static_geometry_ids)),
                     payload.capacity_substeps, payload.max_contact_points,
                 )
                 result = world.start_contact_diagnostics(request)

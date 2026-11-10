@@ -132,3 +132,65 @@ def test_rigid_subject_and_articulation_partner_resolve_separate_live_maps(plan_
         assert observed.partners[0].entity_path == api.EntityPath("/robots/franka")
     finally:
         bundle.close(timeout=2)
+
+
+def test_robot_link_static_selection_reaches_provider_without_stepping(plan_factory):
+    provider = Provider()
+    bundle = _bundle(plan_factory(), provider, run_id="static-contact-evidence")
+    try:
+        snapshot = bundle.runtime.prepare(timeout=2)
+        request = SimulationContactDiagnosticsRequest(
+            "robots.franka", (), subject_link_name="base_link", static_geometry_ids=("geometry.wall123",),
+        )
+        bundle.simulation.start_contact_diagnostics(request, timeout=2)
+        actual = provider.sessions[0].observed.calls[0][2]
+        assert actual.subject.link_name == "base_link"
+        assert actual.partners == (api.StaticContactTarget("static-0", "geometry.wall123"),)
+        assert bundle.runtime.snapshot.tick == snapshot.tick
+        bundle.simulation.stop_contact_diagnostics(timeout=2)
+    finally:
+        bundle.close(timeout=2)
+
+
+@pytest.mark.parametrize(
+    "geometries", [(), ("/World/wall",), ("geometry.a",) * 2, tuple(f"geometry.x{i}" for i in range(9))],
+)
+def test_invalid_static_selection_rejected_before_dispatch(geometries):
+    with pytest.raises(ValueError):
+        SimulationContactDiagnosticsRequest("robots.franka", (), static_geometry_ids=geometries)
+
+
+def test_drive_readback_is_selected_immutable_and_does_not_step(plan_factory):
+    from fastsim.api import SimulationArticulationDiagnosticsRequest
+
+    class DriveWorld(ContactWorld):
+        def articulation_diagnostics(self, request):
+            return api.ArticulationDiagnosticsSnapshot(
+                self.world_id, self.generation, self.tick.step_index, request.entity_path,
+                tuple(api.ArticulationDriveEvidence(n, 0.1, 0.0, 0.5, 0.0, 16000.0, 64.0, 5000.0, 0.0)
+                      for n in request.joint_names),
+            )
+
+    class DriveSession(FakeSession):
+        def build(self, spec):
+            return DriveWorld(super().build(spec))
+
+    class DriveProvider(_Provider):
+        def open(self):
+            session = DriveSession(self.descriptor)
+            self.sessions.append(session)
+            return session
+
+    bundle = _bundle(plan_factory(), DriveProvider(), run_id="drive-evidence")
+    try:
+        before = bundle.runtime.prepare(timeout=2)
+        result = bundle.simulation.articulation_diagnostics(
+            SimulationArticulationDiagnosticsRequest("robots.franka", ("joint1",)), timeout=2,
+        )
+        assert result["sim_tick"] == before.tick == bundle.runtime.snapshot.tick
+        assert result["unsupported_fields"] == ("sleep_threshold", "sleeping")
+        assert result["drives"][0]["position_target"] == 0.5
+        with pytest.raises(TypeError):
+            result["drives"][0]["position_target"] = 0
+    finally:
+        bundle.close(timeout=2)

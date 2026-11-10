@@ -12,6 +12,7 @@ from typing import final
 import numpy as np
 
 from ._validation import normalize_timeout
+from .articulation_diagnostics import SimulationArticulationDiagnosticsRequest
 from .contact_diagnostics import SimulationContactDiagnosticsRequest
 from .performance import SimulationPerformanceSnapshot
 
@@ -171,8 +172,13 @@ class SimulationQueryService:
     """Synchronous on-demand reads that never advance simulation physics."""
 
     __slots__ = (
-        "__camera_rgb", "__contact_diagnostics", "__deformable", "__particle_fluid",
-        "__performance", "__performance_control",
+        "__articulation_diagnostics",
+        "__camera_rgb",
+        "__contact_diagnostics",
+        "__deformable",
+        "__particle_fluid",
+        "__performance",
+        "__performance_control",
     )
 
     service_id = SIMULATION_QUERY_SERVICE_ID
@@ -186,6 +192,9 @@ class SimulationQueryService:
         performance: Callable[[float | None], SimulationPerformanceSnapshot] | None = None,
         performance_control: Callable[[bool, float | None], None] | None = None,
         contact_diagnostics: Callable[[str, object, float | None], object] | None = None,
+        articulation_diagnostics: Callable[
+            [SimulationArticulationDiagnosticsRequest, float | None], object
+        ] | None = None,
     ) -> None:
         if not callable(camera_rgb) or not callable(particle_fluid):
             raise TypeError("simulation query service requires callable read ports")
@@ -203,6 +212,22 @@ class SimulationQueryService:
         if contact_diagnostics is not None and not callable(contact_diagnostics):
             raise TypeError("contact diagnostics port must be callable or null")
         self.__contact_diagnostics = contact_diagnostics
+        if articulation_diagnostics is not None and not callable(articulation_diagnostics):
+            raise TypeError("drive diagnostics port must be callable or null")
+        self.__articulation_diagnostics = articulation_diagnostics
+
+    def articulation_diagnostics(
+        self, request: SimulationArticulationDiagnosticsRequest, timeout: float | None = None,
+    ) -> Mapping[str, object]:
+        if type(request) is not SimulationArticulationDiagnosticsRequest:
+            raise TypeError("expected SimulationArticulationDiagnosticsRequest")
+        timeout = normalize_timeout(timeout, "articulation diagnostics timeout")
+        if self.__articulation_diagnostics is None:
+            raise SimulationQueryError(SimulationQueryErrorCode.UNSUPPORTED, "drive diagnostics is unavailable")
+        value = self.__articulation_diagnostics(request, timeout)
+        if not isinstance(value, Mapping) or value.get("schema") != "articulation-diagnostics/1":
+            raise SimulationQueryError(SimulationQueryErrorCode.INTEGRITY, "invalid drive diagnostics snapshot")
+        return value
 
     def _contact_call(self, operation: str, payload: object, timeout: float | None) -> object:
         timeout = normalize_timeout(timeout, "contact diagnostics timeout")
