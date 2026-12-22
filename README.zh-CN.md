@@ -856,7 +856,7 @@ fastsim config validate examples/quickstart/run.yaml --json
 
 ## License
 
-FastSim is licensed under the aMIT LicenseaaLICENSEa.
+FastSim is licensed under the MIT License
 
 ## 可选柔顺接触
 
