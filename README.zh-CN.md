@@ -853,7 +853,10 @@ fastsim config validate examples/quickstart/run.yaml --json
   体积柔性体、Light Lowering 和命名 Sensor Rate；具体缩放限制取决于实体类型、资产形式和 Provider
   能力。
 - `fastsim doctor` 尚未检查原生后端健康状态。
-- License 元数据当前为 `LicenseRef-Pending`；源码公开可读不代表已经声明开源许可证。
+
+## License
+
+FastSim is licensed under the aMIT LicenseaaLICENSEa.
 
 ## 可选柔顺接触
 
