@@ -960,7 +960,7 @@ Before publishing an alpha revision:
 
 ## License
 
-FastSim is licensed under the aMIT LicenseaaLICENSEa.
+FastSim is licensed under the MIT License
 
 ## Optional compliant contact
 
