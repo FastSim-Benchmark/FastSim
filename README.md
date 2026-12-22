@@ -957,8 +957,10 @@ Before publishing an alpha revision:
   Volume-deformable and light lowering, plus named sensor rates, are not implemented yet;
   scale constraints depend on the entity kind, asset form, and provider capability.
 - `fastsim doctor` does not yet probe native backend health.
-- License metadata is currently `LicenseRef-Pending`; public source availability is
-  not a declaration of an open-source license.
+
+## License
+
+FastSim is licensed under the MIT License
 
 ## Optional compliant contact
 
