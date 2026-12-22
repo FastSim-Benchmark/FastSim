@@ -8,7 +8,7 @@ version = "0.1.0a56"
 description = "Configuration-driven robotics simulation application runtime"
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
-license = "LicenseRef-Pending"
+license = "MIT"
 authors = [
   { name = "Hofee", email = "lexhofee@gmail.com" },
 ]
